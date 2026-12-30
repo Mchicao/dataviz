@@ -27,6 +27,7 @@ live() { cargo test --locked --offline "$@" 2>&1 | grep -vE "^ +(Compiling|Finis
 export DATAVIZ_TEST_ADMIN_DATABASE_URL="$server/$database?sslmode=disable"
 DATAVIZ_TEST_DATABASE_URL=$(dsn rust_live_admin) live -p dataviz-service-store --test live_postgres -- --ignored
 DATAVIZ_TEST_DATABASE_URL=$(dsn rust_live_admin) live -p dataviz-service-store --lib -- --ignored
+DATAVIZ_TEST_ADMIN_DATABASE_URL=$(dsn rust_live_admin) live -p dataviz-server --bin dataviz-server -- --ignored provision
 admin "$database" <<SQL
 GRANT USAGE ON SCHEMA public TO rust_live_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO rust_live_runtime;
