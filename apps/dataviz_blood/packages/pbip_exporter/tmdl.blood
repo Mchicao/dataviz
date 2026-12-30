@@ -167,41 +167,52 @@ priv fn is_moment(entity: Entity, column: str) -> bool {
 
 priv const PART_BYTES: u64 = 16777216
 
-priv fn closed_part(mut raw: std.bytes.Bytes) -> str {
-    raw.push_str(if raw.is_empty() { "[]" } else { "]" })
-    let payload = std.enc.base64_str(gzip(raw.view_of()).view_of(), .Standard)
-    raw.clear()
-    payload
+priv fn closed_part(mut columns: Vec<std.bytes.Bytes>) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte('[')
+    for i in 0..columns.len() {
+        raw.push_str(if i == 0 { "[" } else { ",[" })
+        if !columns[i].is_empty() { raw.push_bytes(columns[i].view_of()[1..columns[i].len()]) }
+        raw.push_byte(']')
+        columns[i].clear()
+    }
+    raw.push_byte(']')
+    std.enc.base64_str(gzip(raw.view_of()).view_of(), .Standard)
 }
 
-priv fn record_parts(entity: Entity, dataset: Dataset) -> Vec<str> needs { TableRows } fails { ExportError } {
-    let keys: Vec<str> = []
-    for i in 0..dataset.columns.len() {
-        keys.push("${if i == 0 { "" } else { "," }}${compact_json(string_value(dataset.columns[i]))}:")
-    }
+priv fn column_parts(entity: Entity, dataset: Dataset) -> Vec<str> needs { TableRows } fails { ExportError } {
     let moments = [is_moment(entity, column) for column in dataset.columns]
+    let columns = [std.bytes.Bytes.new() for _ in dataset.columns]
     let parts: Vec<str> = []
-    let raw = std.bytes.Bytes.new()
     let record = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    let bytes: u64 = 0
     dataset.each_row([], { row, at =>
         record.clear()
-        record.push_byte('{')
-        for j in 0..keys.len() {
-            record.push_str(keys[j])
+        ends.clear()
+        for j in 0..moments.len() {
+            record.push_byte(',')
             let value = dataset.cell(row, j, at)
             if moments[j] && value.as_str() is .Some(text) && is_time_of_day(text) {
                 write_compact(mut record, string_value("${TIME_ONLY_DATE}T$text"))
             } else {
                 write_finite(mut record, value)
             }
+            ends.push(record.len())
         }
-        record.push_byte('}')
-        if !raw.is_empty() && raw.len() + record.len() > PART_BYTES { parts.push(closed_part(mut raw)) }
-        raw.push_byte(if raw.is_empty() { '[' } else { ',' })
-        raw.push_bytes(record.view_of())
+        if bytes > 0 && bytes + record.len() > PART_BYTES {
+            parts.push(closed_part(mut columns))
+            bytes = 0
+        }
+        let start: u64 = 0
+        for j in 0..ends.len() {
+            columns[j].push_bytes(record.view_of()[start..ends[j]])
+            start = ends[j]
+        }
+        bytes += record.len()
         true
     })?
-    parts.push(closed_part(mut raw))
+    parts.push(closed_part(mut columns))
     parts
 }
 
@@ -242,17 +253,17 @@ priv fn partition_block(mut b: Block, entity: Entity, dataset: Dataset, is_param
     if is_parameter && is_empty_parameter(dataset) {
         b.line("\t\t\t\tSource = #table({\"Value\"}, {{\"\"}}),")
     } else {
-        let parts = record_parts(entity, dataset)?
+        let parts = column_parts(entity, dataset)?
         let columns = std.text.join(["\"${column.replace("\"", "\"\"")}\"" for column in dataset.columns], ", ")
         if parts.len() == 1 {
             b.lines.push("\t\t\t\tPayload = Binary.FromText(\"${parts[0]}\", BinaryEncoding.Base64),")
-            b.line("\t\t\t\tRows = Json.Document(Binary.Decompress(Payload, Compression.GZip)),")
-            b.line("\t\t\t\tSource = Table.FromRecords(Rows, {$columns}, MissingField.UseNull),")
+            b.line("\t\t\t\tColumns = Json.Document(Binary.Decompress(Payload, Compression.GZip)),")
+            b.line("\t\t\t\tSource = Table.FromColumns(Columns, {$columns}),")
         } else {
             b.line("\t\t\t\tParts = {")
             for i in 0..parts.len() { b.lines.push("\t\t\t\t\t\"${parts[i]}\"${if i + 1 < parts.len() { "," } else { "" }}") }
             b.line("\t\t\t\t},")
-            b.line("\t\t\t\tRead = (part) => Table.FromRecords(Json.Document(Binary.Decompress(Binary.FromText(part, BinaryEncoding.Base64), Compression.GZip)), {$columns}, MissingField.UseNull),")
+            b.line("\t\t\t\tRead = (part) => Table.FromColumns(Json.Document(Binary.Decompress(Binary.FromText(part, BinaryEncoding.Base64), Compression.GZip)), {$columns}),")
             b.line("\t\t\t\tSource = Table.Combine(List.Transform(Parts, Read), {$columns}),")
         }
     }

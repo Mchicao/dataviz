@@ -76,10 +76,6 @@ impl<'a> Row<'a> {
         let derived = self.derived.get(index - self.cells.len())?;
         derived.values.get(*derived.places.get(self.at)? as usize)
     }
-
-    pub(crate) fn values(self) -> impl Iterator<Item = &'a Value> {
-        (0..self.cells.len() + self.derived.len()).filter_map(move |index| self.get(index))
-    }
 }
 
 pub(crate) fn write_error(error: &io::Error) -> ExportError {

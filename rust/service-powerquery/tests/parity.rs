@@ -947,6 +947,19 @@ in
         ]
     );
 
+    let by_column = r#"Table.FromColumns(Json.Document("[[1,null],[""x"",""y""]]"), {"A", "B"})"#;
+    let (decoded, _) = decoder.decode(by_column, 30.0, 4096).unwrap();
+    assert_eq!(decoded.columns, vec!["A", "B"]);
+    assert_eq!(
+        decoded.rows,
+        vec![
+            vec![Scalar::Int(1), Scalar::Text("x".to_owned())],
+            vec![Scalar::Null, Scalar::Text("y".to_owned())],
+        ]
+    );
+    let uneven = by_column.replace("1,null", "1");
+    assert!(decoder.decode(&uneven, 30.0, 4096).is_err());
+
     let two_rows = r#"Table.TransformColumnTypes(#table({"A", "B"}, {{1, "x"}, {2, "y"}}), {{"A", Int64.Type}, {"B", type text}})"#;
     let doc = document(
         vec![

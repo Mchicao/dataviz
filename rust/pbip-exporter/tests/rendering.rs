@@ -1714,17 +1714,23 @@ fn styling_borders_backgrounds_rich_text_shapes_legend_colors_floating_and_page(
     );
     for part in ["fill", "outline", "text"] {
         assert_eq!(
-            sobj[part][0]["selector"],
+            sobj[part][0],
+            json!({"properties": {"show": {"expr": {"Literal": {"Value": "true"}}}}}),
+            "{part}"
+        );
+        assert_eq!(
+            sobj[part][1]["selector"],
             json!({"id": "default"}),
             "{part}"
         );
+        assert!(sobj[part][1]["properties"].get("show").is_none(), "{part}");
     }
     assert_eq!(
-        sobj["fill"][0]["properties"]["transparency"]["expr"]["Literal"]["Value"],
+        sobj["fill"][1]["properties"]["transparency"]["expr"]["Literal"]["Value"],
         "50D"
     );
     assert_eq!(
-        sobj["outline"][0]["properties"]["weight"]["expr"]["Literal"]["Value"],
+        sobj["outline"][1]["properties"]["weight"]["expr"]["Literal"]["Value"],
         "2D"
     );
     assert_eq!(
@@ -1732,7 +1738,7 @@ fn styling_borders_backgrounds_rich_text_shapes_legend_colors_floating_and_page(
         "45L"
     );
     assert_eq!(
-        sobj["text"][0]["properties"]["text"]["expr"]["Literal"]["Value"],
+        sobj["text"][1]["properties"]["text"]["expr"]["Literal"]["Value"],
         "'Header'"
     );
 }

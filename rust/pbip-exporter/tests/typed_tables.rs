@@ -220,7 +220,7 @@ fn a_large_table_is_written_in_several_literals() {
     let (_, rest) = file.content.split_once("\t\t\t\tParts = {\n").unwrap();
     let (parts, rest) = rest.split_once("\n\t\t\t\t},\n").unwrap();
     assert!(rest.contains("Source = Table.Combine(List.Transform(Parts, Read), {\"n\", \"s\"}),"));
-    let parts: Vec<Vec<Value>> = parts
+    let parts: Vec<[Vec<Value>; 2]> = parts
         .split(",\n")
         .map(|part| {
             let bytes = STANDARD.decode(part.trim().trim_matches('"')).unwrap();
@@ -228,10 +228,10 @@ fn a_large_table_is_written_in_several_literals() {
         })
         .collect();
     assert_eq!(parts.len(), 2);
-    let read: Vec<Value> = parts.into_iter().flatten().collect();
-    let expected: Vec<Value> = rows
-        .iter()
-        .map(|row| json!({"n": row[0], "s": row[1]}))
+    let read: Vec<Vec<Value>> = parts
+        .into_iter()
+        .flat_map(|[numbers, texts]| numbers.into_iter().zip(texts))
+        .map(|(number, text)| vec![number, text])
         .collect();
-    assert!(read == expected);
+    assert!(read == rows);
 }

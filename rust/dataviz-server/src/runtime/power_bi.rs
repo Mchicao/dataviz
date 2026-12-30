@@ -3,8 +3,8 @@ use dataviz_service_migration::{
     dataset::{DatasetColumn, Datasets, MaterializedDataset},
     images,
     pbip_export::{
-        ExportedVersion, MAX_PROJECT_BYTES, StoredTable, check, export_version, nothing_to_export,
-        too_large,
+        ExportedVersion, MAX_MODEL_BYTES, MAX_PROJECT_BYTES, StoredTable, check, export_version,
+        nothing_to_export, too_large,
     },
     ports::{PbipFile, SharedTables, TableFiles},
 };
@@ -30,15 +30,19 @@ struct ProjectArchive {
     zip: ZipWriter<Cursor<Vec<u8>>>,
     options: SimpleFileOptions,
     left: usize,
+    model_left: usize,
+    is_model: bool,
 }
 
 impl ProjectArchive {
-    fn new(limit: usize) -> Self {
+    fn new(limit: usize, model_limit: usize) -> Self {
         Self {
             zip: ZipWriter::new(Cursor::new(Vec::new())),
             options: SimpleFileOptions::default()
                 .last_modified_time(written_at(chrono::Utc::now().naive_utc())),
             left: limit,
+            model_left: model_limit,
+            is_model: false,
         }
     }
 
@@ -71,6 +75,12 @@ impl Write for ProjectArchive {
             .left
             .checked_sub(bytes.len())
             .ok_or(io::ErrorKind::FileTooLarge)?;
+        if self.is_model {
+            self.model_left = self
+                .model_left
+                .checked_sub(bytes.len())
+                .ok_or(io::ErrorKind::FileTooLarge)?;
+        }
         self.zip.write_all(bytes)?;
         Ok(bytes.len())
     }
@@ -83,6 +93,7 @@ impl Write for ProjectArchive {
 impl TableFiles for ProjectArchive {
     fn create(&mut self, path: &str) -> io::Result<&mut dyn Write> {
         self.zip.start_file(path, self.options)?;
+        self.is_model = path.ends_with(".tmdl");
         Ok(self)
     }
 }
@@ -190,8 +201,12 @@ impl Runtime {
         }
         let results = page.runtime_results.unwrap_or_default();
         let diagnostics: &[Value] = results["diagnostics"].as_array().map_or(&[], Vec::as_slice);
-        let archive =
-            include_data.then(|| Arc::new(Mutex::new(ProjectArchive::new(MAX_PROJECT_BYTES))));
+        let archive = include_data.then(|| {
+            Arc::new(Mutex::new(ProjectArchive::new(
+                MAX_PROJECT_BYTES,
+                MAX_MODEL_BYTES,
+            )))
+        });
         let project = export_version(
             &crate::worker::pbip_projects(),
             ExportedVersion {
@@ -253,15 +268,18 @@ mod tests {
         ];
         let pictures = BTreeMap::from([("aa".to_owned(), b"logo".to_vec())]);
         let name = project_file_name(&files).unwrap();
-        let mut archive = ProjectArchive::new(1 << 10);
+        let mut archive = ProjectArchive::new(1 << 10, 23);
         let table = "Sales.SemanticModel/definition/tables/orders.tmdl";
         archive
             .create(table)
             .and_then(|file| file.write_all(b"table orders"))
             .unwrap();
         let content = archive.add(&files, &pictures).unwrap();
-        let refused = ProjectArchive::new(60).add(&files, &pictures).unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::FileTooLarge);
+        for (whole, model) in [(60, 60), (1 << 10, 10)] {
+            let mut full = ProjectArchive::new(whole, model);
+            let refused = full.add(&files, &pictures).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::FileTooLarge);
+        }
         assert_eq!(name, "Sales.zip");
         let mut zip = zip::ZipArchive::new(Cursor::new(content)).unwrap();
         let mut found = BTreeMap::new();

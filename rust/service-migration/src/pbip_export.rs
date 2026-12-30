@@ -13,6 +13,7 @@ use crate::tableau_job::unexported;
 use crate::tableau_titles::FieldTitles;
 
 pub const MAX_PROJECT_BYTES: usize = 128 << 20;
+pub const MAX_MODEL_BYTES: usize = 10 << 20;
 const MAX_ROWS: usize = 5_000_000;
 const MAX_CELLS: usize = 10_000_000;
 const MAX_STORED_BYTES: u64 = 256 << 20;
@@ -65,7 +66,7 @@ pub fn unsupported_project(cause: &str) -> ServiceError {
 pub fn too_large() -> ServiceError {
     refused(
         "TOO_LARGE",
-        "The dashboard has too much data for a Power BI file. The limit is 5 million rows, 10 million values and 128 MiB of project files.",
+        "The dashboard has too much data for a Power BI file. The limit is 5 million rows, 10 million values, 128 MiB of project files and 10 MiB of compressed data, the most that Power BI Desktop opens.",
     )
 }
 

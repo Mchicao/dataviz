@@ -1488,8 +1488,15 @@ fn card_objects(visual: &VisualPresentation) -> Map<String, Value> {
     objects
 }
 
-fn default_state(properties: Map<String, Value>) -> Value {
-    json!([{"properties": properties, "selector": {"id": "default"}}])
+fn default_state(mut properties: Map<String, Value>) -> Value {
+    let mut entries = Vec::new();
+    if let Some(show) = properties.remove("show") {
+        entries.push(json!({"properties": {"show": show}}));
+    }
+    if !properties.is_empty() {
+        entries.push(json!({"properties": properties, "selector": {"id": "default"}}));
+    }
+    Value::Array(entries)
 }
 
 fn shape_objects(visual: &VisualPresentation) -> Map<String, Value> {

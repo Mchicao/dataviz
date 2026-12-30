@@ -1020,7 +1020,7 @@ mod tests {
             project.join("RetailOperations.SemanticModel/definition/tables/Orders.tmdl"),
         )
         .unwrap();
-        assert!(table.contains("Table.FromRecords(Rows,") && table.contains("Revenue"));
+        assert!(table.contains("Table.FromColumns(Columns,") && table.contains("Revenue"));
         let results: Value = serde_json::from_slice(
             &fs::read(output.path().join("retail/neutral/runtime_results.json")).unwrap(),
         )

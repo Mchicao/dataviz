@@ -5,17 +5,16 @@ use crate::model::{
     Dataset, Entity, ExportError, Expression, Field, JoinKeyMode, Metric, Parameter, SemanticModel,
     decode_nonfinite_marker, py_repr_str, py_splitlines, sanitize_nonfinite_to_null, sha256_hex,
 };
-use crate::rows::{Row, Rows, write_error};
+use crate::rows::{Rows, write_error};
 use base64::Engine;
-use base64::engine::general_purpose::{GeneralPurpose, STANDARD as BASE64_STANDARD};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::write::EncoderStringWriter;
-use flate2::write::GzEncoder;
 use flate2::{Compression, GzBuilder};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{self, BufWriter, IntoInnerError, Write};
+use std::io::{self, Write};
 
 const TIME_ONLY_DATE: &str = "1899-12-30";
 
@@ -193,37 +192,43 @@ fn column_block(field: &Field, entity_name: &str) -> Result<(Vec<String>, Notes)
 
 const PART_BYTES: usize = 16 << 20;
 
-type Base64Text = EncoderStringWriter<'static, GeneralPurpose, String>;
-
-struct Payload {
-    gzip: BufWriter<GzEncoder<Base64Text>>,
+struct Columns {
+    cells: Vec<Vec<u8>>,
     bytes: usize,
 }
 
-impl Payload {
-    fn new() -> Self {
-        let text = EncoderStringWriter::new(&BASE64_STANDARD);
-        let gzip = GzBuilder::new()
-            .mtime(0)
-            .operating_system(255)
-            .write(text, Compression::default());
+impl Columns {
+    fn new(count: usize) -> Self {
         Self {
-            gzip: BufWriter::with_capacity(1 << 16, gzip),
+            cells: vec![Vec::new(); count],
             bytes: 0,
         }
     }
 
-    fn add(&mut self, record: &[u8]) -> io::Result<()> {
-        self.gzip
-            .write_all(if self.bytes == 0 { b"[" } else { b"," })?;
-        self.bytes += record.len() + 1;
-        self.gzip.write_all(record)
+    fn add(&mut self, record: &[u8], ends: &[usize]) {
+        let mut start = 0;
+        for (column, &end) in self.cells.iter_mut().zip(ends) {
+            column.extend_from_slice(&record[start..end]);
+            start = end;
+        }
+        self.bytes += record.len();
     }
 
-    fn finish(mut self) -> io::Result<String> {
-        self.gzip
-            .write_all(if self.bytes == 0 { b"[]" } else { b"]" })?;
-        let gzip = self.gzip.into_inner().map_err(IntoInnerError::into_error)?;
+    fn take(&mut self) -> io::Result<String> {
+        let text = EncoderStringWriter::new(&BASE64_STANDARD);
+        let mut gzip = GzBuilder::new()
+            .mtime(0)
+            .operating_system(255)
+            .write(text, Compression::default());
+        gzip.write_all(b"[")?;
+        for (index, column) in self.cells.iter_mut().enumerate() {
+            gzip.write_all(if index == 0 { b"[" } else { b",[" })?;
+            gzip.write_all(column.get(1..).unwrap_or_default())?;
+            gzip.write_all(b"]")?;
+            column.clear();
+        }
+        gzip.write_all(b"]")?;
+        self.bytes = 0;
         Ok(gzip.finish()?.into_inner())
     }
 }
@@ -272,26 +277,7 @@ impl Serialize for Cell<'_> {
     }
 }
 
-struct RecordRow<'a> {
-    columns: &'a [String],
-    moments: &'a [bool],
-    row: Row<'a>,
-}
-
-impl Serialize for RecordRow<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(
-            self.columns.iter().zip(
-                self.row
-                    .values()
-                    .zip(self.moments)
-                    .map(|(value, &is_moment)| Cell { value, is_moment }),
-            ),
-        )
-    }
-}
-
-fn write_records(
+fn write_columns(
     entity: &Entity,
     dataset: &Dataset,
     out: &mut dyn Write,
@@ -313,46 +299,48 @@ fn write_records(
         .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut payload = Payload::new();
+    let mut held = Columns::new(moments.len());
     let mut record = Vec::new();
+    let mut ends = Vec::with_capacity(moments.len());
     let mut parts = 0;
     let mut failure = None;
     dataset.each_row(None, |row| {
         record.clear();
-        let row = RecordRow {
-            columns: &dataset.columns,
-            moments: &moments,
-            row,
+        ends.clear();
+        let mut write_row = || -> io::Result<()> {
+            for (index, &is_moment) in moments.iter().enumerate() {
+                let value = row.get(index).unwrap_or(&Value::Null);
+                record.push(b',');
+                serde_json::to_writer(&mut record, &Cell { value, is_moment })?;
+                ends.push(record.len());
+            }
+            if held.bytes > 0 && held.bytes + record.len() > PART_BYTES {
+                let part = held.take()?;
+                let opening = if parts == 0 { "\t\t\t\tParts = {" } else { "," };
+                write!(out, "{opening}\n\t\t\t\t\t\"{part}\"")?;
+                parts += 1;
+            }
+            held.add(&record, &ends);
+            Ok(())
         };
-        let added = serde_json::to_writer(&mut record, &row)
-            .map_err(io::Error::from)
-            .and_then(|()| {
-                if payload.bytes > 0 && payload.bytes + record.len() > PART_BYTES {
-                    let part = std::mem::replace(&mut payload, Payload::new()).finish()?;
-                    let opening = if parts == 0 { "\t\t\t\tParts = {" } else { "," };
-                    write!(out, "{opening}\n\t\t\t\t\t\"{part}\"")?;
-                    parts += 1;
-                }
-                payload.add(&record)
-            });
-        failure = added.err();
+        failure = write_row().err();
         failure.is_none()
     })?;
     let written = match failure {
         Some(error) => Err(error),
-        None => payload.finish().and_then(|text| {
+        None => held.take().and_then(|text| {
             if parts == 0 {
                 write!(
                     out,
                     "\t\t\t\tPayload = Binary.FromText(\"{text}\", BinaryEncoding.Base64),\n\
-                     \t\t\t\tRows = Json.Document(Binary.Decompress(Payload, Compression.GZip)),\n\
-                     \t\t\t\tSource = Table.FromRecords(Rows, {{{columns}}}, MissingField.UseNull),\n"
+                     \t\t\t\tColumns = Json.Document(Binary.Decompress(Payload, Compression.GZip)),\n\
+                     \t\t\t\tSource = Table.FromColumns(Columns, {{{columns}}}),\n"
                 )
             } else {
                 write!(
                     out,
                     ",\n\t\t\t\t\t\"{text}\"\n\t\t\t\t}},\n\
-                     \t\t\t\tRead = (part) => Table.FromRecords(Json.Document(Binary.Decompress(Binary.FromText(part, BinaryEncoding.Base64), Compression.GZip)), {{{columns}}}, MissingField.UseNull),\n\
+                     \t\t\t\tRead = (part) => Table.FromColumns(Json.Document(Binary.Decompress(Binary.FromText(part, BinaryEncoding.Base64), Compression.GZip)), {{{columns}}}),\n\
                      \t\t\t\tSource = Table.Combine(List.Transform(Parts, Read), {{{columns}}}),\n"
                 )
             }
@@ -412,7 +400,7 @@ fn write_partition(
         out.write_all(b"\t\t\t\tSource = #table({\"Value\"}, {{\"\"}}),\n")
             .map_err(failed)?;
     } else {
-        write_records(entity, dataset, out)?;
+        write_columns(entity, dataset, out)?;
     }
     write!(
         out,

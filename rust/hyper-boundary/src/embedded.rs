@@ -41,10 +41,11 @@ const KEYWORDS: [&str; 21] = [
     "try",
     "type",
 ];
-const FUNCTIONS: [&str; 6] = [
+const FUNCTIONS: [&str; 7] = [
     "Binary.FromText",
     "Binary.Decompress",
     "Json.Document",
+    "Table.FromColumns",
     "Table.FromRecords",
     "Table.FromRows",
     "Table.TransformColumnTypes",
@@ -628,6 +629,9 @@ impl Evaluator {
                 self.records_table(records, columns, *missing)
             }
             ("Table.FromRows", [Value::List(rows), columns]) => self.rows_table(rows, columns),
+            ("Table.FromColumns", [Value::List(lists), columns]) => {
+                self.columns_table(lists, columns)
+            }
             ("Table.TransformColumnTypes", [Value::Table(table), Value::List(transforms)]) => {
                 self.transform_types(table, transforms)
             }
@@ -831,6 +835,26 @@ impl Evaluator {
             rows: Rc::from(output),
         };
         Ok(Value::Table(Rc::new(table)))
+    }
+
+    fn columns_table(&mut self, lists: &[Value], columns: &Value) -> Result<Value> {
+        let columns = self.column_names(columns)?;
+        let lists = lists
+            .iter()
+            .map(|list| match list {
+                Value::List(items) => Ok(&**items),
+                _ => Err(DecodeError::Invalid),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let count = lists.first().map_or(0, |items| items.len());
+        if lists.len() != columns.len() || lists.iter().any(|items| items.len() != count) {
+            return Err(DecodeError::Unsupported);
+        }
+        self.reserve_cells(count, columns.len())?;
+        let rows = (0..count)
+            .map(|row| lists.iter().map(|items| self.cell(&items[row])).collect())
+            .collect::<Result<Vec<Box<[Value]>>>>()?;
+        Ok(new_table(columns, rows))
     }
 
     fn records_table(
