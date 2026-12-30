@@ -139,6 +139,7 @@ fn settings(database_url: &str) -> ServiceSettings {
     ServiceSettings {
         database_url: database_url.into(),
         jwks_by_issuer: issuers,
+        worker_tenants: None,
         audiences: vec!["dataviz".into()],
         cors_origins: vec!["http://localhost:8080".into()],
         allowed_hosts: vec!["localhost".into()],

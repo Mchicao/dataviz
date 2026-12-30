@@ -60,7 +60,7 @@ impl WorkerSettings {
         variable: &dyn Fn(&str) -> Option<String>,
         secret: &dyn Fn(&str) -> Result<String, String>,
     ) -> Result<Self, String> {
-        let tenants = tenant_csv(variable, "DATAVIZ_WORKER_TENANTS")?;
+        let tenants = worker_tenants(&variable("DATAVIZ_WORKER_TENANTS").unwrap_or_default())?;
         let idle_seconds = match variable("DATAVIZ_WORKER_IDLE_SECONDS") {
             None => DEFAULT_IDLE_SECONDS,
             Some(raw) => parse_float(&raw)
@@ -113,11 +113,7 @@ impl WorkerSettings {
     }
 }
 
-fn tenant_csv(
-    variable: &dyn Fn(&str) -> Option<String>,
-    name: &str,
-) -> Result<Vec<String>, String> {
-    let raw = variable(name).unwrap_or_default();
+pub fn worker_tenants(raw: &str) -> Result<Vec<String>, String> {
     let mut tenants: Vec<String> = Vec::new();
     for tenant in raw
         .split(',')
@@ -129,7 +125,7 @@ fn tenant_csv(
         }
     }
     if tenants.is_empty() || tenants.iter().any(|tenant| tenant == "*") {
-        return Err(format!("{name} must list explicit tenant ids"));
+        return Err("DATAVIZ_WORKER_TENANTS must list explicit tenant ids".into());
     }
     Ok(tenants)
 }

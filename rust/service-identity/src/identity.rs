@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value, json};
 
 pub const DEFAULT_TOKEN_ERROR_MESSAGE: &str = "OIDC token failed boundary validation.";
+pub const SIGNING_ALGORITHMS: &[&str] = &["RS256", "ES256", "ES384"];
 
 pub enum ConfigOutcome {
     Valid,
@@ -66,6 +67,9 @@ pub fn validate_verifier_config(
                 "Algorithm '{alg}' is explicitly forbidden."
             ));
         }
+        if !SIGNING_ALGORITHMS.contains(alg) {
+            return ConfigOutcome::ValueError("Unsupported OIDC signing algorithm.".to_string());
+        }
     }
     ConfigOutcome::Valid
 }
@@ -122,7 +126,7 @@ pub fn select_jwk(
 
     let alg_permitted = match alg.as_str() {
         Some(alg_str) => {
-            !matches!(alg_str, "none" | "NONE" | "None") && allowed_algorithms.contains(&alg_str)
+            SIGNING_ALGORITHMS.contains(&alg_str) && allowed_algorithms.contains(&alg_str)
         }
         None => false,
     };
@@ -357,7 +361,7 @@ pub fn validate_boundary_claims(
         Ok(v) => v,
         Err(err) => return BoundaryOutcome::TokenError(err),
     };
-    if (exp_micros as i128) + skew_micros < now_i128 {
+    if (exp_micros as i128) + skew_micros <= now_i128 {
         return BoundaryOutcome::TokenError(OidcTokenErrorPayload {
             message: DEFAULT_TOKEN_ERROR_MESSAGE.to_string(),
             warning: Some(json!({
@@ -447,6 +451,21 @@ pub fn validate_boundary_claims(
         email,
         expires_at_micros: exp_micros,
     })
+}
+
+#[test]
+fn expiry_is_exclusive_including_the_clock_skew() {
+    let claims = json!({"sub":"a","aud":"api","iss":"issuer","tenant_id":"t","exp":{"kind":"datetime","micros":1000000}});
+    let validate =
+        |now| validate_boundary_claims(&["issuer"], &["api"], 30, now, claims.as_object().unwrap());
+    assert!(matches!(
+        validate(30_999_999),
+        BoundaryOutcome::Principal(_)
+    ));
+    assert!(matches!(
+        validate(31_000_000),
+        BoundaryOutcome::TokenError(_)
+    ));
 }
 
 #[test]

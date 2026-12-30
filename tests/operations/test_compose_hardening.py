@@ -4,7 +4,9 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import urllib.error
 import urllib.request
 from collections.abc import Iterable
@@ -463,6 +465,48 @@ SAMPLE_JWKS: dict[str, Any] = {
 }
 
 
+def test_api_and_worker_share_the_same_required_tenant_list() -> None:
+    for stack, api, worker in [
+        ("g2a", "api", "worker"),
+        ("compose", "dataviz-service", "dataviz-worker"),
+    ]:
+        services = _document(STACKS[stack].compose)
+        for name in (api, worker):
+            assert services[name]["environment"]["DATAVIZ_WORKER_TENANTS"] == (
+                "${DATAVIZ_WORKER_TENANTS:?required}"
+            )
+
+
+def test_logto_web_loads_only_the_public_snippet_before_studio(tmp_path: Path) -> None:
+    folder = ROOT / "deploy/g2a"
+    web = _services("g2a")["web"]
+    assert web["volumes"] == [
+        "${DATAVIZ_WEB_AUTH_FILE:-./auth-disabled.js}:/usr/share/nginx/html/dataviz-auth.js:ro"
+    ]
+    assert 'mode: "disabled"' in (folder / "auth-disabled.js").read_text(encoding="utf-8")
+    nginx = (folder / "nginx.conf").read_text(encoding="utf-8")
+    assert "location = /dataviz-auth.js {" in nginx
+    dockerfile = (folder / "Dockerfile.web").read_text(encoding="utf-8")
+    command = next(line for line in dockerfile.splitlines() if line.startswith("RUN node -e "))
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node required for the Studio HTML injection check")
+    html = tmp_path / "dist/studio/index.html"
+    html.parent.mkdir(parents=True)
+    html.write_text(
+        (ROOT / "apps/dataviz_web/index.html").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    subprocess.run(
+        [node, "-e", command.removeprefix("RUN node -e '").removesuffix("'")],
+        check=True,
+        cwd=tmp_path,
+    )
+    output = html.read_text(encoding="utf-8")
+    assert output.index('<script src="/dataviz-auth.js"></script>') < output.index(
+        '<script type="module"'
+    )
+
+
 def test_bootstrap_logto_builds_jwks_url_and_canonical_jwks_json() -> None:
     assert (
         bootstrap_logto.build_jwks_url("https://auth.example.com", allow_http=False)
@@ -478,11 +522,54 @@ def test_bootstrap_logto_builds_jwks_url_and_canonical_jwks_json() -> None:
         allow_http=False,
     )
     parsed = json.loads(formatted)
-    assert parsed == {"https://auth.example.com/oidc": SAMPLE_JWKS}
+    assert parsed == {
+        "https://auth.example.com/oidc": {
+            **SAMPLE_JWKS,
+            "jwks_uri": "https://auth.example.com/oidc/jwks",
+        }
+    }
     assert "\n" not in formatted
 
 
+def test_bootstrap_logto_separates_refresh_from_fetch_and_untrusted_jwks(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    output = tmp_path / "keys.json"
+    issuer = "https://auth.example.com/oidc"
+    refresh = "https://refresh.example.com/keys"
+    fetch = "http://localhost:8781/oidc/jwks"
+    args = ["--issuer", issuer, "--allow-http", "--jwks-url", fetch, "--output", str(output)]
+    seen = []
+
+    def fake_opener(request: urllib.request.Request, *, timeout: float) -> _FakeHTTPResponse:
+        seen.append(request.full_url)
+        payload = {**SAMPLE_JWKS, "jwks_uri": "https://invalid.example/", "tenant_ids": ["bad"]}
+        return _FakeHTTPResponse(json.dumps(payload).encode())
+
+    for uri in ("http://evil.example/keys", "https://user:pass@issuer.example/keys"):
+        assert bootstrap_logto.main([*args, "--jwks-uri", uri], opener=fake_opener) == 1
+    assert not seen and not output.exists()
+    assert bootstrap_logto.main([*args, "--jwks-uri", refresh], opener=fake_opener) == 0
+    assert seen == [fetch]
+    assert json.loads(output.read_text(encoding="utf-8")) == {
+        issuer: {**SAMPLE_JWKS, "jwks_uri": refresh}
+    }
+    assert json.loads(capsys.readouterr().out)["jwks_uri"] == refresh
+
+
 def test_bootstrap_logto_rejects_http_fail_closed() -> None:
+    issuer = "https://auth.example.com/oidc"
+    for host in ("logto", "logto-dev", "10.0.1.10", "172.30.0.5", "192.168.0.1", "[fd00::1]"):
+        uri = f"http://{host}:3001/oidc/jwks"
+        assert bootstrap_logto.refresh_uri(issuer, uri, allow_http=True) == uri
+        with pytest.raises(bootstrap_logto.BootstrapError):
+            bootstrap_logto.refresh_uri(issuer, uri, allow_http=False)
+    for host in ("8.8.8.8", "logto.example.com", "169.254.169.254", "172.32.0.1"):
+        with pytest.raises(bootstrap_logto.BootstrapError):
+            bootstrap_logto.refresh_uri(issuer, f"http://{host}/keys", allow_http=True)
+    with pytest.raises(bootstrap_logto.BootstrapError):
+        bootstrap_logto.build_jwks_url("http://10.0.1.10", allow_http=True)
     with pytest.raises(bootstrap_logto.BootstrapError):
         bootstrap_logto.build_jwks_url("http://localhost:8781/oidc", allow_http=False)
     with pytest.raises(bootstrap_logto.BootstrapError):
@@ -499,6 +586,29 @@ def test_bootstrap_logto_rejects_http_fail_closed() -> None:
         bootstrap_logto.build_jwks_url("http://logto:3001/oidc", allow_http=True)
         == "http://logto:3001/oidc/jwks"
     )
+
+
+def test_bootstrap_logto_preserves_es384_public_key(tmp_path: Path) -> None:
+    key = {
+        "kid": "logto-es384",
+        "kty": "EC",
+        "alg": "ES384",
+        "use": "sig",
+        "crv": "P-384",
+        "x": "eul5vS0XZa-lu8nowOXiU6BJSXO1EnzYcS-rd-wSX40UWiwG694kZHxFkekQdRew",
+        "y": "C30yMPzTGocNtFs_ye6E8VGikHFthwR7-bDCowbYP4Ecmo0cyhZp17ovbe7kvYEQ",
+    }
+    output = tmp_path / "keys.json"
+    issuer = "http://localhost:8781/oidc"
+
+    def fake_opener(request: urllib.request.Request, *, timeout: float) -> _FakeHTTPResponse:
+        return _FakeHTTPResponse(json.dumps({"keys": [key]}).encode())
+
+    args = ["--issuer", issuer, "--allow-http", "--output", str(output)]
+    assert bootstrap_logto.main(args, opener=fake_opener) == 0
+    assert json.loads(output.read_text(encoding="utf-8"))[issuer]["keys"] == [key]
+    with pytest.raises(bootstrap_logto.BootstrapError):
+        bootstrap_logto.validate_jwks_document({"keys": [{**key, "d": "forbidden"}]})
 
 
 def test_bootstrap_logto_rejects_invalid_jwks_and_redirects() -> None:
@@ -534,7 +644,20 @@ def test_bootstrap_logto_spa_config_generation_and_validation() -> None:
         "mode": "oidc",
         "resource": "https://api.example.com/v1",
         "returnPathPrefixes": ["/app"],
-        "scopes": ["openid", "profile", "email", "offline_access"],
+        "organizations": True,
+        "directSignIn": [],
+        "prompt": "consent",
+        "scopes": [
+            "openid",
+            "profile",
+            "email",
+            "offline_access",
+            "urn:logto:scope:organizations",
+            "dataviz:read",
+            "dataviz:write",
+            "jobs:run",
+            "admin:all",
+        ],
         "signedOutPath": "/",
     }
     for secret_key in ("clientSecret", "client_secret", "secret"):
@@ -623,7 +746,12 @@ def test_bootstrap_logto_cli_is_idempotent_zero_leak_and_supports_check_and_dry_
     assert env_lines[0] == "POSTGRES_PASSWORD=supersecretdbpass123"
     assert env_lines[1].startswith("DATAVIZ_JWKS_JSON=")
     written_jwks = json.loads(env_lines[1].split("=", 1)[1])
-    assert written_jwks == {"http://localhost:8781/oidc": SAMPLE_JWKS}
+    assert written_jwks == {
+        "http://localhost:8781/oidc": {
+            **SAMPLE_JWKS,
+            "jwks_uri": "http://logto:3001/oidc/jwks",
+        }
+    }
     assert env_lines[2] == "DATAVIZ_OIDC_AUDIENCES=http://localhost:8780/api"
     assert spa_file.read_text(encoding="utf-8").startswith("window.__DATAVIZ_CONFIG__ = ")
 

@@ -135,6 +135,35 @@ fn token(link: &Value) -> &str {
 }
 
 #[tokio::test]
+async fn unserved_worker_does_not_claim_an_existing_link() {
+    let site = site();
+    let link = site.link("Sales.twb").await;
+    let mut state = AppState::new(
+        site.fake.clone(),
+        site.fake.clone(),
+        vec![ORIGIN.into()],
+        vec!["testserver".into()],
+    )
+    .unwrap();
+    state.worker_tenants = Some(vec!["other".into()]);
+    state.uploads = Some(Uploads {
+        objects: site.objects.clone(),
+        staging: site.staging.path().join("uploads"),
+    });
+    let app = build_router(state);
+    let headers = [("x-upload-link", token(&link))];
+    assert_eq!(send(&app, "GET", FILE, "", "", &headers).await.status, 200);
+    site.fake.quota.lock().unwrap().clear();
+    send(&app, "POST", FILE, "", WORKBOOK, &headers)
+        .await
+        .error(503, "WORKER_TENANT_UNSERVED");
+    assert!(site.fake.quota.lock().unwrap().is_empty());
+    assert!(site.fake.links.lock().unwrap()[0].claim.is_none());
+    assert_eq!(site.stored().await, 0);
+    assert_eq!(site.send(token(&link), WORKBOOK).await.status, 201);
+}
+
+#[tokio::test]
 async fn a_link_uploads_one_file_without_a_session() {
     let site = site();
     let link = site.link("Sales.twb").await;

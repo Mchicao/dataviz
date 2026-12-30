@@ -1,3 +1,5 @@
+mod provision;
+
 use dataviz_server::{
     local_migrate, runtime,
     settings::{S3Settings, ServiceSettings},
@@ -9,12 +11,13 @@ use dataviz_service_query::S3Objects;
 use dataviz_service_store::PostgresStore;
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
-const USAGE: &str = "Usage: dataviz-server serve [--port PORT] | migrate | worker | migrate-workbook --source PATH --output DIR [--name NAME] [--page NAME]... [--json]";
+const USAGE: &str = "Usage: dataviz-server serve [--port PORT] | migrate | provision-tenant --tenant-id ID --name NAME --owner-subject SUBJECT [--owner-issuer ISSUER] [--dry-run] | worker | migrate-workbook --source PATH --output DIR [--name NAME] [--page NAME]... [--json]\nProvisioning uses DATAVIZ_ADMIN_DATABASE_URL and DATAVIZ_JWKS_JSON (or their _FILE variants). Supply the Logto user ID and, for multiple issuers, its exact issuer.";
 
 #[derive(Debug, PartialEq)]
 enum Command {
     Serve(Option<u16>),
     Migrate,
+    Provision(provision::Request),
     Worker,
     MigrateWorkbook {
         source: PathBuf,
@@ -47,9 +50,10 @@ fn parse(args: &[&str]) -> Result<Command, &'static str> {
         }),
         ["--help" | "-h"]
         | [
-            "serve" | "worker" | "migrate" | "migrate-workbook",
+            "serve" | "worker" | "migrate" | "migrate-workbook" | "provision-tenant",
             "--help" | "-h",
         ] => Ok(Command::Help),
+        ["provision-tenant", rest @ ..] => provision::parse(rest).map(Command::Provision),
         ["migrate-workbook", rest @ ..] => {
             let mut source = None;
             let mut output = None;
@@ -132,6 +136,7 @@ async fn wait_for_shutdown_signal() {
 async fn run(command: Command) -> Result<(), String> {
     match command {
         Command::Help | Command::ImportFile { .. } => println!("{USAGE}"),
+        Command::Provision(request) => println!("{}", provision::run(request).await?),
         Command::Migrate => {
             let url = read_secret("DATAVIZ_ADMIN_DATABASE_URL")?;
             let store = PostgresStore::new(&url, Default::default())

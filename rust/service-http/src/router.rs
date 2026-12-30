@@ -451,6 +451,7 @@ pub struct AppState {
     pub workspaces: Option<Arc<dyn WorkspaceService>>,
     pub bookmarks: Option<Arc<dyn BookmarkService>>,
     pub uploads: Option<Uploads>,
+    pub worker_tenants: Option<Vec<String>>,
     pub(crate) origins: Vec<String>,
     pub(crate) hosts: Vec<String>,
     pub(crate) preparation_slots: Semaphore,
@@ -524,6 +525,7 @@ impl AppState {
             workspaces: None,
             bookmarks: None,
             uploads: None,
+            worker_tenants: None,
             preparation_slots: Semaphore::new(PREPARATIONS_AT_ONCE),
             external_slots: Semaphore::new(2),
             export_slot: Arc::new(Semaphore::new(1)),
@@ -610,6 +612,13 @@ impl Context {
             .store
             .consume_api_request(&self.p.tenant_id, &self.p.id, units)
             .await
+            .map_err(|e| {
+                if self.endpoint != UploadLinkFile && self.app.verifier.oidc() {
+                    crate::identity::tenant_error(e, &self.p.tenant_id)
+                } else {
+                    e
+                }
+            })
     }
     pub async fn json(&self, body: Body, code: &'static str) -> ServiceResult<Value> {
         read_json(&self.headers, body, MAX_JSON_BODY_BYTES, code).await
@@ -661,8 +670,62 @@ impl Context {
         }
         ok(access).await
     }
+    pub(crate) fn worker_admission_required(&self) -> bool {
+        self.method == Method::POST
+            && self.app.worker_tenants.is_some()
+            && matches!(
+                self.endpoint,
+                SubmitJob | Upload | UploadLinks | UploadLinkFile | Schedules | DatasetSchedules
+            )
+    }
+
+    pub(crate) async fn admit_worker_request(&self, enabled: bool) -> ServiceResult<()> {
+        let Some(tenants) = &self.app.worker_tenants else {
+            return Ok(());
+        };
+        if !enabled {
+            return self.consume(1).await;
+        }
+        self.unexpired()?;
+        match self.endpoint {
+            SubmitJob => {
+                self.scope(&[Scope::Run])?;
+                self.authorize_job_submission().await?;
+            }
+            Upload | UploadLinks | UploadLinkFile => {
+                if self.endpoint != UploadLinkFile {
+                    self.scope(&[Scope::Write, Scope::Run])?;
+                }
+                self.authorize(Permission::Write).await?;
+            }
+            Schedules => {
+                self.scope(&[Scope::Write])?;
+                self.authorize(Permission::ManageConnections).await?;
+            }
+            DatasetSchedules => self.guard().authorize().await?,
+            _ => return Err(denied()),
+        }
+        if tenants.contains(&self.p.tenant_id) {
+            return self.consume(1).await;
+        }
+        if !self.app.store.tenant_active(&self.p.tenant_id).await? {
+            return Err(
+                if self.endpoint != UploadLinkFile && self.app.verifier.oidc() {
+                    crate::identity::onboarding_error("OIDC_ACCESS_DENIED")
+                } else {
+                    denied()
+                },
+            );
+        }
+        Err(unavailable("WORKER_TENANT_UNSERVED"))
+    }
+
     async fn handle(&self, body: Body) -> ServiceResult<Response> {
-        if !matches!(self.endpoint, Batch | Advanced | History | Detail) {
+        if self.worker_admission_required() {
+            if !matches!(self.endpoint, Schedules | DatasetSchedules) {
+                self.admit_worker_request(true).await?;
+            }
+        } else if !matches!(self.endpoint, Batch | Advanced | History | Detail) {
             self.consume(1).await?;
         }
         match self.endpoint {
@@ -699,6 +762,11 @@ impl Context {
 }
 
 fn route_error(endpoint: Endpoint, e: ServiceError) -> Response {
+    if e.correlation_id.is_empty()
+        && crate::identity::oidc_detail(&e.code) == Some(e.message.as_str())
+    {
+        return failure(e);
+    }
     let family = match endpoint {
         Bookmarks | Bookmark | Share => {
             Some(("INVALID_BOOKMARK_REQUEST", "BOOKMARK_REQUEST_FAILED"))
@@ -761,7 +829,14 @@ async fn dispatch(
         UploadLinkFile => return crate::upload_links::file(app, req).await,
         _ => {}
     }
-    let p = authenticate(req.headers(), app.verifier.as_ref()).await?;
+    let p = authenticate(req.headers(), app.verifier.as_ref())
+        .await
+        .map_err(|mut e| {
+            if app.verifier.oidc() && e.code == "OIDC_TOKEN_INVALID" {
+                e.correlation_id.clear();
+            }
+            e
+        })?;
     let (parts, body) = req.into_parts();
     let mut params = HashMap::<String, Vec<String>>::new();
     for (key, value) in

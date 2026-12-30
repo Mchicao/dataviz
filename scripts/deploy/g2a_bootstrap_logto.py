@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -24,7 +25,16 @@ DOCKER_INTERNAL_HOSTS = frozenset({"logto", "host.docker.internal"})
 ALLOWED_HTTP_FETCH_HOSTS = LOOPBACK_HOSTS | DOCKER_INTERNAL_HOSTS
 PRIVATE_JWK_FIELDS = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth", "k"})
 FORBIDDEN_SPA_KEYS = frozenset({"clientSecret", "client_secret", "secret"})
-DEFAULT_SPA_SCOPES = ("openid", "profile", "email", "offline_access")
+API_SCOPES = ("dataviz:read", "dataviz:write", "jobs:run", "admin:all")
+DEFAULT_SPA_SCOPES = (
+    "openid",
+    "profile",
+    "email",
+    "offline_access",
+    "urn:logto:scope:organizations",
+    *API_SCOPES,
+)
+SOCIAL_TARGETS = {"google": "google", "azuread": "microsoft"}
 
 CLIENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.~-]{1,128}$")
 APP_PATH_PATTERN = re.compile(r"^/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?$")
@@ -62,22 +72,45 @@ def _default_opener(request: urllib.request.Request, *, timeout: float) -> Any:
     return opener.open(request, timeout=timeout)
 
 
+def _internal_refresh_host(host: str) -> bool:
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", host):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if address.is_loopback:
+        return True
+    if isinstance(address, ipaddress.IPv6Address):
+        return address.is_link_local or address in ipaddress.IPv6Network("fc00::/7")
+    return any(
+        address in ipaddress.IPv4Network(network)
+        for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    )
+
+
 def validate_url(
     raw: str,
     *,
     label: str,
     allow_http: bool,
     allow_docker_internal: bool = False,
+    for_refresh: bool = False,
     allow_path: bool = True,
 ) -> str:
     if not isinstance(raw, str) or not raw or raw != raw.strip():
         raise BootstrapError(f"{label} must be a non-empty URL without surrounding whitespace")
     if len(raw) > MAX_URL_LENGTH or CONTROL_CHAR_PATTERN.search(raw):
         raise BootstrapError(f"{label} exceeds length limit or contains control characters")
-    parsed = urllib.parse.urlsplit(raw)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError as exc:
+        raise BootstrapError(f"{label} has an invalid URL") from exc
     scheme = parsed.scheme.lower()
     if scheme not in {"https", "http"}:
-        raise BootstrapError(f"{label} must use https (or http only with --allow-http on local hosts)")
+        raise BootstrapError(
+            f"{label} must use https (or http only with --allow-http on local hosts)"
+        )
     if parsed.username is not None or parsed.password is not None:
         raise BootstrapError(f"{label} must not contain embedded credentials")
     if parsed.query or parsed.fragment:
@@ -91,7 +124,10 @@ def validate_url(
         raise BootstrapError(f"{label} has an invalid port") from exc
     if scheme == "http":
         allowed_hosts = ALLOWED_HTTP_FETCH_HOSTS if allow_docker_internal else LOOPBACK_HOSTS
-        if not allow_http or hostname.lower() not in allowed_hosts:
+        permitted = (
+            _internal_refresh_host(hostname) if for_refresh else hostname.lower() in allowed_hosts
+        )
+        if not allow_http or not permitted:
             raise BootstrapError(
                 f"{label} rejected insecure http URL for host {hostname!r}; "
                 "use https or pass --allow-http for local self-hosted hosts only"
@@ -119,6 +155,22 @@ def build_jwks_url(issuer: str, *, allow_http: bool) -> str:
     else:
         jwks_path = f"{path}/oidc/jwks"
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, jwks_path, "", ""))
+
+
+def refresh_uri(issuer: str, override: str | None, *, allow_http: bool) -> str:
+    if override is not None:
+        return validate_url(override, label="jwks_uri", allow_http=allow_http, for_refresh=True)
+    public = build_jwks_url(issuer, allow_http=allow_http)
+    parsed = urllib.parse.urlsplit(public)
+    if parsed.hostname in LOOPBACK_HOSTS or (
+        parsed.scheme == "http" and parsed.hostname == "host.docker.internal"
+    ):
+        if not allow_http:
+            raise BootstrapError(
+                "Set --jwks-uri to a container-reachable HTTPS URL or use --allow-http for the local Logto service"
+            )
+        return build_jwks_url("http://logto:3001", allow_http=allow_http)
+    return public
 
 
 def validate_jwks_document(payload: object) -> dict[str, Any]:
@@ -194,6 +246,7 @@ def format_jwks_env_value(
     jwks_doc: Mapping[str, Any],
     *,
     allow_http: bool = False,
+    jwks_uri: str | None = None,
 ) -> str:
     canonical_issuer = validate_url(
         issuer,
@@ -202,6 +255,7 @@ def format_jwks_env_value(
         allow_docker_internal=True,
     )
     validated_jwks = validate_jwks_document(dict(jwks_doc))
+    validated_jwks["jwks_uri"] = refresh_uri(canonical_issuer, jwks_uri, allow_http=allow_http)
     rendered = json.dumps(
         {canonical_issuer: validated_jwks},
         separators=(",", ":"),
@@ -220,6 +274,7 @@ def build_spa_auth_config(
     audience: str,
     allow_http: bool = False,
     api_origins: Sequence[str] | None = None,
+    social_targets: Sequence[str] = (),
     callback_path: str = "/auth/callback",
     signed_out_path: str = "/",
 ) -> dict[str, Any]:
@@ -248,6 +303,11 @@ def build_spa_auth_config(
         "clientId": client_id,
         "resource": canonical_resource,
         "scopes": list(DEFAULT_SPA_SCOPES),
+        "organizations": True,
+        "directSignIn": [
+            name for target, name in SOCIAL_TARGETS.items() if target in social_targets
+        ],
+        "prompt": "consent",
         "callbackPath": callback_path,
         "signedOutPath": signed_out_path,
         "returnPathPrefixes": ["/app"],
@@ -280,6 +340,7 @@ def render_spa_config_snippet(
     audience: str,
     allow_http: bool = False,
     api_origins: Sequence[str] | None = None,
+    social_targets: Sequence[str] = (),
     callback_path: str = "/auth/callback",
     signed_out_path: str = "/",
 ) -> str:
@@ -289,6 +350,7 @@ def render_spa_config_snippet(
         audience=audience,
         allow_http=allow_http,
         api_origins=api_origins,
+        social_targets=social_targets,
         callback_path=callback_path,
         signed_out_path=signed_out_path,
     )
@@ -319,7 +381,11 @@ def upsert_env_assignment(existing: str, key: str, value: str) -> str:
         raise BootstrapError(f"duplicate {key} entries found in target env file")
     if len(matches) == 1:
         idx = matches[0]
-        ending = "\r\n" if raw_lines[idx].endswith("\r\n") else ("\n" if raw_lines[idx].endswith("\n") else "")
+        ending = (
+            "\r\n"
+            if raw_lines[idx].endswith("\r\n")
+            else ("\n" if raw_lines[idx].endswith("\n") else "")
+        )
         raw_lines[idx] = f"{assignment}{ending}"
         return "".join(raw_lines)
     if not existing.endswith(("\n", "\r")):
@@ -365,13 +431,46 @@ def _sync_file(path: Path, content: str, *, mode: int, mutate: bool) -> str:
     return "updated" if existed else "created"
 
 
+def provisioned_spa(path: Path, issuer: str) -> tuple[str, str, list[str]]:
+    try:
+        report = json.loads(path.read_text(encoding="utf-8-sig"))
+        auth = report["auth"]
+        client = auth["clientId"]
+        resource = auth["resource"]
+        callbacks = report["callbacks"]
+        if (
+            report["dryRun"] is not False
+            or auth["issuer"] != issuer
+            or not isinstance(client, str)
+            or not isinstance(resource, str)
+            or not isinstance(callbacks, dict)
+        ):
+            raise ValueError
+        targets = [target for target in SOCIAL_TARGETS if target in callbacks]
+        expected = [SOCIAL_TARGETS[target] for target in targets]
+        if auth["directSignIn"] != expected:
+            raise ValueError
+        return client, resource, targets
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise BootstrapError("Expected a successful provisioning result for this issuer") from exc
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="g2a_bootstrap_logto")
     parser.add_argument("--issuer", required=True)
-    parser.add_argument("--jwks-url", default=None)
+    parser.add_argument("--jwks-url", help="URL used by this command for the initial key fetch")
+    parser.add_argument(
+        "--jwks-uri",
+        help="Key refresh URL for the API container. Loopback issuers use the Logto service by default.",
+    )
     parser.add_argument("--allow-http", action="store_true")
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--client-id", default=None)
+    parser.add_argument(
+        "--provisioning-result",
+        type=Path,
+        help="Use the client, audience and enabled social connectors from g2a_provision_logto.py JSON output",
+    )
     parser.add_argument("--audience", default=None)
     parser.add_argument("--api-origin", action="append", default=None)
     parser.add_argument("--spa-config-output", type=Path, default=None)
@@ -402,6 +501,14 @@ def main(argv: Sequence[str] | None = None, *, opener: Opener | None = None) -> 
             if args.jwks_url
             else build_jwks_url(canonical_issuer, allow_http=args.allow_http)
         )
+        jwks_uri = refresh_uri(canonical_issuer, args.jwks_uri, allow_http=args.allow_http)
+        targets: list[str] = []
+        if args.provisioning_result:
+            if args.client_id is not None or args.audience is not None:
+                raise BootstrapError("Use --provisioning-result without --client-id or --audience")
+            args.client_id, args.audience, targets = provisioned_spa(
+                args.provisioning_result, canonical_issuer
+            )
         spa_requested = any(
             item is not None
             for item in (args.client_id, args.audience, args.api_origin, args.spa_config_output)
@@ -418,6 +525,7 @@ def main(argv: Sequence[str] | None = None, *, opener: Opener | None = None) -> 
                 audience=args.audience,
                 allow_http=args.allow_http,
                 api_origins=args.api_origin,
+                social_targets=targets,
             )
         jwks_doc = fetch_jwks(
             jwks_url,
@@ -429,6 +537,7 @@ def main(argv: Sequence[str] | None = None, *, opener: Opener | None = None) -> 
             canonical_issuer,
             jwks_doc,
             allow_http=args.allow_http,
+            jwks_uri=jwks_uri,
         )
         jwks_status = "validated"
         if args.output is not None:
@@ -457,6 +566,7 @@ def main(argv: Sequence[str] | None = None, *, opener: Opener | None = None) -> 
     summary = {
         "issuer": canonical_issuer,
         "jwks_url": jwks_url,
+        "jwks_uri": jwks_uri,
         "key_count": len(jwks_doc["keys"]),
         "key_ids": key_ids,
         "jwks_status": jwks_status,

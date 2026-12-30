@@ -1,22 +1,29 @@
 import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AuthCallbackPage, AuthProvider, RequireAuth, SignOutButton, useAuth } from '../src/auth/AuthProvider';
+import { AuthCallbackPage, AuthProvider, OrganizationSwitcher, RequireAuth, SignOutButton, useAuth } from '../src/auth/AuthProvider';
 import { parseAuthBootstrap } from '../src/auth/config';
 import type { AuthCallbackResult, AuthController, AuthSnapshot } from '../src/auth/controller';
 
 const APP = 'https://app.example.test';
 const oidc = parseAuthBootstrap({ mode: 'oidc', authority: 'https://id.example.test/oidc', clientId: 'dataviz-spa', resource: 'https://api.example.test' }, APP);
 
-function stubController(initial: AuthSnapshot, callback: AuthCallbackResult = { ok: true, returnPath: '/app' }) {
+function stubController(
+  initial: AuthSnapshot,
+  callback: AuthCallbackResult = { ok: true, returnPath: '/app' },
+  configOverride = initial.status === 'disabled' ? parseAuthBootstrap(undefined, APP) : oidc,
+) {
   let snapshot = initial;
   const listeners = new Set<() => void>();
   const controller: AuthController = {
-    config: initial.status === 'disabled' ? parseAuthBootstrap(undefined, APP) : oidc,
+    config: configOverride,
     getSnapshot: () => snapshot,
     subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     onSessionChange: () => () => {},
     signIn: vi.fn(async () => {}),
+    switchAccount: vi.fn(async () => {}),
+    selectOrganization: vi.fn(async () => {}),
+    retryAccess: vi.fn(() => {}),
     restoreSession: vi.fn(async () => {}),
     completeSignIn: vi.fn(async () => callback),
     signOut: vi.fn(async () => {}),
@@ -108,5 +115,110 @@ describe('auth UI', () => {
     await screen.findByRole('alert');
     expect(screen.queryByRole('button')).toBeNull();
     expect(screen.getByRole('link').getAttribute('href')).toBe('/app');
+  });
+
+  it('disables callback retry while redirecting and shows a new error if retry fails', async () => {
+    const { controller, set } = stubController({ status: 'signed-out', epoch: 0, reason: 'initial' }, { ok: false, code: 'state_mismatch' });
+    render(<AuthProvider controller={controller}><AuthCallbackPage locale="en" callbackUrl={`${APP}/auth/callback?code=x&state=s`} replaceUrl={vi.fn()} onComplete={vi.fn()} /></AuthProvider>);
+    await screen.findByRole('alert');
+    const retry = screen.getByRole<HTMLButtonElement>('button', { name: 'Start sign-in again' });
+    act(() => set({ status: 'working', epoch: 0, action: 'redirecting' }));
+    expect(retry.disabled).toBe(true);
+    act(() => set({ status: 'error', epoch: 0, code: 'network' }));
+    expect(retry.disabled).toBe(false);
+    expect(screen.getByRole('alert').textContent).toContain('connection');
+  });
+
+  it('shows direct Google and Microsoft buttons plus company account only when configured', () => {
+    const withDirect = parseAuthBootstrap({
+      mode: 'oidc',
+      authority: 'https://id.example.test/oidc',
+      clientId: 'dataviz-spa',
+      resource: 'https://api.example.test',
+      directSignIn: ['google', 'microsoft'],
+    }, APP);
+    const { controller } = stubController({ status: 'signed-out', epoch: 0, reason: 'initial' }, undefined, withDirect);
+    render(<AuthProvider controller={controller}><RequireAuth locale="es" returnPath="/app"><p>secret</p></RequireAuth></AuthProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Entrar con Google' }));
+    expect(controller.signIn).toHaveBeenLastCalledWith('/app', { directSignIn: 'google' });
+    fireEvent.click(screen.getByRole('button', { name: 'Entrar con Microsoft' }));
+    expect(controller.signIn).toHaveBeenLastCalledWith('/app', { directSignIn: 'microsoft' });
+    fireEvent.click(screen.getByRole('button', { name: 'Usar mi cuenta de empresa' }));
+    expect(controller.signIn).toHaveBeenLastCalledWith('/app');
+  });
+
+  it.each([
+    ['no_company', 'es', 'Sin empresa asignada', 'no pertenece a ninguna empresa'],
+    ['no_company', 'en', 'No company assigned', 'does not belong to a company'],
+    ['no_role', 'es', 'Sin rol asignado', 'no tiene un rol'],
+    ['no_role', 'en', 'No role assigned yet', 'does not have a role'],
+    ['access_denied', 'es', 'Acceso no disponible', 'método de inicio de sesión actual'],
+    ['access_denied', 'en', 'Access not available', 'current sign-in method'],
+  ] as const)('renders %s in %s with alert announcement, heading focus, and ways out', (problem, locale, heading, snippet) => {
+    const identity = { subject: 'sub-1', issuer: 'https://id.example.test/oidc', displayName: 'Ana', email: 'ana@example.test', emailVerifiedClaim: true };
+    const { controller } = stubController({ status: 'authenticated', epoch: 1, identity, accessProblem: problem });
+    render(
+      <AuthProvider controller={controller}>
+        <RequireAuth locale={locale} returnPath="/app" invitationHref="/app/invitations/accept"><p>secret</p></RequireAuth>
+      </AuthProvider>,
+    );
+    expect(screen.queryByText('secret')).toBeNull();
+    const title = screen.getByRole('heading', { name: heading });
+    expect(document.activeElement).toBe(title);
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toContain(snippet);
+    if (problem === 'access_denied') {
+      expect(alert.textContent?.toLowerCase()).not.toMatch(/not found|does not exist|no existe/);
+    }
+    fireEvent.click(screen.getByRole('button', { name: locale === 'es' ? 'Volver a intentar' : 'Try again' }));
+    expect(controller.retryAccess).toHaveBeenCalledWith('/app');
+    fireEvent.click(screen.getByRole('button', { name: locale === 'es' ? 'Usar otra cuenta' : 'Use another account' }));
+    expect(controller.switchAccount).toHaveBeenCalledWith('/app');
+    fireEvent.click(screen.getByRole('button', { name: locale === 'es' ? 'Cerrar sesión' : 'Sign out' }));
+    expect(controller.signOut).toHaveBeenCalledOnce();
+    const inviteLink = screen.queryByRole('link', { name: locale === 'es' ? 'Aceptar invitación' : 'Accept invitation' });
+    expect(inviteLink?.getAttribute('href') ?? null).toBe(problem === 'no_role' ? '/app/invitations/accept' : null);
+  });
+
+  it('renders rejected session and unreachable identity service with alerts and ways out', () => {
+    const rejected = stubController({ status: 'signed-out', epoch: 1, reason: 'rejected' });
+    const view = render(<AuthProvider controller={rejected.controller}><RequireAuth locale="es" returnPath="/app"><p>secret</p></RequireAuth></AuthProvider>);
+    expect(screen.getByRole('alert').textContent).toContain('El servidor no aceptó tu sesión');
+    fireEvent.click(screen.getByRole('button', { name: 'Usar otra cuenta' }));
+    expect(rejected.controller.switchAccount).toHaveBeenCalledWith('/app');
+    view.unmount();
+
+    const unreachable = stubController({ status: 'error', epoch: 1, code: 'unavailable' });
+    render(<AuthProvider controller={unreachable.controller}><RequireAuth locale="es" returnPath="/app"><p>secret</p></RequireAuth></AuthProvider>);
+    expect(screen.getByRole('alert').textContent).toContain('servicio de identidad no está disponible');
+    fireEvent.click(screen.getByRole('button', { name: 'Iniciar sesión de nuevo' }));
+    expect(unreachable.controller.signIn).toHaveBeenCalledWith('/app');
+    fireEvent.click(screen.getByRole('button', { name: 'Usar otra cuenta' }));
+    expect(unreachable.controller.switchAccount).toHaveBeenCalledWith('/app');
+  });
+
+  it('renders an accessible company picker and switcher for multi-organization accounts', () => {
+    const identity = { subject: 'sub-1', issuer: 'https://id.example.test/oidc', displayName: 'Ana', email: 'ana@example.test', emailVerifiedClaim: true };
+    const organizations = [{ id: 'org_a', name: 'Norte SA' }, { id: 'org_b', name: 'Sur Ltda' }];
+    const { controller, set } = stubController({ status: 'selecting-organization', epoch: 1, identity, organizations });
+    render(
+      <AuthProvider controller={controller}>
+        <OrganizationSwitcher locale="es" />
+        <RequireAuth locale="es" returnPath="/app"><p>protected</p></RequireAuth>
+      </AuthProvider>,
+    );
+    expect(screen.queryByText('protected')).toBeNull();
+    expect(screen.queryByLabelText('Empresa')).toBeNull();
+    const heading = screen.getByRole('heading', { name: 'Elige una empresa' });
+    expect(document.activeElement).toBe(heading);
+    fireEvent.click(screen.getByRole('button', { name: 'Sur Ltda' }));
+    expect(controller.selectOrganization).toHaveBeenCalledWith('org_b');
+
+    act(() => set({ status: 'authenticated', epoch: 2, identity, organizations, organizationId: 'org_b' }));
+    expect(screen.getByText('protected')).toBeTruthy();
+    const switcher = screen.getByLabelText<HTMLSelectElement>('Empresa');
+    expect(switcher.value).toBe('org_b');
+    fireEvent.change(switcher, { target: { value: 'org_a' } });
+    expect(controller.selectOrganization).toHaveBeenLastCalledWith('org_a');
   });
 });

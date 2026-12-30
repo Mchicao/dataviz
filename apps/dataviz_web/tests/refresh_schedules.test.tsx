@@ -27,6 +27,15 @@ const mount = (api: ConnectionsApi, canManage = true) => render(<RefreshSchedule
 afterEach(cleanup);
 
 describe('scheduled dataset refresh', () => {
+  it.each(['en', 'es'] as const)('explains missing worker coverage in %s', async (locale) => {
+    const api = new ConnectionsApi({ apiBaseUrl: 'https://synthetic.test', projectId: 'project', locale,
+      fetchImpl: async () => json({ error: 'WORKER_TENANT_UNSERVED', detail: 'private' }, 503), getAccessToken: () => 'synthetic' });
+    await expect(api.saveSchedule({ profile_id: 'sales', interval_seconds: 300, missed_run_policy: 'coalesce', max_attempts: 3 }, new AbortController().signal))
+      .rejects.toMatchObject({ status: 503, code: 'WORKER_TENANT_UNSERVED', message: locale === 'es'
+        ? 'Pide al administrador que habilite las importaciones y las actualizaciones programadas para tu organización.'
+        : 'Ask your administrator to enable imports and scheduled refreshes for your organization.' });
+  });
+
   it('saves only on explicit submit, reads bounded run history and cancels without publishing', async () => {
     const api = service(); mount(api.api);
     await screen.findByText('No refresh schedules.');

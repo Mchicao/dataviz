@@ -63,6 +63,7 @@ pub struct PowerBiProject {
 #[async_trait]
 pub trait RuntimeStore: AuthorizationRepository {
     async fn ready(&self) -> ServiceResult<bool>;
+    async fn tenant_active(&self, tenant_id: &str) -> ServiceResult<bool>;
     async fn consume_api_request(
         &self,
         tenant_id: &str,

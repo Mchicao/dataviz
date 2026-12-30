@@ -218,6 +218,7 @@ describe('dashboard import', () => {
   });
 
   it.each([
+    ['POST /uploads?name=sales.twbx', () => reply({ error: 'WORKER_TENANT_UNSERVED' }, 503), 'Ask your administrator to enable imports', true],
     ['POST /uploads?name=sales.twbx', () => reply({ error: 'UPLOAD_CONTENT_INVALID' }, 400), 'The content does not match the file type', false],
     ['POST /uploads?name=sales.twbx', () => new Response('<html>', { status: 413 }), 'The file is larger than 1 GB', false],
     ['POST /versions/v1/jobs', () => reply({ error: 'IDEMPOTENCY_CONFLICT' }, 409), 'already has content and was not replaced', true],

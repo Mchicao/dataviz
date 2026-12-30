@@ -258,8 +258,10 @@ impl Context {
     }
 
     pub(crate) async fn upload(&self, body: Body) -> ServiceResult<Response> {
-        self.scope(&[Scope::Write, Scope::Run])?;
-        self.authorize(Permission::Write).await?;
+        if !self.worker_admission_required() {
+            self.scope(&[Scope::Write, Scope::Run])?;
+            self.authorize(Permission::Write).await?;
+        }
         self.query_keys(&["name"], "UPLOAD_NAME_INVALID")?;
         let name = self.param("name").unwrap_or_default();
         let format = format(name)?;

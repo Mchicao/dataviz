@@ -22,8 +22,10 @@ use tower_service::Service;
 
 mod auxiliary;
 mod csv_imports;
+mod identity;
 mod motion;
 mod upload_links;
+mod worker_tenants;
 
 const ORIGIN: &str = "https://app.dataviz.test";
 const RUNTIME: &str = "/api/versions/v1/runtime";
@@ -35,6 +37,7 @@ const SUBMIT: &str = "/api/projects/p1/versions/v1/jobs";
 
 #[derive(Default)]
 struct Fake {
+    tenant_failure: Mutex<Option<ServiceError>>,
     offline: AtomicBool,
     exhausted: AtomicBool,
     quota: Mutex<Vec<usize>>,
@@ -57,7 +60,7 @@ struct Fake {
 impl TokenVerifier for Fake {
     async fn verify(&self, token: &str) -> ServiceResult<Principal> {
         let scopes = match token {
-            "reader" | "expired" | "foreign" => [Scope::Read],
+            "reader" | "expired" | "foreign" | "no-role" => [Scope::Read],
             "writer" | "neighbor" => [Scope::Write],
             "runner" => [Scope::Run],
             "admin" => [Scope::Admin],
@@ -74,7 +77,11 @@ impl TokenVerifier for Fake {
             issuer: "https://auth.dataviz.test".into(),
             audiences: ["dataviz-api".into()].into(),
             scopes: scopes.into(),
-            roles: ["owner".into()].into(),
+            roles: if token == "no-role" {
+                Default::default()
+            } else {
+                ["owner".into()].into()
+            },
             email: None,
             expires_at: Utc::now() + Duration::hours(if token == "expired" { -1 } else { 1 }),
         })
@@ -118,6 +125,9 @@ fn query() -> Value {
 
 #[async_trait]
 impl RuntimeStore for Fake {
+    async fn tenant_active(&self, _: &str) -> ServiceResult<bool> {
+        Ok(self.tenant_failure.lock().unwrap().is_none())
+    }
     async fn ready(&self) -> ServiceResult<bool> {
         if self.offline.load(SeqCst) {
             Err(ServiceError::database_busy())
@@ -138,6 +148,9 @@ impl RuntimeStore for Fake {
             matches!(tenant, "tenant-alpha" | "tenant-beta" | "other") && !principal.is_empty()
         );
         self.quota.lock().unwrap().push(units);
+        if let Some(problem) = self.tenant_failure.lock().unwrap().clone() {
+            return Err(problem);
+        }
         if self.exhausted.load(SeqCst) {
             return Err(ServiceError::new("minute limit", 429, "QUOTA_EXCEEDED"));
         }

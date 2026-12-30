@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { MouseEvent } from 'react';
-import { AuthCallbackPage, AuthProvider, RequireAuth, SignOutButton, useAuth } from '../auth/AuthProvider';
+import { AuthCallbackPage, AuthProvider, OrganizationSwitcher, RequireAuth, SignOutButton, useAuth } from '../auth/AuthProvider';
 import { createAuthController } from '../auth/controller';
 import type { AuthController } from '../auth/controller';
 import { parseAuthBootstrap } from '../auth/config';
@@ -108,12 +108,13 @@ function Shell() {
       {route.kind === 'viewer' ? route.projectId && <a href={`/app/projects/${encodeURIComponent(route.projectId)}`}>{locale === 'es' ? 'Volver al editor' : 'Back to editor'}</a>
         : <a href="/app/invitations/accept">{locale === 'es' ? 'Aceptar invitación' : 'Accept invitation'}</a>}
       <label><span>{locale === 'es' ? 'Idioma' : 'Language'}</span><select value={locale} onChange={(event) => setLocale(event.target.value === 'es' ? 'es' : 'en')}><option value="en">EN</option><option value="es">ES</option></select></label>
+      <OrganizationSwitcher locale={locale} />
       <SignOutButton locale={locale} /></header>
     <main ref={main} tabIndex={-1}><Suspense fallback={<p role="status">{LOADING_TEXT[locale]}</p>}>
       {url.pathname === callbackPath ? <AuthCallbackPage locale={locale} callbackUrl={href} homePath="/app" onComplete={(path) => navigate(path, true)} />
         : route.kind === 'invitation' ? <InvitationPage key={snapshot.epoch} controller={controller} apiBase={apiBase} locale={locale} />
         : localDemo ? <section><h1>{locale === 'es' ? 'Demos de DataVIZ' : 'DataVIZ demos'}</h1><p>{locale === 'es' ? 'El modo demo no concede acceso a espacios de trabajo.' : 'Demo mode grants no workspace access.'}</p><a href="/studio">Studio</a> · <a href="/migration">BI migration</a></section>
-        : <RequireAuth locale={locale} returnPath={`${url.pathname}${url.search}`}><div key={snapshot.epoch}>{content}</div></RequireAuth>}
+        : <RequireAuth locale={locale} returnPath={`${url.pathname}${url.search}`} invitationHref="/app/invitations/accept"><div key={snapshot.epoch}>{content}</div></RequireAuth>}
     </Suspense></main>
   </div>;
 }

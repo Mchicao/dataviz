@@ -252,6 +252,18 @@ impl api::RuntimeStore for Runtime {
     async fn ready(&self) -> ServiceResult<bool> {
         self.store.ready().await
     }
+    async fn tenant_active(&self, tenant_id: &str) -> ServiceResult<bool> {
+        let row = self
+            .store
+            .database()
+            .tenant_row(
+                tenant_id,
+                "SELECT id FROM tenants WHERE id=$1 AND status='active'",
+                &[&tenant_id],
+            )
+            .await?;
+        Ok(row.is_some())
+    }
     async fn consume_api_request(&self, t: &str, p: &str, n: usize) -> ServiceResult<()> {
         self.store
             .consume_api_request(t, p, i64::try_from(n).map_err(ServiceError::internal)?)

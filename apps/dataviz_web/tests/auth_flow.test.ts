@@ -41,6 +41,9 @@ interface ProviderOptions {
   refreshStatus?: number;
   revokeStatus?: number;
   apiStatus?: number | (() => Promise<number>);
+  apiBody?: unknown | (() => unknown);
+  rotateRefresh?: boolean;
+  orgRefreshStatus?: number | ((orgId: string | null) => number);
 }
 
 function createProvider(options: ProviderOptions = {}) {
@@ -90,10 +93,15 @@ function createProvider(options: ProviderOptions = {}) {
         return json(tokenResponse(entry.nonce));
       }
       if (body.get('grant_type') === 'refresh_token') {
+        const orgId = body.get('organization_id');
+        const orgStatus = typeof options.orgRefreshStatus === 'function' ? options.orgRefreshStatus(orgId) : options.orgRefreshStatus;
+        if (orgStatus && orgStatus !== 200) {return json({ error: 'invalid_grant' }, orgStatus);}
         if (options.refreshStatus && options.refreshStatus !== 200) {return json({ error: 'invalid_grant' }, options.refreshStatus);}
-        if (!issued.refresh.includes(body.get('refresh_token') ?? '')) {return json({ error: 'invalid_grant' }, 400);}
+        const presented = body.get('refresh_token') ?? '';
+        const validRefresh = options.rotateRefresh ? presented === issued.refresh.at(-1) : issued.refresh.includes(presented);
+        if (!validRefresh) {return json({ error: 'invalid_grant' }, 400);}
         const response = tokenResponse(null);
-        return json({ ...response, id_token: undefined, expires_in: 3600 });
+        return json({ ...response, id_token: undefined, expires_in: options.expiresIn ?? 3600 });
       }
       return json({ error: 'unsupported_grant_type' }, 400);
     }
@@ -104,7 +112,8 @@ function createProvider(options: ProviderOptions = {}) {
     if (url.origin === API || url.origin === APP) {
       apiCalls.push({ url: url.href, authorization: request.headers.get('authorization') });
       const status = typeof options.apiStatus === 'function' ? await options.apiStatus() : options.apiStatus;
-      return json({ ok: true }, status ?? 200);
+      const body = typeof options.apiBody === 'function' ? options.apiBody() : (options.apiBody ?? { ok: true });
+      return json(body, status ?? 200);
     }
     throw new TypeError(`Unexpected host ${url.origin}`);
   });
@@ -496,5 +505,360 @@ describe('isolated modes', () => {
     await expect(controller.completeSignIn(`${APP}/auth/callback?code=a&state=b`)).resolves.toEqual({ ok: false, code: 'invalid_callback' });
     expect(transport).not.toHaveBeenCalled();
     expect(nav.urls).toHaveLength(0);
+  });
+});
+
+describe('audit defect proofs', () => {
+  it('surfaces an unreachable identity service error on reload instead of claiming the session expired', async () => {
+    const first = await signedIn();
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+    const nav = captureNavigator();
+    const reloaded = createAuthController(oidcConfig(), { stateStorage: first.storage, redirectNavigator: nav.navigator });
+    controllers.push(reloaded);
+    await reloaded.restoreSession('/app');
+    expect(reloaded.getSnapshot()).toMatchObject({ status: 'error', code: 'network' });
+  });
+
+  it('surfaces an unreachable identity service error when token refresh cannot reach the provider', async () => {
+    const ctx = await signedIn({ expiresIn: 5 });
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+    await expect(ctx.controller.getAccessToken()).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'error', code: 'network' }));
+    expect(ctx.events.at(-1)).toMatchObject({ type: 'signed-out', reason: 'expired' });
+  });
+
+  it('maps HTTP 503 from the token endpoint to unavailable instead of provider_error', async () => {
+    const ctx = setup();
+    await ctx.controller.signIn('/app');
+    const callback = ctx.provider.approve(ctx.nav.urls[0]);
+    const original = ctx.provider.transport;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === TOKEN_ENDPOINT) {
+        return new Response('<html>503</html>', { status: 503, statusText: 'Service Unavailable', headers: { 'Content-Type': 'text/html' } });
+      }
+      return original(input, init);
+    }));
+    const result = await ctx.controller.completeSignIn(callback);
+    expect(result).toEqual({ ok: false, code: 'unavailable' });
+    expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'error', code: 'unavailable' });
+  });
+
+  it('does not navigate if disposed while provider metadata is loading', async () => {
+    let releaseMetadata: () => void = () => {};
+    const fetchMock = vi.fn(() => new Promise<Response>((resolve) => {
+      releaseMetadata = () => resolve(Response.json({
+        issuer: AUTHORITY,
+        authorization_endpoint: `${AUTHORITY}/auth`,
+        token_endpoint: TOKEN_ENDPOINT,
+        jwks_uri: `${AUTHORITY}/jwks`,
+      }));
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const nav = captureNavigator();
+    const controller = createAuthController(oidcConfig(), { stateStorage: new RecordingStorage(), redirectNavigator: nav.navigator });
+    controllers.push(controller);
+    const pending = controller.signIn('/app');
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    controller.dispose();
+    releaseMetadata();
+    await pending;
+    expect(nav.urls).toHaveLength(0);
+  });
+});
+
+describe('direct sign-in configuration and extra query parameters', () => {
+  it('validates directSignIn against a strict closed list', () => {
+    const valid = parseAuthBootstrap({
+      mode: 'oidc', authority: AUTHORITY, clientId: 'dataviz-spa', resource: RESOURCE,
+      directSignIn: ['google', 'microsoft'],
+    }, APP);
+    expect(valid).toMatchObject({
+      kind: 'oidc',
+      directSignIn: [
+        { provider: 'google', param: 'social:google' },
+        { provider: 'microsoft', param: 'social:azuread' },
+      ],
+    });
+    const explicit = parseAuthBootstrap({
+      mode: 'oidc', authority: AUTHORITY, clientId: 'dataviz-spa', resource: RESOURCE,
+      directSignIn: ['social:microsoft'],
+    }, APP);
+    expect(explicit).toMatchObject({
+      kind: 'oidc',
+      directSignIn: [{ provider: 'microsoft', param: 'social:microsoft' }],
+    });
+    for (const bad of [
+      'google',
+      ['github'],
+      ['sso:corp'],
+      ['social:google&prompt=none'],
+      ['google', 'google'],
+      ['microsoft', 'social:azuread'],
+      ['toString'],
+      ['google', 'microsoft', 'social:microsoft'],
+      [123],
+    ]) {
+      const parsed = parseAuthBootstrap({
+        mode: 'oidc', authority: AUTHORITY, clientId: 'dataviz-spa', resource: RESOURCE, directSignIn: bad,
+      }, APP);
+      expect(parsed).toMatchObject({ kind: 'disabled', reason: 'invalid_config', problems: expect.arrayContaining(['directSignIn']) });
+    }
+  });
+
+  it('passes Logto direct_sign_in via extraQueryParams only for configured providers', async () => {
+    const ctx = setup({}, { directSignIn: ['google', 'microsoft'] });
+    await ctx.controller.signIn('/app', { directSignIn: 'google' });
+    expect(new URL(ctx.nav.urls[0]).searchParams.get('direct_sign_in')).toBe('social:google');
+
+    const ms = setup({}, { directSignIn: ['microsoft'] });
+    await ms.controller.signIn('/app', { directSignIn: 'google' });
+    expect(ms.nav.urls).toHaveLength(0);
+    await ms.controller.signIn('/app', { directSignIn: 'microsoft' });
+    expect(new URL(ms.nav.urls[0]).searchParams.get('direct_sign_in')).toBe('social:azuread');
+
+    const hosted = setup({}, { directSignIn: ['google', 'microsoft'] });
+    await hosted.controller.signIn('/app');
+    expect(new URL(hosted.nav.urls[0]).searchParams.has('direct_sign_in')).toBe(false);
+  });
+});
+
+describe('server identity error mapping and account switching', () => {
+  it.each([
+    ['OIDC_TENANT_REQUIRED', 'no_company'],
+    ['OIDC_ROLE_REQUIRED', 'no_role'],
+    ['OIDC_ACCESS_DENIED', 'access_denied'],
+  ] as const)('maps 403 %s to accessProblem %s without losing the session, and clears on 200', async (code, expected) => {
+    let status = 403;
+    let body: unknown = { error: code };
+    const ctx = await signedIn({ apiStatus: () => Promise.resolve(status), apiBody: () => body });
+    const refused = await ctx.controller.fetch('/api/workspaces');
+    expect(refused.status).toBe(403);
+    await expect(refused.json()).resolves.toEqual({ error: code });
+    expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'authenticated', accessProblem: expected });
+
+    status = 200;
+    body = { ok: true };
+    const accepted = await ctx.controller.fetch('/api/workspace-invitations/accept', { method: 'POST' });
+    expect(accepted.status).toBe(200);
+    await vi.waitFor(() => expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'authenticated' }));
+    expect((ctx.controller.getSnapshot() as { accessProblem?: unknown }).accessProblem).toBeUndefined();
+  });
+
+  it('leaves ordinary resource 403 errors untouched and rejects 401 OIDC_TOKEN_INVALID or unknown 401', async () => {
+    const resourceForbidden = await signedIn({ apiStatus: 403, apiBody: { error: 'ACCESS_DENIED' } });
+    expect((await resourceForbidden.controller.fetch('/api/projects/p1')).status).toBe(403);
+    expect(resourceForbidden.controller.getSnapshot()).toMatchObject({ status: 'authenticated' });
+    expect((resourceForbidden.controller.getSnapshot() as { accessProblem?: unknown }).accessProblem).toBeUndefined();
+
+    const invalidToken = await signedIn({ apiStatus: 401, apiBody: { error: 'OIDC_TOKEN_INVALID' } });
+    expect((await invalidToken.controller.fetch('/api/workspaces')).status).toBe(401);
+    await vi.waitFor(() => expect(invalidToken.controller.getSnapshot()).toMatchObject({ status: 'signed-out', reason: 'rejected' }));
+  });
+
+  it('switchAccount clears local session and starts sign-in with prompt=login', async () => {
+    const ctx = await signedIn();
+    await ctx.controller.switchAccount('/app/projects/p1');
+    expect(ctx.events.at(-1)).toMatchObject({ type: 'signed-out', reason: 'user' });
+    const authorize = new URL(ctx.nav.urls.at(-1) ?? '');
+    expect(authorize.searchParams.get('prompt')).toBe('login');
+    expect(authorize.searchParams.has('direct_sign_in')).toBe(false);
+  });
+});
+
+describe('Logto organization token flow', () => {
+  it('validates organizations boolean and adds organization + offline_access scopes only when enabled', () => {
+    const invalid = parseAuthBootstrap({
+      mode: 'oidc', authority: AUTHORITY, clientId: 'dataviz-spa', resource: RESOURCE, organizations: 'yes',
+    }, APP);
+    expect(invalid).toMatchObject({ kind: 'disabled', reason: 'invalid_config', problems: expect.arrayContaining(['organizations']) });
+
+    const off = oidcConfig({ scopes: ['openid', 'profile', 'dataviz:read'] });
+    expect(off.organizations).toBe(false);
+    expect(off.scopes).toEqual(['openid', 'profile', 'dataviz:read']);
+
+    const on = oidcConfig({ organizations: true, scopes: ['openid', 'profile', 'dataviz:read'] });
+    expect(on.organizations).toBe(true);
+    expect(on.scopes).toEqual(['openid', 'profile', 'dataviz:read', 'offline_access', 'urn:logto:scope:organizations']);
+  });
+
+  it('keeps standard OIDC providers unchanged when organizations is disabled', async () => {
+    const ctx = setup({ idClaims: (base) => ({ ...base, organizations: ['org_1', 'org_2'] }) });
+    await ctx.controller.signIn('/app');
+    const authUrl = new URL(ctx.nav.urls[0]);
+    expect(authUrl.searchParams.get('scope')).not.toContain('urn:logto:scope:organizations');
+    const result = await ctx.controller.completeSignIn(ctx.provider.approve(ctx.nav.urls[0]));
+    expect(result).toEqual({ ok: true, returnPath: '/app' });
+    expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'authenticated' });
+    expect(ctx.provider.tokenBodies.filter((body) => body.get('grant_type') === 'refresh_token')).toHaveLength(0);
+    expect(ctx.storage.getItem('dataviz.auth.org')).toBeNull();
+  });
+
+  it('shows no_company and withholds tokens when the validated ID token has no organizations', async () => {
+    const ctx = setup(
+      { idClaims: (base) => ({ ...base, organizations: [] }) },
+      { organizations: true, scopes: ['openid', 'profile', 'email', 'dataviz:read'] },
+    );
+    await ctx.controller.signIn('/app');
+    const authUrl = new URL(ctx.nav.urls[0]);
+    expect(authUrl.searchParams.get('scope')).toContain('urn:logto:scope:organizations');
+    expect(authUrl.searchParams.get('scope')).toContain('offline_access');
+    expect(authUrl.searchParams.get('resource')).toBe(RESOURCE);
+    const result = await ctx.controller.completeSignIn(ctx.provider.approve(ctx.nav.urls[0]));
+    expect(result).toEqual({ ok: true, returnPath: '/app' });
+    expect(ctx.controller.getSnapshot()).toMatchObject({
+      status: 'authenticated',
+      accessProblem: 'no_company',
+      organizations: [],
+      organizationId: null,
+    });
+    await expect(ctx.controller.getAccessToken()).resolves.toBeUndefined();
+    expect(ctx.provider.tokenBodies.filter((body) => body.get('grant_type') === 'refresh_token')).toHaveLength(0);
+    expectNoTokenLeak(ctx);
+  });
+
+  it('exchanges the refresh token with resource and organization_id automatically for a single organization', async () => {
+    const ctx = setup(
+      {
+        rotateRefresh: true,
+        idClaims: (base) => ({ ...base, organizations: ['org_solo'], organization_data: [{ id: 'org_solo', name: 'Acme Analytics' }] }),
+      },
+      { organizations: true, scopes: ['openid', 'profile', 'email', 'dataviz:read'] },
+    );
+    await ctx.controller.signIn('/app');
+    const result = await ctx.controller.completeSignIn(ctx.provider.approve(ctx.nav.urls[0]));
+    expect(result).toEqual({ ok: true, returnPath: '/app' });
+    expect(ctx.controller.getSnapshot()).toMatchObject({
+      status: 'authenticated',
+      organizationId: 'org_solo',
+      organizations: [{ id: 'org_solo', name: 'Acme Analytics' }],
+    });
+    const refreshes = ctx.provider.tokenBodies.filter((body) => body.get('grant_type') === 'refresh_token');
+    expect(refreshes).toHaveLength(1);
+    expect(refreshes[0].get('resource')).toBe(RESOURCE);
+    expect(refreshes[0].get('organization_id')).toBe('org_solo');
+    expect(refreshes[0].has('scope')).toBe(false);
+    await expect(ctx.controller.getAccessToken()).resolves.toBe(ctx.provider.issued.access[1]);
+    expect(ctx.storage.getItem('dataviz.auth.org')).toBe('org_solo');
+    expectNoTokenLeak(ctx);
+  });
+
+  it('never chooses silently when several organizations exist, and exchanges on selection', async () => {
+    const ctx = setup(
+      {
+        rotateRefresh: true,
+        idClaims: (base) => ({
+          ...base,
+          organizations: ['org_a', 'org_b'],
+          organization_data: [{ id: 'org_a', name: 'Alpha' }, { id: 'org_b', name: 'Beta' }],
+        }),
+      },
+      { organizations: true },
+    );
+    await ctx.controller.signIn('/app/projects/p1');
+    const result = await ctx.controller.completeSignIn(ctx.provider.approve(ctx.nav.urls[0]));
+    expect(result).toEqual({ ok: true, returnPath: '/app/projects/p1' });
+    expect(ctx.controller.getSnapshot()).toMatchObject({
+      status: 'selecting-organization',
+      organizations: [{ id: 'org_a', name: 'Alpha' }, { id: 'org_b', name: 'Beta' }],
+    });
+    await expect(ctx.controller.getAccessToken()).resolves.toBeUndefined();
+    expect(ctx.provider.tokenBodies.filter((body) => body.get('grant_type') === 'refresh_token')).toHaveLength(0);
+
+    await ctx.controller.selectOrganization('org_unknown');
+    expect(ctx.controller.getSnapshot().status).toBe('selecting-organization');
+
+    await ctx.controller.selectOrganization('org_b');
+    expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'authenticated', organizationId: 'org_b' });
+    const refreshes = ctx.provider.tokenBodies.filter((body) => body.get('grant_type') === 'refresh_token');
+    expect(refreshes).toHaveLength(1);
+    expect(refreshes[0].get('resource')).toBe(RESOURCE);
+    expect(refreshes[0].get('organization_id')).toBe('org_b');
+    expect(ctx.storage.getItem('dataviz.auth.org')).toBe('org_b');
+    expectNoTokenLeak(ctx);
+  });
+
+  it('repeats the same organization on single-flight renewals with refresh rotation and signs out on failure', async () => {
+    let failRefresh = false;
+    const ctx = setup(
+      {
+        expiresIn: 5,
+        rotateRefresh: true,
+        orgRefreshStatus: () => (failRefresh ? 400 : 200),
+        idClaims: (base) => ({ ...base, organizations: ['org_keep'] }),
+      },
+      { organizations: true },
+    );
+    await ctx.controller.signIn('/app');
+    await ctx.controller.completeSignIn(ctx.provider.approve(ctx.nav.urls[0]));
+    const [first, second] = await Promise.all([ctx.controller.getAccessToken(), ctx.controller.getAccessToken()]);
+    expect(first).toBe(ctx.provider.issued.access[2]);
+    expect(second).toBe(first);
+    const refreshes = ctx.provider.tokenBodies.filter((body) => body.get('grant_type') === 'refresh_token');
+    expect(refreshes).toHaveLength(2);
+    expect(refreshes[1].get('organization_id')).toBe('org_keep');
+    expect(refreshes[1].get('resource')).toBe(RESOURCE);
+    expect(refreshes[1].get('refresh_token')).toBe(ctx.provider.issued.refresh[1]);
+
+    failRefresh = true;
+    await expect(ctx.controller.getAccessToken()).resolves.toBeUndefined();
+    expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'signed-out', reason: 'expired' });
+    expectNoTokenLeak(ctx);
+  });
+
+  it('restores a valid stored organization after reload and ignores a stale stored organization', async () => {
+    let orgs = ['org_a', 'org_b'];
+    const ctx = setup(
+      { rotateRefresh: true, idClaims: (base) => ({ ...base, organizations: orgs }) },
+      { organizations: true },
+    );
+    await ctx.controller.signIn('/app');
+    await ctx.controller.completeSignIn(ctx.provider.approve(ctx.nav.urls[0]));
+    await ctx.controller.selectOrganization('org_b');
+    expect(ctx.storage.getItem('dataviz.auth.org')).toBe('org_b');
+
+    const navReloadValid = captureNavigator();
+    const validReload = createAuthController(oidcConfig({ organizations: true }), { stateStorage: ctx.storage, redirectNavigator: navReloadValid.navigator });
+    controllers.push(validReload);
+    await validReload.restoreSession('/app/projects/p1');
+    await validReload.completeSignIn(ctx.provider.approve(navReloadValid.urls[0]));
+    expect(validReload.getSnapshot()).toMatchObject({ status: 'authenticated', organizationId: 'org_b' });
+
+    orgs = ['org_a', 'org_c'];
+    const navReloadStale = captureNavigator();
+    const staleReload = createAuthController(oidcConfig({ organizations: true }), { stateStorage: ctx.storage, redirectNavigator: navReloadStale.navigator });
+    controllers.push(staleReload);
+    await staleReload.restoreSession('/app');
+    await staleReload.completeSignIn(ctx.provider.approve(navReloadStale.urls[0]));
+    expect(staleReload.getSnapshot()).toMatchObject({
+      status: 'selecting-organization',
+      organizations: [{ id: 'org_a', name: 'org_a' }, { id: 'org_c', name: 'org_c' }],
+    });
+    expect(ctx.storage.getItem('dataviz.auth.org')).toBeNull();
+    expect(ctx.provider.tokenBodies.at(-1)?.get('organization_id')).not.toBe('org_b');
+  });
+
+  it('clears the previous company epoch and caches before activating the new company on switch', async () => {
+    const ctx = setup(
+      { rotateRefresh: true, idClaims: (base) => ({ ...base, organizations: ['org_1', 'org_2'] }) },
+      { organizations: true },
+    );
+    await ctx.controller.signIn('/app');
+    await ctx.controller.completeSignIn(ctx.provider.approve(ctx.nav.urls[0]));
+    await ctx.controller.selectOrganization('org_1');
+    const epochBefore = ctx.controller.getSnapshot().epoch;
+    const timeline: string[] = [];
+    ctx.controller.onSessionChange((event) => {
+      timeline.push(`${event.type}:${event.type === 'signed-out' ? event.reason : ''}:${ctx.controller.getSnapshot().status}:${event.epoch}`);
+    });
+    await ctx.controller.selectOrganization('org_2');
+    expect(timeline).toEqual([
+      `signed-out:replaced:selecting-organization:${epochBefore + 1}`,
+      `signed-in::authenticated:${epochBefore + 2}`,
+    ]);
+    expect(ctx.controller.getSnapshot()).toMatchObject({ status: 'authenticated', organizationId: 'org_2', epoch: epochBefore + 2 });
+    const refreshes = ctx.provider.tokenBodies.filter((body) => body.get('grant_type') === 'refresh_token');
+    expect(refreshes.map((body) => body.get('organization_id'))).toEqual(['org_1', 'org_2']);
+    expectNoTokenLeak(ctx);
   });
 });

@@ -171,6 +171,7 @@ impl Context {
             if data.get("enabled").is_none() {
                 data["enabled"] = json!(true);
             }
+            self.admit_worker_request(data["enabled"] == true).await?;
             let result = refresh.save(&self.p, self.project(), data).await?;
             return reply(201, result).await;
         }
@@ -314,6 +315,7 @@ impl Context {
                 {
                     return Err(bad());
                 }
+                self.admit_worker_request(data["enabled"] == true).await?;
                 return ok(svc.save(&self.p, project, data).await?).await;
             }
             if !matches!(raw.trim_ascii(), b"" | b"{}") {

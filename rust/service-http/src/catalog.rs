@@ -36,6 +36,23 @@ fn source_key(tenant: &str, project: &str, principal: &str, key: &str) -> Servic
 }
 
 impl Context {
+    pub(crate) async fn authorize_job_submission(&self) -> ServiceResult<()> {
+        if !self
+            .app
+            .store
+            .can_run_version_jobs(
+                &self.p.tenant_id,
+                &self.p.id,
+                self.project(),
+                self.version(),
+            )
+            .await?
+        {
+            return Err(denied());
+        }
+        self.unexpired()
+    }
+
     pub(crate) async fn jobs(&self, body: Body) -> ServiceResult<Response> {
         let store = &self.app.store;
         let p = &self.p;
@@ -64,13 +81,9 @@ impl Context {
                 Some(k) if k == "power_bi" => "POWER_BI_IMPORT",
                 _ => return Err(bad()),
             };
-            if !store
-                .can_run_version_jobs(&p.tenant_id, &p.id, self.project(), self.version())
-                .await?
-            {
-                return Err(denied());
+            if !self.worker_admission_required() {
+                self.authorize_job_submission().await?;
             }
-            self.unexpired()?;
             let display = input["display_name"]
                 .as_str()
                 .map(str::trim)
@@ -299,7 +312,24 @@ impl Context {
             let limit = decimal(self.param("limit").unwrap_or("50"), 3).ok_or_else(bad)? as usize;
             let cursor = self.param("cursor");
             let payload = match self.endpoint {
-                Workspaces => json!({"items":svc.list_workspaces(p).await?}),
+                Workspaces => {
+                    let oidc = self.app.verifier.oidc();
+                    let items = svc.list_workspaces(p).await.map_err(|e| {
+                        if oidc && e.code == "INTERNAL_ERROR" {
+                            ServiceError::database_busy()
+                        } else {
+                            e
+                        }
+                    })?;
+                    if oidc
+                        && items.is_empty()
+                        && p.roles.is_empty()
+                        && !p.scopes.contains(&Scope::Admin)
+                    {
+                        return Err(crate::identity::onboarding_error("OIDC_ROLE_REQUIRED"));
+                    }
+                    json!({"items":items})
+                }
                 Projects => svc.list_projects(p, ws, limit, cursor).await?,
                 Members => svc.list_members(p, ws, project, limit, cursor).await?,
                 Invitations => json!({"items":svc.list_invitations(p,ws,project,limit).await?}),

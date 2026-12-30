@@ -166,8 +166,10 @@ impl Drop for Claim {
 
 impl Context {
     pub(crate) async fn create_link(&self, body: Body) -> ServiceResult<Response> {
-        self.scope(&[Scope::Write, Scope::Run])?;
-        self.authorize(Permission::Write).await?;
+        if !self.worker_admission_required() {
+            self.scope(&[Scope::Write, Scope::Run])?;
+            self.authorize(Permission::Write).await?;
+        }
         self.query_keys(&[], INVALID)?;
         let input = self.json(body, INVALID).await?;
         let name = input["source_name"]
@@ -257,8 +259,12 @@ pub(crate) async fn file(app: Arc<AppState>, req: Request) -> ServiceResult<Resp
         path: HashMap::from([("project_id".to_owned(), link.project_id.clone())]),
         params: HashMap::new(),
     };
-    context.consume(1).await?;
-    context.authorize(Permission::Write).await?;
+    if context.worker_admission_required() {
+        context.admit_worker_request(true).await?;
+    } else {
+        context.consume(1).await?;
+        context.authorize(Permission::Write).await?;
+    }
     let format = format(&link.source_name)?;
     if context.method != Method::POST {
         return ok(page(&link)).await;

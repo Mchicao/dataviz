@@ -1,6 +1,13 @@
 
 export type AuthDisabledReason = 'unconfigured' | 'disabled' | 'invalid_config';
 
+export type DirectSignInProvider = 'google' | 'microsoft';
+
+export interface DirectSignInOption {
+  readonly provider: DirectSignInProvider;
+  readonly param: string;
+}
+
 export interface OidcAuthConfig {
   readonly kind: 'oidc';
   readonly appOrigin: string;
@@ -14,6 +21,8 @@ export interface OidcAuthConfig {
   readonly returnPathPrefixes: readonly string[];
   readonly defaultReturnPath: string;
   readonly apiOrigins: readonly string[];
+  readonly directSignIn: readonly DirectSignInOption[];
+  readonly organizations: boolean;
   readonly prompt?: 'login' | 'consent';
 }
 
@@ -36,6 +45,29 @@ const SCOPE = /^[\w:./-]{1,64}$/;
 const APP_PATH = /^\/(?:[\w-]+(?:\/[\w-]+)*)?$/;
 const SECRET_KEYS = ['clientSecret', 'client_secret', 'secret'];
 const DEFAULT_SCOPES = ['openid', 'profile', 'email', 'offline_access'];
+const LOGTO_ORG_SCOPE = 'urn:logto:scope:organizations';
+const DIRECT_SIGN_IN_ALLOWED: Readonly<Record<string, DirectSignInOption>> = {
+  google: { provider: 'google', param: 'social:google' },
+  microsoft: { provider: 'microsoft', param: 'social:azuread' },
+  'social:google': { provider: 'google', param: 'social:google' },
+  'social:azuread': { provider: 'microsoft', param: 'social:azuread' },
+  'social:microsoft': { provider: 'microsoft', param: 'social:microsoft' },
+};
+
+function parseDirectSignIn(value: unknown): DirectSignInOption[] | undefined {
+  if (value === undefined) {return [];}
+  if (!Array.isArray(value) || value.length > 2) {return undefined;}
+  const seen = new Set<DirectSignInProvider>();
+  const parsed: DirectSignInOption[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || !Object.hasOwn(DIRECT_SIGN_IN_ALLOWED, item)) {return undefined;}
+    const option = DIRECT_SIGN_IN_ALLOWED[item];
+    if (seen.has(option.provider)) {return undefined;}
+    seen.add(option.provider);
+    parsed.push(option);
+  }
+  return parsed;
+}
 
 export function isTrustedTransport(url: URL): boolean {
   return url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname));
@@ -102,14 +134,24 @@ export function parseAuthBootstrap(raw: unknown, pageOrigin: string): AuthConfig
     && apiOrigins.every((value) => parseAbsolute(value, { allowPath: false }) !== undefined);
   if (!validOrigins) {problems.push('apiOrigins');}
 
+  const directSignIn = parseDirectSignIn(input.directSignIn);
+  if (!directSignIn) {problems.push('directSignIn');}
+
+  const organizations = input.organizations === undefined ? false : input.organizations;
+  if (typeof organizations !== 'boolean') {problems.push('organizations');}
+
   const { prompt } = input;
   const validPrompt = prompt === 'login' || prompt === 'consent' ? prompt : undefined;
   if (prompt !== undefined && !validPrompt) {problems.push('prompt');}
 
-  if (problems.length > 0 || !authority || !issuer || !clientId || !resource || !callbackPath || !signedOutPath) {
+  if (problems.length > 0 || !authority || !issuer || !clientId || !resource || !callbackPath || !signedOutPath || !directSignIn || typeof organizations !== 'boolean') {
     return { kind: 'disabled', reason: 'invalid_config', problems };
   }
   const returnPathPrefixes = prefixes as string[];
+  const baseScopes = [...(scopes as string[])];
+  const resolvedScopes = organizations
+    ? [...new Set([...baseScopes, 'offline_access', LOGTO_ORG_SCOPE])]
+    : baseScopes;
   return {
     kind: 'oidc',
     appOrigin: origin.origin,
@@ -117,12 +159,14 @@ export function parseAuthBootstrap(raw: unknown, pageOrigin: string): AuthConfig
     issuer: (input.issuer ?? input.authority) as string,
     clientId,
     resource: input.resource as string,
-    scopes: [...(scopes as string[])],
+    scopes: resolvedScopes,
     callbackPath,
     signedOutPath,
     returnPathPrefixes: [...returnPathPrefixes],
     defaultReturnPath: returnPathPrefixes[0],
     apiOrigins: [...new Set(apiOrigins as string[])],
+    directSignIn,
+    organizations,
     ...(validPrompt ? { prompt: validPrompt } : {}),
   };
 }

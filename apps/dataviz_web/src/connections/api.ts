@@ -158,6 +158,7 @@ export class ConnectionsApi {
       if (response.status === 409 && record(body) && body.error === 'TABULAR_CONFLICT') { fail(texts.tabularConflict, 'TABULAR_CONFLICT'); }
       if (record(body) && body.error === 'POSTGRES_SOURCES_UNCONFIGURED') { fail(texts.postgresUnconfigured); }
       if (record(body) && body.error === 'POSTGRES_SCHEMA_DRIFT') { fail(texts.postgresSchemaDrift); }
+      if (record(body) && body.error === 'WORKER_TENANT_UNSERVED') { fail(texts.upload.errors.WORKER_TENANT_UNSERVED, body.error); }
       if (resource === 'data-sources' && record(body) && typeof body.error === 'string') {
         const reason = texts.migrated.errors[body.error];
         const table = typeof body.detail === 'string' && body.detail ? `${body.detail}: ` : '';

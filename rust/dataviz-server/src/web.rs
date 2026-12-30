@@ -69,6 +69,7 @@ pub async fn build_with_sources(
         settings.allowed_hosts.clone(),
     )
     .map_err(|e| e.message)?;
+    app.worker_tenants = settings.worker_tenants.clone();
     app.readiness_checks
         .push(Arc::new(ObjectReadiness(objects.clone())));
     app.uploads = Some(Uploads {

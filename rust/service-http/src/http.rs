@@ -219,6 +219,12 @@ pub(crate) fn failure(e: ServiceError) -> Response {
     let mut payload = json!({"error":code});
     if !e.correlation_id.is_empty() {
         payload["correlation_id"] = Value::String(e.correlation_id);
+    } else if code == "WORKER_TENANT_UNSERVED" {
+        payload["detail"] = json!("No worker is configured for this organization.");
+    } else if let Some(detail) = crate::identity::oidc_detail(code)
+        && e.message == detail
+    {
+        payload["detail"] = json!(detail);
     } else if !e.message.is_empty()
         && (e.code.starts_with("EXTERNAL_SOURCE_")
             || e.code.starts_with("POWER_BI_EXPORT_")

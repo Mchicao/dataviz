@@ -23,6 +23,7 @@ pub struct ServiceSettings {
     pub database_url: String,
     pub jwks_by_issuer: Map<String, Value>,
     pub audiences: Vec<String>,
+    pub worker_tenants: Option<Vec<String>>,
     pub cors_origins: Vec<String>,
     pub allowed_hosts: Vec<String>,
     pub s3: S3Settings,
@@ -96,7 +97,7 @@ impl ServiceSettings {
 
     pub fn from_lookup(variable: Variable<'_>, secret: Secret<'_>) -> Result<Self, String> {
         let database_url = secret("DATAVIZ_DATABASE_URL")?;
-        let jwks: Value = serde_json::from_str(&secret("DATAVIZ_JWKS_JSON")?)
+        let jwks = dataviz_service_http::parse_issuer_keys(secret("DATAVIZ_JWKS_JSON")?.as_bytes())
             .map_err(|_| "DATAVIZ_JWKS_JSON must be valid JSON")?;
         let jwks_by_issuer = match jwks {
             Value::Object(issuers) if !issuers.is_empty() => issuers,
@@ -119,6 +120,10 @@ impl ServiceSettings {
             database_url,
             jwks_by_issuer,
             audiences,
+            worker_tenants: variable("DATAVIZ_WORKER_TENANTS")
+                .as_deref()
+                .map(dataviz_service_migration::settings::worker_tenants)
+                .transpose()?,
             cors_origins,
             allowed_hosts,
             s3,
@@ -172,12 +177,35 @@ mod tests {
     }
 
     #[test]
+    fn optional_worker_tenants_follow_worker_validation() {
+        assert_eq!(load(&[]).unwrap().worker_tenants, None);
+        let key = "DATAVIZ_WORKER_TENANTS";
+        assert_eq!(
+            load(&[(key, " a, b ,a ")]).unwrap().worker_tenants.unwrap(),
+            ["a", "b"]
+        );
+        for value in ["", " , ", "*", "a,*"] {
+            assert!(load(&[(key, value)]).is_err());
+        }
+    }
+
+    #[test]
     fn defaults_match_the_python_service() {
         let settings = load(&[]).unwrap();
         assert_eq!(settings.port, 8000);
         assert_eq!(settings.audiences, ["dataviz", "other"]);
         assert!(!settings.s3.allow_http);
         assert!(settings.motion.is_none() && settings.workspace_accept_url.is_none());
+    }
+
+    #[test]
+    fn duplicate_issuer_or_policy_fields_are_not_last_write_wins() {
+        for document in [
+            r#"{"a":{"keys":[]},"a":{"keys":[]}}"#,
+            r#"{"a":{"tenant_ids":["one"],"tenant_ids":["two"]}}"#,
+        ] {
+            assert!(load(&[("DATAVIZ_JWKS_JSON", document)]).is_err());
+        }
     }
 
     #[test]

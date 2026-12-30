@@ -1,4 +1,6 @@
 import { authorizedTarget } from '../security/apiOrigin';
+import { mapServerAuthResponse, readServerErrorCode } from './serverErrors';
+import type { AuthAccessProblem } from './serverErrors';
 
 export class AuthenticationRequiredError extends Error {
   override readonly name = 'AuthenticationRequiredError';
@@ -9,7 +11,9 @@ export interface AuthorizedFetchOptions {
   readonly appOrigin: string;
   readonly allowedOrigins: readonly string[];
   readonly getAccessToken: () => Promise<string | null | undefined>;
-  readonly onUnauthorized: (token: string) => void;
+  readonly onUnauthorized: (token: string) => void | Promise<void>;
+  readonly onAccessProblem?: (token: string, problem: AuthAccessProblem) => void | Promise<void>;
+  readonly onAuthorizedSuccess?: (token: string) => void | Promise<void>;
   readonly baseFetch?: typeof fetch;
 }
 
@@ -35,7 +39,16 @@ export function createAuthorizedFetch(options: AuthorizedFetchOptions): typeof f
       ? new Request(input, { ...init, headers, redirect: 'error', cache: 'no-store', credentials: 'omit' })
       : new Request(target.href, { ...init, headers, redirect: 'error', cache: 'no-store', credentials: 'omit' });
     const response = await (options.baseFetch ?? globalThis.fetch)(request);
-    if (response.status === 401 && token !== null) {options.onUnauthorized(token);}
+    if (token !== null) {
+      if (response.status === 401 || response.status === 403) {
+        const code = await readServerErrorCode(response);
+        const outcome = mapServerAuthResponse(response.status, code);
+        if (outcome?.kind === 'session_rejected') {await options.onUnauthorized(token);}
+        else if (outcome?.kind === 'access_problem') {await options.onAccessProblem?.(token, outcome.problem);}
+      } else if (response.ok) {
+        await options.onAuthorizedSuccess?.(token);
+      }
+    }
     return response;
   };
 }

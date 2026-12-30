@@ -110,6 +110,11 @@ fn enforces_request_and_response_byte_budgets() {
 fn validates_verifier_config_and_forbidden_algorithms() {
     let verify = |algorithms: &[&str]| validate_verifier_config(true, &["dataviz-api"], algorithms);
     assert!(matches!(verify(&["RS256", "ES256"]), ConfigOutcome::Valid));
+    assert!(matches!(
+        verify(&["RS256", "ES256", "ES384"]),
+        ConfigOutcome::Valid
+    ));
+    assert!(matches!(verify(&["ES512"]), ConfigOutcome::ValueError(_)));
     for (algorithms, forbidden) in [(&["RS256", "HS256"][..], "HS256"), (&["none"][..], "none")] {
         let ConfigOutcome::ValueError(message) = verify(algorithms) else {
             panic!("expected a forbidden algorithm")
