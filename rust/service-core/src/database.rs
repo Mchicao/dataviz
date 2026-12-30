@@ -17,6 +17,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const VERIFY_FULL: &str = "verify-full";
 const INVALID_DSN: &str = "PostgreSQL DSN is invalid. Use postgresql://HOST:PORT/DATABASE with its user and password, and add ?sslmode=verify-full when the host is outside the internal network";
 const EXTERNAL_DSN: &str = "PostgreSQL DSN names a host outside the internal network. Add ?sslmode=verify-full to the URL, or sslmode=verify-full to a key=value DSN";
+const UNNAMED_ADDRESS: &str = "PostgreSQL DSN must name one host for each hostaddr. Add host, or use it instead of hostaddr, and add sslmode=verify-full when the host is outside the internal network";
 
 #[derive(Clone)]
 pub struct Database {
@@ -232,6 +233,9 @@ fn parse_dsn(dsn: &str) -> Result<Config, String> {
     if hosts.is_empty() && addresses.is_empty() {
         return Err(INVALID_DSN.into());
     }
+    if !addresses.is_empty() && addresses.len() != hosts.len() {
+        return Err(UNNAMED_ADDRESS.into());
+    }
     if !verified
         && !(hosts.iter().all(is_internal_host)
             && addresses.iter().copied().all(is_internal_address))
@@ -311,7 +315,7 @@ mod tests {
                 "host=10.0.0.1,172.16.0.1,172.31.255.255,192.168.9.8 sslmode=require",
                 SslMode::Require,
             ),
-            ("hostaddr=127.0.0.1,10.1.1.1", SslMode::Prefer),
+            ("host=db,db-2 hostaddr=127.0.0.1,10.1.1.1", SslMode::Prefer),
             (
                 "postgres://u@[::1],[FC00::1],[fdff::2],[fe80::1],[febf::1]/app",
                 SslMode::Prefer,
@@ -411,5 +415,20 @@ mod tests {
             );
         }
         assert!(check_dsn("  ").is_err());
+    }
+
+    #[test]
+    fn addresses_need_a_host_name_for_encrypted_connections() {
+        for dsn in [
+            "hostaddr=127.0.0.1",
+            "hostaddr=10.1.1.1 sslmode=disable",
+            "hostaddr=203.0.113.5 sslmode=verify-full",
+            "postgres:///app?hostaddr=10.1.1.1",
+            "host=db hostaddr=10.1.1.1,10.1.1.2",
+            "host=db,db-2 hostaddr=10.1.1.1",
+        ] {
+            assert_eq!(check_dsn(dsn).unwrap_err(), UNNAMED_ADDRESS, "{dsn}");
+        }
+        assert!(check_dsn("host=db.example hostaddr=203.0.113.5 sslmode=verify-full").is_ok());
     }
 }

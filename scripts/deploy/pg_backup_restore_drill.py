@@ -91,8 +91,26 @@ class PostgresTransportError(ValueError):
     pass
 
 
+def _check_transport(params: dict[str, str]) -> None:
+    endpoint = {k: params[k] for k in ("host", "hostaddr", "sslmode") if k in params}
+    check = subprocess.run(
+        [str(_dataviz_tools_binary()), "check-postgres"],
+        input=make_dsn(**endpoint),
+        env=_environment({}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    if check.returncode:
+        raise PostgresTransportError(check.stderr.strip())
+
+
 def _parameters(dsn: str) -> dict[str, str]:
     params = parse_dsn(dsn)
+    if "hostaddr" in params and "host" not in params:
+        _check_transport(params)
     name = params.get("dbname", "")
     if (
         params.keys() - PG_ENV.keys()
@@ -112,19 +130,7 @@ def _parameters(dsn: str) -> dict[str, str]:
     if not params["host"].startswith("/"):
         addresses = socket.getaddrinfo(params["host"], int(params["port"]), type=socket.SOCK_STREAM)
         params["hostaddr"] = addresses[0][4][0]
-    endpoint = {k: params[k] for k in ("host", "hostaddr", "sslmode") if k in params}
-    check = subprocess.run(
-        [str(_dataviz_tools_binary()), "check-postgres"],
-        input=make_dsn(**endpoint),
-        env=_environment({}),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=30,
-        check=False,
-    )
-    if check.returncode:
-        raise PostgresTransportError(check.stderr.strip())
+    _check_transport(params)
     params["gssencmode"] = "disable"
     return params
 

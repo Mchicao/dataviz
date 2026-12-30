@@ -138,6 +138,8 @@ fn check_postgres_validates_stdin_without_echoing_the_endpoint() {
     for (dsn, allowed) in [
         ("host=db hostaddr=10.1.2.3", true),
         ("host=db hostaddr=203.0.113.4", false),
+        ("hostaddr=10.1.2.3", false),
+        ("hostaddr=203.0.113.4 sslmode=verify-full", false),
         ("host=db.example hostaddr=10.1.2.3", false),
         (
             "host=db.example hostaddr=203.0.113.4 sslmode=verify-full",

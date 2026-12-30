@@ -89,6 +89,30 @@ def test_transport_checked_before_connecting_without_forwarding_credentials(
     assert "hidden" not in json.dumps(report) and "sensitive" not in json.dumps(report)
 
 
+@pytest.mark.parametrize("sslmode", ["", " sslmode=verify-full"])
+def test_address_without_a_host_reports_the_shared_refusal(monkeypatch, tmp_path, sslmode):
+    refusal = "PostgreSQL DSN must name one host for each hostaddr"
+    monkeypatch.setattr(drill, "_dataviz_tools_binary", lambda: Path("dataviz-tools"))
+    checked = []
+
+    def check(command, *, input, **_kw):
+        checked.append(drill.parse_dsn(input))
+        return subprocess.CompletedProcess(command, 1, stderr=f"{refusal}\n")
+
+    monkeypatch.setattr(subprocess, "run", check)
+    monkeypatch.setattr(
+        drill.psycopg2, "connect", Mock(side_effect=AssertionError("unsafe connection"))
+    )
+    report = drill.run_drill(
+        f"hostaddr=10.1.2.3 user=hidden password=sensitive dbname=source{sslmode}",
+        "host=db user=hidden password=sensitive dbname=restore",
+        tmp_path / "backup",
+    )
+    assert report["failed_stage"] == "configuration" and report.get("hint") == refusal
+    assert [params["hostaddr"] for params in checked] == ["10.1.2.3"]
+    assert not {"user", "password", "dbname"} & checked[0].keys()
+
+
 def test_encryption_is_never_negotiated_through_gss(monkeypatch):
     monkeypatch.setattr(drill, "_dataviz_tools_binary", lambda: Path("dataviz-tools"))
     monkeypatch.setattr(
