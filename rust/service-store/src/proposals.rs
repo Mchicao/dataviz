@@ -18,7 +18,10 @@ use crate::authoring_read::StoredIr;
 use crate::canonical::{canonical_sha256, normalize_stored_numbers};
 use crate::catalog::{integer, json_column};
 use crate::grants::{ProjectAccess, workspace_lock};
-use crate::ir::{CanonicalIr, IrSnapshot, blocking, items, materialize_authoring_candidate};
+use crate::ir::{
+    CanonicalIr, IrSnapshot, blocking, items, keep_withheld_actions,
+    materialize_authoring_candidate,
+};
 use crate::store::PostgresStore;
 
 pub const PROPOSAL_TYPE: &str = "authoring";
@@ -187,6 +190,18 @@ impl Proposal {
             candidate.normalize_numbers();
         }
         self
+    }
+
+    fn keeping_withheld_actions(mut self, base: &StoredIr) -> ServiceResult<Self> {
+        if let Some(candidate) = &mut self.candidate {
+            keep_withheld_actions(
+                &base.snapshot()?.ir,
+                &candidate.presentation,
+                &mut candidate.interaction,
+            )?;
+            candidate.normalize_numbers();
+        }
+        Ok(self)
     }
 
     pub fn sha256(&self) -> ServiceResult<String> {
@@ -489,15 +504,6 @@ impl PostgresStore {
                 &[&proposal.tenant_id, &proposal.proposal_id],
             )
             .await?;
-        if let Some(existing) = existing {
-            if !is_proposal_replay(&existing, &prepared)? {
-                return Err(conflict(
-                    "The proposal_id is already bound to different immutable content.",
-                ));
-            }
-            transaction.commit().await?;
-            return Ok(proposal);
-        }
         let base = transaction
             .query_opt(
                 "SELECT id, checksum, semantic_model, presentation_ir, interaction_ir
@@ -510,12 +516,35 @@ impl PostgresStore {
                     &proposal.base_version,
                 ],
             )
-            .await?
-            .ok_or_else(|| {
-                ServiceError::not_found("Version", &proposal.base_version.to_string())
-            })?;
-        let base_ir = StoredIr::read(&base)?;
-        let base_checksum: String = base.try_get("checksum")?;
+            .await?;
+        let base = match base {
+            Some(row) => Some((StoredIr::read(&row)?, row.try_get::<_, String>("checksum")?)),
+            None => None,
+        };
+        let (proposal, prepared, base) = blocking(move || {
+            let Some((ir, _)) = base
+                .as_ref()
+                .filter(|_| !proposal.interaction_ops.is_empty())
+            else {
+                return Ok((proposal, prepared, base));
+            };
+            let proposal = proposal.keeping_withheld_actions(ir)?;
+            let prepared = proposal.prepare()?;
+            Ok((proposal, prepared, base))
+        })
+        .await?;
+        if let Some(existing) = existing {
+            if !is_proposal_replay(&existing, &prepared)? {
+                return Err(conflict(
+                    "The proposal_id is already bound to different immutable content.",
+                ));
+            }
+            transaction.commit().await?;
+            return Ok(proposal);
+        }
+        let (base_ir, base_checksum) = base.ok_or_else(|| {
+            ServiceError::not_found("Version", &proposal.base_version.to_string())
+        })?;
         let (proposal, prepared) = blocking(move || {
             validate_proposal_base(
                 &proposal,

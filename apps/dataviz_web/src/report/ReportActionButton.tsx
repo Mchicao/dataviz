@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { isMarkRule } from '../interactions/markActions';
 import { usableFilter } from '../interactions/filterRules';
 import { slicerDefaults } from '../interactions/slicerDefaults';
-import type { FilterCondition } from '../interactions/types';
+import type { FilterCondition, SavedSort } from '../interactions/types';
 import type { RenderPlan, VisualSpec } from '../runtime/types';
 import { tr } from '../uiText';
 import { FittedText } from '../visuals/base/FittedText';
@@ -13,7 +13,7 @@ export type ReportAction =
   | { readonly kind: 'apply' }
   | { readonly kind: 'withheld' }
   | { readonly kind: 'page'; readonly targetPageId: string | null }
-  | { readonly kind: 'bookmark'; readonly targetPageId: string | null; readonly show: readonly string[]; readonly hide: readonly string[]; readonly missingPageId?: string; readonly reset?: true | readonly string[]; readonly filters?: readonly FilterCondition[] }
+  | { readonly kind: 'bookmark'; readonly targetPageId: string | null; readonly show: readonly string[]; readonly hide: readonly string[]; readonly missingPageId?: string; readonly reset?: true | readonly string[]; readonly filters?: readonly FilterCondition[]; readonly sorts?: readonly SavedSort[] }
   | { readonly kind: 'drillthrough'; readonly targetPageId: string; readonly fields: readonly string[] };
 
 export interface DrillthroughSelection {
@@ -47,6 +47,11 @@ function savedFilters(plan: RenderPlan, parameters: Record<string, unknown> | nu
     && filters.every((filter) => usableFilter(filter) && names.has(filter.is_interactive_slicer ? filter.filter_id : filter.target_visual_ids?.[0] ?? '')) ? filters : null;
 }
 
+function savedSorts(plan: RenderPlan, parameters: Record<string, unknown> | null): readonly SavedSort[] | null {
+  const sorts = list(parameters?.active_sorts) as SavedSort[];
+  return sorts.every(({ visual_id: id, sort_by: sort }) => Array.isArray(sort) && plan.visuals.some(({ name, query }) => name === id && query)) ? sorts : null;
+}
+
 function bookmarkAction(plan: RenderPlan, navigation: Record<string, unknown>, pages: ReadonlySet<string>, marks = false): NavigatorBookmark['action'] | { readonly kind: 'withheld' } | null {
   const target = navigation.target_page_id;
   const targetPageId = typeof target === 'string' && pages.has(target) ? target : null;
@@ -56,11 +61,12 @@ function bookmarkAction(plan: RenderPlan, navigation: Record<string, unknown>, p
     return { hide, kind: 'bookmark', missingPageId: target, show, targetPageId };
   }
   const filters = savedFilters(plan, parameters);
-  if (navigation.withheld || !filters) {return { kind: 'withheld' };}
+  const sorts = savedSorts(plan, parameters);
+  if (navigation.withheld || !filters || !sorts) {return { kind: 'withheld' };}
   const reset = parameters?.resets_data === true
     ? parameters.reset_visuals === undefined ? true : list(parameters.reset_visuals).map(String)
     : undefined;
-  return targetPageId || (!target && (marks || reset || show.length + hide.length)) ? { ...(filters.length && { filters }), hide, kind: 'bookmark', reset, show, targetPageId } : null;
+  return targetPageId || (!target && (marks || reset || show.length + hide.length)) ? { ...(filters.length && { filters }), ...(sorts.length && { sorts }), hide, kind: 'bookmark', reset, show, targetPageId } : null;
 }
 
 export function navigatorBookmarksFromPlan(plan: RenderPlan): Map<string, NavigatorBookmark[]> {

@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use dataviz_semantic_authoring::interaction::parse_page_interactions;
 use dataviz_semantic_authoring::ir::id_of;
 use dataviz_semantic_authoring::value::{py_str, py_str_list, text};
 use dataviz_semantic_authoring::{
@@ -251,6 +252,75 @@ fn engine_error(error: EngineError) -> ServiceError {
     ServiceError::bad_request(error.message)
 }
 
+pub(crate) fn keep_withheld_actions(
+    base: &CanonicalIr,
+    presentation: &Value,
+    interaction: &mut Value,
+) -> ServiceResult<()> {
+    if base.semantic.section(Target::RlsIntent).is_empty() {
+        return Ok(());
+    }
+    for stored_page in items(&base.interaction, "pages") {
+        let page_id = id_of(stored_page, "page_id");
+        let Some(presented) = items(presentation, "pages")
+            .iter()
+            .find(|page| id_of(page, "page_id") == page_id)
+        else {
+            continue;
+        };
+        let stored = items(stored_page, "navigations");
+        let edited = items(interaction, "pages")
+            .iter()
+            .position(|page| id_of(page, "page_id") == page_id);
+        let mut actions = edited.map_or_else(Vec::new, |index| {
+            items(&interaction["pages"][index], "navigations").to_vec()
+        });
+        let is_replaced = |trigger: &str| {
+            actions.iter().any(|action| {
+                text(action, "trigger_source_id") == trigger
+                    && !stored
+                        .iter()
+                        .any(|known| known["action_id"] == action["action_id"])
+            })
+        };
+        let withheld: HashSet<&str> = stored
+            .iter()
+            .filter(|action| action["parameters"].get("active_filters").is_some())
+            .filter(|action| {
+                let trigger = text(action, "trigger_source_id");
+                !is_replaced(trigger)
+                    && items(presented, "visuals")
+                        .iter()
+                        .any(|visual| id_of(visual, "visual_id") == trigger)
+            })
+            .map(|action| id_of(action, "action_id"))
+            .collect();
+        let sent = actions.len();
+        let mut next = 0;
+        for action in stored {
+            if let Some(index) = actions
+                .iter()
+                .position(|kept| kept["action_id"] == action["action_id"])
+            {
+                next = index + 1;
+            } else if withheld.contains(id_of(action, "action_id")) {
+                actions.insert(next, action.clone());
+                next += 1;
+            }
+        }
+        if actions.len() == sent {
+            continue;
+        }
+        if let Some(index) = edited {
+            interaction["pages"][index]["navigations"] = Value::Array(actions);
+        } else if let Some(pages) = interaction["pages"].as_array_mut() {
+            let page = json!({"page_id": page_id, "navigations": actions});
+            pages.push(parse_page_interactions(&page).map_err(ServiceError::internal)?);
+        }
+    }
+    Ok(())
+}
+
 pub fn materialize_authoring_candidate(
     base: &CanonicalIr,
     semantic_ops: &[Operation],
@@ -262,6 +332,9 @@ pub fn materialize_authoring_candidate(
         .map_err(engine_error)?;
     let mut interaction = materialize_interactions(&base.interaction, interaction_ops, &BUDGET)
         .map_err(engine_error)?;
+    if !interaction_ops.is_empty() {
+        keep_withheld_actions(base, &presentation, &mut interaction)?;
+    }
     if !presentation_ops.is_empty() {
         use dataviz_semantic_authoring::coherence::{deleted_slicers, prune_slicer_conditions};
         prune_slicer_conditions(
@@ -292,4 +365,4 @@ where
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

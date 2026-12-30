@@ -1,7 +1,7 @@
 use crate::authoring::OpKind;
 use crate::ir::{
-    any_or_null, enum_or, flag_or, id_of, identifier, keyed_object, number_or, numeric, object,
-    parsed_items, record, safe_properties, scalar_items, string_items, text_or,
+    any_or_null, enum_or, flag_or, id_of, identifier, items, keyed_object, number_or, numeric,
+    object, parsed_items, record, safe_properties, scalar_items, string_items, text_or,
 };
 use crate::presentation::{apply_identity, parse_kind};
 use crate::safety::scan_properties;
@@ -41,6 +41,10 @@ const SAVED_FILTER_OPERATORS: &[&str] = &[
     "less_than_or_equals",
 ];
 const SAVED_FILTERS: &str = "active_filters";
+const SAVED_SORTS: &str = "active_sorts";
+const SORT_DIRECTIONS: &[&str] = &["asc", "desc"];
+const SAVED_SORT_KEYS: &[&str] = &["visual_id", "sort_by"];
+const SORT_KEY_KEYS: &[&str] = &["expression", "direction"];
 const FILTER_SCOPES: &[&str] = &["visual", "page", "workbook"];
 const CROSS_FILTER_BEHAVIORS: &[&str] = &["filter", "highlight", "none"];
 const TOOLTIP_KINDS: &[&str] = &["default", "custom_fields", "report_page"];
@@ -291,6 +295,7 @@ fn parse_navigation(raw: &Value) -> Result<Value, String> {
     let label = "navigation action";
     let object = keyed_object(raw, NAVIGATION_KEYS, label)?;
     let mut saved = None;
+    let mut sorts = None;
     if object.get("kind").and_then(Value::as_str) == Some("bookmark")
         && let Some(Value::Object(parameters)) = object.get("parameters")
     {
@@ -300,6 +305,9 @@ fn parse_navigation(raw: &Value) -> Result<Value, String> {
         }
         if parameters.contains_key(SAVED_FILTERS) {
             saved = Some(parse_saved_filters(parameters)?);
+        }
+        if parameters.contains_key(SAVED_SORTS) {
+            sorts = Some(parse_saved_sorts(parameters)?);
         }
     }
     Ok(record(vec![
@@ -316,7 +324,7 @@ fn parse_navigation(raw: &Value) -> Result<Value, String> {
         ("target_url", any_or_null(object, "target_url")),
         (
             "parameters",
-            navigation_parameters(object, saved, "navigation parameters")?,
+            navigation_parameters(object, saved, sorts, "navigation parameters")?,
         ),
     ]))
 }
@@ -324,15 +332,23 @@ fn parse_navigation(raw: &Value) -> Result<Value, String> {
 fn navigation_parameters(
     object: &Object,
     saved: Option<Value>,
+    sorts: Option<Value>,
     context: &str,
 ) -> Result<Value, String> {
-    let Some(saved) = saved else {
+    if saved.is_none() && sorts.is_none() {
         return safe_properties(object, "parameters", context);
-    };
+    }
     let mut parameters = object["parameters"].clone();
-    parameters[SAVED_FILTERS] = Value::Null;
+    let parsed = [(SAVED_FILTERS, saved), (SAVED_SORTS, sorts)];
+    for (name, _) in parsed.iter().filter(|(_, value)| value.is_some()) {
+        parameters[*name] = Value::Null;
+    }
     scan_properties(&parameters, context)?;
-    parameters[SAVED_FILTERS] = saved;
+    for (name, value) in parsed {
+        if let Some(value) = value {
+            parameters[name] = value;
+        }
+    }
     Ok(parameters)
 }
 
@@ -366,6 +382,126 @@ fn parse_saved_filters(parameters: &Object) -> Result<Value, String> {
         }
     }
     Ok(filters)
+}
+
+fn is_sort_expression(expression: &Value) -> bool {
+    let Some(object) = expression.as_object() else {
+        return false;
+    };
+    let children = match object.get("children") {
+        None => &[],
+        Some(Value::Array(children)) => children.as_slice(),
+        Some(_) => return false,
+    };
+    let is_plain = object.iter().all(|(key, value)| match key.as_str() {
+        "kind" | "children" => true,
+        "name" => value.as_str().is_some_and(|name| !name.is_empty()),
+        "entity" | "data_type" => value.is_string(),
+        "value" => value.is_null(),
+        "op" => value == "",
+        "distinct" => value == false,
+        _ => false,
+    });
+    is_plain
+        && object.contains_key("name")
+        && match expression["kind"].as_str() {
+            Some("field_ref" | "measure_ref") => children.is_empty(),
+            Some("agg") => {
+                matches!(children, [field] if field["kind"] == "field_ref" && is_sort_expression(field))
+            }
+            _ => false,
+        }
+}
+
+fn parse_saved_sorts(parameters: &Object) -> Result<Value, String> {
+    let label = "bookmark parameters";
+    let saved = items(parameters, SAVED_SORTS, label)?;
+    if saved.is_empty() || parameters.get("resets_data") != Some(&Value::Bool(true)) {
+        return Err("bookmark active_sorts require a sort and resets_data".into());
+    }
+    let mut ids = HashSet::new();
+    let mut sorts = Vec::with_capacity(saved.len());
+    for sort in saved {
+        let sort = keyed_object(sort, SAVED_SORT_KEYS, label)?;
+        let id = identifier(sort, "visual_id", label)?;
+        if !ids.insert(id.to_string()) {
+            return Err("bookmark active_sorts repeat a visual_id".into());
+        }
+        let keys = items(sort, "sort_by", label)?;
+        if keys.is_empty() {
+            return Err("bookmark active_sorts require a sort_by list".into());
+        }
+        let keys = keys
+            .iter()
+            .map(|key| {
+                let key = keyed_object(key, SORT_KEY_KEYS, label)?;
+                let expression = match key.get("expression") {
+                    Some(expression) if is_sort_expression(expression) => expression.clone(),
+                    _ => return Err(format!("{label} sort by a field or a measure")),
+                };
+                Ok(record(vec![
+                    ("expression", expression),
+                    (
+                        "direction",
+                        enum_or(key, "direction", SORT_DIRECTIONS, None, label)?,
+                    ),
+                ]))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        sorts.push(record(vec![
+            ("visual_id", id),
+            ("sort_by", Value::Array(keys)),
+        ]));
+    }
+    for sort in &sorts {
+        scan_properties(sort, label)?;
+    }
+    Ok(Value::Array(sorts))
+}
+
+#[test]
+fn bookmark_parameters_hold_only_typed_sorts() {
+    use serde_json::json;
+    let field = json!({"kind": "field_ref", "name": "Region", "entity": "Geo"});
+    let navigation = |parameters: Value| {
+        parse_navigation(
+            &json!({"action_id": "a", "trigger_source_id": "b", "kind": "bookmark", "parameters": parameters}),
+        )
+    };
+    let one = json!({"visual_id": "p::v", "sort_by": [{"expression": field, "direction": "desc"}]});
+    let sorted = navigation(json!({"resets_data": true, "active_sorts": [one.clone()]})).unwrap();
+    let by = |expression: Value| json!({"resets_data": true, "active_sorts": [{"visual_id": "p::v", "sort_by": [{"expression": expression, "direction": "asc"}]}]});
+    let compiled = json!({"kind": "agg", "value": null, "data_type": "unknown", "name": "sum", "entity": "", "op": "", "distinct": false,
+        "children": [{"kind": "field_ref", "value": null, "data_type": "unknown", "name": "Region", "entity": "Geo", "op": "", "distinct": false, "children": []}]});
+    assert!(navigation(by(compiled.clone())).is_ok());
+    let literal = json!({"kind": "literal", "value": "example"});
+    let mut nested = compiled;
+    nested["children"][0] = literal.clone();
+    let valued = json!({"kind": "field_ref", "name": "Region", "value": "example"});
+    for refused in [literal, nested, valued, json!({"kind": "measure_ref"})] {
+        assert!(navigation(by(refused.clone())).is_err(), "{refused}");
+    }
+    assert_eq!(sorted["parameters"]["active_sorts"], json!([one]));
+    for refused in [
+        json!({"active_sorts": [one.clone()]}),
+        json!({"resets_data": true, "active_sorts": []}),
+        json!({"resets_data": true, "active_sorts": [{"visual_id": "p::v", "sort_by": []}]}),
+        json!({"resets_data": true, "active_sorts": [{"visual_id": "", "sort_by": [{"expression": field, "direction": "asc"}]}]}),
+        json!({"resets_data": true, "active_sorts": [{"visual_id": "p::v", "sort_by": [{"expression": field, "direction": "sideways"}]}]}),
+        json!({"resets_data": true, "active_sorts": [{"visual_id": "p::v", "sort_by": [{"expression": field}]}]}),
+        json!({"resets_data": true, "active_sorts": [{"visual_id": "p::v", "sort_by": [{"expression": "Name", "direction": "asc"}]}]}),
+        json!({"resets_data": true, "active_sorts": [one.clone(), one]}),
+        json!({"resets_data": true, "active_sorts": [{"visual_id": "p::v", "sort_by": [{"expression": {"query": "x"}, "direction": "asc"}]}]}),
+        json!({"resets_data": true, "active_sorts": [{"visual_id": "p::v", "sort_by": [{"expression": field, "direction": "asc"}], "extra": 1}]}),
+    ] {
+        assert!(navigation(refused.clone()).is_err(), "{refused}");
+    }
+    let filtered = json!({"resets_data": true, "active_filters": [{"filter_id": "s", "name": "Region", "scope": "page", "is_interactive_slicer": true, "target_field": "Region", "operator": "in", "values": ["North"]}]});
+    let filtered = navigation(filtered).unwrap();
+    assert!(filtered["parameters"].get("active_sorts").is_none());
+    assert!(sorted["parameters"].get("active_filters").is_none());
+    let plain = navigation(json!({"resets_data": true})).unwrap();
+    assert_eq!(plain["parameters"], json!({"resets_data": true}));
 }
 
 pub fn is_row_secured(semantic: &Value) -> bool {

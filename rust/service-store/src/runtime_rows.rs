@@ -928,6 +928,9 @@ fn navigation(action: &Value) -> Value {
         if let Some(names) = parameters.get("reset_visuals") {
             exposed["parameters"]["reset_visuals"] = names.clone();
         }
+        if let Some(sorts) = parameters.get("active_sorts") {
+            exposed["parameters"]["active_sorts"] = sorts.clone();
+        }
     }
     exposed
 }
@@ -1812,6 +1815,36 @@ mod tests {
         assert_eq!(found[0]["parameters"]["reset_visuals"], json!(["p::s"]));
         assert_eq!(found[1]["parameters"], json!({"resets_data": true}));
         assert!(found[2].get("parameters").is_none());
+    }
+
+    #[test]
+    fn viewer_plan_carries_the_order_a_bookmark_saved() {
+        let sorts = json!([{"visual_id": "p::v", "sort_by": [
+            {"expression": {"kind": "measure_ref", "name": "Total"}, "direction": "desc"},
+        ]}]);
+        let action = |resets_data: bool| {
+            json!({"kind": "bookmark", "trigger_source_id": "a", "target_page_id": null,
+                "parameters": {"resets_data": resets_data, "active_sorts": sorts}})
+        };
+        let interaction =
+            json!({"pages": [{"page_id": "p", "navigations": [action(true), action(false)]}]});
+        for semantic in [
+            json!({"rls_intents": []}),
+            json!({"rls_intents": [{"name": "r"}]}),
+        ] {
+            let viewed = viewer_plan(
+                json!({"visuals": []}),
+                None,
+                Some(&interaction),
+                Some(&semantic),
+            );
+            let found = &viewed["metadata"]["interaction_ir"]["pages"][0]["navigations"];
+            assert_eq!(
+                found[0]["parameters"],
+                json!({"resets_data": true, "active_sorts": sorts})
+            );
+            assert!(found[1].get("parameters").is_none());
+        }
     }
 
     #[test]

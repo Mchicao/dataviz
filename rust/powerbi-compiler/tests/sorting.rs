@@ -1599,3 +1599,128 @@ fn bookmark_of_a_secured_report_never_carries_its_values() {
     let found = &kept["interaction"]["pages"][0]["navigations"][0]["parameters"];
     assert_eq!(*found, json!({"label":"Go","resets_data":true}));
 }
+
+fn saved_sort(visual: &str, keys: Value, is_secured: bool) -> Value {
+    saved_bookmark(
+        &[],
+        &json!({"saved_sorts": [{"visual": visual, "keys": keys}]}),
+        is_secured,
+    )
+}
+
+fn selected(output: &Value, visual: &str, field: &str) -> Value {
+    let found = output["body"]["visuals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|found| found["name"] == visual)
+        .unwrap();
+    found["query"]["select"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| named(&item["expression"]) == field)
+        .unwrap()["expression"]
+        .clone()
+}
+
+#[test]
+fn bookmark_applies_the_sort_it_saved_to_the_visual_that_saved_it() {
+    for (index, field) in [(0, "Name"), (1, "Total")] {
+        let output = saved_sort("v", json!([{"index": index, "direction": "desc"}]), false);
+        let found = &output["interaction"]["pages"][0]["navigations"][0]["parameters"];
+        assert_eq!(
+            found["active_sorts"],
+            json!([{"visual_id": "p::v", "sort_by": [
+                {"expression": selected(&output, "p::v", field), "direction": "desc"}
+            ]}])
+        );
+        assert_eq!(found["resets_data"], true);
+        assert!(
+            !output["notes"]
+                .to_string()
+                .contains("could not be converted")
+        );
+    }
+    let output = saved_sort(
+        "v",
+        json!([{"index": 0, "direction": "desc"}, {"index": 1, "direction": "asc"}]),
+        false,
+    );
+    let found = &output["interaction"]["pages"][0]["navigations"][0]["parameters"]["active_sorts"]
+        [0]["sort_by"];
+    assert_eq!(found.as_array().unwrap().len(), 2);
+    assert_eq!(
+        (
+            named(&found[0]["expression"]),
+            found[0]["direction"].as_str(),
+            named(&found[1]["expression"])
+        ),
+        ("Name".to_owned(), Some("desc"), "Total".to_owned())
+    );
+}
+
+#[test]
+fn bookmark_is_dropped_whole_when_its_sort_cannot_be_bound() {
+    let note = "p::b: its action could not be converted (bookmark sorts by a field that the visual does not show)";
+    for (visual, keys) in [
+        ("v", json!([{"index": 7, "direction": "desc"}])),
+        ("v", json!([{"measure": "Total", "direction": "desc"}])),
+        ("v", json!([{"index": 0, "direction": "sideways"}])),
+        (
+            "v",
+            json!([{"index": 0, "direction": "desc"}, {"index": 0, "direction": "asc"}]),
+        ),
+        ("v", json!([])),
+        ("gone", json!([{"index": 0, "direction": "desc"}])),
+        ("h", json!([{"index": 0, "direction": "desc"}])),
+        ("b", json!([{"index": 0, "direction": "desc"}])),
+    ] {
+        let output = saved_sort(visual, keys, false);
+        assert_eq!(output["interaction"]["pages"][0]["navigations"], json!([]));
+        assert!(output["notes"].as_array().unwrap().contains(&json!(note)));
+    }
+}
+
+#[test]
+fn a_pbir_bookmark_sort_follows_the_saved_projections() {
+    let column = |property: &str| json!({"Column": {"Expression": {"SourceRef": {"Entity": "Region"}}, "Property": property}});
+    let mut request: Value =
+        serde_json::from_str(&REQUEST.replace("BINDINGS", "").replace("ORDER", "")).unwrap();
+    request["nodes"][11]["a"]["visual_type"] = json!("clusteredColumnChart");
+    request["nodes"][11]["a"]["projections"] = Value::Null;
+    request["nodes"][11]["r"] = json!({"x": 0, "visual": {"visualType": "clusteredColumnChart", "query": {
+        "queryState": {
+            "Category": {"projections": [{"field": column("Name"), "queryRef": "Region.Name"},
+                {"field": column("Kind"), "queryRef": "Region.Kind", "active": false}]},
+            "Y": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Total"}}, "queryRef": "Sales.Total"}]}
+        },
+        "sortDefinition": {"sort": [{"field": column("Name"), "direction": "Ascending"}]}
+    }}});
+    let action = json!({"kind": "bookmark", "resets_data": true, "saved_sorts": [
+        {"visual": "v", "keys": [{"index": 2, "direction": "desc"}]}
+    ]});
+    let nodes = request["nodes"].as_array_mut().unwrap();
+    let index = nodes.len();
+    nodes.push(json!({"k": "visual", "t": "visual", "n": "b", "i": "s", "a": {"visual_type": "actionButton", "visual_id": "b", "projections": null}, "r": {"pbix_action": action}, "c": []}));
+    nodes[10]["c"].as_array_mut().unwrap().push(json!(index));
+    let output = compiled(&request);
+    let found = &output["interaction"]["pages"][0]["navigations"][0]["parameters"];
+    assert_eq!(
+        found["active_sorts"],
+        json!([{"visual_id": "p::v", "sort_by": [
+            {"expression": selected(&output, "p::v", "Total"), "direction": "desc"}
+        ]}])
+    );
+}
+
+#[test]
+fn bookmark_of_a_secured_report_keeps_its_sort() {
+    let output = saved_sort("v", json!([{"index": 0, "direction": "desc"}]), true);
+    let found = &output["interaction"]["pages"][0]["navigations"][0]["parameters"];
+    assert_eq!(found["resets_data"], true);
+    assert_eq!(
+        found["active_sorts"][0]["sort_by"][0]["direction"],
+        json!("desc")
+    );
+}

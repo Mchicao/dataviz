@@ -8,12 +8,13 @@ import type {
   InteractionIR,
   InteractionState,
   PageInteractionSpec,
+  SavedSort,
   SelectedField,
 } from './types';
 
 const MAX_NAVIGATION_HISTORY = 100;
 
-type PageState = Pick<InteractionState, 'activeFilters' | 'activeSelections' | 'activeDrills'>;
+type PageState = Pick<InteractionState, 'activeFilters' | 'activeSelections' | 'activeDrills' | 'activeSorts'>;
 type CrossFilterRules = NonNullable<PageInteractionSpec['cross_filters']>;
 type IndexedPage = Omit<PageInteractionSpec, 'drills'> & { drills: ReadonlyMap<string, DrillSpec> };
 
@@ -81,6 +82,14 @@ export class InteractionEngine {
     return drill && activeDrill(drill);
   }
 
+  public sortForVisual(visualId: string, pageId: string): readonly unknown[] | undefined {
+    return (pageId === this.state.currentPageId ? this.state : this.pageStates.get(pageId))?.activeSorts?.[visualId];
+  }
+
+  public applySort({ visual_id: id, sort_by: sort }: SavedSort): void {
+    this.state.activeSorts = { ...this.state.activeSorts, [id]: sort };
+  }
+
   public pageFilter(filterId: string, pageId: string): FilterCondition | null | undefined {
     const page = pageId === this.state.currentPageId ? this.state : this.pageStates.get(pageId);
     return page && (page.activeFilters[filterId] ?? null);
@@ -119,6 +128,7 @@ export class InteractionEngine {
       activeDrills: this.state.activeDrills,
       activeFilters: pageFilters,
       activeSelections: this.state.activeSelections,
+      activeSorts: this.state.activeSorts,
     });
 
     const saved = this.pageStates.get(pageId);
@@ -126,6 +136,7 @@ export class InteractionEngine {
     this.state.activeFilters = { ...workbookFilters, ...saved?.activeFilters };
     this.state.activeSelections = saved?.activeSelections ?? {};
     this.state.activeDrills = saved?.activeDrills ?? {};
+    this.state.activeSorts = saved?.activeSorts;
     this.state.activeTooltip = null;
     if (!saved) {this.initializePageInteractions(pageId);}
   }
@@ -223,6 +234,7 @@ export class InteractionEngine {
     this.initializePageInteractions(pageId);
     this.state.activeFilters = activeFilters;
     this.state.activeSelections = activeSelections;
+    this.state.activeSorts = undefined;
     Object.assign(this.state.activeDrills, restoredDrills(this.state.activeDrills));
     return this.getState();
   }
@@ -252,6 +264,7 @@ export class InteractionEngine {
       filter.scope === 'workbook' || !includes(filterOwner(filter))));
     this.state.activeSelections = Object.fromEntries(Object.entries(this.state.activeSelections).filter(([, selection]) =>
       !includes(selection.source_visual_id)));
+    this.state.activeSorts = Object.fromEntries(Object.entries(this.state.activeSorts ?? {}).filter(([id]) => !includes(id)));
     if (restore) {
       for (const filter of this.pages.get(this.state.currentPageId)?.filters ?? []) {
         if (filter.scope !== 'workbook' && includes(filter.filter_id)) {this.applyFilter(filter);}

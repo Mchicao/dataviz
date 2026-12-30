@@ -1,3 +1,4 @@
+use crate::compile::SortKey;
 use crate::py::{Res, Tables, Work, reject, value_error};
 use crate::request::Model;
 use dataviz_render_plan::RankedValue;
@@ -367,6 +368,35 @@ impl<'a> Lookup<'a> {
         };
         format!("{kind}:{name}")
     }
+}
+
+pub fn sort_by_json(
+    lookup: &Lookup<'_>,
+    keys: &[(SortKey, Option<&'static str>)],
+    work: &mut Work,
+) -> Res<Vec<Value>> {
+    let mut read = BTreeSet::new();
+    let mut sorts = Vec::with_capacity(keys.len());
+    for (key, aggregate) in keys {
+        let name = key
+            .reference
+            .split_once(':')
+            .map_or(key.reference.as_str(), |(_, tail)| tail);
+        let mut expression = lookup.resolve(name, &mut read, work)?;
+        if let Some(op) = aggregate {
+            if !matches!(expression, Resolved::Field { .. }) {
+                return Err(value_error(
+                    "binding aggregation requires an allowed aggregate over a field",
+                ));
+            }
+            expression = Resolved::Aggregate(op, Box::new(expression));
+        }
+        if matches!(expression, Resolved::Param(_) | Resolved::Ranked(_)) {
+            return Err(value_error("a saved sort requires a field or a measure"));
+        }
+        sorts.push(json!({"expression": expression.to_json(), "direction": key.direction}));
+    }
+    Ok(sorts)
 }
 
 fn predicate(op: &str, expression: &Resolved, values: &[Value]) -> Res<Value> {

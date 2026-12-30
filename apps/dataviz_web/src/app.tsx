@@ -13,7 +13,6 @@ import {
 } from './interactions/navigation';
 import type {
   ActiveSelection,
-  FilterCondition,
   DrillSpec,
   InteractionIR,
   InteractionState,
@@ -659,8 +658,11 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
     [planInteractionIr, runtimeEndpoint, versionId, payload?.materialization_token, baseUrl, authToken, fetchImpl],
   );
   const projectVisual = useCallback((visual: VisualSpec): VisualSpec => {
-    const drill = interactionEngine?.drillForVisual(visual.name, visual.page || 'Overview');
-    return drill ? visualAtHierarchyLevel(visual, drill.hierarchy_levels, drill.current_level_index) : visual;
+    const page = visual.page || 'Overview';
+    const sort = interactionEngine?.sortForVisual(visual.name, page);
+    const sorted = sort ? { ...visual, query: { ...visual.query, sort_by: sort } } : visual;
+    const drill = interactionEngine?.drillForVisual(visual.name, page);
+    return drill ? visualAtHierarchyLevel(sorted, drill.hierarchy_levels, drill.current_level_index) : sorted;
   }, [interactionEngine]);
   const bookmarkScope = useMemo(
     () => ({ endpoint: runtimeEndpoint, plan: payload?.plan ?? { schema_version: '', visuals: [] }, versionId }),
@@ -1545,11 +1547,12 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
     void refreshVisuals(payload.plan.visuals.filter((spec) => spec.query && affected.has(spec.name)));
   };
 
-  const resetPage = (page: string, scope: true | readonly string[], saved: readonly FilterCondition[] = []) => {
+  const resetPage = (page: string, scope: true | readonly string[], { filters, sorts }: Extract<ReportAction, { kind: 'bookmark' }>) => {
     if (!interactionEngine) {return;}
     const before = interactionEngine.goTo(page);
     interactionEngine.clearFilters(scope);
-    saved.forEach((filter) => interactionEngine.applyFilter(filter));
+    filters?.forEach((filter) => interactionEngine.applyFilter(filter));
+    sorts?.forEach((sort) => interactionEngine.applySort(sort));
     const after = interactionEngine.getState();
     setFilterValues((current) => ({
       ...Object.fromEntries(Object.entries(current).filter(([name]) => pageByVisual.get(name) !== page || (scope !== true && !scope.includes(name)))),
@@ -1587,7 +1590,7 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
           hide.length = 0;
         }
       }
-      if (action.reset) {resetPage(page, action.reset, action.filters);}
+      if (action.reset) {resetPage(page, action.reset, action);}
       setBookmarkNotice(skippedBookmarkItems(missing));
       setToggled({ page, steps: [...steps, { show, hide, choice, source: sourceVisualName }] });
     }

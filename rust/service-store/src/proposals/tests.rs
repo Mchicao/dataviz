@@ -219,3 +219,46 @@ fn proposal_digests_cover_the_numbers_the_database_returns() {
         digest
     );
 }
+
+#[test]
+fn proposals_for_a_secured_page_keep_the_actions_withheld_from_their_author() {
+    use crate::ir::tests::{
+        interaction_edit, page_received_by_the_editor, report_with_saved_actions, row_security,
+    };
+    let base = report_with_saved_actions(row_security())
+        .snapshot()
+        .unwrap();
+    let mut page = page_received_by_the_editor(&base.ir);
+    page["tooltips"] = json!([]);
+    let mut candidate = base.ir.clone();
+    candidate.interaction["pages"][0] = page.clone();
+    let stored = StoredIr {
+        semantic: Some(base.payload["semantic"].clone()),
+        presentation: Some(base.payload["presentation"].clone()),
+        interaction: Some(base.payload["interaction"].clone()),
+    };
+    let edited = Proposal {
+        doc_id: "d".to_owned(),
+        base_checksum: base.checksum.clone(),
+        head_checksum: base.checksum.clone(),
+        semantic_ops: Vec::new(),
+        presentation_ops: Vec::new(),
+        interaction_ops: vec![interaction_edit("update", &page)],
+        candidate: Some(candidate),
+        ..proposal()
+    }
+    .normalized();
+    let kept = edited.keeping_withheld_actions(&stored).unwrap();
+    let saved = kept.candidate.as_ref().unwrap();
+    assert_eq!(
+        saved.interaction["pages"][0]["navigations"],
+        base.payload["interaction"]["pages"][0]["navigations"]
+    );
+    assert_eq!(saved.interaction["pages"][0]["tooltips"], json!([]));
+    let prepared = kept.prepare().unwrap();
+    validate_proposal_base(&kept, &stored, &base.checksum, &prepared.candidate_checksum).unwrap();
+    let operations = &prepared.payload["identity"]["interaction_ops"];
+    assert!(!operations.to_string().contains("Sentinel"));
+    let again = kept.keeping_withheld_actions(&stored).unwrap();
+    assert_eq!(again.prepare().unwrap().digest, prepared.digest);
+}

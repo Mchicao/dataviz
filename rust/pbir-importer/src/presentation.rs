@@ -3,6 +3,7 @@ use crate::{
     node, read_json,
 };
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 
 fn truthy(value: &Value) -> bool {
@@ -207,6 +208,7 @@ pub(crate) fn report(report: &Path, root: &Path, limits: &InputLimits) -> Result
             nodes.push(page_node(&page, root, report_name, limits)?);
         }
     }
+    add_actions(&mut nodes, &bookmarks(&definition, root, limits)?)?;
     node(
         "datasource",
         "report",
@@ -216,6 +218,143 @@ pub(crate) fn report(report: &Path, root: &Path, limits: &InputLimits) -> Result
         report_raw,
         nodes,
     )
+}
+
+const RESERVED_VISUAL_KEYS: [&str; 2] = ["config", "original_query"];
+
+const MAX_BOOKMARK_DEPTH: usize = 8;
+
+struct BookmarkReader<'a> {
+    dir: &'a Path,
+    root: &'a Path,
+    limits: &'a InputLimits,
+    read: HashSet<String>,
+}
+
+impl BookmarkReader<'_> {
+    fn leaf(&mut self, name: &str) -> Value {
+        let is_file =
+            !name.is_empty() && !name.contains(['/', '\\']) && !matches!(name, "." | "..");
+        if is_file && self.read.insert(name.to_owned()) {
+            let path = self.dir.join(format!("{name}.bookmark.json"));
+            if let Ok(found) = optional_object(&path, self.root, self.limits)
+                && found.get("name").and_then(Value::as_str) == Some(name)
+            {
+                return Value::Object(found);
+            }
+        }
+        json!({"name": name})
+    }
+
+    fn tree(&mut self, items: &[Value], depth: usize) -> Vec<Value> {
+        if depth > MAX_BOOKMARK_DEPTH {
+            return Vec::new();
+        }
+        items
+            .iter()
+            .map(|item| {
+                let name = item.as_str().or(item["name"].as_str()).unwrap_or_default();
+                match item["children"].as_array() {
+                    None => self.leaf(name),
+                    Some(children) => json!({
+                        "name": name,
+                        "displayName": item["displayName"],
+                        "children": self.tree(children, depth + 1),
+                    }),
+                }
+            })
+            .collect()
+    }
+}
+
+fn bookmarks(definition: &Path, root: &Path, limits: &InputLimits) -> Result<Value> {
+    let dir = definition.join("bookmarks");
+    if !is_contained_dir(&dir, root, false)? {
+        return Ok(Value::Null);
+    }
+    let listing = optional_object(&dir.join("bookmarks.json"), root, limits)?;
+    let items = listing
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut reader = BookmarkReader {
+        dir: &dir,
+        root,
+        limits,
+        read: HashSet::new(),
+    };
+    Ok(Value::Array(reader.tree(items, 0)))
+}
+
+fn add_actions(nodes: &mut [Value], bookmarks: &Value) -> Result<()> {
+    let is_page = |node: &Value| node["attributes"].get("page_id").is_some();
+    let layouts: Vec<Value> = nodes
+        .iter()
+        .filter(|node| is_page(node))
+        .map(|page| {
+            let visuals: Vec<Value> = children(page)
+                .filter(|node| node["kind"] == "visual")
+                .map(|visual| {
+                    let mut document = visual["raw_payload"].clone();
+                    document["name"] = visual["attributes"]["visual_id"].clone();
+                    document
+                })
+                .collect();
+            let references: Vec<&Value> = visuals.iter().collect();
+            dataviz_core_pbi_analyzers::pbir_layout(&page["raw_payload"], &references)
+        })
+        .collect();
+    if layouts.is_empty() {
+        return Ok(());
+    }
+    for page in nodes.iter_mut().filter(|node| is_page(node)) {
+        let page_id = page["attributes"]["page_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        for visual in children_mut(page).filter(|node| node["kind"] == "visual") {
+            let navigator = visual["attributes"]["visual_type"] == "bookmarkNavigator";
+            let Some(source) = visual["raw_payload"].as_object() else {
+                continue;
+            };
+            let link = source.get("visual").is_some_and(|visual| {
+                visual["visualContainerObjects"]["visualLink"].is_array()
+                    || visual["vcObjects"]["visualLink"].is_array()
+            });
+            if !navigator && !link {
+                continue;
+            }
+            let mut document = Value::Object(source.clone());
+            document["name"] = visual["attributes"]["visual_id"].clone();
+            let navigations = navigator.then(|| {
+                json!(dataviz_core_pbi_analyzers::pbir_navigator(
+                    &document["visual"],
+                    bookmarks,
+                    &layouts,
+                    &page_id
+                ))
+            });
+            let action =
+                dataviz_core_pbi_analyzers::pbir_action(&document, bookmarks, &layouts, &page_id);
+            let raw = visual["raw_payload"].as_object_mut().unwrap();
+            if let Some(navigations) = navigations {
+                raw.insert("pbix_navigator".into(), navigations);
+            }
+            if let Some(action) = action {
+                raw.insert("pbix_action".into(), action);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn children(node: &Value) -> impl Iterator<Item = &Value> {
+    node["children"].as_array().into_iter().flatten()
+}
+
+fn children_mut(node: &mut Value) -> impl Iterator<Item = &mut Value> {
+    node["children"].as_array_mut().into_iter().flatten()
 }
 
 fn page_node(page: &Path, root: &Path, report: &str, limits: &InputLimits) -> Result<Value> {
@@ -488,6 +627,12 @@ fn visual(
 ) -> Result<Value> {
     let id = name(vdir)?;
     let mut data = optional_object(&vdir.join("visual.json"), root, limits)?;
+    if data
+        .keys()
+        .any(|key| key.starts_with("pbix_") || RESERVED_VISUAL_KEYS.contains(&key.as_str()))
+    {
+        return Err("Reserved PBIR visual property".into());
+    }
     if let Some(config) = projection_config(&data)? {
         data.insert("config".into(), config);
     }
@@ -541,4 +686,95 @@ fn a_group_without_a_title_is_named_as_a_group() {
         node["attributes"],
         json!({"visual_id": "a1b2", "visual_type": "visualGroup"})
     );
+}
+
+#[cfg(test)]
+fn pbir_report_with_bookmarks(root: &Path, button: &str) -> Result<Value> {
+    let folder = root.join("Demo.Report");
+    let write = |relative: &str, body: &str| {
+        let path = folder.join("definition").join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    write("report.json", "{}");
+    write("pages/pages.json", r#"{"pageOrder":["p1"]}"#);
+    write(
+        "pages/p1/page.json",
+        r#"{"name":"p1","displayName":"Home"}"#,
+    );
+    write(
+        "pages/p1/visuals/card/visual.json",
+        r#"{"name":"card","position":{},"visual":{"visualType":"card","objects":{}}}"#,
+    );
+    write(
+        "pages/p1/visuals/nav/visual.json",
+        r#"{"name":"nav","position":{},"visual":{"visualType":"bookmarkNavigator","objects":{"bookmarks":[{"properties":{"bookmarkGroup":{"expr":{"Literal":{"Value":"'g'"}}}}}]}}}"#,
+    );
+    write("pages/p1/visuals/button/visual.json", button);
+    write(
+        "bookmarks/bookmarks.json",
+        r#"{"items":[{"name":"g","displayName":"G","children":["go"]},{"name":"other"}]}"#,
+    );
+    write(
+        "bookmarks/go.bookmark.json",
+        r#"{"name":"go","displayName":"Hide card","explorationState":{"activeSection":"p1","sections":{"p1":{"visualContainers":{"card":{"singleVisual":{"visualType":"card","objects":{},"display":{"mode":"hidden"}}}}}}}}"#,
+    );
+    report(&folder, root, &InputLimits::default())
+}
+
+#[test]
+fn a_pbir_report_lowers_the_links_and_navigators_that_open_bookmarks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let button = r#"{"name":"button","position":{},"visual":{"visualType":"actionButton","objects":{},"visualContainerObjects":{"visualLink":[{"properties":{"show":{"expr":{"Literal":{"Value":"true"}}},"type":{"expr":{"Literal":{"Value":"'Bookmark'"}}},"bookmark":{"expr":{"Literal":{"Value":"'go'"}}}}}]}}}"#;
+    let node = pbir_report_with_bookmarks(&root, button).unwrap();
+    let page = children(&node).find(|node| node["kind"] == "page").unwrap();
+    let visual = |id: &str| {
+        children(page)
+            .find(|node| node["attributes"]["visual_id"] == id)
+            .unwrap()["raw_payload"]
+            .clone()
+    };
+    let expected = json!({"kind":"bookmark","target_page":"p1","fields":[],"reason":null,
+        "visibility":{"shown":[],"hidden":["card"]},"resets_data":true});
+    assert_eq!(visual("button")["pbix_action"], expected);
+    let mut labeled = expected.clone();
+    labeled["label"] = json!("Hide card");
+    assert_eq!(visual("nav")["pbix_navigator"], json!([labeled]));
+    assert!(visual("card").get("pbix_action").is_none());
+}
+
+#[test]
+fn each_bookmark_file_is_read_once_and_a_missing_one_keeps_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let folder = root.join("bookmarks");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (name, body) in [
+        (
+            "bookmarks",
+            r#"{"items":[{"name":"a"},{"name":"a"},{"name":"g","children":["a","gone","bad"]}]}"#,
+        ),
+        ("a.bookmark", r#"{"name":"a","displayName":"First"}"#),
+        ("bad.bookmark", r#"{"name":"other"}"#),
+    ] {
+        std::fs::write(folder.join(format!("{name}.json")), body).unwrap();
+    }
+    assert_eq!(
+        bookmarks(&root, &root, &InputLimits::default()).unwrap(),
+        json!([
+            {"name": "a", "displayName": "First"},
+            {"name": "a"},
+            {"name": "g", "displayName": null, "children": [{"name": "a"}, {"name": "gone"}, {"name": "bad"}]},
+        ])
+    );
+}
+
+#[test]
+fn a_visual_document_cannot_supply_a_lowered_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let button = r#"{"name":"button","position":{},"pbix_action":{"kind":"back"},"visual":{"visualType":"actionButton","objects":{}}}"#;
+    let error = pbir_report_with_bookmarks(&root, button).unwrap_err();
+    assert_eq!(error.to_string(), "Reserved PBIR visual property");
 }

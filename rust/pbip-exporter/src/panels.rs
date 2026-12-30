@@ -399,6 +399,27 @@ fn follow_navigation(action: &mut Value, split: &Split) {
     }
 }
 
+fn follow_sorts(action: &mut Value, split: &Split) {
+    let sorts = action
+        .get_mut("parameters")
+        .and_then(|parameters| parameters.get_mut("active_sorts"))
+        .and_then(Value::as_array_mut);
+    let Some(sorts) = sorts else {
+        return;
+    };
+    let source = sorts
+        .iter()
+        .find(|sort| sort["visual_id"] == split.source.as_str())
+        .cloned();
+    if let Some(source) = source {
+        sorts.extend(split.added.iter().map(|id| {
+            let mut sort = source.clone();
+            sort["visual_id"] = json!(id);
+            sort
+        }));
+    }
+}
+
 pub(crate) fn follow_panels(interaction: &mut InteractionIR, splits: &[Split]) {
     for split in splits {
         for filter in &mut interaction.global_filters {
@@ -407,6 +428,7 @@ pub(crate) fn follow_panels(interaction: &mut InteractionIR, splits: &[Split]) {
         for page in &mut interaction.pages {
             for action in &mut page.navigations {
                 follow_navigation(action, split);
+                follow_sorts(action, split);
             }
             if page.page_id != split.page_id {
                 continue;

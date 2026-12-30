@@ -4,7 +4,7 @@ mod json_input;
 mod pbix;
 mod text;
 pub mod theme;
-pub use pbix::{pbir_layout, pbir_navigator, visual_title};
+pub use pbix::{pbir_action, pbir_layout, pbir_navigator, visual_title};
 
 use serde::Deserialize;
 use serde_json::{Value, json};

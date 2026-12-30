@@ -304,6 +304,81 @@ fn choice(slicer: bool, operator: &str, values: Value) -> Value {
     json!({"filter_id":id,"name":"Pick","target_field":field,"operator":operator,"values":values,"scope":scope,"target_visual_ids":["chart"],"is_interactive_slicer":slicer})
 }
 
+fn exported_order(sorts: &Value) -> Exported {
+    let mut report: Value = serde_json::from_str(STATE_REPORT).unwrap();
+    report["pages"][0]["visuals"][0]["bindings"][0]["sort_order"] = json!("asc");
+    let mut actions: Value = serde_json::from_str(STATE_ACTIONS).unwrap();
+    let action = |parameters: Value| json!({"trigger_source_id":"steps","kind":"bookmark","target_page_id":null,"parameters":parameters});
+    actions["pages"][0]["navigations"] = json!([
+        action(json!({"label":"Sort","resets_data":true,"active_sorts":sorts})),
+        action(json!({"label":"Published","resets_data":true})),
+    ]);
+    Exported::of([
+        STATE_MODEL,
+        STATE_DATA,
+        &report.to_string(),
+        &actions.to_string(),
+    ])
+}
+
+#[test]
+fn a_bookmark_brings_back_the_order_it_saved() {
+    let total = json!({"kind":"measure_ref","name":"Total","entity":""});
+    let exported = exported_order(&json!([
+        {"visual_id":"chart","sort_by":[{"expression":total,"direction":"desc"}]},
+    ]));
+    assert!(exported.told("interaction_bookmark").is_empty());
+    let mut actions = read_back(&exported);
+    actions.sort_by_key(|action| action["label"].as_str().unwrap().to_owned());
+    let [published, sorted] = actions.as_slice() else {
+        panic!("{actions:?}")
+    };
+    assert!(
+        published["reason"].is_null() && published.get("saved_sorts").is_none(),
+        "{published}"
+    );
+    assert!(sorted["reason"].is_null(), "{sorted}");
+    let saved = &sorted["saved_sorts"];
+    assert_eq!(saved.as_array().map(Vec::len), Some(1), "{sorted}");
+    assert_eq!(saved[0]["visual"], visual_id("Home", "chart"));
+    assert_eq!(saved[0]["keys"][0]["direction"], "desc");
+    let orders: Vec<Value> = exported.0["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|file| {
+            let path = file["relative_path"].as_str().unwrap();
+            path.ends_with(".bookmark.json")
+        })
+        .map(|file| {
+            let read: Value = serde_json::from_str(file["content"].as_str().unwrap()).unwrap();
+            let section = &read["explorationState"]["sections"][page_id("Home")];
+            let chart = &section["visualContainers"][visual_id("Home", "chart")];
+            chart["singleVisual"]["orderBy"][0].clone()
+        })
+        .collect();
+    assert!(
+        orders
+            .iter()
+            .any(|order| order["Direction"] == 2 && order["Expression"]["Measure"].is_object())
+    );
+    assert!(
+        orders
+            .iter()
+            .any(|order| order["Direction"] == 1 && order["Expression"]["Column"].is_object())
+    );
+}
+
+#[test]
+fn a_bookmark_that_sorts_by_a_field_the_visual_lacks_is_reported() {
+    let number = json!({"kind":"field_ref","name":"Number","entity":"T"});
+    let exported = exported_order(&json!([
+        {"visual_id":"chart","sort_by":[{"expression":number,"direction":"desc"}]},
+    ]));
+    assert_eq!(exported.told("interaction_bookmark").len(), 1);
+    assert_eq!(read_back(&exported).len(), 1);
+}
+
 #[test]
 fn a_bookmark_brings_back_the_values_it_saved() {
     let filters = json!([

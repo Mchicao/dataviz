@@ -334,6 +334,33 @@ test('a bookmark applies the values it saved once and another one brings the pub
   await expect(last(4)).resolves.toEqual([['Region', 'eq', ['West']], [YEAR, 'eq', [2019]], ['Rank', 'gt', [3]]]);
 });
 
+test('a bookmark sorts only the visual it saved and another one brings the published order back', async () => {
+  const measure = { kind: 'measure_ref', name: 'Total' };
+  const published = [{ direction: 'asc', expression: { kind: 'field_ref', name: 'Region' } }];
+  const saved = [{ direction: 'desc', expression: measure }];
+  const data = savingReport({ active_filters: undefined, active_sorts: [{ sort_by: saved, visual_id: 'target' }], replaced: undefined });
+  Object.assign(data.plan.visuals[1].query!, { sort_by: published });
+  const sorts: unknown[] = [];
+  const fetchImpl = vi.fn<RuntimeFetch>(async (_url, init) => {
+    const { queries } = JSON.parse(String(init.body)) as { queries: { sort_by?: unknown }[] };
+    sorts.push(queries.map(({ sort_by: sort }) => sort));
+    return { json: async () => ({ results: queries.map(() => ({ dataset: { rows: [{ Total: 2 }] }, status: 200 })) }), ok: true, status: 200, statusText: '' };
+  });
+  render(<App initialPayload={data} fetchImpl={fetchImpl} versionId="v1" persistBookmarks={false} />);
+  const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  press('Save');
+  await waitFor(() => expect(sorts).toEqual([[saved]]));
+  press('Save');
+  expect(sorts).toHaveLength(1);
+  press('Reset');
+  await waitFor(() => expect(sorts).toEqual([[saved], [published]]));
+});
+
+test('a bookmark that sorts a visual the report no longer has is off', () => {
+  mount(savingReport({ active_sorts: [{ sort_by: [], visual_id: 'gone' }] }));
+  expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+});
+
 test('a bookmark that opens another page applies its values there once', async () => {
   const data = savingReport();
   const [slicer, target, save] = data.plan.visuals;

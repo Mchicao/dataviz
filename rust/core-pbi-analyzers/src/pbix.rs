@@ -1429,10 +1429,14 @@ pub fn visual_title(single: &Value, kind: &str) -> Option<String> {
     title_text(single)
 }
 
-fn container_title(single: &Value) -> &Value {
-    &single
+fn container(single: &Value) -> &Value {
+    single
         .get("vcObjects")
-        .unwrap_or(&single["visualContainerObjects"])["title"][0]["properties"]
+        .unwrap_or(&single["visualContainerObjects"])
+}
+
+fn container_title(single: &Value) -> &Value {
+    &container(single)["title"][0]["properties"]
 }
 
 fn title_text(single: &Value) -> Option<String> {
@@ -1456,6 +1460,7 @@ const DATA_STATE: &str = "bookmark changes data state";
 const DISPLAY_STATE: &str = "bookmark changes display state";
 const MISSING_PAGE: &str = "bookmark page is missing";
 const OTHER_PAGE: &str = "bookmark changes a page that it does not open";
+const SORT_STATE: &str = "bookmark sorts by a field that the visual does not show";
 
 const NAVIGATOR_BUTTONS: usize = 100;
 
@@ -1478,6 +1483,7 @@ struct BookmarkEffect {
     resets_data: bool,
     reset_visuals: Option<BTreeSet<String>>,
     saved_filters: Vec<Value>,
+    saved_sorts: Vec<Value>,
     shown: BTreeSet<String>,
     hidden: BTreeSet<String>,
 }
@@ -1686,6 +1692,9 @@ fn matches_query(saved: &Value, definition: &Value, aliases: &HashMap<&str, &str
 }
 
 fn authored_query(key: &str, saved: &Value, (visual, container): (&Value, &Value)) -> Option<bool> {
+    if visual.get("prototypeQuery").is_none() && visual["query"].is_object() {
+        return pbir_query_agrees(key, saved, &visual["query"]);
+    }
     if !query_agrees(key, saved, visual, &visual["prototypeQuery"])? {
         return Some(false);
     }
@@ -1695,6 +1704,123 @@ fn authored_query(key: &str, saved: &Value, (visual, container): (&Value, &Value
         return Some(true);
     }
     query_agrees(key, saved, visual, command)
+}
+
+fn pbir_query_agrees(key: &str, saved: &Value, query: &Value) -> Option<bool> {
+    let state = query["queryState"].as_object()?;
+    let aliases = HashMap::new();
+    if key == "orderBy" {
+        let definition = &query["sortDefinition"];
+        let [saved, defined] = [
+            saved.as_array()?,
+            definition.get("sort").and_then(Value::as_array)?,
+        ];
+        let direction = |item: &Value| match item["Direction"].as_u64() {
+            Some(1) => "Ascending",
+            Some(2) => "Descending",
+            _ => "",
+        };
+        return Some(
+            !saved.is_empty()
+                && saved.len() == defined.len()
+                && saved.iter().zip(defined).all(|(saved, item)| {
+                    matches_query(&saved["Expression"], &item["field"], &aliases)
+                        && item["direction"] == direction(saved)
+                }),
+        );
+    }
+    let saved = saved.as_object()?;
+    let mut roles = 0;
+    for (role, bucket) in state {
+        let items = bucket["projections"].as_array()?;
+        if !items.iter().any(|item| item["active"].is_boolean()) {
+            continue;
+        }
+        let chosen = items.iter().any(|item| item["active"] == true);
+        let active: Vec<&Value> = items
+            .iter()
+            .filter(|item| item["active"] != false && (!chosen || item["active"] == true))
+            .map(|item| &item["field"])
+            .collect();
+        let Some(found) = saved.get(role).and_then(Value::as_array) else {
+            return Some(false);
+        };
+        if active.is_empty()
+            || found.len() != active.len()
+            || !found
+                .iter()
+                .zip(active)
+                .all(|(saved, field)| matches_query(saved, field, &aliases))
+        {
+            return Some(false);
+        }
+        roles += 1;
+    }
+    Some(roles > 0 && roles == saved.len())
+}
+
+fn authored_fields(single: &Value, container: &Value) -> Option<Vec<Value>> {
+    if single.get("prototypeQuery").is_none() && single["query"].is_object() {
+        let mut fields = Vec::new();
+        for (role, bucket) in single["query"]["queryState"].as_object()? {
+            for item in bucket["projections"].as_array()? {
+                let mut field = projection(&item["field"], &HashMap::new())?;
+                field["role"] = json!(role);
+                fields.push(field);
+            }
+        }
+        return (!fields.is_empty()).then_some(fields);
+    }
+    let data = embedded(&container["query"])?;
+    let shape = &data["Commands"][0]["SemanticQueryDataShapeCommand"];
+    let resolved = without_overlay(&shape["Query"], &shape["Binding"]);
+    let (command, grouping) = resolved.as_ref().map_or(
+        (
+            &shape["Query"],
+            shape.get("Binding").filter(|binding| !binding.is_null()),
+        ),
+        |(query, binding)| (query, Some(binding)),
+    );
+    let command = if command.is_null() {
+        &single["prototypeQuery"]
+    } else {
+        command
+    };
+    let range = grouping
+        .filter(|_| single["visualType"] == "slicer")
+        .and_then(|grouping| range_slicer(command, grouping));
+    Some(bindings(single, command, range.as_ref().or(grouping))?.fields)
+}
+
+fn saved_order(
+    saved: &Value,
+    authored: (&Value, &Value),
+    visual: &str,
+) -> Checked<Option<Vec<Value>>> {
+    let items = saved.as_array().ok_or(DATA_STATE)?;
+    if items.is_empty() || authored_query("orderBy", saved, authored) == Some(true) {
+        return Ok(Some(Vec::new()));
+    }
+    let fields = authored_fields(authored.0, authored.1).ok_or(SORT_STATE)?;
+    let empty = HashMap::new();
+    let aliases = sources(&authored.0["prototypeQuery"]).unwrap_or(empty);
+    let mut keys = Vec::new();
+    for item in items {
+        let direction = match item["Direction"].as_u64() {
+            Some(1) => "asc",
+            Some(2) => "desc",
+            _ => return Err(SORT_STATE),
+        };
+        let field = projection(&item["Expression"], &aliases).ok_or(SORT_STATE)?;
+        let index = fields
+            .iter()
+            .position(|binding| same_projection(binding, &field))
+            .ok_or(SORT_STATE)?;
+        if !keys.iter().any(|key: &Value| key["index"] == index) {
+            keys.push(json!({"index": index, "direction": direction}));
+        }
+    }
+    Ok(Some(vec![json!({"visual": visual, "keys": keys})]))
 }
 
 fn query_agrees(key: &str, saved: &Value, visual: &Value, query: &Value) -> Option<bool> {
@@ -1769,13 +1895,19 @@ fn has_slicer_filter(objects: &Value) -> bool {
 struct Saved<'a> {
     visual: &'a str,
     filters: Option<&'a mut Vec<Value>>,
+    sorts: Option<&'a mut Vec<Value>>,
 }
 
 impl Saved<'_> {
-    fn add(&mut self, found: Option<Vec<Value>>) -> Checked<()> {
+    fn add(&mut self, found: Option<Vec<Value>>, sorts: bool) -> Checked<()> {
         let mut found = found.ok_or(DATA_STATE)?;
-        match &mut self.filters {
-            Some(filters) => filters.append(&mut found),
+        let kept = if sorts {
+            &mut self.sorts
+        } else {
+            &mut self.filters
+        };
+        match kept {
+            Some(items) => items.append(&mut found),
             None if found.is_empty() => {}
             None => return Err(DATA_STATE),
         }
@@ -1809,7 +1941,7 @@ fn changed_objects(
                     if card == "general" && name == "filter" {
                         if data && !unchanged {
                             let chosen = chosen_filter(value, entries, authored, saved.visual);
-                            saved.add(chosen.map(|filter| vec![filter]))?;
+                            saved.add(chosen.map(|filter| vec![filter]), false)?;
                         }
                         continue;
                     }
@@ -1834,7 +1966,10 @@ fn visual_state<'a>(
     for (key, value) in visual.as_object().ok_or(UNSUPPORTED_STATE)? {
         match key.as_str() {
             "filters" if data && !neutral_filters(value) => {
-                saved.add(added_filters(value, &authored().1["filters"], saved.visual))?;
+                saved.add(
+                    added_filters(value, &authored().1["filters"], saved.visual),
+                    false,
+                )?;
             }
             "filters" => {}
             "singleVisual" => {
@@ -1850,8 +1985,11 @@ fn visual_state<'a>(
                             _ => return Err(DISPLAY_STATE),
                         },
                         "display" => {}
-                        "activeProjections" | "orderBy"
+                        "activeProjections"
                             if data && authored_query(name, item, authored()) == Some(true) => {}
+                        "orderBy" if data => {
+                            saved.add(saved_order(item, authored(), saved.visual)?, true)?;
+                        }
                         "activeProjections" | "orderBy" | "expansionStates" if data => {
                             return Err(DATA_STATE);
                         }
@@ -1961,6 +2099,8 @@ fn bookmark_effect(bookmark: &Value, report: &Report, page_id: &str) -> Checked<
                                             visual: id,
                                             filters: (name == opens)
                                                 .then_some(&mut effect.saved_filters),
+                                            sorts: (name == opens)
+                                                .then_some(&mut effect.saved_sorts),
                                         },
                                     )?;
                                     if display {
@@ -2052,6 +2192,9 @@ fn bookmark_action(bookmark: Option<&Value>, report: &Report, page_id: &str) -> 
                 if !effect.saved_filters.is_empty() {
                     found["saved_filters"] = json!(effect.saved_filters);
                 }
+                if !effect.saved_sorts.is_empty() {
+                    found["saved_sorts"] = json!(effect.saved_sorts);
+                }
             }
             found
         }
@@ -2131,12 +2274,7 @@ pub fn pbir_layout(page: &Value, visuals: &[&Value]) -> Value {
     })
 }
 
-pub fn pbir_navigator(
-    visual: &Value,
-    bookmarks: &Value,
-    pages: &[Value],
-    page_id: &str,
-) -> Vec<Value> {
+fn pbir_report<'a>(pages: &'a [Value], bookmarks: &'a Value) -> Report<'a> {
     let sections = pages
         .iter()
         .filter_map(|page| {
@@ -2148,17 +2286,34 @@ pub fn pbir_navigator(
             Some((page["name"].as_str()?.to_owned(), section))
         })
         .collect();
-    let report = Report {
+    Report {
         sections,
         pages,
         bookmarks,
-    };
-    navigator_actions(visual, &report, page_id)
+    }
+}
+
+pub fn pbir_navigator(
+    visual: &Value,
+    bookmarks: &Value,
+    pages: &[Value],
+    page_id: &str,
+) -> Vec<Value> {
+    navigator_actions(visual, &pbir_report(pages, bookmarks), page_id)
+}
+
+pub fn pbir_action(
+    visual: &Value,
+    bookmarks: &Value,
+    pages: &[Value],
+    page_id: &str,
+) -> Option<Value> {
+    visual_action(&visual["visual"], &pbir_report(pages, bookmarks), page_id)
 }
 
 fn visual_action(single: &Value, report: &Report, page_id: &str) -> Option<Value> {
     let mut properties = serde_json::Map::new();
-    for entry in single["vcObjects"]["visualLink"].as_array()? {
+    for entry in container(single)["visualLink"].as_array()? {
         if entry.get("selector").is_none()
             && let Some(map) = entry["properties"].as_object()
         {
@@ -2935,7 +3090,6 @@ fn bookmark_accepts_only_the_authored_query_and_filters() {
     assert_eq!(action(&visual, &changed)["reason"], DATA_STATE);
     for (path, value) in [
         ("/filters/byExpr/0", changed),
-        ("/singleVisual/orderBy/0/Direction", json!(2)),
         (
             "/singleVisual/activeProjections/Category/0/Column/Expression/SourceRef/Entity",
             json!("Other"),
@@ -2945,6 +3099,12 @@ fn bookmark_accepts_only_the_authored_query_and_filters() {
         *different.pointer_mut(path).unwrap() = value;
         assert_eq!(action(&different, &card)["reason"], DATA_STATE);
     }
+    let mut reordered = visual.clone();
+    reordered["singleVisual"]["orderBy"][0]["Direction"] = json!(2);
+    assert_eq!(
+        action(&reordered, &card)["saved_sorts"],
+        json!([{"visual": "v", "keys": [{"index": 0, "direction": "desc"}]}])
+    );
     let mut expanded = visual;
     expanded["singleVisual"]["expansionStates"] = json!([]);
     assert_eq!(action(&expanded, &card)["reason"], DATA_STATE);
@@ -3660,4 +3820,204 @@ fn a_level_without_its_total_is_marked_in_its_binding() {
         .map(|field| field["hides_total"] == true)
         .collect();
     assert_eq!(marked, [true, false, false]);
+}
+
+#[cfg(test)]
+fn sorted_bookmark(options: Value, page: &str, single: Value) -> Value {
+    let state = json!({page: {"visualContainers": {"v": {"singleVisual": single}}}});
+    json!({"options": options, "explorationState": {"activeSection": "p", "sections": state}})
+}
+
+#[test]
+fn a_pbir_button_lowers_the_bookmark_it_links() {
+    let literal = |value: &str| json!({"expr": {"Literal": {"Value": value}}});
+    let link = json!([{"properties": {
+        "show": literal("true"), "type": literal("'Bookmark'"), "bookmark": literal("'Go'")
+    }}]);
+    let bookmarks = json!([{"name": "Go", "displayName": "Go", "explorationState": {
+        "activeSection": "p",
+        "sections": {"p": {"visualContainers": {"card": {"singleVisual": {
+            "visualType": "card", "objects": {}, "display": {"mode": "hidden"}
+        }}}}}
+    }}]);
+    let button = |objects: &str| {
+        json!({"name": "button", "position": {}, "visual": {
+            "visualType": "actionButton", "objects": {}, (objects): {"visualLink": link}
+        }})
+    };
+    let card =
+        json!({"name": "card", "position": {}, "visual": {"visualType": "card", "objects": {}}});
+    for objects in ["visualContainerObjects", "vcObjects"] {
+        let document = button(objects);
+        let pages = [pbir_layout(&json!({"name": "p"}), &[&document, &card])];
+        assert_eq!(
+            pbir_action(&document, &bookmarks, &pages, "p"),
+            Some(json!({
+                "kind": "bookmark", "target_page": "p", "fields": [], "reason": null,
+                "visibility": {"shown": [], "hidden": ["card"]}, "resets_data": true
+            }))
+        );
+        assert_eq!(pbir_action(&card, &bookmarks, &pages, "p"), None);
+    }
+    let mut hidden = button("visualContainerObjects");
+    hidden["visual"]["visualContainerObjects"]["visualLink"][0]["properties"]["show"] =
+        literal("false");
+    let pages = [pbir_layout(&json!({"name": "p"}), &[&hidden])];
+    assert_eq!(pbir_action(&hidden, &bookmarks, &pages, "p"), None);
+}
+
+#[test]
+fn bookmark_carries_the_sort_it_saved() {
+    let source = json!({"SourceRef": {"Source": "s"}});
+    let region = json!({"Column": {"Expression": source, "Property": "Region"}});
+    let mut named = region.clone();
+    named["Name"] = json!("Region");
+    let mut month = json!({"Column": {"Expression": source, "Property": "Month"}});
+    month["Name"] = json!("Month");
+    let mut sales = json!({"Measure": {"Expression": source, "Property": "Sales"}});
+    sales["Name"] = json!("Sales");
+    let prototype = json!({"From": [{"Name": "s", "Entity": "Sales", "Type": 0}],
+        "Select": [named, month, sales], "OrderBy": [{"Direction": 1, "Expression": region}]});
+    let single = json!({"visualType": "barChart", "prototypeQuery": prototype,
+        "projections": {"Category": [{"queryRef": "Region"}], "Y": [{"queryRef": "Sales"}]}});
+    let page = json!({"name": "p", "visualContainers": [{"config": {"name": "v", "singleVisual": single},
+        "query": {"Commands": [{"SemanticQueryDataShapeCommand": {"Query": prototype}}]}}]});
+    let pages = [
+        page.clone(),
+        json!({"name": "q", "visualContainers": page["visualContainers"]}),
+    ];
+    let report = Report {
+        sections: HashMap::from([
+            ("p".to_owned(), section(&pages[0])),
+            ("q".to_owned(), section(&pages[1])),
+        ]),
+        pages: &pages,
+        bookmarks: &Value::Null,
+    };
+    let saved = |direction: u8, expression: &Value| json!({"Direction": direction, "Expression": expression});
+    let action = |options: Value, order: Value| {
+        bookmark_action(
+            Some(&sorted_bookmark(
+                options,
+                "p",
+                json!({"visualType": "barChart", "objects": {}, "orderBy": order}),
+            )),
+            &report,
+            "p",
+        )
+    };
+    let bound = |kind: &str, property: &str| json!({(kind): {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": property}});
+    let measure = bound("Measure", "Sales");
+    for (order, keys) in [
+        (
+            json!([saved(2, &bound("Column", "Region"))]),
+            json!([{"index": 0, "direction": "desc"}]),
+        ),
+        (
+            json!([saved(2, &measure), saved(1, &region), saved(1, &region)]),
+            json!([{"index": 1, "direction": "desc"}, {"index": 0, "direction": "asc"}]),
+        ),
+    ] {
+        let found = action(json!({}), order);
+        assert!(found["reason"].is_null(), "{found}");
+        assert_eq!(found["resets_data"], true);
+        assert_eq!(found["saved_sorts"], json!([{"visual": "v", "keys": keys}]));
+    }
+    let authored = action(json!({}), json!([saved(1, &bound("Column", "Region"))]));
+    assert!(
+        authored["reason"].is_null() && authored.get("saved_sorts").is_none(),
+        "{authored}"
+    );
+    let quiet = action(
+        json!({"suppressData": true}),
+        json!([saved(2, &bound("Column", "Region"))]),
+    );
+    assert!(quiet["reason"].is_null() && quiet.get("saved_sorts").is_none());
+    let elsewhere = sorted_bookmark(
+        json!({}),
+        "q",
+        json!({"orderBy": [saved(2, &bound("Column", "Region"))]}),
+    );
+    assert_eq!(
+        bookmark_action(Some(&elsewhere), &report, "p")["reason"],
+        DATA_STATE
+    );
+    let unbound = bound("Column", "Month");
+    let gone = bound("Column", "Gone");
+    for order in [
+        json!([saved(2, &unbound)]),
+        json!([saved(2, &gone)]),
+        json!([saved(0, &bound("Column", "Region"))]),
+        json!([{"Direction": 2, "Expression": {"Arbitrary": {}}}]),
+    ] {
+        let found = action(json!({}), order);
+        assert_eq!(found["reason"], SORT_STATE, "{found}");
+        assert!(found.get("saved_sorts").is_none());
+    }
+}
+
+#[test]
+fn the_sort_of_a_bookmark_is_bound_to_the_projected_fields() {
+    let source = json!({"SourceRef": {"Source": "s"}});
+    let column =
+        |name: &str| json!({"Name": name, "Column": {"Expression": source, "Property": name}});
+    let query = json!({"From": [{"Name": "s", "Entity": "Sales", "Type": 0}],
+        "Select": [column("Region"), column("Amount"), column("Hidden")]});
+    let single = json!({"visualType": "tableEx", "prototypeQuery": query,
+        "projections": {"Values": [{"queryRef": "Region"}, {"queryRef": "Amount"}]}});
+    let layout = json!({"sections": [{"name": "p", "visualContainers": [{
+        "config": {"name": "v", "singleVisual": single},
+        "query": {"Commands": [{"SemanticQueryDataShapeCommand": {
+            "Query": query,
+            "Binding": {"Primary": {"Groupings": [{"Projections": [0, 1]}]}}
+        }}]}
+    }]}]});
+    let projected =
+        report_layout(&json!({"name": "synthetic", "layout_json": layout.to_string()})).unwrap();
+    let visual = &projected["children"][0]["children"][0]["children"][0];
+    let page = &layout["sections"][0];
+    let authored = authored_visuals(page);
+    let (single, container) = authored.get("v").unwrap();
+    let fields = authored_fields(single, container).unwrap();
+    assert_eq!(json!(fields), visual["raw_payload"]["pbix_bindings"]);
+    assert_eq!(fields[0]["role"], "Values");
+}
+
+#[test]
+fn a_pbir_bookmark_reads_the_sort_and_projections_it_saved() {
+    let entity = json!({"SourceRef": {"Entity": "Sales"}});
+    let region = json!({"Column": {"Expression": entity, "Property": "Region"}});
+    let month = json!({"Column": {"Expression": entity, "Property": "Month"}});
+    let sales = json!({"Measure": {"Expression": entity, "Property": "Sales"}});
+    let gone = json!({"Measure": {"Expression": entity, "Property": "Gone"}});
+    let chart = json!({"name": "v", "position": {}, "visual": {"visualType": "barChart",
+        "query": {"queryState": {
+            "Category": {"projections": [{"field": region, "queryRef": "Sales.Region"},
+                {"field": month, "queryRef": "Sales.Month", "active": false}]},
+            "Y": {"projections": [{"field": sales, "queryRef": "Sales.Sales"}]}},
+            "sortDefinition": {"sort": [{"field": region, "direction": "Ascending"}]}}}});
+    let pages = [pbir_layout(&json!({"name": "p", "type": 0}), &[&chart])];
+    let report = pbir_report(&pages, &Value::Null);
+    let saved = |direction: u8, expression: &Value| json!({"Direction": direction, "Expression": expression});
+    let action = |single: Value| {
+        bookmark_action(Some(&sorted_bookmark(json!({}), "p", single)), &report, "p")
+    };
+    let kept = action(json!({"visualType": "barChart", "objects": {},
+        "activeProjections": {"Category": [region]}, "orderBy": [saved(1, &region)]}));
+    assert!(
+        kept["reason"].is_null() && kept.get("saved_sorts").is_none(),
+        "{kept}"
+    );
+    let sorted =
+        action(json!({"visualType": "barChart", "objects": {}, "orderBy": [saved(2, &sales)]}));
+    assert_eq!(
+        sorted["saved_sorts"],
+        json!([{"visual": "v", "keys": [{"index": 2, "direction": "desc"}]}])
+    );
+    let changed = action(json!({"visualType": "barChart", "objects": {},
+        "activeProjections": {"Category": [month]}}));
+    assert_eq!(changed["reason"], DATA_STATE);
+    let found =
+        action(json!({"visualType": "barChart", "objects": {}, "orderBy": [saved(2, &gone)]}));
+    assert_eq!(found["reason"], SORT_STATE);
 }

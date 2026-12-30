@@ -184,4 +184,10 @@ export interface InteractionState {
   activeDrills: Record<string, ActiveDrill>;
   activeTooltip: ActiveTooltip | null;
   navigationHistory: string[];
+  activeSorts?: Record<string, readonly unknown[]>;
+}
+
+export interface SavedSort {
+  readonly visual_id: string;
+  readonly sort_by: readonly unknown[];
 }

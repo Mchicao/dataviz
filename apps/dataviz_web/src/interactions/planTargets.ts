@@ -18,7 +18,7 @@ export function parameterTargets(plan: RenderPlan, parameter: string): Set<strin
 }
 
 export function activeInteractionTargets(plan: RenderPlan, state: InteractionState | undefined): Set<string> {
-  const targets = new Set<string>();
+  const targets = new Set(Object.keys(state?.activeSorts ?? {}));
   for (const filter of Object.values(state?.activeFilters ?? {})) {
     const visualNames = filter.scope !== 'workbook' && filter.target_visual_ids?.length
       ? filter.target_visual_ids
@@ -42,5 +42,6 @@ export function changedTargets(plan: RenderPlan, before: InteractionState, after
     ...from,
     activeFilters: differing(from.activeFilters, to.activeFilters),
     activeSelections: differing(from.activeSelections, to.activeSelections),
+    activeSorts: differing(from.activeSorts ?? {}, to.activeSorts ?? {}),
   })]));
 }

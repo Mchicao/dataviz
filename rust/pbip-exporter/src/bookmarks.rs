@@ -1,6 +1,8 @@
 use crate::adapter::{condition_filter, interaction_filter_target};
 use crate::model::{FilterCondition, PagePresentation, SemanticModel, VisualPresentation};
-use crate::pbir::{hex_id, is_unreadable, page_id, shown_title, visual_id, visual_type_mapping};
+use crate::pbir::{
+    aggregate_function, hex_id, is_unreadable, page_id, shown_title, visual_id, visual_type_mapping,
+};
 use dataviz_powerbi_compiler::pbir_format::{bool_literal, literal_expr, text_literal};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +16,7 @@ struct SavedVisual {
     kind: Value,
     filters: Vec<Value>,
     objects: Map<String, Value>,
+    order: Vec<Value>,
     is_hidden: bool,
 }
 
@@ -40,6 +43,19 @@ fn saved_filters(document: &Value) -> Vec<Value> {
     filters.into_iter().flatten().map(saved_filter).collect()
 }
 
+fn saved_order(document: &Value) -> Vec<Value> {
+    let sorts = document["visual"]["query"]["sortDefinition"]["sort"].as_array();
+    sorts
+        .into_iter()
+        .flatten()
+        .map(|sort| order_key(&sort["field"], sort["direction"] == "Descending"))
+        .collect()
+}
+
+fn order_key(expression: &Value, is_descending: bool) -> Value {
+    json!({"Direction": if is_descending { 2 } else { 1 }, "Expression": expression})
+}
+
 impl SavedPage {
     pub(crate) fn new(document: &Value) -> Self {
         Self {
@@ -64,6 +80,7 @@ impl SavedPage {
             kind: body["visualType"].clone(),
             filters: saved_filters(document),
             objects,
+            order: saved_order(document),
             is_hidden: document["isHidden"] == true,
         };
         self.visuals.insert(source.to_owned(), visual);
@@ -149,6 +166,68 @@ fn chosen_filters(
     Some(chosen)
 }
 
+fn sort_expression(
+    expression: &Value,
+    visual: &VisualPresentation,
+    model: &SemanticModel,
+) -> Option<Value> {
+    let (field, aggregation) = if expression["kind"] == "agg" {
+        (&expression["children"][0], expression["name"].as_str()?)
+    } else {
+        (expression, "")
+    };
+    let kind = match field["kind"].as_str()? {
+        "field_ref" => "column",
+        "measure_ref" if aggregation.is_empty() => "measure",
+        _ => return None,
+    };
+    let name = field["name"].as_str()?;
+    let owner = field["entity"].as_str().filter(|owner| !owner.is_empty());
+    let (entity, name) = visual.bindings.iter().find_map(|binding| {
+        let (bound, entity, property) = interaction_filter_target(model, &binding.field_name)?;
+        let is_same = bound == kind
+            && property == name
+            && owner.is_none_or(|owner| owner == entity)
+            && binding.aggregation.as_deref().unwrap_or("") == aggregation;
+        is_same.then_some((entity, property))
+    })?;
+    let source = json!({"SourceRef": {"Entity": entity}});
+    if kind == "measure" {
+        return Some(json!({"Measure": {"Expression": source, "Property": name}}));
+    }
+    let column = json!({"Column": {"Expression": source, "Property": name}});
+    if aggregation.is_empty() {
+        return Some(column);
+    }
+    let (function, _) = aggregate_function(aggregation)?;
+    Some(json!({"Aggregation": {"Expression": column, "Function": function}}))
+}
+
+fn chosen_orders(
+    parameters: &Value,
+    page: &PagePresentation,
+    model: &SemanticModel,
+) -> Option<BTreeMap<String, Vec<Value>>> {
+    let mut orders = BTreeMap::new();
+    let sorts = match &parameters["active_sorts"] {
+        Value::Null => return Some(orders),
+        sorts => sorts.as_array()?,
+    };
+    for sort in sorts {
+        let id = sort["visual_id"].as_str()?;
+        let visual = page
+            .visuals
+            .iter()
+            .find(|visual| visual.visual_id == id && !is_unreadable(visual))?;
+        let keys = sort["sort_by"].as_array()?.iter().map(|key| {
+            let expression = sort_expression(&key["expression"], visual, model)?;
+            Some(order_key(&expression, key["direction"] == "desc"))
+        });
+        orders.insert(id.to_owned(), keys.collect::<Option<Vec<_>>>()?);
+    }
+    Some(orders)
+}
+
 fn choose(general: &mut Value, filter: &Value) {
     if !general.is_array() {
         *general = json!([]);
@@ -187,6 +266,7 @@ pub(crate) struct Bookmark {
     resets_data: bool,
     reset_visuals: Option<BTreeSet<String>>,
     chosen: Vec<ChosenFilter>,
+    orders: BTreeMap<String, Vec<Value>>,
 }
 
 impl Bookmark {
@@ -242,6 +322,16 @@ impl Bookmark {
         if !chosen.iter().all(is_reset) {
             return None;
         }
+        let orders = chosen_orders(parameters, &pages[place], model)?;
+        let is_covered = |id: &String| {
+            resets_data
+                && reset_visuals
+                    .as_ref()
+                    .is_none_or(|names| names.contains(id))
+        };
+        if !orders.keys().all(is_covered) {
+            return None;
+        }
         let label = [
             parameters["label"].as_str().unwrap_or(""),
             shown_title(visual),
@@ -262,6 +352,7 @@ impl Bookmark {
             resets_data,
             reset_visuals,
             chosen,
+            orders,
         })
     }
 
@@ -283,7 +374,13 @@ impl Bookmark {
         self.resets_data && names.is_none_or(|names| names.contains(id))
     }
 
-    fn document(&self, pages: &[PagePresentation], saved: &[SavedPage], report: &Value) -> Value {
+    fn document(
+        &self,
+        pages: &[PagePresentation],
+        saved: &[SavedPage],
+        report: &Value,
+        sorted: &BTreeSet<(usize, &String)>,
+    ) -> Value {
         let (page, state) = (&pages[self.place], &saved[self.place]);
         let changes_view = !self.shown.is_empty() || !self.hidden.is_empty();
         let resets_page = self.resets_data && self.reset_visuals.is_none();
@@ -316,6 +413,11 @@ impl Bookmark {
                 } else {
                     json!({"merge": objects})
                 };
+                let authored = sorted.contains(&(self.place, id)).then_some(&found.order);
+                let order = self.orders.get(id).or(authored);
+                if let Some(order) = order.filter(|order| !order.is_empty()) {
+                    container["singleVisual"]["orderBy"] = json!(order);
+                }
                 if !filters.is_empty() {
                     container["filters"] = json!({"byExpr": filters});
                 }
@@ -388,10 +490,14 @@ pub(crate) fn bookmark_documents(
 ) -> Vec<(String, Value)> {
     let mut items: Vec<Value> = Vec::new();
     let mut documents = Vec::new();
+    let sorted = bookmarks
+        .iter()
+        .flat_map(|bookmark| bookmark.orders.keys().map(|id| (bookmark.place, id)))
+        .collect();
     for bookmark in bookmarks {
         documents.push((
             format!("{}.bookmark.json", bookmark.name),
-            bookmark.document(pages, saved, report),
+            bookmark.document(pages, saved, report, &sorted),
         ));
         let Some(group) = &bookmark.navigator else {
             items.push(json!({"name": bookmark.name}));

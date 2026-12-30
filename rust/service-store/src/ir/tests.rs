@@ -196,3 +196,117 @@ fn snapshots_hold_the_numbers_the_database_returns() {
     let reread = parsed(&snapshot.payload).snapshot().unwrap();
     assert_eq!(reread.checksum, snapshot.checksum);
 }
+
+const SAVED_VALUE: &str = "Sentinel";
+
+fn saved_action(id: &str, trigger: &str) -> Value {
+    json!({
+        "action_id": id, "trigger_source_id": trigger, "kind": "bookmark",
+        "target_page_id": null, "target_url": null,
+        "parameters": {"resets_data": true, "active_filters": [{
+            "filter_id": format!("bookmark:{id}:0"), "name": "Region", "target_field": "Región",
+            "operator": "in", "values": [SAVED_VALUE], "scope": "visual",
+            "target_visual_ids": ["bar"],
+        }]},
+    })
+}
+
+pub(crate) fn report_with_saved_actions(intents: Value) -> CanonicalIr {
+    let mut document = fixture();
+    document["semantic"]["rls_intents"] = intents;
+    let navigations = &mut document["interaction"]["pages"][0]["navigations"];
+    let plain = navigations[0].clone();
+    *navigations = json!([saved_action("a", "bar"), plain, saved_action("z", "notes")]);
+    parsed(&document)
+}
+
+pub(crate) fn row_security() -> Value {
+    json!([{
+        "name": "r", "entity": "Stores", "roles": ["seller"],
+        "expression": {"kind": "literal", "value": true, "data_type": "boolean"},
+    }])
+}
+
+pub(crate) fn page_received_by_the_editor(base: &CanonicalIr) -> Value {
+    let mut state = json!({"head": base.payload()});
+    dataviz_semantic_authoring::interaction::withhold_saved_filters(&mut state);
+    state["head"]["interaction"]["pages"][0].take()
+}
+
+pub(crate) fn interaction_edit(kind: &str, payload: &Value) -> InteractionOperation {
+    let edit = json!({"kind": kind, "target": "page", "name": "page-1", "payload": payload});
+    InteractionOperation::parse(&edit).unwrap()
+}
+
+fn saved_actions(
+    base: &CanonicalIr,
+    presentation: &[Value],
+    interaction: &[InteractionOperation],
+) -> Vec<String> {
+    let presentation: Vec<_> = presentation
+        .iter()
+        .map(|operation| PresentationOperation::parse(operation).unwrap())
+        .collect();
+    let candidate = materialize_authoring_candidate(base, &[], &presentation, interaction).unwrap();
+    validate_cross_ir_consistency(&candidate).unwrap();
+    let page = items(&candidate.interaction, "pages").first();
+    page.map_or(&[][..], |page| items(page, "navigations"))
+        .iter()
+        .map(|action| {
+            let id = text(action, "action_id").to_owned();
+            if let Some(stored) = items(&base.interaction["pages"][0], "navigations")
+                .iter()
+                .find(|stored| stored["action_id"] == action["action_id"])
+            {
+                assert_eq!(action, stored);
+            }
+            id
+        })
+        .collect()
+}
+
+#[test]
+fn saving_a_secured_page_keeps_the_actions_withheld_from_its_editor() {
+    let base = report_with_saved_actions(row_security());
+    let mut page = page_received_by_the_editor(&base);
+    assert!(!page.to_string().contains(SAVED_VALUE));
+    assert_eq!(items(&page, "navigations").len(), 1);
+    page["tooltips"] = json!([]);
+    let edit = interaction_edit("update", &page);
+    assert_eq!(saved_actions(&base, &[], &[edit]), ["a", "n", "z"]);
+    page["navigations"] = json!([]);
+    let edit = interaction_edit("update", &page);
+    assert_eq!(saved_actions(&base, &[], &[edit]), ["a", "z"]);
+    let removed = interaction_edit("remove", &Value::Null);
+    assert_eq!(saved_actions(&base, &[], &[removed]), ["a", "z"]);
+}
+
+#[test]
+fn an_author_can_delete_or_replace_a_button_with_a_withheld_action() {
+    let base = report_with_saved_actions(row_security());
+    let mut page = page_received_by_the_editor(&base);
+    let deleted = json!({
+        "kind": "remove", "target": "visual", "name": "notes", "page_id": "page-1",
+    });
+    page["cross_filters"] = json!([]);
+    let edit = interaction_edit("update", &page);
+    assert_eq!(saved_actions(&base, &[deleted], &[edit]), ["a", "n"]);
+    let page_removal = json!({"kind": "remove", "target": "page", "name": "page-1"});
+    let removed = interaction_edit("remove", &Value::Null);
+    assert!(saved_actions(&base, &[page_removal], &[removed]).is_empty());
+    page["navigations"] = json!([{
+        "action_id": "new", "trigger_source_id": "bar", "kind": "back",
+    }]);
+    let edit = interaction_edit("update", &page);
+    assert_eq!(saved_actions(&base, &[], &[edit]), ["z", "new"]);
+}
+
+#[test]
+fn an_author_who_sees_a_saved_action_can_delete_it() {
+    let base = report_with_saved_actions(json!([]));
+    let mut page = page_received_by_the_editor(&base);
+    assert!(page.to_string().contains(SAVED_VALUE));
+    page["navigations"].as_array_mut().unwrap().remove(0);
+    let edit = interaction_edit("update", &page);
+    assert_eq!(saved_actions(&base, &[], &[edit]), ["n", "z"]);
+}

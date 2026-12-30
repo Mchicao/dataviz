@@ -288,6 +288,15 @@ fn is_navigator(node: &SourceNode) -> bool {
     node.attributes.get("visual_type").and_then(Value::as_str) == Some("bookmarkNavigator")
 }
 
+fn has_action(node: &SourceNode) -> bool {
+    let visual = node.raw_payload.as_ref().map(|raw| &raw["visual"]);
+    visual.is_some_and(|visual| {
+        ["visualContainerObjects", "vcObjects"]
+            .iter()
+            .any(|objects| visual[*objects]["visualLink"].is_array())
+    })
+}
+
 fn bookmark_tree<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     members: &HashMap<String, usize>,
@@ -296,8 +305,12 @@ fn bookmark_tree<R: Read + Seek>(
     else {
         return Value::Null;
     };
+    let mut seen = HashSet::new();
     let mut read = |id: &Value| {
         let name = id.as_str().unwrap_or_default();
+        if !seen.insert(name.to_owned()) {
+            return json!({"name": name});
+        }
         let key = format!("bookmarks/{name}.bookmark.json");
         read_embedded_member(archive, members, &key, Some(name))
             .unwrap_or_else(|_| json!({"name": name}))
@@ -317,14 +330,15 @@ fn bookmark_tree<R: Read + Seek>(
         .collect()
 }
 
-fn add_navigators<R: Read + Seek>(
+fn add_actions<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     members: &HashMap<String, usize>,
     nodes: &mut [SourceNode],
 ) {
     if !nodes
         .iter()
-        .any(|page| page.children.iter().any(is_navigator))
+        .flat_map(|page| &page.children)
+        .any(|node| is_navigator(node) || has_action(node))
     {
         return;
     }
@@ -346,14 +360,24 @@ fn add_navigators<R: Read + Seek>(
         let Some(page_id) = page.attributes.get("page_id").and_then(Value::as_str) else {
             continue;
         };
-        for node in page.children.iter_mut().filter(|node| is_navigator(node)) {
-            if let Some(raw) = node.raw_payload.as_mut().filter(|raw| raw.is_object()) {
+        for node in &mut page.children {
+            let (navigates, acts) = (is_navigator(node), has_action(node));
+            let Some(raw) = node.raw_payload.as_mut().filter(|raw| raw.is_object()) else {
+                continue;
+            };
+            if navigates {
                 raw["pbix_navigator"] = json!(dataviz_core_pbi_analyzers::pbir_navigator(
                     &raw["visual"],
                     &bookmarks,
                     &pages,
                     page_id
                 ));
+            }
+            if acts
+                && let Some(action) =
+                    dataviz_core_pbi_analyzers::pbir_action(raw, &bookmarks, &pages, page_id)
+            {
+                raw["pbix_action"] = action;
             }
         }
     }
@@ -540,7 +564,7 @@ pub(crate) fn read_embedded_report<R: Read + Seek>(
         });
     }
 
-    add_navigators(archive, &bookmarks, &mut report_children);
+    add_actions(archive, &bookmarks, &mut report_children);
 
     let report_data = read_embedded_member(archive, &members, "report.json", None)?;
     let mut final_children = vec![SourceNode {
@@ -934,6 +958,10 @@ mod tests {
                 r#"{"name":"a","displayName":"Hide card","options":{"applyOnlyToTargetVisuals":true,"targetVisualNames":["card"]},"explorationState":{"activeSection":"p1","sections":{"p1":{"visualContainers":{"card":{"singleVisual":{"visualType":"card","objects":{},"display":{"mode":"hidden"}}}}}}}}"#,
             ),
             (
+                "pages/p1/visuals/push/visual.json",
+                r#"{"name":"push","position":{},"visual":{"visualType":"actionButton","objects":{},"visualContainerObjects":{"visualLink":[{"properties":{"show":{"expr":{"Literal":{"Value":"true"}}},"type":{"expr":{"Literal":{"Value":"'Bookmark'"}}},"bookmark":{"expr":{"Literal":{"Value":"'a'"}}}}}]}}}"#,
+            ),
+            (
                 "pages/p1/visuals/nav/visual.json",
                 r#"{"name":"nav","position":{},"visual":{"visualType":"bookmarkNavigator","objects":{"bookmarks":[{"properties":{"bookmarkGroup":{"expr":{"Literal":{"Value":"'g'"}}}}}]}}}"#,
             ),
@@ -968,6 +996,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(raw["pbix_navigator"], expected);
+        let push = root.children[0].children[2].children[2]
+            .raw_payload
+            .as_ref()
+            .unwrap();
+        let mut linked = expected[0].clone();
+        linked.as_object_mut().unwrap().shift_remove("label");
+        assert_eq!(push["pbix_action"], linked);
+        assert!(
+            note.raw_payload
+                .as_ref()
+                .unwrap()
+                .get("pbix_action")
+                .is_none()
+        );
     }
 
     #[test]

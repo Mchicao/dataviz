@@ -16,6 +16,7 @@ mod cell_formats;
 mod formatting;
 mod reference_lines;
 mod saved_filters;
+mod saved_sorts;
 mod totals;
 mod visibility;
 mod visuals;
@@ -23,6 +24,7 @@ mod visuals;
 use background::{ReportTheme, page_background, page_picture, report_theme, visual_background};
 use formatting::native_formatting;
 use saved_filters::{SECURED, SavedAction, is_secured, saved_filters, slicer_targets};
+use saved_sorts::{SavedSortAction, SortSlots, saved_sorts};
 use visibility::{Toggles, Trigger, actions, authored_hidden, is_hidden_page, page_id, toggles};
 pub use visuals::readable_title;
 use visuals::{deneb, shape, source_role};
@@ -976,10 +978,10 @@ fn accessibility(tab_index: i64) -> Value {
     })
 }
 
-struct SortKey {
-    reference: String,
-    direction: &'static str,
-    measure: Option<String>,
+pub(crate) struct SortKey {
+    pub(crate) reference: String,
+    pub(crate) direction: &'static str,
+    pub(crate) measure: Option<String>,
 }
 
 #[derive(Clone)]
@@ -2686,6 +2688,8 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
     let mut pages: Vec<PageParts> = Vec::new();
     let mut interaction_pages: Vec<InteractionPage> = Vec::new();
     let mut saved_actions: Vec<SavedAction<'_>> = Vec::new();
+    let mut saved_sort_actions: Vec<SavedSortAction<'_>> = Vec::new();
+    let mut sort_slots: HashMap<String, SortSlots> = HashMap::new();
     let mut subtree_filters: HashSet<usize> = HashSet::new();
     let page_ids: HashSet<String> = page_indices
         .iter()
@@ -2850,6 +2854,12 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 )?;
             }
             compiler.drop_unconverted_tooltips(&mut bound, &sort_keys, &visual_name)?;
+            let physical = if pbix.is_some() {
+                None
+            } else {
+                pbir_bindings(raw, &compiler.tokens)?
+            };
+            sort_slots.insert(visual_name.clone(), SortSlots::new(&bound, physical));
             let VisualBindings {
                 roles,
                 aggregates,
@@ -3293,6 +3303,16 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                                 filters,
                             });
                         }
+                        let sorts = saved_sorts(action);
+                        if kind == "bookmark" && !sorts.is_empty() {
+                            saved_sort_actions.push(SavedSortAction {
+                                page: interaction_pages.len(),
+                                action_id: action_id.clone(),
+                                visual: visual_name.clone(),
+                                opens: target.clone().unwrap_or_else(|| page_id.clone()),
+                                sorts,
+                            });
+                        }
                         navigations.push(json!({
                             "action_id": action_id,
                             "trigger_source_id": visual_name,
@@ -3415,6 +3435,14 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
         });
     }
     compiler.apply_saved_filters(saved_actions, &mut interaction_pages, &specs)?;
+    let lookup = Lookup::new(model, tables);
+    compiler.apply_saved_sorts(
+        saved_sort_actions,
+        &mut interaction_pages,
+        &specs,
+        &sort_slots,
+        &lookup,
+    )?;
     let mut global_filters: Vec<Cond> = Vec::new();
     for filter_index in filter_indices {
         if subtree_filters.contains(&filter_index) {
@@ -3526,7 +3554,6 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             "raw_filters_preserved": compiler.preserved.len()
         }
     });
-    let lookup = Lookup::new(model, tables);
     let page_filters: Vec<(String, Vec<Cond>)> = interaction_pages
         .into_iter()
         .map(|page| (page.page_id, page.conditions))
