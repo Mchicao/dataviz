@@ -35,6 +35,12 @@ function report(navigations: object[], bookmarks?: RuntimePayload['plan']['bookm
 const drawn = (name: string) => document.querySelector(`[data-visual="${name}"]`) !== null;
 
 describe('bookmark navigator', () => {
+  it('leaves out a bookmark whose saved values are withheld', async () => {
+    render(<App initialPayload={report([bookmark('Open', [], ['team']), { ...bookmark('Held', [], []), withheld: 'row_security' }])} />);
+    await expect(screen.findByRole('button', { name: 'Open' })).resolves.toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Held' })).toBeNull();
+  });
+
   it.each(['en', 'es'] as const)('uses captions for saved filters, parameters and visuals (%s)', async (lang) => {
     document.documentElement.lang = lang;
     const saved = report([], [{

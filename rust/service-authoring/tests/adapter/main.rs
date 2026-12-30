@@ -313,6 +313,12 @@ impl McpStore for Fixture {
         if id == "corrupt" {
             return Err(ServiceError::idempotency_conflict("private diagnostic"));
         }
+        if id == "secured" {
+            let action = json!({"kind":"bookmark","parameters":{"active_filters":[{"values":["Sentinel"]}]}});
+            return Ok(
+                json!({"id":id,"semantic":{"rls_intents":[{"name":"r"}]},"interaction":{"pages":[{"navigations":[action]}]}}),
+            );
+        }
         Ok(json!({"id":id,"message":"界".repeat(self.history_size.load(SeqCst))}))
     }
 }

@@ -1,4 +1,4 @@
-use super::{NULL, Node, Request, Res, Work};
+use super::{NULL, Node, Request, Res, Work, is_secured, saved_filters};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -74,6 +74,7 @@ pub(super) fn toggles(request: &Request, pages: &[usize], work: &mut Work) -> Re
     let mut layouts: HashMap<&str, HashMap<&str, &Value>> = HashMap::new();
     let mut groups: HashSet<(&str, &str)> = HashSet::new();
     let mut requests: Vec<(Trigger, &str, Flags<'_>)> = Vec::new();
+    let is_secured = is_secured(request);
     for page in pages.iter().map(|index| &request.nodes[*index]) {
         let id = page_id(page);
         let layout = layouts.entry(id).or_default();
@@ -88,7 +89,10 @@ pub(super) fn toggles(request: &Request, pages: &[usize], work: &mut Work) -> Re
                 groups.insert((id, visual.visual_id.as_str()));
             }
             for (slot, action) in actions(raw) {
-                if action["kind"] != "bookmark" || !action["reason"].is_null() {
+                if action["kind"] != "bookmark"
+                    || !action["reason"].is_null()
+                    || is_secured && !saved_filters(action).is_empty()
+                {
                     continue;
                 }
                 let flags = flags(action);

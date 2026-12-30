@@ -189,9 +189,12 @@ export function renderCanvasVisuals({ presentation, model, dataset, pageId, runt
     const visual = presentation.visuals[index];
     const action = actions?.get(visual.id);
     if (action && (state === 'ready' || state === 'decorative')) {
-      if (state === 'ready') {queue.shift();}
-      const shape = visual.figure ?? plan?.visuals.find((spec) => spec.name === visual.id)?.shape;
-      return <ReportActionButton action={action} key={visual.id} label={reportActionLabel({ shape, title: visual.title })} />;
+      const drawn = state === 'ready' ? queue.shift() : undefined;
+      const spec = plan?.visuals.find(({ name }) => name === visual.id);
+      const shape = visual.figure ?? spec?.shape;
+      return <ReportActionButton action={action} key={visual.id} label={reportActionLabel({ image: spec?.image, shape, title: visual.title })}>
+        {drawn && visual.kind === 'image' && !spec?.image?.href ? <ImageClientContext.Provider value={images}>{drawn}</ImageClientContext.Provider> : undefined}
+      </ReportActionButton>;
     }
     if (state === 'ready') {
       const element = queue.shift()!;

@@ -16,6 +16,12 @@ pub struct SavedPage {
     visuals: Vec<SavedVisual>
 }
 
+pub struct ChosenFilter {
+    visual: str
+    is_slicer: bool
+    native: std.json.Value
+}
+
 pub struct Bookmark {
     name: str
     label: str
@@ -26,20 +32,21 @@ pub struct Bookmark {
     hidden: Vec<str>
     resets_data: bool
     reset_visuals: Option<Vec<str>>
+    chosen: Vec<ChosenFilter>
+}
+
+priv fn saved_filter(filter: std.json.Value) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = [
+        ("name", any_value(filter, "name")), ("type", any_value(filter, "type")),
+        ("expression", any_value(filter, "field")), ("howCreated", int_value(ADDED_BY_USER)),
+    ]
+    let condition = any_value(filter, "filter")
+    if condition.is_object() { members.push(("filter", condition)) }
+    object_value(members)
 }
 
 priv fn saved_filters(document: std.json.Value) -> Vec<std.json.Value> {
-    let saved: Vec<std.json.Value> = []
-    for filter in values(any_value(document, "filterConfig"), "filters") {
-        let members: Vec<(str, std.json.Value)> = [
-            ("name", any_value(filter, "name")), ("type", any_value(filter, "type")),
-            ("expression", any_value(filter, "field")), ("howCreated", int_value(ADDED_BY_USER)),
-        ]
-        let condition = any_value(filter, "filter")
-        if condition.is_object() { members.push(("filter", condition)) }
-        saved.push(object_value(members))
-    }
-    saved
+    [saved_filter(filter) for filter in values(any_value(document, "filterConfig"), "filters")]
 }
 
 pub fn SavedPage.new(document: std.json.Value) -> SavedPage { SavedPage { filters: saved_filters(document), visuals: [] } }
@@ -69,7 +76,78 @@ priv fn listed_visuals(page: Page, parameters: std.json.Value, key: str) -> Opti
     .Some([visual.visual_id.clone() for visual in page.visuals if listed.seen.contains(visual.visual_id)])
 }
 
-pub fn read_bookmark(action: std.json.Value, slot: u64, visual: Visual, page: Page, pages: Vec<Page>) -> Option<Bookmark> {
+priv fn Export.writes_slicer(x: Export, visual: Visual, field: std.json.Value) -> bool {
+    if visual.bindings.len() != 1 { return false }
+    let .Some(kind) = visual_type(visual, []) else { return false }
+    if kind.name != "slicer" && kind.name != "advancedSlicerVisual" { return false }
+    let .Some(target) = x.interaction_target(visual.bindings[0].field_name) else { return false }
+    let column = any_value(field, "Column")
+    let source = any_value(any_value(column, "Expression"), "SourceRef")
+    target.kind == "column" && text(column, "Property", "") == target.property && text(source, "Entity", "") == target.entity
+}
+
+priv fn Export.chosen_filter(mut x: Export, condition: Condition, owner: str, page: Page) -> Option<ChosenFilter> {
+    for visual in page.visuals {
+        if visual.visual_id != owner || is_unreadable(visual) { continue }
+        let told = x.approximations.len()
+        let read = x.condition_filter("bookmark:${condition.filter_id}:$owner", condition)
+        let is_exact = x.approximations.len() == told
+        x.approximations.truncate(told)
+        let native = read?
+        let clauses = values(any_value(native, "filter"), "Where")
+        if !is_exact || clauses.len() != 1 { return .None }
+        let clause = any_value(clauses[0], "Condition")
+        if !any_value(clause, "In").is_object() && !any_value(clause, "Comparison").is_object() { return .None }
+        let field = any_value(native, "field")
+        let is_slicer = condition.is_interactive_slicer
+        let is_kept = if is_slicer { x.writes_slicer(visual, field) } else { !visual.bindings.is_empty() && !visual.intent.contains("slicer") }
+        if !is_kept || !any_value(field, "Column").is_object() { return .None }
+        return .Some(ChosenFilter { visual: owner.clone(), is_slicer, native })
+    }
+    .None
+}
+
+priv fn Export.chosen_filters(mut x: Export, parameters: std.json.Value, page: Page) -> Option<Vec<ChosenFilter>> {
+    let chosen: Vec<ChosenFilter> = []
+    let filters = any_value(parameters, "active_filters")
+    if filters.is_null() { return .Some(chosen) }
+    if !filters.is_array() { return .None }
+    for filter in values(parameters, "active_filters") {
+        let condition = build_condition(filter)
+        let owners: Vec<str> = if condition.is_interactive_slicer { [condition.filter_id.clone()] } else { condition.target_visual_ids.clone() }
+        if owners.is_empty() { return .None }
+        for owner in owners { chosen.push(x.chosen_filter(condition, owner, page)?) }
+    }
+    .Some(chosen)
+}
+
+priv fn choose(general: std.json.Value, filter: std.json.Value) -> std.json.Value {
+    let entries: Vec<std.json.Value> = []
+    let place: Option<u64> = .None
+    let holder = object_value([("general", general.clone())])
+    for entry in if general.is_array() { values(holder, "general") } else { [] } {
+        let properties = any_value(entry, "properties")
+        if properties is .Object { keys, values: items } {
+            let kept: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() { if keys.get(i) != "filter" { kept.push((keys.get(i).clone(), items.get(i).clone())) } }
+            if kept.is_empty() { continue }
+            if place.is_none() && entry.get_view("selector").is_none() { place = .Some(entries.len()) }
+            entries.push(with_entry(entry, "properties", object_value(kept)))
+        } else {
+            entries.push(entry.clone())
+        }
+    }
+    let written = object_value([("filter", filter.clone())])
+    if place is .Some(index) {
+        entries[index] = with_entry(entries[index], "properties", with_entry(any_value(entries[index], "properties"), "filter", written))
+        return list_value(entries)
+    }
+    let out: Vec<std.json.Value> = [object_value([("properties", object_value([("filter", written)]))])]
+    out.append_move(entries)
+    list_value(out)
+}
+
+pub fn Export.read_bookmark(mut x: Export, action: std.json.Value, slot: u64, visual: Visual, page: Page, pages: Vec<Page>) -> Option<Bookmark> {
     if text(action, "kind", "") != "bookmark" { return .None }
     let target = text(action, "target_page_id", "")
     let opened = if target.is_empty() { page.page_id.clone() } else { target.clone() }
@@ -92,12 +170,17 @@ pub fn read_bookmark(action: std.json.Value, slot: u64, visual: Visual, page: Pa
         }
     }
     if target.is_empty() && shown.is_empty() && hidden.is_empty() && !resets_data { return .None }
+    let chosen = x.chosen_filters(parameters, destination)?
+    for filter in chosen {
+        let is_reset = if reset_visuals is .Some(names) { has_text(names, filter.visual) } else { true }
+        if !resets_data || !is_reset { return .None }
+    }
     let label = dv.pycompat.strip(text(parameters, "label", ""))
     if label.is_empty() { label = dv.pycompat.strip(shown_title(visual)) }
     if label.is_empty() { label = "Bookmark" }
     .Some(Bookmark {
         name: joined_digest(["bookmark", page.name.clone(), visual.visual_id.clone(), "$slot"])[0..20].clone(),
-        label, place, opens_page: !target.is_empty(), shown, hidden, resets_data, reset_visuals,
+        label, place, opens_page: !target.is_empty(), shown, hidden, resets_data, reset_visuals, chosen,
     })
 }
 
@@ -120,10 +203,20 @@ priv fn Bookmark.container(b: Bookmark, found: SavedVisual, changes_view: bool) 
     let single: Vec<(str, std.json.Value)> = [("visualType", string_value(found.kind))]
     let container: Vec<(str, std.json.Value)> = []
     if b.resets(found.source) {
+        let objects = object_value(found.objects.clone())
+        let filters = found.filters.clone()
+        for chosen in b.chosen {
+            if chosen.visual != found.source { continue }
+            if chosen.is_slicer {
+                objects = with_entry(objects, "general", choose(any_value(objects, "general"), any_value(chosen.native, "filter")))
+            } else {
+                filters.push(saved_filter(chosen.native))
+            }
+        }
         let merged: Vec<(str, std.json.Value)> = []
-        if !found.objects.is_empty() { merged.push(("merge", object_value(found.objects.clone()))) }
+        if objects.len() > 0 { merged.push(("merge", objects)) }
         single.push(("objects", object_value(merged)))
-        if !found.filters.is_empty() { container.push(("filters", by_expression(found.filters))) }
+        if !filters.is_empty() { container.push(("filters", by_expression(filters))) }
     }
     let is_hidden = has_text(b.hidden, found.source)
     if is_hidden || (changes_view && !has_text(b.shown, found.source) && found.is_hidden) {

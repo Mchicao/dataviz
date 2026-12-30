@@ -3216,6 +3216,10 @@ impl Parser {
                             control.insert(key.into(), value.clone());
                         }
                     }
+                    let mode = get(&["mode"]);
+                    if !mode.is_empty() {
+                        control.insert("mode".into(), json!(mode.to_ascii_lowercase()));
+                    }
                     controls.push(control.into());
                 }
             }

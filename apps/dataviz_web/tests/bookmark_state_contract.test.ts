@@ -36,6 +36,9 @@ describe('bookmark state contract shared with Rust and Blood', () => {
     engine.goTo('a');
     expect(engine.clearFilters([]).activeFilters.s.values).toEqual(['West']);
     expect(engine.clearFilters(['s']).activeFilters).toMatchObject({ other: {}, s: { values: ['East'] } });
+    engine.applyFilter({ ...saved, filter_id: 'bookmark:v:0', is_interactive_slicer: false, scope: 'visual', target_visual_ids: ['v'] });
+    expect(engine.clearFilters(['s']).activeFilters['bookmark:v:0']).toBeDefined();
+    expect(engine.clearFilters(['v']).activeFilters['bookmark:v:0']).toBeUndefined();
     expect(Object.keys(engine.clearFilters(true).activeFilters).sort()).toEqual(['global', 's']);
     expect(engine.goTo('b').activeFilters.second.values).toEqual(['East']);
   });

@@ -208,6 +208,19 @@ describe('report action buttons', () => {
     }
   });
 
+  it.each([['', 'Ir a página'], ['Flag', 'Flag']])('keeps the picture of an image with an action (alt "%s")', async (alt, name) => {
+    const base = plan();
+    const image = { alt, fit: 'contain' as const };
+    render(<App initialPayload={{
+      plan: { ...base, visuals: base.visuals.map((item) => item.name === 'nav_btn' ? { ...item, image, kind: 'image', title: 'image' } : item) },
+      results: { schema_version: '2.0.0', visuals: {} },
+    }} />);
+    const button = screen.getByRole('button', { name });
+    await waitFor(() => expect(button.querySelector('[role="note"]')).not.toBeNull());
+    fireEvent.click(button);
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Detail');
+  });
+
   it('reads the visuals a bookmark button shows and hides', () => {
     const base = plan();
     const withBookmark = (navigation: Record<string, unknown>): RuntimePayload['plan'] => ({

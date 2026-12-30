@@ -329,12 +329,17 @@ fn add_navigators<R: Read + Seek>(
         return;
     }
     let bookmarks = bookmark_tree(archive, members);
-    let pages: Vec<(String, bool)> = nodes
+    let pages: Vec<Value> = nodes
         .iter()
+        .filter(|page| page.attributes.contains_key("page_id"))
         .filter_map(|page| {
-            let id = page.attributes.get("page_id")?.as_str()?;
+            let visuals: Vec<&Value> = page
+                .children
+                .iter()
+                .filter_map(|visual| visual.raw_payload.as_ref())
+                .collect();
             let raw = page.raw_payload.as_ref()?;
-            Some((id.to_owned(), raw["type"] == "Tooltip"))
+            Some(dataviz_core_pbi_analyzers::pbir_layout(raw, &visuals))
         })
         .collect();
     for page in nodes {

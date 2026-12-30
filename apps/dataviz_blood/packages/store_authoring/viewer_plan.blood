@@ -187,6 +187,58 @@ priv fn exposed_navigation(action: std.json.Value, kind: str) -> std.json.Value 
     fields_value(out)
 }
 
+priv fn withheld_navigation(action: std.json.Value) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("kind", dv.semantic_authoring.string("bookmark"))
+    out.put("trigger_source_id", dv.semantic_authoring.member(action, "trigger_source_id"))
+    out.put("target_page_id", std.json.Value.Null)
+    out.put("withheld", dv.semantic_authoring.string("row_security"))
+    out.finish()
+}
+
+priv fn is_slicer_filter(filter: std.json.Value) -> bool {
+    dv.semantic_authoring.member(filter, "is_interactive_slicer").as_bool() ?? false
+}
+
+priv fn owner_of(id: str) -> str {
+    let parts = id.split("::")
+    if parts.len() < 2 { return id.clone() }
+    let index = parts[parts.len() - 1].clone()
+    for i in 0..index.len() { if !std.text.is_ascii_digit(index.byte(i)) { return id.clone() } }
+    id[0..id.len() - index.len() - 2].clone()
+}
+
+priv fn published_slicers(interaction: std.json.Value, opened: str) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for page in dv.semantic_authoring.entries(interaction, "pages", []) {
+        if dv.semantic_authoring.text(page, "page_id") != opened { continue }
+        for filter in dv.semantic_authoring.entries(page, "filters", []) {
+            if !is_slicer_filter(filter) || dv.semantic_authoring.list_len(filter, "target_visual_ids") == 0 { continue }
+            let id = dv.semantic_authoring.text(filter, "filter_id").to_owned()
+            out.insert(owner_of(id))
+            out.insert(id)
+        }
+    }
+    out
+}
+
+priv fn saved_navigation(action: std.json.Value, page: std.json.Value, interaction: std.json.Value) -> std.json.Value {
+    let parameters = dv.semantic_authoring.member(action, "parameters")
+    let opened = dv.semantic_authoring.member(action, "target_page_id").as_str() ?? dv.semantic_authoring.text(page, "page_id").to_owned()
+    let published = published_slicers(interaction, opened)
+    let replaced: Vec<std.json.Value> = []
+    for filter in dv.semantic_authoring.entries(parameters, "active_filters", []) {
+        let id = dv.semantic_authoring.text(filter, "filter_id").to_owned()
+        if is_slicer_filter(filter) && published.contains(id) { replaced.push(dv.semantic_authoring.string(id)) }
+    }
+    let exposed = exposed_navigation(action, "bookmark")
+    let shown = dv.semantic_authoring.with_member(
+        dv.semantic_authoring.member(exposed, "parameters"), "active_filters", dv.semantic_authoring.member(parameters, "active_filters"),
+    )
+    let marked = dv.semantic_authoring.with_member(shown, "replaced", dv.semantic_authoring.list_value(replaced))
+    dv.semantic_authoring.with_member(exposed, "parameters", marked)
+}
+
 priv fn unlinked_sources(page: std.json.Value, shown: std.BTreeSet<str>) -> Vec<std.json.Value> {
     let settled = std.BTreeSet.new<str>()
     for rule in dv.semantic_authoring.entries(page, "cross_filters", []) {
@@ -210,12 +262,19 @@ priv fn unlinked_sources(page: std.json.Value, shown: std.BTreeSet<str>) -> Vec<
     out
 }
 
-priv fn exposed_page(page: std.json.Value, shown: std.BTreeSet<str>) -> Option<std.json.Value> {
+priv fn exposed_page(page: std.json.Value, shown: std.BTreeSet<str>, interaction: std.json.Value, secured: bool) -> Option<std.json.Value> {
     let navigations: Vec<std.json.Value> = []
     for action in dv.semantic_authoring.entries(page, "navigations", []) {
         let kind = dv.semantic_authoring.text(action, "kind")
         if ["back", "page_nav", "bookmark", "clear_filters", "apply_filters"].any(|known| known == kind) {
-            navigations.push(exposed_navigation(action, kind))
+            let saves = kind == "bookmark" && dv.semantic_authoring.member(action, "parameters").get_view("active_filters").is_some()
+            navigations.push(if !saves {
+                exposed_navigation(action, kind)
+            } else if secured {
+                withheld_navigation(action)
+            } else {
+                saved_navigation(action, page, interaction)
+            })
         }
     }
     let drills: Vec<std.json.Value> = []
@@ -234,12 +293,12 @@ priv fn exposed_page(page: std.json.Value, shown: std.BTreeSet<str>) -> Option<s
     .Some(out.finish())
 }
 
-priv fn exposed_interaction(interaction: std.json.Value, plan: std.json.Value) -> Option<std.json.Value> {
+priv fn exposed_interaction(interaction: std.json.Value, plan: std.json.Value, secured: bool) -> Option<std.json.Value> {
     let shown = std.BTreeSet.new<str>()
     for visual in dv.semantic_authoring.entries(plan, "visuals", []) { shown.insert(dv.semantic_authoring.text(visual, "name").to_owned()) }
     let pages: Vec<std.json.Value> = []
     for page in dv.semantic_authoring.entries(interaction, "pages", []) {
-        if exposed_page(page, shown) is .Some(exposed) { pages.push(exposed.clone()) }
+        if exposed_page(page, shown, interaction, secured) is .Some(exposed) { pages.push(exposed.clone()) }
     }
     if pages.is_empty() { return .None }
     let out = dv.semantic_authoring.Record.new()
@@ -293,11 +352,17 @@ priv fn query_issues(plan: std.json.Value, presentation: Option<std.json.Value>)
 }
 
 pub fn viewer_plan(
-    plan: std.json.Value,
+    published: std.json.Value,
     presentation: Option<std.json.Value>,
     interaction: Option<std.json.Value>,
+    semantic: Option<std.json.Value>,
 ) -> std.json.Value {
-    if !plan.is_object() { return plan.clone() }
+    if !published.is_object() { return published.clone() }
+    let secured = if semantic is .Some(model) { dv.semantic_authoring.is_row_secured(model) } else { true }
+    let plan = published.clone()
+    if secured && published.get_view("metadata") is .Some(held) {
+        plan = dv.semantic_authoring.with_member(published, "metadata", dv.semantic_authoring.drop_saved_filters(held))
+    }
     let metadata = no_fields()
     if plan.get_view("metadata") is .Some(held) {
         if !held.is_object() { return plan.clone() }
@@ -312,7 +377,7 @@ pub fn viewer_plan(
         shown = with_looks(plan, document)
     }
     if interaction is .Some(document) && field_position(metadata, "interaction_ir").is_none() {
-        if exposed_interaction(document, plan) is .Some(exposed) { set_field(mut additions, "interaction_ir", exposed.clone()) }
+        if exposed_interaction(document, plan, secured) is .Some(exposed) { set_field(mut additions, "interaction_ir", exposed.clone()) }
     }
     if additions.keys.is_empty() { return shown }
     for i in 0..additions.keys.len() { set_field(mut metadata, additions.keys[i], additions.values[i].clone()) }

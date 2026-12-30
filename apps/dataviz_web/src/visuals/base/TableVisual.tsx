@@ -377,7 +377,7 @@ const headerCellStyle: React.CSSProperties = {
 };
 
 const stickyHeaderStyle: React.CSSProperties = {
-  ...headerCellStyle, position: 'sticky', top: 0, background: 'var(--dv-card-bg, #fff)',
+  ...headerCellStyle, position: 'sticky', top: 0, background: 'var(--dv-surface, var(--dv-card-bg, #fff))',
 };
 
 const cellStyle: React.CSSProperties = {
@@ -391,7 +391,7 @@ const cellStyle: React.CSSProperties = {
 };
 
 const totalStyle: React.CSSProperties = {
-  ...cellStyle, background: 'var(--dv-card-bg, #fff)', borderTop: '1px solid var(--dv-card-border, #d8e0e7)', bottom: 0, fontWeight: 600, position: 'sticky',
+  ...cellStyle, background: 'var(--dv-surface, var(--dv-card-bg, #fff))', borderTop: '1px solid var(--dv-card-border, #d8e0e7)', bottom: 0, fontWeight: 600, position: 'sticky',
 };
 
 const boldTotalStyle: React.CSSProperties = { ...totalStyle, fontWeight: 700 };

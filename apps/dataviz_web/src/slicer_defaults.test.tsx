@@ -297,6 +297,86 @@ test.each([
   expect(sent).toHaveLength(returns ? 2 : 1);
 });
 
+const YEAR = 'Order Date (year)';
+
+function savingReport(extra: Record<string, unknown> = {}): RuntimePayload {
+  const data = payload(YEAR, [2019, 2020, 2021], [2020]);
+  const button = (name: string): VisualSpec => ({ geometry: { height: 40, width: 100, x: 0, y: 0 }, kind: 'custom_visual', name, page: 'Main', title: name });
+  const covered = { reset_visuals: ['slicer', 'target'], resets_data: true };
+  const active_filters = [
+    { filter_id: 'slicer', is_interactive_slicer: true, name: YEAR, operator: 'in', scope: 'page', target_field: `orders.${YEAR}`, target_visual_ids: ['target'], values: [2021] },
+    { filter_id: 'bookmark:target:0', is_interactive_slicer: false, name: 'Rank', operator: 'greater_than', scope: 'visual', target_field: 'orders.Rank', target_visual_ids: ['target'], values: [3] },
+  ];
+  const navigations = [
+    { kind: 'bookmark', parameters: { ...covered, active_filters, replaced: ['slicer'], ...extra }, target_page_id: null, trigger_source_id: 'Save' },
+    { kind: 'bookmark', parameters: covered, target_page_id: null, trigger_source_id: 'Reset' },
+    { kind: 'bookmark', target_page_id: null, trigger_source_id: 'Held', withheld: 'row_security' },
+  ];
+  return { ...data, plan: { ...data.plan, metadata: { interaction_ir: { pages: [{ navigations, page_id: 'Main' }] }, origin: 'power_bi' }, visuals: [...data.plan.visuals, button('Save'), button('Reset'), button('Held')] } };
+}
+
+test('a bookmark applies the values it saved once and another one brings the published ones back', async () => {
+  const { last, sent } = mount(savingReport());
+  const slicer = screen.getByRole('combobox') as HTMLSelectElement;
+  const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const saved = [['Region', 'eq', ['West']], [YEAR, 'in', [2021]], ['Rank', 'gt', [3]]];
+  press('Save');
+  expect(slicer.selectedOptions[0].text).toBe('2021');
+  await expect(last(1)).resolves.toEqual(saved);
+  press('Save');
+  expect(sent).toHaveLength(1);
+  press('Reset');
+  expect(slicer.selectedOptions[0].text).toBe('2020');
+  await expect(last(2)).resolves.toEqual([['Region', 'eq', ['West']], [YEAR, 'eq', [2020]]]);
+  press('Save');
+  await expect(last(3)).resolves.toEqual(saved);
+  fireEvent.change(slicer, { target: { value: [...slicer.options].find(({ text }) => text === '2019')!.value } });
+  await expect(last(4)).resolves.toEqual([['Region', 'eq', ['West']], [YEAR, 'eq', [2019]], ['Rank', 'gt', [3]]]);
+});
+
+test('a bookmark that opens another page applies its values there once', async () => {
+  const data = savingReport();
+  const [slicer, target, save] = data.plan.visuals;
+  const [navigation] = (data.plan.metadata as { interaction_ir: { pages: { navigations: object[] }[] } }).interaction_ir.pages[0].navigations;
+  const metadata = { interaction_ir: { pages: [{ navigations: [{ ...navigation, target_page_id: 'Main' }], page_id: 'Start' }] }, origin: 'power_bi' };
+  const { last, sent } = mount({ ...data, plan: { ...data.plan, metadata, visuals: [{ ...save, page: 'Start' }, slicer, target] } });
+  expect(screen.queryByRole('combobox')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  expect((screen.getByRole('combobox') as HTMLSelectElement).selectedOptions[0].text).toBe('2021');
+  await expect(last(1)).resolves.toEqual([['Region', 'eq', ['West']], [YEAR, 'in', [2021]], ['Rank', 'gt', [3]]]);
+  expect(sent).toHaveLength(1);
+});
+
+test('a personal bookmark keeps the values a report bookmark applied', async () => {
+  const { last } = mount(savingReport());
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await last(1);
+  fireEvent.click(screen.getByRole('button', { name: 'Marcadores personales' }));
+  fireEvent.change(await screen.findByLabelText('Nombre del marcador nuevo'), { target: { value: 'Mine' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Guardar vista' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+  await last(2);
+  fireEvent.click(screen.getByRole('option', { name: /Mine/ }));
+  await expect(last(3)).resolves.toEqual([['Region', 'eq', ['West']], [YEAR, 'in', [2021]], ['Rank', 'gt', [3]]]);
+  expect(document.querySelector('.dv-report-notice')).toBeNull();
+});
+
+test.each([
+  ['a published choice it cannot replace', { replaced: ['slicer', 'other'] }],
+  ['a slicer that is gone', { active_filters: [{ filter_id: 'gone', is_interactive_slicer: true, operator: 'in', scope: 'page', target_field: 'orders.Region', values: ['East'] }] }],
+  ['a field it cannot address', { active_filters: [{ filter_id: 'slicer', is_interactive_slicer: true, operator: 'in', scope: 'page', target_field: 'orders.a.b', values: ['East'] }] }],
+])('a bookmark with %s is off and changes nothing', (_name, extra) => {
+  const { sent } = mount(savingReport(extra));
+  for (const name of ['Save', 'Held']) {
+    const button = screen.getByRole('button', { name }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe('No disponible en este informe');
+    fireEvent.click(button);
+  }
+  expect((screen.getByRole('button', { name: 'Reset' }) as HTMLButtonElement).disabled).toBe(false);
+  expect(sent).toHaveLength(0);
+});
+
 test('a clear button empties every slicer and an apply button says why it is off', async () => {
   const data = payload('Order Date (year)', [2019, 2020, 2021], [2020]);
   const button = (name: string, title: string): VisualSpec => ({ geometry: { height: 40, width: 100, x: 0, y: 0 }, kind: 'custom_visual', name, page: 'Main', title });

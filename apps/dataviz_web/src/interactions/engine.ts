@@ -17,6 +17,8 @@ type PageState = Pick<InteractionState, 'activeFilters' | 'activeSelections' | '
 type CrossFilterRules = NonNullable<PageInteractionSpec['cross_filters']>;
 type IndexedPage = Omit<PageInteractionSpec, 'drills'> & { drills: ReadonlyMap<string, DrillSpec> };
 
+const filterOwner = ({ filter_id: id, scope, target_visual_ids: targets }: FilterCondition): string => (scope === 'visual' ? targets?.[0] : undefined) ?? id;
+
 const filters = (rule: CrossFilterRules[number]): boolean => (rule.behavior ?? 'filter') === 'filter';
 
 function isSwitchedOff(filter: FilterCondition, rules: CrossFilterRules): boolean {
@@ -247,7 +249,7 @@ export class InteractionEngine {
   public clearFilters(restore?: true | readonly string[]): InteractionState {
     const includes = (id: string) => !restore || restore === true || restore.includes(id);
     this.state.activeFilters = Object.fromEntries(Object.entries(this.state.activeFilters).filter(([, filter]) =>
-      filter.scope === 'workbook' || !includes(filter.filter_id)));
+      filter.scope === 'workbook' || !includes(filterOwner(filter))));
     this.state.activeSelections = Object.fromEntries(Object.entries(this.state.activeSelections).filter(([, selection]) =>
       !includes(selection.source_visual_id)));
     if (restore) {

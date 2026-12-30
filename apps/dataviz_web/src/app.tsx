@@ -13,6 +13,7 @@ import {
 } from './interactions/navigation';
 import type {
   ActiveSelection,
+  FilterCondition,
   DrillSpec,
   InteractionIR,
   InteractionState,
@@ -1544,10 +1545,12 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
     void refreshVisuals(payload.plan.visuals.filter((spec) => spec.query && affected.has(spec.name)));
   };
 
-  const resetPage = (page: string, scope: true | readonly string[]) => {
+  const resetPage = (page: string, scope: true | readonly string[], saved: readonly FilterCondition[] = []) => {
     if (!interactionEngine) {return;}
     const before = interactionEngine.goTo(page);
-    const after = interactionEngine.clearFilters(scope);
+    interactionEngine.clearFilters(scope);
+    saved.forEach((filter) => interactionEngine.applyFilter(filter));
+    const after = interactionEngine.getState();
     setFilterValues((current) => ({
       ...Object.fromEntries(Object.entries(current).filter(([name]) => pageByVisual.get(name) !== page || (scope !== true && !scope.includes(name)))),
       ...Object.fromEntries(Object.values(after.activeFilters)
@@ -1584,13 +1587,13 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
           hide.length = 0;
         }
       }
-      if (action.reset) {resetPage(page, action.reset);}
+      if (action.reset) {resetPage(page, action.reset, action.filters);}
       setBookmarkNotice(skippedBookmarkItems(missing));
       setToggled({ page, steps: [...steps, { show, hide, choice, source: sourceVisualName }] });
     }
     if (action.kind === 'back') {
       show(interactionEngine.goBack());
-    } else if (action.kind === 'apply') {
+    } else if (action.kind === 'apply' || action.kind === 'withheld') {
       return;
     } else if (action.kind === 'clear') {
       const before = interactionEngine.getState();
@@ -1962,13 +1965,15 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
                 {reportAction ? (
                   <ReportActionButton
                     action={reportAction}
-                    disabledReason={reportAction.kind === 'apply' ? tr('Las segmentaciones ya se aplican al elegir un valor', 'Slicers already apply when you choose a value') : reportAction.kind === 'page' && !reportAction.targetPageId ? tr('La página de destino está vacía', 'The destination page is empty') : reportAction.kind === 'drillthrough' && !(
+                    disabledReason={reportAction.kind === 'withheld' ? tr('No disponible en este informe', 'Not available in this report') : reportAction.kind === 'apply' ? tr('Las segmentaciones ya se aplican al elegir un valor', 'Slicers already apply when you choose a value') : reportAction.kind === 'page' && !reportAction.targetPageId ? tr('La página de destino está vacía', 'The destination page is empty') : reportAction.kind === 'drillthrough' && !(
                       drillthroughSelection?.pageId === selectedPage
                       && reportAction.fields.includes(drillthroughSelection.field)
                     ) ? `${tr('Selecciona un valor de', 'Select a value of')} ${reportAction.fields.join(tr(' o ', ' or '))} ${tr('para habilitar', 'to enable')}` : undefined}
                     label={reportActionLabel(spec)}
                     onActivate={() => handleReportAction(spec.name, reportAction)}
-                  />
+                  >
+                    {spec.kind === 'image' && !spec.image?.href ? element : undefined}
+                  </ReportActionButton>
                 ) : ['decomposition_tree', 'key_influencers', 'qna'].includes(spec.kind)
                   && !hasUnavailableVisualData(payload.results, spec.name) ? (
                   <React.Suspense fallback={<p role="status">{tr('Cargando análisis…', 'Loading analysis…')}</p>}>

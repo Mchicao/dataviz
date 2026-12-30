@@ -1,5 +1,6 @@
-use crate::model::{PagePresentation, VisualPresentation};
-use crate::pbir::{hex_id, page_id, shown_title, visual_id};
+use crate::adapter::{condition_filter, interaction_filter_target};
+use crate::model::{FilterCondition, PagePresentation, SemanticModel, VisualPresentation};
+use crate::pbir::{hex_id, is_unreadable, page_id, shown_title, visual_id, visual_type_mapping};
 use dataviz_powerbi_compiler::pbir_format::{bool_literal, literal_expr, text_literal};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,24 +22,22 @@ pub(crate) struct SavedPage {
     visuals: BTreeMap<String, SavedVisual>,
 }
 
+fn saved_filter(filter: &Value) -> Value {
+    let mut saved = json!({
+        "name": filter["name"],
+        "type": filter["type"],
+        "expression": filter["field"],
+        "howCreated": ADDED_BY_USER,
+    });
+    if filter["filter"].is_object() {
+        saved["filter"] = filter["filter"].clone();
+    }
+    saved
+}
+
 fn saved_filters(document: &Value) -> Vec<Value> {
     let filters = document["filterConfig"]["filters"].as_array();
-    filters
-        .into_iter()
-        .flatten()
-        .map(|filter| {
-            let mut saved = json!({
-                "name": filter["name"],
-                "type": filter["type"],
-                "expression": filter["field"],
-                "howCreated": ADDED_BY_USER,
-            });
-            if filter["filter"].is_object() {
-                saved["filter"] = filter["filter"].clone();
-            }
-            saved
-        })
-        .collect()
+    filters.into_iter().flatten().map(saved_filter).collect()
 }
 
 impl SavedPage {
@@ -71,6 +70,112 @@ impl SavedPage {
     }
 }
 
+struct ChosenFilter {
+    visual: String,
+    is_slicer: bool,
+    native: Value,
+}
+
+fn writes_slicer(visual: &VisualPresentation, field: &Value, model: &SemanticModel) -> bool {
+    let is_native = matches!(
+        visual_type_mapping(visual, &[]),
+        Some(("slicer" | "advancedSlicerVisual", _))
+    );
+    let [binding] = visual.bindings.as_slice() else {
+        return false;
+    };
+    let column = &field["Column"];
+    is_native
+        && interaction_filter_target(model, &binding.field_name).is_some_and(
+            |(kind, entity, name)| {
+                kind == "column"
+                    && column["Property"] == name.as_str()
+                    && column["Expression"]["SourceRef"]["Entity"] == entity.as_str()
+            },
+        )
+}
+
+fn chosen_filters(
+    parameters: &Value,
+    page: &PagePresentation,
+    model: &SemanticModel,
+) -> Option<Vec<ChosenFilter>> {
+    let mut chosen = Vec::new();
+    let filters = match &parameters["active_filters"] {
+        Value::Null => return Some(chosen),
+        filters => filters.as_array()?,
+    };
+    for filter in filters {
+        let condition: FilterCondition = serde_json::from_value(filter.clone()).ok()?;
+        let is_slicer = condition.is_interactive_slicer;
+        let owners = if is_slicer {
+            std::slice::from_ref(&condition.filter_id)
+        } else {
+            condition.target_visual_ids.as_slice()
+        };
+        if owners.is_empty() {
+            return None;
+        }
+        for owner in owners {
+            let visual = page
+                .visuals
+                .iter()
+                .find(|visual| visual.visual_id == *owner && !is_unreadable(visual))?;
+            let key = format!("bookmark:{}:{owner}", condition.filter_id);
+            let mut losses = Vec::new();
+            let native = condition_filter(&key, model, &condition, &mut losses)?;
+            let [clause] = native["filter"]["Where"].as_array()?.as_slice() else {
+                return None;
+            };
+            let is_plain = ["In", "Comparison"]
+                .iter()
+                .any(|kind| clause["Condition"][*kind].is_object());
+            let is_kept = if is_slicer {
+                writes_slicer(visual, &native["field"], model)
+            } else {
+                !visual.bindings.is_empty() && !visual.intent.contains("slicer")
+            };
+            if !losses.is_empty() || !is_plain || !is_kept || !native["field"]["Column"].is_object()
+            {
+                return None;
+            }
+            chosen.push(ChosenFilter {
+                visual: owner.clone(),
+                is_slicer,
+                native,
+            });
+        }
+    }
+    Some(chosen)
+}
+
+fn choose(general: &mut Value, filter: &Value) {
+    if !general.is_array() {
+        *general = json!([]);
+    }
+    let Some(entries) = general.as_array_mut() else {
+        return;
+    };
+    for entry in entries.iter_mut() {
+        if let Some(properties) = entry["properties"].as_object_mut() {
+            properties.shift_remove("filter");
+        }
+    }
+    entries.retain(|entry| {
+        entry["properties"]
+            .as_object()
+            .is_none_or(|item| !item.is_empty())
+    });
+    let place = entries
+        .iter()
+        .position(|entry| entry.get("selector").is_none() && entry["properties"].is_object());
+    let place = place.unwrap_or_else(|| {
+        entries.insert(0, json!({"properties": {}}));
+        0
+    });
+    entries[place]["properties"]["filter"] = json!({"filter": filter});
+}
+
 pub(crate) struct Bookmark {
     name: String,
     label: String,
@@ -81,6 +186,7 @@ pub(crate) struct Bookmark {
     hidden: BTreeSet<String>,
     resets_data: bool,
     reset_visuals: Option<BTreeSet<String>>,
+    chosen: Vec<ChosenFilter>,
 }
 
 impl Bookmark {
@@ -90,6 +196,7 @@ impl Bookmark {
         visual: &VisualPresentation,
         page: &PagePresentation,
         pages: &[PagePresentation],
+        model: &SemanticModel,
     ) -> Option<Self> {
         if action["kind"] != "bookmark" {
             return None;
@@ -125,6 +232,16 @@ impl Bookmark {
                 return None;
             }
         }
+        let chosen = chosen_filters(parameters, &pages[place], model)?;
+        let is_reset = |filter: &ChosenFilter| {
+            resets_data
+                && reset_visuals
+                    .as_ref()
+                    .is_none_or(|names| names.contains(&filter.visual))
+        };
+        if !chosen.iter().all(is_reset) {
+            return None;
+        }
         let label = [
             parameters["label"].as_str().unwrap_or(""),
             shown_title(visual),
@@ -144,6 +261,7 @@ impl Bookmark {
             hidden,
             resets_data,
             reset_visuals,
+            chosen,
         })
     }
 
@@ -183,13 +301,23 @@ impl Bookmark {
             }
             let mut container = json!({"singleVisual": {"visualType": found.kind}});
             if resets {
-                container["singleVisual"]["objects"] = if found.objects.is_empty() {
+                let mut objects = found.objects.clone();
+                let mut filters = found.filters.clone();
+                for chosen in self.chosen.iter().filter(|chosen| chosen.visual == *id) {
+                    if chosen.is_slicer {
+                        let general = objects.entry("general").or_insert(Value::Null);
+                        choose(general, &chosen.native["filter"]);
+                    } else {
+                        filters.push(saved_filter(&chosen.native));
+                    }
+                }
+                container["singleVisual"]["objects"] = if objects.is_empty() {
                     json!({})
                 } else {
-                    json!({"merge": found.objects})
+                    json!({"merge": objects})
                 };
-                if !found.filters.is_empty() {
-                    container["filters"] = json!({"byExpr": found.filters});
+                if !filters.is_empty() {
+                    container["filters"] = json!({"byExpr": filters});
                 }
             }
             if is_hidden || (changes_view && !is_shown && found.is_hidden) {

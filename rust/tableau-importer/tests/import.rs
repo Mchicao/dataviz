@@ -689,6 +689,44 @@ fn versioned_zone_attributes_and_texts_are_read() {
 }
 
 #[test]
+fn quick_filter_cards_keep_the_mode_they_were_shown_in() {
+    let doc = import(
+        "<workbook><dashboards><dashboard name='Main'><zones>
+          <zone id='1' type-v2='filter' mode='dropdown' param='[ds].[none:Region:nk]' x='10' y='20' w='300' h='40'/>
+          <zone id='2' type='filter' mode='Radiolist' param='[ds].[yr:Order Date:ok]'/>
+          <zone id='3' type-v2='filter' param='[ds].[none:Department:nk]'/>
+          <zone id='4' type-v2='paramctrl' mode='slider' param='[Parameters].[Target]'/>
+          <zone id='5' type-v2='text' mode='dropdown'><formatted-text><run>Note</run></formatted-text></zone>
+        </zones></dashboard></dashboards></workbook>",
+    );
+    let dashboard = descend(&doc["root"], "Main").unwrap();
+    let controls = dashboard["attributes"]["controls"].as_array().unwrap();
+    assert_eq!(controls.len(), 4);
+    let bare = json!({"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0, "z_index": 0, "layout_mode": "tiled"});
+    assert_eq!(
+        controls[0],
+        json!({
+            "field": "none:Region:nk",
+            "title": "none:Region:nk",
+            "type": "filter",
+            "layout": {"x": 10.0, "y": 20.0, "width": 300.0, "height": 40.0, "z_index": 0, "layout_mode": "tiled"},
+            "datasource": "ds",
+            "mode": "dropdown",
+        })
+    );
+    assert_eq!(controls[1]["field"], "none:Order Date (year):ok");
+    assert_eq!(controls[1]["mode"], "radiolist");
+    assert_eq!(
+        controls[2],
+        json!({"field": "none:Department:nk", "title": "none:Department:nk", "type": "filter", "layout": bare, "datasource": "ds"})
+    );
+    assert_eq!(
+        controls[3],
+        json!({"parameter": "Target", "title": "Target", "type": "paramctrl", "layout": bare, "mode": "slider"})
+    );
+}
+
+#[test]
 fn blended_sheets_keep_the_owner_of_every_pill_and_their_links() {
     let doc = import(
         "<workbook><datasources><datasource name='Sales'>

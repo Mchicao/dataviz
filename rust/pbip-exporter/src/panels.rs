@@ -384,6 +384,19 @@ fn follow_navigation(action: &mut Value, split: &Split) {
             ids.extend(split.added.iter().map(|id| json!(id)));
         }
     }
+    let filters = action
+        .get_mut("parameters")
+        .and_then(|parameters| parameters.get_mut("active_filters"))
+        .and_then(Value::as_array_mut);
+    for filter in filters.into_iter().flatten() {
+        if let Some(ids) = filter
+            .get_mut("target_visual_ids")
+            .and_then(Value::as_array_mut)
+            && ids.iter().any(|id| id == split.source.as_str())
+        {
+            ids.extend(split.added.iter().map(|id| json!(id)));
+        }
+    }
 }
 
 pub(crate) fn follow_panels(interaction: &mut InteractionIR, splits: &[Split]) {

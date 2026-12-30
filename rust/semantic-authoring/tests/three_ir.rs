@@ -399,6 +399,42 @@ fn bookmark_reset_parameters_are_typed() {
 }
 
 #[test]
+fn bookmark_saved_filters_are_typed_and_kept_exact() {
+    let slicer = json!({"filter_id":"v1","name":"Region","target_field":"Sales.Region","operator":"in","values":["Select West from Table"],"scope":"page","target_visual_ids":["v2"],"is_interactive_slicer":true});
+    let visual = json!({"filter_id":"bookmark:v2:1","name":"Year","target_field":"Sales.Year","operator":"greater_than","values":[2020],"scope":"visual","target_visual_ids":["v2"],"is_interactive_slicer":false});
+    let with = |filter: &Value, key: &str, value: Value| {
+        let mut changed = filter.clone();
+        changed[key] = value;
+        json!([changed])
+    };
+    let check = |parameters: Value| {
+        let page = json!({"page_id":"p1","navigations":[{"action_id":"n","trigger_source_id":"v1","kind":"bookmark","target_page_id":null,"parameters":parameters}]});
+        coherence(base_presentation(), interaction_page(page))
+    };
+    for (filters, accepted) in [
+        (json!([slicer, visual]), true),
+        (json!([]), false),
+        (Value::Null, false),
+        (json!([slicer, slicer]), false),
+        (with(&visual, "scope", json!("page")), false),
+        (with(&visual, "target_visual_ids", json!([])), false),
+        (with(&slicer, "scope", json!("workbook")), false),
+        (with(&slicer, "operator", json!("top_n")), false),
+        (with(&slicer, "values", json!([])), false),
+        (with(&slicer, "values", json!([["West"]])), false),
+        (with(&slicer, "extra", json!(1)), false),
+    ] {
+        let response = check(json!({"resets_data":true,"active_filters":filters}));
+        assert_eq!(outcome(&response).0 == "ok", accepted, "{response}");
+    }
+    let alone = check(json!({"active_filters":[slicer]}));
+    assert_ne!(outcome(&alone).0, "ok");
+    let label = "Select West from Table";
+    let scanned = check(json!({"resets_data":true,"label":label,"active_filters":[slicer]}));
+    assert_ne!(outcome(&scanned).0, "ok");
+}
+
+#[test]
 fn coherence_accepts_falsy_links_and_ambiguous_unqualified_fields() {
     let page = json!({"page_id": "p1",
         "drills": [{"drill_id": "d", "target_visual_id": "v1", "drill_through_page_id": 0}],

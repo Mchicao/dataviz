@@ -447,8 +447,19 @@ impl AuthoringReadStore for Fake {
         _: &str,
         id: &str,
     ) -> ServiceResult<Value> {
-        Ok(json!({"id":id}))
+        Ok(saved_version(id))
     }
+}
+
+fn saved_version(id: &str) -> Value {
+    let intents = match id {
+        "open" => json!([]),
+        "secured" => json!([{"name":"r"}]),
+        _ => return json!({"id":id}),
+    };
+    json!({"id":id,"semantic":{"rls_intents":intents},"interaction":{"pages":[{"navigations":[
+        {"kind":"back"},
+        {"kind":"bookmark","parameters":{"active_filters":[{"values":["Sentinel"]}]}}]}]}})
 }
 
 #[async_trait]
@@ -483,7 +494,9 @@ impl PublicationService for Fake {
         Ok(json!({"candidate_id":id,"active":true}))
     }
     async fn review_candidate(&self, _: &Principal, id: &str) -> ServiceResult<Value> {
-        Ok(json!({"id":id}))
+        Ok(
+            json!({"id":id,"diff":{"base":{"ir":saved_version("open")},"target":{"ir":saved_version(id)}}}),
+        )
     }
 }
 
@@ -1167,6 +1180,21 @@ async fn scoped_history_cursor_and_access_rechecks_guard_each_page() {
     let res = get(&app, &format!("{HISTORY}/v1"), "reader").await;
     res.error(403, "ACCESS_DENIED");
     assert!(!res.text.contains("v1"));
+}
+
+#[tokio::test]
+async fn secured_versions_never_deliver_the_values_a_bookmark_saved() {
+    let app = build_router(setup().0);
+    for path in [HISTORY, "/api/publication-candidates"] {
+        let open = get(&app, &format!("{path}/open"), "reader").await;
+        assert_eq!(open.status, 200, "{path}");
+        assert!(open.text.contains("Sentinel"), "{path}");
+        let secured = get(&app, &format!("{path}/secured"), "reader").await;
+        assert_eq!(secured.status, 200, "{path}");
+        assert!(!secured.text.contains("Sentinel"), "{path}");
+        assert!(!secured.text.contains("active_filters"), "{path}");
+        assert!(secured.text.contains("back"), "{path}");
+    }
 }
 
 #[tokio::test]

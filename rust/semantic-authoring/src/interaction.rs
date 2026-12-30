@@ -4,7 +4,8 @@ use crate::ir::{
     parsed_items, record, safe_properties, scalar_items, string_items, text_or,
 };
 use crate::presentation::{apply_identity, parse_kind};
-use crate::value::{Budget, EngineError, Keyed, check_keys, py_repr, py_str, string};
+use crate::safety::scan_properties;
+use crate::value::{Budget, EngineError, Keyed, Object, check_keys, py_repr, py_str, string};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -31,6 +32,15 @@ const FILTER_OPERATORS: &[&str] = &[
     "not_ends_with",
     "top_n",
 ];
+const SAVED_FILTER_OPERATORS: &[&str] = &[
+    "in",
+    "between",
+    "greater_than",
+    "greater_than_or_equals",
+    "less_than",
+    "less_than_or_equals",
+];
+const SAVED_FILTERS: &str = "active_filters";
 const FILTER_SCOPES: &[&str] = &["visual", "page", "workbook"];
 const CROSS_FILTER_BEHAVIORS: &[&str] = &["filter", "highlight", "none"];
 const TOOLTIP_KINDS: &[&str] = &["default", "custom_fields", "report_page"];
@@ -280,12 +290,16 @@ fn parse_tooltip(raw: &Value) -> Result<Value, String> {
 fn parse_navigation(raw: &Value) -> Result<Value, String> {
     let label = "navigation action";
     let object = keyed_object(raw, NAVIGATION_KEYS, label)?;
+    let mut saved = None;
     if object.get("kind").and_then(Value::as_str) == Some("bookmark")
         && let Some(Value::Object(parameters)) = object.get("parameters")
     {
         flag_or(parameters, "resets_data", false, "bookmark parameters")?;
         for key in ["show", "hide", "reset_visuals"] {
             string_items(parameters, key, "bookmark parameters")?;
+        }
+        if parameters.contains_key(SAVED_FILTERS) {
+            saved = Some(parse_saved_filters(parameters)?);
         }
     }
     Ok(record(vec![
@@ -302,9 +316,177 @@ fn parse_navigation(raw: &Value) -> Result<Value, String> {
         ("target_url", any_or_null(object, "target_url")),
         (
             "parameters",
-            safe_properties(object, "parameters", "navigation parameters")?,
+            navigation_parameters(object, saved, "navigation parameters")?,
         ),
     ]))
+}
+
+fn navigation_parameters(
+    object: &Object,
+    saved: Option<Value>,
+    context: &str,
+) -> Result<Value, String> {
+    let Some(saved) = saved else {
+        return safe_properties(object, "parameters", context);
+    };
+    let mut parameters = object["parameters"].clone();
+    parameters[SAVED_FILTERS] = Value::Null;
+    scan_properties(&parameters, context)?;
+    parameters[SAVED_FILTERS] = saved;
+    Ok(parameters)
+}
+
+fn parse_saved_filters(parameters: &Object) -> Result<Value, String> {
+    let label = "bookmark parameters";
+    let filters = parsed_items(parameters, SAVED_FILTERS, label, parse_filter_condition)?;
+    let items = filters.as_array().map(Vec::as_slice).unwrap_or_default();
+    if items.is_empty() || parameters.get("resets_data") != Some(&Value::Bool(true)) {
+        return Err("bookmark active_filters require filters and resets_data".into());
+    }
+    let mut ids = HashSet::new();
+    for filter in items {
+        let is_slicer = filter["is_interactive_slicer"] == true;
+        let targets = filter["target_visual_ids"].as_array().map_or(0, Vec::len);
+        let has_its_scope = if is_slicer {
+            filter["scope"] == "page"
+        } else {
+            filter["scope"] == "visual" && targets == 1
+        };
+        let is_supported = filter["operator"]
+            .as_str()
+            .is_some_and(|operator| SAVED_FILTER_OPERATORS.contains(&operator));
+        let has_values = filter["values"]
+            .as_array()
+            .is_some_and(|values| !values.is_empty());
+        if !has_its_scope || !is_supported || !has_values {
+            return Err("bookmark active_filters hold an unsupported filter".into());
+        }
+        if !ids.insert(id_of(filter, "filter_id")) {
+            return Err("bookmark active_filters repeat a filter_id".into());
+        }
+    }
+    Ok(filters)
+}
+
+pub fn is_row_secured(semantic: &Value) -> bool {
+    semantic["rls_intents"]
+        .as_array()
+        .is_none_or(|intents| !intents.is_empty())
+}
+
+fn carries_saved_filters(value: &Value) -> bool {
+    value["parameters"].get(SAVED_FILTERS).is_some()
+}
+
+pub fn drop_saved_filters(value: &mut Value) -> bool {
+    match value {
+        Value::Array(items) => {
+            let before = items.len();
+            items.retain(|item| !carries_saved_filters(item));
+            let mut is_changed = items.len() != before;
+            for item in items {
+                is_changed |= drop_saved_filters(item);
+            }
+            is_changed
+        }
+        Value::Object(entries) => {
+            let mut is_changed = entries.shift_remove(SAVED_FILTERS).is_some();
+            for item in entries.values_mut() {
+                if carries_saved_filters(item) {
+                    *item = Value::Null;
+                    is_changed = true;
+                } else {
+                    is_changed |= drop_saved_filters(item);
+                }
+            }
+            is_changed
+        }
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct Contents {
+    has_saved_filters: bool,
+    has_model: bool,
+    is_secured: bool,
+}
+
+impl Contents {
+    fn read(&mut self, value: &Value) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| self.read(item)),
+            Value::Object(entries) => {
+                self.has_saved_filters |= entries.contains_key(SAVED_FILTERS);
+                if entries.contains_key("rls_intents") {
+                    self.has_model = true;
+                    self.is_secured |= is_row_secured(value);
+                }
+                entries.values().for_each(|item| self.read(item));
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn withhold_saved_filters(response: &mut Value) {
+    let mut contents = Contents::default();
+    contents.read(response);
+    if contents.has_saved_filters && (contents.is_secured || !contents.has_model) {
+        drop_saved_filters(response);
+    }
+}
+
+#[test]
+fn responses_keep_saved_filters_only_when_every_model_is_open() {
+    use serde_json::json;
+    let version = |intents: Value| {
+        json!({"semantic":{"rls_intents":intents},"interaction":{"pages":[{"navigations":[
+            {"kind":"bookmark","parameters":{"active_filters":[{"values":["Secret"]}]}}]}]}})
+    };
+    let open = version(json!([]));
+    let secured = version(json!([{"name":"r"}]));
+    let mut unknown = open.clone();
+    unknown["semantic"] = json!({"id":"m"});
+    for (response, is_kept) in [
+        (open.clone(), true),
+        (secured.clone(), false),
+        (json!({"base":open,"candidate":secured}), false),
+        (unknown, false),
+    ] {
+        let mut found = response.clone();
+        withhold_saved_filters(&mut found);
+        assert_eq!(found == response, is_kept, "{found}");
+        assert_eq!(found.to_string().contains("Secret"), is_kept);
+    }
+}
+
+#[test]
+fn secured_documents_lose_every_saved_filter() {
+    use serde_json::json;
+    let action = |id: &str| json!({"action_id":id,"kind":"bookmark","parameters":{"resets_data":true,"active_filters":[{"values":["Secret"]}]}});
+    let plain = json!({"action_id":"b","kind":"bookmark","parameters":{"resets_data":true}});
+    let mut document = json!({
+        "pages":[{"page_id":"p","navigations":[action("a"),plain,action("c")]}],
+        "operations":[{"op":"add","value":action("d")},{"op":"set","path":"parameters","value":{"active_filters":["Secret"]}}],
+    });
+    assert!(drop_saved_filters(&mut document));
+    assert_eq!(
+        document,
+        json!({
+            "pages":[{"page_id":"p","navigations":[plain]}],
+            "operations":[{"op":"add","value":null},{"op":"set","path":"parameters","value":{}}],
+        })
+    );
+    assert!(!drop_saved_filters(&mut document));
+    for (semantic, expected) in [
+        (json!({"rls_intents":[]}), false),
+        (json!({"rls_intents":[{"name":"r"}]}), true),
+        (json!({}), true),
+        (Value::Null, true),
+    ] {
+        assert_eq!(is_row_secured(&semantic), expected);
+    }
 }
 
 pub fn parse_page_interactions(raw: &Value) -> Result<Value, String> {

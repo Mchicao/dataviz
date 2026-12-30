@@ -166,6 +166,90 @@ test "a bookmark reset names the visuals of the page it opens" {
     assert items_of(at(found[2], ["parameters", "reset_visuals"])).contains(text_json("q::v"))
 }
 
+priv fn saved_value(visual: str, slicer: bool, property: str, condition: str) -> str {
+    let field = "{\"Column\":{\"Expression\":{\"SourceRef\":{\"Entity\":\"Region\"}},\"Property\":\"$property\"}}"
+    let filter = "{\"From\":[{\"Name\":\"f\",\"Entity\":\"Region\",\"Type\":0}],\"Where\":[{\"Condition\":$condition}]}"
+    "{\"visual\":\"$visual\",\"slicer\":$slicer,\"field\":$field,\"filter\":$filter}"
+}
+
+priv fn saved_operand(property: str) -> str {
+    "{\"Column\":{\"Expression\":{\"SourceRef\":{\"Source\":\"f\"}},\"Property\":\"$property\"}}"
+}
+
+priv fn saved_list(property: str, literals: Vec<str>) -> str {
+    let rows: Vec<str> = ["[{\"Literal\":{\"Value\":\"$literal\"}}]" for literal in literals]
+    "{\"In\":{\"Expressions\":[${saved_operand(property)}],\"Values\":[${std.text.join(rows, ",")}]}}"
+}
+
+priv fn saved_comparison(property: str, kind: u64, value: str) -> str {
+    "{\"Comparison\":{\"ComparisonKind\":$kind,\"Left\":${saved_operand(property)},\"Right\":{\"Literal\":{\"Value\":\"$value\"}}}}"
+}
+
+priv fn saved_node(name: str, native: str, raw: str) -> str {
+    ",{\"k\":\"visual\",\"t\":\"visual\",\"n\":\"$name\",\"i\":\"s\",\"a\":{\"visual_type\":\"$native\",\"visual_id\":\"$name\",\"projections\":null},\"r\":$raw,\"c\":[]}"
+}
+
+priv fn saved_bookmark(filters: Vec<str>, extra: str, secured: bool) -> std.json.Value fails { Fail } {
+    let action = "{\"kind\":\"bookmark\",\"label\":\"Go\",\"resets_data\":true,\"saved_filters\":[${std.text.join(filters, ",")}]$extra}"
+    let total = r#"{"kind":"Measure","entity":"Sales","property":"Total","role":"Values"}"#
+    let added = saved_node("s", "slicer", r#"{"pbix_bindings":[{"kind":"Column","entity":"Region","property":"Name","role":"Values"}]}"#)
+    added.push(saved_node("b", "actionButton", "{\"pbix_action\":$action}"))
+    added.push(saved_node("h", "card", "{\"pbix_hidden\":true,\"pbix_bindings\":[$total]}"))
+    if secured { added.push(r#",{"k":"opaque","t":"security_role","n":"Team","i":"s","a":{},"r":null,"c":[]}"#) }
+    let source = SORTED_REQUEST.replace("NATIVE", "clusteredColumnChart")
+        .replace("BINDINGS", "{\"kind\":\"Column\",\"entity\":\"Region\",\"property\":\"Name\",\"role\":\"Category\"},${total.replace("Values", "Y")}")
+        .replace("ORDER", "").replace("\"c\":[11]", "\"c\":[11,12,13,14]").replace("],\"variation_levels\"", "$added],\"variation_levels\"")
+        .replace(r#"{"name":"Kind","expr":null}"#, r#"{"name":"Kind","expr":null},{"name":"Full.Name","expr":null}"#)
+    read(run(source).to_str() catch { std.Malformed { .. } => "null" })?
+}
+
+test "a bookmark applies its saved values to their real scope" {
+    let output = saved_bookmark([
+        saved_value("s", true, "Name", saved_list("Name", ["'West'", "null"])),
+        saved_value("v", false, "Rank", saved_comparison("Rank", 1, "3L")),
+        saved_value("v", false, "Kind", saved_comparison("Kind", 0, "'Online'")),
+    ], ",\"reset_visuals\":[\"s\",\"v\"]", false)?
+    let found = items_of(at(output, ["interaction", "pages"]))[0].clone()
+    let expected = r#"{"label":"Go","resets_data":true,"reset_visuals":["p::s","p::v"],"active_filters":[{"filter_id":"bookmark:p::v:0","name":"Rank","target_field":"Region.Rank","operator":"greater_than","values":[3],"scope":"visual","target_visual_ids":["p::v"],"is_interactive_slicer":false},{"filter_id":"bookmark:p::v:1","name":"Kind","target_field":"Region.Kind","operator":"in","values":["Online"],"scope":"visual","target_visual_ids":["p::v"],"is_interactive_slicer":false},{"filter_id":"p::s","name":"Name","target_field":"Region.Name","operator":"in","values":["West",null],"scope":"page","target_visual_ids":["p::v","p::b","p::h"],"is_interactive_slicer":true}]}"#
+    assert equal(at(items_of(at(found, ["navigations"]))[0], ["parameters"]), read(expected)?)
+    assert !at(output, ["notes"]).encode().contains("could not be converted")
+}
+
+test "a bookmark is dropped whole when one saved value cannot apply" {
+    let good = saved_value("s", true, "Name", saved_list("Name", ["'Secret'"]))
+    let named = saved_list("Name", ["'Secret'"])
+    let dropped = "p::b: its action could not be converted (bookmark changes data state)"
+    for bad in [
+        saved_value("s", true, "Kind", saved_list("Kind", ["'Secret'"])),
+        saved_value("v", true, "Name", named),
+        saved_value("s", false, "Name", named),
+        saved_value("h", false, "Name", named),
+        saved_value("gone", false, "Name", named),
+        saved_value("v", false, "Absent", saved_list("Absent", ["'Secret'"])),
+        saved_value("v", false, "Full.Name", saved_list("Full.Name", ["'Secret'"])),
+        saved_value("v", false, "Name", "{\"Not\":{\"Expression\":$named}}"),
+        saved_value("v", false, "Name", "{\"Contains\":{\"Left\":${saved_operand("Name")},\"Right\":{\"Literal\":{\"Value\":\"'Secret'\"}}}}"),
+        saved_value("v", false, "Name", saved_list("Name", [])),
+    ] {
+        let output = saved_bookmark([good.clone(), bad.clone()], "", false)?
+        assert items_of(at(items_of(at(output, ["interaction", "pages"]))[0], ["navigations"])).is_empty()
+        assert items_of(at(output, ["notes"])).contains(text_json(dropped))
+        assert !output.encode().contains("Secret")
+    }
+    let lost = saved_bookmark([good], ",\"target_page\":\"lost\"", false)?
+    assert items_of(at(items_of(at(lost, ["interaction", "pages"]))[0], ["navigations"])).is_empty()
+}
+
+test "a bookmark of a secured report never carries its values" {
+    let output = saved_bookmark([saved_value("s", true, "Name", saved_list("Name", ["'Secret'"]))], ",\"visibility\":{\"shown\":[\"h\"],\"hidden\":[\"v\"]}", true)?
+    assert items_of(at(items_of(at(output, ["interaction", "pages"]))[0], ["navigations"])).is_empty()
+    assert items_of(at(output, ["notes"])).contains(text_json("p::b: its action could not be converted (the report limits which rows each person can see)"))
+    assert !output.encode().contains("Secret")
+    let kept = saved_bookmark([], "", true)?
+    let found = items_of(at(items_of(at(kept, ["interaction", "pages"]))[0], ["navigations"]))[0].clone()
+    assert equal(at(found, ["parameters"]), read(r#"{"label":"Go","resets_data":true}"#)?)
+}
+
 test "a bookmark navigator lists its convertible bookmarks" {
     let actions = r#"[{"kind":"bookmark","target_page":"p","fields":[],"reason":null,"label":"Hide","visibility":{"shown":[],"hidden":["v"]}},{"kind":"bookmark","target_page":null,"fields":[],"reason":"bookmark changes data state","label":"Data"},{"kind":"bookmark","target_page":"p","fields":[],"reason":null,"label":"Show","visibility":{"shown":["v"],"hidden":[]}}]"#
     let output = sorted_answer_with("bookmarkNavigator", "Category=Kind", "", ",\"pbix_navigator\":$actions")?

@@ -158,6 +158,58 @@ test "bookmarks show, hide and reset the same visuals" {
     assert compact_json(at_path(saved_visual(reset, "chart"), "objects")) == "{}"
 }
 
+priv fn choice(slicer: bool, operator: str, chosen: str) -> str {
+    let id = if slicer { "sides" } else { "bookmark:chart:0" }
+    let field = if slicer { "T.Side" } else { "T.Number" }
+    let scope = if slicer { "page" } else { "visual" }
+    "{\"filter_id\":\"$id\",\"name\":\"Pick\",\"target_field\":\"$field\",\"operator\":\"$operator\",\"values\":$chosen,\"scope\":\"$scope\",\"target_visual_ids\":[\"chart\"],\"is_interactive_slicer\":$slicer}"
+}
+
+priv fn exported_choice(filters: str, names: str) -> std.json.Value {
+    let parameters = "{\"label\":\"Pick\",\"resets_data\":true,\"reset_visuals\":$names,\"active_filters\":$filters}"
+    let action = "{\"trigger_source_id\":\"steps\",\"kind\":\"bookmark\",\"target_page_id\":null,\"parameters\":$parameters}"
+    let published = "${choice(true, "in", "[\"b\"]")},${choice(false, "less_than", "[9]").replace("bookmark:chart:0", "kept")}"
+    let actions = "{\"schema_version\":\"1.1.0\",\"pages\":[{\"page_id\":\"home\",\"navigations\":[$action],\"filters\":[$published]}]}"
+    any_value(project_output(STATE_MODEL, STATE_DATA, ",\"presentation\":$STATE_REPORT,\"interaction\":$actions"), "project")
+}
+
+test "a bookmark keeps the values it saved" {
+    let project = exported_choice("[${choice(false, "greater_than", "[1]")},${choice(true, "in", "[\"a\",null]")}]", "[\"sides\",\"chart\"]")
+    assert told_by(project, "interaction_bookmark").is_empty()
+    let group = values(state_file(project, "bookmarks.json"), "items")[0].clone()
+    let written = state_file(project, "${values(group, "children")[0].as_str() ?? ""}.bookmark.json")
+    let general = values(at_path(saved_visual(written, "sides"), "objects/merge"), "general")
+    let chosen = [entry.clone() for entry in general if !at_path(entry, "properties/filter").is_null()]
+    assert chosen.len() == 1 && any_value(chosen[0], "selector").is_null()
+    let clauses = values(at_path(chosen[0], "properties/filter/filter"), "Where")
+    assert clauses.len() == 1
+    assert compact_json(at_path(clauses[0], "Condition/In/Values")) == r#"[[{"Literal":{"Value":"'a'"}}],[{"Literal":{"Value":"null"}}]]"#
+    let containers = at_path(written, "explorationState/sections/${page_hash("Home")}/visualContainers")
+    let cards = values(at_path(any_value(containers, visual_hash("Home", "chart")), "filters"), "byExpr")
+    assert cards.len() == 2
+    assert compact_json(any_value(cards[0], "expression")).contains("Number")
+    let added = values(any_value(cards[1], "filter"), "Where")[0].clone()
+    assert compact_json(at_path(added, "Condition/Comparison/ComparisonKind")) == "1"
+    assert text(at_path(added, "Condition/Comparison/Right/Literal"), "Value", "") == "1L"
+}
+
+test "a bookmark that cannot be written exactly keeps its note" {
+    let all = r#"["sides","chart"]"#
+    let picked = choice(true, "in", r#"["a"]"#)
+    for (filters, names) in [
+        ("[${choice(true, "between", r#"["a","b"]"#)}]", all.clone()),
+        ("[$picked]", r#"["chart"]"#),
+        ("[${picked.replace("\"sides\"", "\"list\"")}]", r#"["list"]"#),
+        ("[${choice(true, "in", "[1]").replace("T.Side", "T.Number")}]", all.clone()),
+        ("[$picked,${choice(false, "in", "[1]").replace("[\"chart\"]", "[\"gone\"]")}]", all.clone()),
+        ("\"a\"", all.clone()),
+    ] {
+        let project = exported_choice(filters, names)
+        assert told_by(project, "interaction_bookmark") == ["home"]
+        assert trip_text(project, ".bookmark.json").is_empty()
+    }
+}
+
 test "a bookmark navigator lists only the bookmarks that work" {
     let project = state_project()
     assert trip_kind(project, "steps") == "bookmarkNavigator"

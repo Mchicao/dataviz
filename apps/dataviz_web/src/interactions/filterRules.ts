@@ -49,3 +49,8 @@ export function validateFilter(filter: FilterCondition): void {
   validateInteractionValues(filter.operator, filter.values);
   if (!filterTarget(filter).field) {throw new Error('Filter field is required');}
 }
+
+export function usableFilter(filter: FilterCondition): boolean {
+  try {validateFilter(filter);} catch {return false;}
+  return filter.values === undefined || Array.isArray(filter.values);
+}

@@ -647,11 +647,110 @@ test "bookmark with data returns its visuals to the authored state" {
     assert is_text(at(slicer_bookmark("{}", "{}"), "reason"), DATA_STATE)
 }
 
+priv const EAST: str = r#"{"In":{"Expressions":[{"Column":{"Expression":{"SourceRef":{"Source":"f"}},"Property":"Region"}}],"Values":[[{"Literal":{"Value":"'East'"}}]]}}"#
+
+priv fn region_query(condition: str) -> str {
+    "{\"Version\":2,\"From\":[{\"Name\":\"f\",\"Entity\":\"Geo\",\"Type\":0}],\"Where\":[{\"Condition\":$condition}]}"
+}
+
+priv fn general_card(condition: str) -> str {
+    "{\"general\":[{\"properties\":{\"filter\":{\"filter\":${region_query(condition)}}}}]}"
+}
+
+priv fn region_card(condition: str) -> str {
+    let field = r#"{"Column":{"Expression":{"SourceRef":{"Entity":"Geo"}},"Property":"Region"}}"#
+    "{\"name\":\"f\",\"type\":\"Categorical\",\"expression\":$field,\"howCreated\":1,\"filter\":${region_query(condition)}}"
+}
+
+priv fn region_after(kind: u64) -> str {
+    let field = r#"{"Column":{"Expression":{"SourceRef":{"Source":"f"}},"Property":"Region"}}"#
+    "{\"Comparison\":{\"ComparisonKind\":$kind,\"Left\":$field,\"Right\":{\"Literal\":{\"Value\":\"'M'\"}}}}"
+}
+
+priv fn saved_action(pages: Vec<std.json.Value>, options: str, state: str) -> std.json.Value {
+    let sections = std.BTreeMap.new<str, Section>()
+    for page in pages { sections.insert(shown(at(page, "name")), section(page)) }
+    let bookmarks = json("[{\"name\":\"b\",\"options\":$options,\"explorationState\":{\"activeSection\":\"p\",$state}}]")
+    bookmark_action(.Some("b"), Report { sections, pages: pages.clone(), bookmarks }, "p")
+}
+
+priv fn saved_slicer(native: str, options: str, page: str, visual: str, objects: str) -> std.json.Value {
+    let slicer = "{\"config\":{\"name\":\"s\",\"singleVisual\":{\"visualType\":\"$native\",\"objects\":${general_card(EAST)}}}}"
+    let card = r#"{"config":{"name":"v","singleVisual":{"visualType":"card"}}}"#
+    let pages: Vec<std.json.Value> = [json("{\"name\":\"$name\",\"visualContainers\":[$slicer,$card]}") for name in ["p", "q"]]
+    let state = "\"sections\":{\"$page\":{\"visualContainers\":{\"$visual\":{\"singleVisual\":{\"objects\":{\"merge\":$objects}}}}}}"
+    saved_action(pages, options, state)
+}
+
+test "bookmark carries the slicer values it saved" {
+    let west = EAST.replace("[[{\"Literal\":{\"Value\":\"'East'\"}}]]", "[[{\"Literal\":{\"Value\":\"'West'\"}}],[{\"Literal\":{\"Value\":\"'South'\"}}]]")
+    let column = r#"{"Column":{"Expression":{"SourceRef":{"Source":"f"}},"Property":"Region"}}"#
+    for native in ["slicer", "advancedSlicerVisual"] {
+        let returned = saved_slicer(native, "{}", "p", "s", general_card(EAST))
+        assert at(returned, "reason").is_null() && !has(returned, "saved_filters")
+        for condition in [west.clone(), region_after(1)] {
+            let saved = saved_slicer(native, "{}", "p", "s", general_card(condition))
+            assert at(saved, "reason").is_null() && is_bool(at(saved, "resets_data"), true)
+            let filters = list_or_empty(at(saved, "saved_filters"))
+            assert filters.len() == 1
+            assert is_text(at(filters[0], "visual"), "s") && is_bool(at(filters[0], "slicer"), true)
+            assert is_text(along(filters[0], ["field", "Column", "Property"]), "Region")
+            assert equal(at(head(along(filters[0], ["filter", "Where"])), "Condition"), json(condition))
+        }
+        let entry = "{\"properties\":{\"filter\":{\"filter\":${region_query(west)}}}}"
+        for objects in [
+            general_card(west).replace("{\"properties\"", "{\"selector\":{\"id\":\"default\"},\"properties\""),
+            "{\"general\":[$entry,$entry]}",
+            "{}",
+            general_card(west.replace("[$column]", "[$column,$column]")),
+            general_card("{\"Not\":{\"Expression\":$west}}"),
+            general_card("{\"And\":{\"Left\":${region_after(1)},\"Right\":${region_after(3)}}}"),
+            general_card(region_after(1).replace(r#"{"Literal":{"Value":"'M'"}}"#, r#"{"DateSpan":{}}"#)),
+        ] {
+            assert is_text(at(saved_slicer(native, "{}", "p", "s", objects), "reason"), DATA_STATE)
+        }
+        for (page, visual) in [("q", "s"), ("p", "v"), ("p", "gone")] {
+            let found = saved_slicer(native, "{}", page, visual, general_card(west))
+            assert is_text(at(found, "reason"), DATA_STATE) && !found.encode().contains("West")
+        }
+        for options in [r#"{"suppressData":true}"#, r#"{"applyOnlyToTargetVisuals":true,"targetVisualNames":["v"]}"#] {
+            let quiet = saved_slicer(native, options, "p", "s", general_card(west))
+            assert at(quiet, "reason").is_null() && !has(quiet, "saved_filters")
+        }
+    }
+}
+
+test "bookmark adds visual filters only beside unchanged ones" {
+    let authored = region_card(EAST)
+    let added = region_card(EAST.replace("East", "West"))
+    let page = json("{\"name\":\"p\",\"filters\":[],\"visualContainers\":[{\"filters\":[$authored],\"config\":{\"name\":\"v\",\"singleVisual\":{\"visualType\":\"card\"}}}]}")
+    let on_visual = "\"sections\":{\"p\":{\"visualContainers\":{\"v\":{\"filters\":FILTERS}}}}"
+    let kept = saved_action([page.clone()], "{}", on_visual.replace("FILTERS", "{\"byExpr\":[$authored]}"))
+    assert at(kept, "reason").is_null() && !has(kept, "saved_filters")
+    for order in ["$authored,$added", "$added,$authored"] {
+        let found = saved_action([page.clone()], "{}", on_visual.replace("FILTERS", "{\"byExpr\":[$order]}"))
+        let filters = list_or_empty(at(found, "saved_filters"))
+        assert at(found, "reason").is_null() && filters.len() == 1
+        assert is_bool(at(filters[0], "slicer"), false)
+        assert equal(along(filters[0], ["filter", "Where"]), along(json(added), ["filter", "Where"]))
+    }
+    let ranking = region_card(r#"{"In":{"Expressions":[],"Table":{}}}"#)
+    for state in [
+        on_visual.replace("FILTERS", "{\"byExpr\":[$added]}"),
+        on_visual.replace("FILTERS", "{\"byExpr\":[$authored,$ranking]}"),
+        on_visual.replace("FILTERS", "{\"byExpr\":[$authored,$added],\"byName\":[$added]}"),
+        "\"filters\":{\"byExpr\":[$added]},\"sections\":{}",
+        "\"sections\":{\"p\":{\"filters\":{\"byExpr\":[$added]}}}",
+    ] {
+        assert is_text(at(saved_action([page.clone()], "{}", state), "reason"), DATA_STATE)
+    }
+}
+
 test "bookmark ignores deleted sections and keeps the destination" {
     let source = r#"[{"name":"a","displayName":"Go","explorationState":{"activeSection":"gone","sections":{"old":{"visualContainers":{"removed":{}}}}}}]"#
     for target in ["p", "gone"] {
         let data = if target == "gone" { source.replace("\"old\"", "\"p\"") } else { source.replace("gone", target) }
-        let actions = pbir_navigator(json("{}"), json(data), [("p", false)], "p")
+        let actions = pbir_navigator(json("{}"), json(data), [json(r#"{"name":"p"}"#)], "p")
         assert shown(at(actions[0], "target_page")) == target
         assert at(actions[0], "reason").is_null() && at(actions[0], "visibility").is_null()
     }

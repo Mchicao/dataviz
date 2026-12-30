@@ -196,6 +196,48 @@ test "bookmark reset parameters are typed" {
     assert verdict(coherent(base_presentation(), interaction_text(page.replace("[\"v1\"]", "[1]")))?) != "ok/"
 }
 
+priv const SAVED_SLICER: str = r#"{"filter_id":"v1","name":"Region","target_field":"Sales.Region","operator":"in","values":["Select West from Table"],"scope":"page","target_visual_ids":["v2"],"is_interactive_slicer":true}"#
+priv const SAVED_VISUAL: str = r#"{"filter_id":"bookmark:v2:1","name":"Year","target_field":"Sales.Year","operator":"greater_than","values":[2020],"scope":"visual","target_visual_ids":["v2"],"is_interactive_slicer":false}"#
+
+priv fn saves(parameters: str) -> bool {
+    let page = "{\"page_id\":\"p1\",\"navigations\":[{\"action_id\":\"n\",\"trigger_source_id\":\"v1\",\"kind\":\"bookmark\",\"target_page_id\":null,\"parameters\":$parameters}]}"
+    let response = try coherent(base_presentation(), interaction_text(page))
+    response is .Ok(found) && verdict(found) == "ok/"
+}
+
+test "bookmark saved filters are typed" {
+    for (filters, accepted) in [
+        ("[$SAVED_SLICER,$SAVED_VISUAL]", true), ("[]", false), ("null", false), ("[$SAVED_SLICER,$SAVED_SLICER]", false),
+        ("[${SAVED_VISUAL.replace("\"visual\"", "\"page\"")}]", false), ("[${SAVED_VISUAL.replace("[\"v2\"]", "[]")}]", false),
+        ("[${SAVED_SLICER.replace("\"page\"", "\"workbook\"")}]", false), ("[${SAVED_SLICER.replace("\"in\"", "\"top_n\"")}]", false),
+        ("[${SAVED_SLICER.replace("[\"Select West from Table\"]", "[]")}]", false),
+        ("[${SAVED_SLICER.replace("[\"Select West from Table\"]", "[[\"West\"]]")}]", false),
+        ("[${SAVED_SLICER.replace("{\"filter_id\"", "{\"extra\":1,\"filter_id\"")}]", false),
+    ] {
+        assert saves("{\"resets_data\":true,\"active_filters\":$filters}") == accepted
+    }
+    assert !saves("{\"active_filters\":[$SAVED_SLICER]}")
+    assert !saves("{\"resets_data\":true,\"label\":\"Select West from Table\",\"active_filters\":[$SAVED_SLICER]}")
+}
+
+test "responses keep saved filters only when every model is open" {
+    let action = r#"{"kind":"bookmark","parameters":{"active_filters":[{"values":["Secret"]}]}}"#
+    let actions = "\"interaction\":{\"pages\":[{\"navigations\":[$action]}]}"
+    let open = "{\"semantic\":{\"rls_intents\":[]},$actions}"
+    let secured = "{\"semantic\":{\"rls_intents\":[{\"name\":\"r\"}]},$actions}"
+    for (response, kept) in [
+        (open.clone(), true), (secured.clone(), false), ("{\"base\":$open,\"candidate\":$secured}", false), ("{\"semantic\":{\"id\":\"m\"},$actions}", false),
+        ("{\"operations\":[{\"op\":\"add\",\"value\":$action},{\"value\":{\"active_filters\":[\"Secret\"]}}]}", false),
+    ] {
+        let found = withhold_saved_filters(std.json.Value.parse(response)?).encode()
+        assert found.contains("Secret") == kept
+        assert (found == std.json.Value.parse(response)?.encode()) == kept
+    }
+    for (semantic, expected) in [(r#"{"rls_intents":[]}"#, false), (r#"{"rls_intents":[{}]}"#, true), ("{}", true), ("null", true)] {
+        assert is_row_secured(std.json.Value.parse(semantic)?) == expected
+    }
+}
+
 test "coherence accepts falsy links and ambiguous unqualified fields" {
     let page = r#"{"page_id":"p1",
         "drills":[{"drill_id":"d","target_visual_id":"v1","drill_through_page_id":0}],

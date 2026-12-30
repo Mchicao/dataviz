@@ -1,6 +1,7 @@
 namespace dv.semantic_authoring
 
 pub const INTERACTION_SCHEMA_VERSION: str = "1.1.0"
+priv const SAVED_FILTERS: str = "active_filters"
 
 @derive(Copy, Eq)
 pub enum InteractionTarget {
@@ -128,9 +129,11 @@ priv fn parse_navigation(raw: std.json.Value) -> std.json.Value fails { Invalid 
     let label = "navigation action"
     keyed_object(raw, ["action_id", "trigger_source_id", "kind", "target_page_id", "target_url", "parameters"], label)?
     let parameters = member(raw, "parameters")
+    let saved: Option<std.json.Value> = .None
     if member(raw, "kind").as_str() == .Some("bookmark") && parameters.is_object() {
         let _ = flag_or(parameters, "resets_data", false, "bookmark parameters")?
         for key in ["show", "hide", "reset_visuals"] { string_items(parameters, key, "bookmark parameters")? }
+        if parameters.get_view(SAVED_FILTERS).is_some() { saved = .Some(parse_saved_filters(parameters)?) }
     }
     let out = Record.new()
     out.put("action_id", identifier(raw, "action_id", label)?)
@@ -138,8 +141,91 @@ priv fn parse_navigation(raw: std.json.Value) -> std.json.Value fails { Invalid 
     out.put("kind", enum_or(raw, "kind", ["page_nav", "url_nav", "back", "bookmark", "clear_filters", "apply_filters"], .None, label)?)
     out.put("target_page_id", member(raw, "target_page_id"))
     out.put("target_url", member(raw, "target_url"))
-    out.put("parameters", safe_properties(raw, "parameters", "navigation parameters")?)
+    if saved is .Some(filters) {
+        scan_properties(with_member(parameters, SAVED_FILTERS, std.json.Value.Null), "navigation parameters")?
+        out.put("parameters", with_member(parameters, SAVED_FILTERS, filters.clone()))
+    } else {
+        out.put("parameters", safe_properties(raw, "parameters", "navigation parameters")?)
+    }
     out.finish()
+}
+
+priv fn is_saved_operator(operator: str) -> bool {
+    match operator {
+        "in" | "between" | "greater_than" | "greater_than_or_equals" | "less_than" | "less_than_or_equals" => true,
+        _ => false,
+    }
+}
+
+priv fn parse_saved_filters(parameters: std.json.Value) -> std.json.Value fails { Invalid } {
+    let filters = parsed_items<Invalid>(parameters, SAVED_FILTERS, "bookmark parameters", parse_filter_condition)?
+    if filters.len() == 0 || member(parameters, "resets_data").as_bool() != .Some(true) {
+        fail invalid("bookmark active_filters require filters and resets_data")
+    }
+    let ids = std.BTreeSet.new<str>()
+    for filter in entries(parameters, SAVED_FILTERS, []) {
+        let slicer = member(filter, "is_interactive_slicer").as_bool() ?? false
+        let scope = member(filter, "scope").as_str() ?? "page"
+        let scoped = if slicer { scope == "page" } else { scope == "visual" && list_len(filter, "target_visual_ids") == 1 }
+        if !scoped || !is_saved_operator(text(filter, "operator").to_owned()) || list_len(filter, "values") == 0 {
+            fail invalid("bookmark active_filters hold an unsupported filter")
+        }
+        if !ids.insert(text(filter, "filter_id").to_owned()) { fail invalid("bookmark active_filters repeat a filter_id") }
+    }
+    filters
+}
+
+pub fn is_row_secured(semantic: std.json.Value) -> bool {
+    let intents = member(semantic, "rls_intents")
+    !intents.is_array() || intents.len() > 0
+}
+
+priv fn carries_saved_filters(value: std.json.Value) -> bool { member(value, "parameters").get_view(SAVED_FILTERS).is_some() }
+
+pub fn drop_saved_filters(value: std.json.Value) -> std.json.Value {
+    match value {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { if !carries_saved_filters(items.get(i)) { out.push(drop_saved_filters(items.get(i))) } }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let out = Record.new()
+            for i in 0..keys.len() {
+                if keys.get(i) == SAVED_FILTERS { continue }
+                out.put(keys.get(i), if carries_saved_filters(values.get(i)) { std.json.Value.Null } else { drop_saved_filters(values.get(i)) })
+            }
+            out.finish()
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => value.clone(),
+    }
+}
+
+@derive(Copy)
+priv struct Contents {
+    has_saved_filters: bool
+    has_model: bool
+    is_secured: bool
+}
+
+priv fn read_contents(value: std.json.Value, mut contents: Contents) {
+    if value is .List { items } { for i in 0..items.len() { read_contents(items.get(i), mut contents) } }
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == SAVED_FILTERS { contents.has_saved_filters = true }
+            if keys.get(i) == "rls_intents" {
+                contents.has_model = true
+                if is_row_secured(value) { contents.is_secured = true }
+            }
+            read_contents(values.get(i), mut contents)
+        }
+    }
+}
+
+pub fn withhold_saved_filters(move response: std.json.Value) -> std.json.Value {
+    let contents = Contents { has_saved_filters: false, has_model: false, is_secured: false }
+    read_contents(response, mut contents)
+    if contents.has_saved_filters && (contents.is_secured || !contents.has_model) { drop_saved_filters(response) } else { response }
 }
 
 pub fn parse_page_interactions(raw: std.json.Value) -> std.json.Value fails { Invalid } {

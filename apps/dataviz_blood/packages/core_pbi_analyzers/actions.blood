@@ -24,12 +24,20 @@ priv struct Scope {
     data: bool
     display: bool
     targets: Option<std.BTreeSet<str>>
+    opens: str
+}
+
+priv struct Saved {
+    visual: str
+    is_opened: bool
+    filters: Vec<std.json.Value>
 }
 
 priv struct BookmarkEffect {
     target: Option<str>
     resets_data: bool
     reset_visuals: Option<Vec<str>>
+    saved_filters: Vec<std.json.Value>
     shown: std.BTreeSet<str>
     hidden: std.BTreeSet<str>
 }
@@ -99,24 +107,80 @@ priv fn bookmark_targets(options: std.json.Value) -> Option<std.BTreeSet<str>> f
     .Some(out)
 }
 
+priv fn active_cards(raw: std.json.Value) -> Option<Vec<std.json.Value>> {
+    .Some([card.clone() for card in list(embedded(raw)?)? if !at(card, "filter").is_null()])
+}
+
+priv fn is_authored_card(saved: std.json.Value, card: std.json.Value) -> bool {
+    let .Object { keys, values } = saved else { return false }
+    if !at(saved, "filter").is_object() { return false }
+    for i in 0..keys.len() {
+        let .Some(found) = card.get_view(keys.get(i)) else { return false }
+        if !dv.json.same(values.get(i), found.to_owned()) { return false }
+    }
+    true
+}
+
 priv fn authored_filters(saved: std.json.Value, raw: std.json.Value) -> Option<bool> {
     if object_size(saved) != 1 { return .None }
-    let cards: Vec<std.json.Value> = []
-    for card in list(embedded(raw)?)? {
-        if !at(card, "filter").is_null() { cards.push(card.clone()) }
-    }
+    let cards = active_cards(raw)?
     let index: u64 = 0
     for item in list(at(saved, "byExpr"))? {
-        let .Object { keys, values } = item else { return .None }
+        if !item.is_object() { return .None }
         if at(item, "filter").is_null() { continue }
-        if !at(item, "filter").is_object() || index >= cards.len() { return .None }
-        for i in 0..keys.len() {
-            let found = cards[index].get_view(keys.get(i))?
-            if !dv.json.same(values.get(i), found.to_owned()) { return .None }
-        }
+        if index >= cards.len() || !is_authored_card(item, cards[index]) { return .None }
         index += 1
     }
     .Some(index == cards.len())
+}
+
+priv fn saved_filter(card: std.json.Value, visual: str, slicer: bool) -> Option<std.json.Value> {
+    let query = at(card, "filter")
+    let clauses = list(at(query, "Where"))?
+    if clauses.len() != 1 || object_size(clauses[0]) != 1 { return .None }
+    let condition = at(clauses[0], "Condition")
+    if !along(condition, ["In", "Values"]).is_array() && !along(condition, ["Comparison", "Right", "Literal"]).is_object() { return .None }
+    let projected = projected_filters(query, .Some(card.clone()))?
+    if projected.len() != 1 || !along(projected[0], ["field", "Column"]).is_object() || has(projected[0], "pbix_hierarchy") { return .None }
+    .Some(record([
+        ("visual", text(visual)),
+        ("slicer", flag(slicer)),
+        ("field", at(projected[0], "field")),
+        ("filter", at(projected[0], "filter")),
+    ]))
+}
+
+priv fn added_filters(saved: std.json.Value, raw: std.json.Value, visual: str) -> Option<Vec<std.json.Value>> {
+    if object_size(saved) != 1 { return .None }
+    let cards = active_cards(raw)?
+    let added: Vec<std.json.Value> = []
+    let index: u64 = 0
+    for item in list(at(saved, "byExpr"))? {
+        if !item.is_object() { return .None }
+        if at(item, "filter").is_null() { continue }
+        if index < cards.len() && is_authored_card(item, cards[index]) {
+            index += 1
+        } else {
+            added.push(saved_filter(item, visual, false)?)
+        }
+    }
+    if index == cards.len() { .Some(added) } else { .None }
+}
+
+priv fn is_slicer(single: std.json.Value) -> bool {
+    is_text(at(single, "visualType"), "slicer") || is_text(at(single, "visualType"), "advancedSlicerVisual")
+}
+
+priv fn chosen_filter(value: std.json.Value, entries: Vec<std.json.Value>, authored: std.json.Value, visual: str) -> Option<Vec<std.json.Value>> {
+    let chosen: Vec<std.json.Value> = [entry.clone() for entry in entries if has(at(entry, "properties"), "filter")]
+    if chosen.len() != 1 || has(chosen[0], "selector") || !is_slicer(authored) { return .None }
+    .Some([saved_filter(value, visual, true)?])
+}
+
+priv fn add_saved(mut saved: Saved, found: Option<Vec<std.json.Value>>) fails { StateError } {
+    let .Some(filters) = found else { fail state_error(DATA_STATE) }
+    if !filters.is_empty() && !saved.is_opened { fail state_error(DATA_STATE) }
+    for filter in filters { saved.filters.push(filter.clone()) }
 }
 
 priv fn matches_query(saved: std.json.Value, definition: std.json.Value, aliases: std.BTreeMap<str, str>) -> bool {
@@ -224,7 +288,7 @@ priv fn has_slicer_filter(objects: std.json.Value) -> bool {
     false
 }
 
-priv fn check_objects(objects: std.json.Value, authored: std.json.Value, scope: Scope) fails { StateError } {
+priv fn check_objects(objects: std.json.Value, authored: std.json.Value, scope: Scope, mut saved: Saved) fails { StateError } {
     let .Object { keys: operations, values: changes } = objects else { fail state_error(UNSUPPORTED_STATE) }
     for i in 0..operations.len() {
         if operations.get(i) != "merge" {
@@ -238,7 +302,9 @@ priv fn check_objects(objects: std.json.Value, authored: std.json.Value, scope: 
                 let .Object { keys: names, values } = at(entry, "properties") else { fail state_error(UNSUPPORTED_STATE) }
                 for k in 0..names.len() {
                     if cards.get(j) == "general" && names.get(k) == "filter" {
-                        if scope.data && !is_authored(authored, cards.get(j), entry, names.get(k), values.get(k)) { fail state_error(DATA_STATE) }
+                        if scope.data && !is_authored(authored, cards.get(j), entry, names.get(k), values.get(k)) {
+                            add_saved(mut saved, chosen_filter(values.get(k), entries, authored, saved.visual))?
+                        }
                         continue
                     }
                     if scope.display && !is_authored(authored, cards.get(j), entry, names.get(k), values.get(k)) { fail state_error(DISPLAY_STATE) }
@@ -248,13 +314,13 @@ priv fn check_objects(objects: std.json.Value, authored: std.json.Value, scope: 
     }
 }
 
-priv fn single_visual_state(value: std.json.Value, authored: std.json.Value, scope: Scope) -> bool fails { StateError } {
+priv fn single_visual_state(value: std.json.Value, authored: std.json.Value, scope: Scope, mut saved: Saved) -> bool fails { StateError } {
     let .Object { keys, values } = value else { fail state_error(UNSUPPORTED_STATE) }
     let hidden = false
     for i in 0..keys.len() {
         match keys.get(i) {
             "visualType" => {}
-            "objects" => if (scope.data || scope.display) && !is_empty_object(values.get(i)) { check_objects(values.get(i), at(authored, "single"), scope)? },
+            "objects" => if (scope.data || scope.display) && !is_empty_object(values.get(i)) { check_objects(values.get(i), at(authored, "single"), scope, mut saved)? },
             "display" => if scope.display {
                 if !is_text(at(values.get(i), "mode"), "hidden") { fail state_error(DISPLAY_STATE) }
                 hidden = true
@@ -267,13 +333,15 @@ priv fn single_visual_state(value: std.json.Value, authored: std.json.Value, sco
     hidden
 }
 
-priv fn visual_state(visual: std.json.Value, authored: std.json.Value, scope: Scope) -> bool fails { StateError } {
+priv fn visual_state(visual: std.json.Value, authored: std.json.Value, scope: Scope, mut saved: Saved) -> bool fails { StateError } {
     let .Object { keys, values } = visual else { fail state_error(UNSUPPORTED_STATE) }
     let hidden = false
     for i in 0..keys.len() {
         match keys.get(i) {
-            "filters" => if scope.data && !has_neutral_filters(values.get(i)) && authored_filters(values.get(i), at(authored, "filters")) != .Some(true) { fail state_error(DATA_STATE) },
-            "singleVisual" => { hidden = single_visual_state(values.get(i), authored, scope)? }
+            "filters" => if scope.data && !has_neutral_filters(values.get(i)) {
+                add_saved(mut saved, added_filters(values.get(i), at(authored, "filters"), saved.visual))?
+            },
+            "singleVisual" => { hidden = single_visual_state(values.get(i), authored, scope, mut saved)? }
             _ => fail state_error(UNSUPPORTED_STATE),
         }
     }
@@ -314,7 +382,9 @@ priv fn section_visuals(value: std.json.Value, name: str, report: Report, scope:
             if authored.is_none() { authored = .Some(authored_visuals(report, name)) }
             if authored is .Some(found) { own = found.get_cloned(keys.get(i)) ?? std.json.Value.Null }
         }
-        let hidden = visual_state(visual, own, scope)?
+        let saved = Saved { visual: keys.get(i).clone(), is_opened: name == scope.opens, filters: [] }
+        let hidden = visual_state(visual, own, scope, mut saved)?
+        for filter in saved.filters { effect.saved_filters.push(filter.clone()) }
         if scope.display { set_flag(mut effect, keys.get(i), hidden) }
     }
 }
@@ -362,8 +432,9 @@ priv fn bookmark_effect(bookmark: std.json.Value, report: Report, page_id: str) 
         data: !is_bool(at(options, "suppressData"), true),
         display: !is_bool(at(options, "suppressDisplay"), true),
         targets: bookmark_targets(options)?,
+        opens: if is_bool(at(options, "suppressActiveSection"), true) { page_id.clone() } else { at(state, "activeSection").as_str() ?? page_id },
     }
-    let effect = BookmarkEffect { target: .None, resets_data: false, reset_visuals: .None, shown: std.BTreeSet.new<str>(), hidden: std.BTreeSet.new<str>() }
+    let effect = BookmarkEffect { target: .None, resets_data: false, reset_visuals: .None, saved_filters: [], shown: std.BTreeSet.new<str>(), hidden: std.BTreeSet.new<str>() }
     let changed: Vec<str> = []
     for i in 0..keys.len() {
         match keys.get(i) {
@@ -377,7 +448,7 @@ priv fn bookmark_effect(bookmark: std.json.Value, report: Report, page_id: str) 
     if !is_bool(at(options, "suppressActiveSection"), true) {
         let target = at(state, "activeSection").as_str() ?? { fail state_error(MISSING_PAGE) }
         if !report.sections.contains(target) {
-            return BookmarkEffect { target: .Some(target), resets_data: false, reset_visuals: .None, shown: std.BTreeSet.new<str>(), hidden: std.BTreeSet.new<str>() }
+            return BookmarkEffect { target: .Some(target), resets_data: false, reset_visuals: .None, saved_filters: [], shown: std.BTreeSet.new<str>(), hidden: std.BTreeSet.new<str>() }
         }
         if !is_visible_page(report, target) { fail state_error(MISSING_PAGE) }
         effect.target = .Some(target)
@@ -390,7 +461,7 @@ priv fn bookmark_effect(bookmark: std.json.Value, report: Report, page_id: str) 
         for id in authored.keys_cloned() {
             let single = at(authored.get_cloned(id) ?? std.json.Value.Null, "single")
             let kept = along(saved, ["visualContainers", id.clone(), "singleVisual", "objects", "merge"])
-            if is_text(at(single, "visualType"), "slicer") && is_target(scope, id) && has_slicer_filter(at(single, "objects")) && !has_slicer_filter(kept) { fail state_error(DATA_STATE) }
+            if is_slicer(single) && is_target(scope, id) && has_slicer_filter(at(single, "objects")) && !has_slicer_filter(kept) { fail state_error(DATA_STATE) }
         }
         effect.resets_data = true
         if scope.targets is .Some(names) { effect.reset_visuals = .Some(names.to_vec_cloned()) }
@@ -437,6 +508,7 @@ priv fn applied_bookmark(bookmark: std.json.Value, report: Report, page_id: str)
     let found = action("bookmark", effect.target, [], .None)
     if effect.resets_data { found = with_member(found, "resets_data", flag(true)) }
     if effect.reset_visuals is .Some(names) { found = with_member(found, "reset_visuals", array([text(name) for name in names])) }
+    if effect.resets_data && !effect.saved_filters.is_empty() { found = with_member(found, "saved_filters", array(effect.saved_filters.clone())) }
     if effect.shown.is_empty() && effect.hidden.is_empty() { return found }
     with_member(found, "visibility", record([("shown", name_list(effect.shown)), ("hidden", name_list(effect.hidden))]))
 }
@@ -488,12 +560,33 @@ priv fn navigator_actions(visual: std.json.Value, report: Report, page_id: str) 
     out
 }
 
-pub fn pbir_navigator(visual: std.json.Value, bookmarks: std.json.Value, pages: Vec<(str, bool)>, page_id: str) -> Vec<std.json.Value> {
-    let sections = std.BTreeMap.new<str, Section>()
-    for (id, tooltip) in pages {
-        sections.insert(id.clone(), Section { kind: if tooltip { TOOLTIP_PAGE } else { 0 }, drillthrough: .None })
+priv fn pbir_cards(owner: std.json.Value) -> std.json.Value {
+    let cards: Vec<std.json.Value> = []
+    for filter in list_or_empty(along(owner, ["filterConfig", "filters"])) {
+        let created = at(filter, "howCreated")
+        let card = with_member(filter, "expression", at(filter, "field"))
+        let origin = if is_text(created, "Auto") { count(0) } else if is_text(created, "User") { count(1) } else { std.json.Value.Null }
+        cards.push(with_member(card, "howCreated", origin))
     }
-    navigator_actions(visual, Report { sections, pages: [], bookmarks: bookmarks.clone() }, page_id)
+    array(cards)
+}
+
+pub fn pbir_layout(page: std.json.Value, visuals: Vec<std.json.Value>) -> std.json.Value {
+    let containers: Vec<std.json.Value> = []
+    for visual in visuals {
+        let config = record([("name", at(visual, "name")), ("singleVisual", at(visual, "visual"))])
+        containers.push(record([("config", config), ("filters", pbir_cards(visual))]))
+    }
+    record([("name", at(page, "name")), ("type", at(page, "type")), ("filters", pbir_cards(page)), ("visualContainers", array(containers))])
+}
+
+pub fn pbir_navigator(visual: std.json.Value, bookmarks: std.json.Value, pages: Vec<std.json.Value>, page_id: str) -> Vec<std.json.Value> {
+    let sections = std.BTreeMap.new<str, Section>()
+    for page in pages {
+        let .Some(id) = at(page, "name").as_str() else { continue }
+        sections.insert(id, Section { kind: if is_text(at(page, "type"), "Tooltip") { TOOLTIP_PAGE } else { 0 }, drillthrough: .None })
+    }
+    navigator_actions(visual, Report { sections, pages: pages.clone(), bookmarks: bookmarks.clone() }, page_id)
 }
 
 priv fn visual_action(single: std.json.Value, report: Report, page_id: str) -> Option<std.json.Value> {

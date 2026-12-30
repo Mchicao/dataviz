@@ -35,7 +35,42 @@ priv fn viewed(plan: str, presentation: Option<str>, interaction: Option<str>) -
     let acting: Option<std.json.Value> = .None
     if presentation is .Some(content) { shown = .Some(stored_json(content)?) }
     if interaction is .Some(content) { acting = .Some(stored_json(content)?) }
-    viewer_plan(stored_json(plan)?, shown, acting).encode()
+    viewer_plan(stored_json(plan)?, shown, acting, .None).encode()
+}
+
+priv const SAVING_PAGE: str = r#"{"pages":[{"page_id":"p","navigations":[{"kind":"bookmark","trigger_source_id":"a","target_page_id":null,"parameters":{"label":"Go","resets_data":true,"reset_visuals":["p::s"],"active_filters":[{"filter_id":"p::s","target_field":"Sales.Region","operator":"in","values":["Sentinel"],"scope":"page","target_visual_ids":["p::v"],"is_interactive_slicer":true},{"filter_id":"bookmark:p::v:1","target_field":"Sales.Year","operator":"in","values":["Sentinel"],"scope":"visual","target_visual_ids":["p::v"],"is_interactive_slicer":false}]}},{"kind":"bookmark","trigger_source_id":"b","target_page_id":null,"parameters":{"resets_data":true}},{"kind":"back","trigger_source_id":"c","parameters":{"active_filters":["Sentinel"]}}],"filters":[{"filter_id":"p::s::0","target_visual_ids":["p::v"],"is_interactive_slicer":true},{"filter_id":"p::t","target_visual_ids":["p::v"],"is_interactive_slicer":true}]}]}"#
+
+priv fn saving_actions(viewed_plan: std.json.Value) -> Vec<std.json.Value> {
+    let exposed = dv.semantic_authoring.member(dv.semantic_authoring.member(viewed_plan, "metadata"), "interaction_ir")
+    let actions: Vec<std.json.Value> = []
+    for page in dv.semantic_authoring.list_items(exposed, "pages") { actions.append_move(dv.semantic_authoring.list_items(page, "navigations")) }
+    actions
+}
+
+test "the viewer plan carries the values a bookmark saved" {
+    let interaction = stored_json(SAVING_PAGE)?
+    let shown = viewer_plan(stored_json("{\"visuals\":[]}")?, .None, .Some(interaction), .Some(stored_json("{\"rls_intents\":[]}")?))
+    let actions = saving_actions(shown)
+    let parameters = dv.semantic_authoring.member(actions[0], "parameters")
+    assert dv.semantic_authoring.member(parameters, "active_filters").encode().contains(r#""filter_id":"bookmark:p::v:1""#)
+    assert dv.semantic_authoring.entries(parameters, "active_filters", []).len() == 2
+    assert dv.semantic_authoring.member(parameters, "replaced").encode() == "[\"p::s\"]"
+    assert dv.semantic_authoring.member(parameters, "reset_visuals").encode() == "[\"p::s\"]"
+    assert dv.semantic_authoring.member(actions[1], "parameters").encode() == "{\"resets_data\":true}"
+    assert dv.semantic_authoring.member(actions[2], "parameters").is_null()
+}
+
+test "the viewer plan of a secured version withholds saved values" {
+    let interaction = stored_json(SAVING_PAGE)?
+    let exposed = stored_json("{\"visuals\":[],\"metadata\":{\"interaction_ir\":$SAVING_PAGE}}")?
+    for model in ["{\"rls_intents\":[{\"name\":\"r\"}]}", "null", ""] {
+        let semantic: Option<std.json.Value> = .None
+        if model != "" { semantic = .Some(stored_json(model)?) }
+        let shown = viewer_plan(stored_json("{\"visuals\":[]}")?, .None, .Some(interaction.clone()), semantic)
+        assert !shown.encode().contains("Sentinel")
+        assert shown.encode().contains(r#""navigations":[{"kind":"bookmark","trigger_source_id":"a","target_page_id":null,"withheld":"row_security"},{"kind":"bookmark","trigger_source_id":"b","target_page_id":null,"parameters":{"resets_data":true}},{"kind":"back","trigger_source_id":"c","target_page_id":null}]"#)
+        assert !viewer_plan(exposed, .None, .None, semantic).encode().contains("Sentinel")
+    }
 }
 
 test "viewers learn what could not be converted" {

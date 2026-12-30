@@ -1610,10 +1610,12 @@ fn default_accessibility() -> Value {
     })
 }
 
-const DRAWN_KEYS: [(&str, &str); 3] = [
+const DRAWN_KEYS: [(&str, &str); 5] = [
     ("circle_view", "horizontal"),
     ("circle_view", "connect_by"),
     ("combo", "second_axis"),
+    ("slicer", "slicer_style"),
+    ("slicer", "selection_mode"),
 ];
 
 fn add_drawing(visual: &mut Value, raw: &Value) {
@@ -2225,6 +2227,7 @@ mod tests {
             <zone id='1' name='Layers' type-v2='worksheet' x='0' y='0' w='50000' h='50000'/>
             <zone id='2' name='Places' type-v2='worksheet' x='50000' y='0' w='50000' h='50000'/>
             <zone id='3' name='Joined' type-v2='worksheet' x='0' y='50000' w='50000' h='50000'/>
+            <zone id='4' type-v2='filter' mode='radiolist' param='[ds].[none:Kind:nk]' x='50000' y='50000' w='50000' h='50000'/>
             </zones></dashboard></dashboards></workbook>";
 
     #[tokio::test]
@@ -2263,6 +2266,10 @@ mod tests {
             assert_eq!(joined["horizontal"], true);
             assert_eq!(joined["connect_by"], "field:Kind");
             assert!(layers.get("horizontal").is_none());
+            let listed = named(plan, "Main::control_0");
+            assert_eq!(listed["kind"], "slicer");
+            assert_eq!(listed["slicer_style"], "list");
+            assert_eq!(listed["selection_mode"], "single");
         }
     }
 

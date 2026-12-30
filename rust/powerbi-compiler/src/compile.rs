@@ -15,12 +15,14 @@ mod background;
 mod cell_formats;
 mod formatting;
 mod reference_lines;
+mod saved_filters;
 mod totals;
 mod visibility;
 mod visuals;
 
 use background::{ReportTheme, page_background, page_picture, report_theme, visual_background};
 use formatting::native_formatting;
+use saved_filters::{SECURED, SavedAction, is_secured, saved_filters, slicer_targets};
 use visibility::{Toggles, Trigger, actions, authored_hidden, is_hidden_page, page_id, toggles};
 pub use visuals::readable_title;
 use visuals::{deneb, shape, source_role};
@@ -2219,6 +2221,9 @@ impl<'a> Compiler<'a> {
                 target,
                 parameters: json!({}),
             }),
+            Some("bookmark") if !saved_filters(action).is_empty() && is_secured(self.request) => {
+                Err(SECURED.to_owned())
+            }
             Some("bookmark") => {
                 let mut parameters = toggles.parameters(trigger)?;
                 if let Some(label) = action.get("label").filter(|label| label.is_string()) {
@@ -2680,6 +2685,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
     let mut interactions: Vec<InteractionSpec> = Vec::new();
     let mut pages: Vec<PageParts> = Vec::new();
     let mut interaction_pages: Vec<InteractionPage> = Vec::new();
+    let mut saved_actions: Vec<SavedAction<'_>> = Vec::new();
     let mut subtree_filters: HashSet<usize> = HashSet::new();
     let page_ids: HashSet<String> = page_indices
         .iter()
@@ -3259,6 +3265,16 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                                 data_role: String::new(),
                             });
                         }
+                        let filters = saved_filters(action);
+                        if kind == "bookmark" && !filters.is_empty() {
+                            saved_actions.push(SavedAction {
+                                page: interaction_pages.len(),
+                                action_id: action_id.clone(),
+                                visual: visual_name.clone(),
+                                opens: target.clone().unwrap_or_else(|| page_id.clone()),
+                                filters,
+                            });
+                        }
                         navigations.push(json!({
                             "action_id": action_id,
                             "trigger_source_id": visual_name,
@@ -3292,15 +3308,11 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             if filter_nodes.is_empty() {
                 continue;
             }
-            let filter_targets: Vec<String> = page_cross
-                .iter()
-                .filter(|rule| {
-                    specs[*spec_index].kind == "slicer"
-                        && rule.source == *visual_name
-                        && rule.behavior == "filter"
-                })
-                .flat_map(|rule| rule.targets.iter().cloned())
-                .collect();
+            let filter_targets = if specs[*spec_index].kind == "slicer" {
+                slicer_targets(&page_cross, visual_name)
+            } else {
+                Vec::new()
+            };
             let reaches_nothing = filter_targets.is_empty()
                 && page_visual_names.iter().all(|name| {
                     name == visual_name
@@ -3384,6 +3396,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             drills,
         });
     }
+    compiler.apply_saved_filters(saved_actions, &mut interaction_pages, &specs)?;
     let mut global_filters: Vec<Cond> = Vec::new();
     for filter_index in filter_indices {
         if subtree_filters.contains(&filter_index) {

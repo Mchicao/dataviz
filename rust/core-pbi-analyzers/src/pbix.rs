@@ -1477,6 +1477,7 @@ struct BookmarkEffect {
     target: Option<String>,
     resets_data: bool,
     reset_visuals: Option<BTreeSet<String>>,
+    saved_filters: Vec<Value>,
     shown: BTreeSet<String>,
     hidden: BTreeSet<String>,
 }
@@ -1574,6 +1575,15 @@ fn bookmark_targets(options: &Value) -> Checked<Option<HashSet<&str>>> {
         .map(Some)
 }
 
+fn is_authored_card(saved: &Value, card: &Value) -> bool {
+    saved["filter"].is_object()
+        && saved.as_object().is_some_and(|saved| {
+            saved
+                .iter()
+                .all(|(key, value)| card.get(key) == Some(value))
+        })
+}
+
 fn authored_filters(saved: &Value, raw: &Value) -> Option<bool> {
     let entries = saved.get("byExpr")?.as_array()?;
     if saved.as_object()?.len() != 1 || entries.iter().any(|item| !item.is_object()) {
@@ -1585,17 +1595,70 @@ fn authored_filters(saved: &Value, raw: &Value) -> Option<bool> {
         .iter()
         .filter(|item| !item["filter"].is_null());
     for item in entries.iter().filter(|item| !item["filter"].is_null()) {
-        let card = active.next()?;
-        if !item["filter"].is_object()
-            || !item
-                .as_object()?
-                .iter()
-                .all(|(key, value)| card.get(key) == Some(value))
-        {
+        if !is_authored_card(item, active.next()?) {
             return None;
         }
     }
     Some(active.next().is_none())
+}
+
+fn saved_filter(card: &Value, visual: &str, is_slicer: bool) -> Option<Value> {
+    let query = &card["filter"];
+    let [clause] = query["Where"].as_array()?.as_slice() else {
+        return None;
+    };
+    let condition = &clause["Condition"];
+    let is_list = condition["In"]["Values"].is_array();
+    if clause.as_object()?.len() != 1
+        || !is_list && !condition["Comparison"]["Right"]["Literal"].is_object()
+    {
+        return None;
+    }
+    let mut projected = projected_filters(query, Some(card))?;
+    let filter = projected.pop().filter(|_| projected.is_empty())?;
+    (filter["field"]["Column"].is_object() && filter.get("pbix_hierarchy").is_none()).then(|| {
+        json!({"visual": visual, "slicer": is_slicer, "field": filter["field"], "filter": filter["filter"]})
+    })
+}
+
+fn added_filters(saved: &Value, raw: &Value, visual: &str) -> Option<Vec<Value>> {
+    let entries = saved.get("byExpr")?.as_array()?;
+    if saved.as_object()?.len() != 1 || entries.iter().any(|item| !item.is_object()) {
+        return None;
+    }
+    let cards = embedded(raw)?;
+    let mut active = cards
+        .as_array()?
+        .iter()
+        .filter(|item| !item["filter"].is_null())
+        .peekable();
+    let mut added = Vec::new();
+    for item in entries.iter().filter(|item| !item["filter"].is_null()) {
+        if active
+            .next_if(|card| is_authored_card(item, card))
+            .is_none()
+        {
+            added.push(saved_filter(item, visual, false)?);
+        }
+    }
+    active.next().is_none().then_some(added)
+}
+
+fn chosen_filter(value: &Value, entries: &Value, authored: &Value, visual: &str) -> Option<Value> {
+    let mut chosen = entries
+        .as_array()?
+        .iter()
+        .filter(|entry| entry["properties"].get("filter").is_some());
+    let entry = chosen.next().filter(|_| chosen.next().is_none())?;
+    (entry.get("selector").is_none() && is_slicer(authored))
+        .then(|| saved_filter(value, visual, true))?
+}
+
+fn is_slicer(single: &Value) -> bool {
+    matches!(
+        single["visualType"].as_str(),
+        Some("slicer" | "advancedSlicerVisual")
+    )
 }
 
 fn matches_query(saved: &Value, definition: &Value, aliases: &HashMap<&str, &str>) -> bool {
@@ -1703,7 +1766,30 @@ fn has_slicer_filter(objects: &Value) -> bool {
         .any(|entry| entry["properties"]["filter"].is_object())
 }
 
-fn changed_objects(objects: &Value, authored: &Value, data: bool, display: bool) -> Checked<()> {
+struct Saved<'a> {
+    visual: &'a str,
+    filters: Option<&'a mut Vec<Value>>,
+}
+
+impl Saved<'_> {
+    fn add(&mut self, found: Option<Vec<Value>>) -> Checked<()> {
+        let mut found = found.ok_or(DATA_STATE)?;
+        match &mut self.filters {
+            Some(filters) => filters.append(&mut found),
+            None if found.is_empty() => {}
+            None => return Err(DATA_STATE),
+        }
+        Ok(())
+    }
+}
+
+fn changed_objects(
+    objects: &Value,
+    authored: &Value,
+    data: bool,
+    display: bool,
+    saved: &mut Saved<'_>,
+) -> Checked<()> {
     for (operation, cards) in objects.as_object().ok_or(UNSUPPORTED_STATE)? {
         if operation != "merge" {
             if display {
@@ -1722,7 +1808,8 @@ fn changed_objects(objects: &Value, authored: &Value, data: bool, display: bool)
                     });
                     if card == "general" && name == "filter" {
                         if data && !unchanged {
-                            return Err(DATA_STATE);
+                            let chosen = chosen_filter(value, entries, authored, saved.visual);
+                            saved.add(chosen.map(|filter| vec![filter]))?;
                         }
                         continue;
                     }
@@ -1741,16 +1828,13 @@ fn visual_state<'a>(
     authored: impl Fn() -> (&'a Value, &'a Value),
     data: bool,
     display: bool,
+    mut saved: Saved<'_>,
 ) -> Checked<bool> {
     let mut hidden = false;
     for (key, value) in visual.as_object().ok_or(UNSUPPORTED_STATE)? {
         match key.as_str() {
-            "filters"
-                if data
-                    && !neutral_filters(value)
-                    && authored_filters(value, &authored().1["filters"]) != Some(true) =>
-            {
-                return Err(DATA_STATE);
+            "filters" if data && !neutral_filters(value) => {
+                saved.add(added_filters(value, &authored().1["filters"], saved.visual))?;
             }
             "filters" => {}
             "singleVisual" => {
@@ -1758,7 +1842,9 @@ fn visual_state<'a>(
                     match name.as_str() {
                         "visualType" => {}
                         "objects" if empty_object(item) || !(data || display) => {}
-                        "objects" => changed_objects(item, authored().0, data, display)?,
+                        "objects" => {
+                            changed_objects(item, authored().0, data, display, &mut saved)?;
+                        }
                         "display" if display => match item["mode"].as_str() {
                             Some("hidden") => hidden = true,
                             _ => return Err(DISPLAY_STATE),
@@ -1821,6 +1907,10 @@ fn bookmark_effect(bookmark: &Value, report: &Report, page_id: &str) -> Checked<
     let targets = bookmark_targets(options)?;
     let mut effect = BookmarkEffect::default();
     let mut changed_pages: BTreeSet<&str> = BTreeSet::new();
+    let opens = match state.get("activeSection").and_then(Value::as_str) {
+        Some(section) if !stays => section,
+        _ => page_id,
+    };
     for (key, value) in state {
         match key.as_str() {
             "version" | "activeSection" => {}
@@ -1867,6 +1957,11 @@ fn bookmark_effect(bookmark: &Value, report: &Report, page_id: &str) -> Checked<
                                         },
                                         data,
                                         display,
+                                        Saved {
+                                            visual: id,
+                                            filters: (name == opens)
+                                                .then_some(&mut effect.saved_filters),
+                                        },
                                     )?;
                                     if display {
                                         effect.set(id, hidden);
@@ -1919,7 +2014,7 @@ fn bookmark_effect(bookmark: &Value, report: &Report, page_id: &str) -> Checked<
     if data && let Some(saved) = state.get("sections").and_then(|pages| pages.get(opened)) {
         for (id, (single, _)) in authored_visuals(authored_page(report, opened)) {
             let kept = &saved["visualContainers"][id.as_str()]["singleVisual"]["objects"]["merge"];
-            if single["visualType"] == "slicer"
+            if is_slicer(&single)
                 && targets
                     .as_ref()
                     .is_none_or(|targets| targets.contains(id.as_str()))
@@ -1953,6 +2048,9 @@ fn bookmark_action(bookmark: Option<&Value>, report: &Report, page_id: &str) -> 
                 found["resets_data"] = json!(true);
                 if let Some(names) = effect.reset_visuals {
                     found["reset_visuals"] = json!(names);
+                }
+                if !effect.saved_filters.is_empty() {
+                    found["saved_filters"] = json!(effect.saved_filters);
                 }
             }
             found
@@ -1997,25 +2095,62 @@ fn navigator_actions(visual: &Value, report: &Report, page_id: &str) -> Vec<Valu
         .collect()
 }
 
+fn pbir_cards(owner: &Value) -> Value {
+    let cards = owner["filterConfig"]["filters"].as_array();
+    cards
+        .into_iter()
+        .flatten()
+        .map(|filter| {
+            let mut card = filter.clone();
+            card["expression"] = filter["field"].clone();
+            card["howCreated"] = match filter["howCreated"].as_str() {
+                Some("Auto") => json!(0),
+                Some("User") => json!(1),
+                _ => Value::Null,
+            };
+            card
+        })
+        .collect()
+}
+
+pub fn pbir_layout(page: &Value, visuals: &[&Value]) -> Value {
+    let containers: Vec<Value> = visuals
+        .iter()
+        .map(|visual| {
+            json!({
+                "config": {"name": visual["name"], "singleVisual": visual["visual"]},
+                "filters": pbir_cards(visual),
+            })
+        })
+        .collect();
+    json!({
+        "name": page["name"],
+        "type": page["type"],
+        "filters": pbir_cards(page),
+        "visualContainers": containers,
+    })
+}
+
 pub fn pbir_navigator(
     visual: &Value,
     bookmarks: &Value,
-    pages: &[(String, bool)],
+    pages: &[Value],
     page_id: &str,
 ) -> Vec<Value> {
     let sections = pages
         .iter()
-        .map(|(id, tooltip)| {
+        .filter_map(|page| {
+            let is_tooltip = page["type"] == "Tooltip";
             let section = Section {
-                kind: if *tooltip { TOOLTIP_PAGE } else { 0 },
+                kind: if is_tooltip { TOOLTIP_PAGE } else { 0 },
                 drillthrough: None,
             };
-            (id.clone(), section)
+            Some((page["name"].as_str()?.to_owned(), section))
         })
         .collect();
     let report = Report {
         sections,
-        pages: &[],
+        pages,
         bookmarks,
     };
     navigator_actions(visual, &report, page_id)
@@ -2849,6 +2984,163 @@ fn bookmark_with_data_returns_its_visuals_to_the_authored_state() {
     }
 }
 
+#[cfg(test)]
+fn region_query(condition: Value) -> Value {
+    json!({"Version":2,"From":[{"Name":"f","Entity":"Geo","Type":0}],"Where":[{"Condition":condition}]})
+}
+
+#[cfg(test)]
+fn region_list(values: &[&str]) -> Value {
+    let column = json!({"Column":{"Expression":{"SourceRef":{"Source":"f"}},"Property":"Region"}});
+    let rows: Vec<Value> = values
+        .iter()
+        .map(|value| json!([{"Literal":{"Value":value}}]))
+        .collect();
+    json!({"In":{"Expressions":[column],"Values":rows}})
+}
+
+#[cfg(test)]
+fn region_card(condition: Value) -> Value {
+    let column =
+        json!({"Column":{"Expression":{"SourceRef":{"Entity":"Geo"}},"Property":"Region"}});
+    json!({"name":"f","type":"Categorical","expression":column,"howCreated":1,"filter":region_query(condition)})
+}
+
+#[test]
+fn bookmark_carries_the_slicer_values_it_saved() {
+    let general = |condition: Value| json!({"general":[{"properties":{"filter":{"filter":region_query(condition)}}}]});
+    let east = region_list(&["'East'"]);
+    let west = region_list(&["'West'", "'South'"]);
+    let after = |kind: u8| json!({"Comparison":{"ComparisonKind":kind,"Left":west["In"]["Expressions"][0],"Right":{"Literal":{"Value":"'M'"}}}});
+    for native in ["slicer", "advancedSlicerVisual"] {
+        let page = |name: &str| {
+            json!({"name":name,"visualContainers":[
+                {"config":{"name":"s","singleVisual":{"visualType":native,"objects":general(east.clone())}}},
+                {"config":{"name":"v","singleVisual":{"visualType":"card"}}}
+            ]})
+        };
+        let pages = [page("p"), page("q")];
+        let report = Report {
+            sections: HashMap::from([
+                ("p".to_owned(), section(&pages[0])),
+                ("q".to_owned(), section(&pages[1])),
+            ]),
+            pages: &pages,
+            bookmarks: &Value::Null,
+        };
+        let action = |options: Value, page: &str, visual: &str, objects: Value| {
+            let state = json!({visual:{"singleVisual":{"objects":{"merge":objects}}}});
+            let sections = json!({page:{"visualContainers":state}});
+            let bookmark = json!({"options":options,"explorationState":{"activeSection":"p","sections":sections}});
+            bookmark_action(Some(&bookmark), &report, "p")
+        };
+        let returned = action(json!({}), "p", "s", general(east.clone()));
+        assert!(returned["reason"].is_null() && returned.get("saved_filters").is_none());
+        for condition in [west.clone(), after(1)] {
+            let saved = action(json!({}), "p", "s", general(condition.clone()));
+            assert!(saved["reason"].is_null(), "{saved}");
+            assert_eq!(saved["resets_data"], true);
+            let [filter] = saved["saved_filters"].as_array().unwrap().as_slice() else {
+                panic!("{saved}")
+            };
+            assert_eq!(
+                (&filter["visual"], &filter["slicer"]),
+                (&json!("s"), &json!(true))
+            );
+            assert_eq!(filter["field"]["Column"]["Property"], "Region");
+            assert_eq!(filter["filter"]["Where"][0]["Condition"], condition);
+        }
+        let mut selected = general(west.clone());
+        selected["general"][0]["selector"] = json!({"id":"default"});
+        let mut twice = general(west.clone());
+        twice["general"] = json!([twice["general"][0], twice["general"][0]]);
+        let mut pair = west.clone();
+        pair["In"]["Expressions"] =
+            json!([west["In"]["Expressions"][0], west["In"]["Expressions"][0]]);
+        let refused = [
+            selected,
+            twice,
+            json!({}),
+            general(pair),
+            general(json!({"Not":{"Expression":west}})),
+            general(json!({"And":{"Left":after(1),"Right":after(3)}})),
+            general(
+                json!({"Comparison":{"ComparisonKind":1,"Left":west["In"]["Expressions"][0],"Right":{"DateSpan":{}}}}),
+            ),
+        ];
+        for objects in refused {
+            assert_eq!(
+                action(json!({}), "p", "s", objects.clone())["reason"],
+                DATA_STATE,
+                "{objects}"
+            );
+        }
+        for (page, visual) in [("q", "s"), ("p", "v"), ("p", "gone")] {
+            let found = action(json!({}), page, visual, general(west.clone()));
+            assert_eq!(found["reason"], DATA_STATE, "{page} {visual}");
+            assert!(!found.to_string().contains("West"));
+        }
+        let quiet = action(
+            json!({"suppressData":true}),
+            "p",
+            "s",
+            general(west.clone()),
+        );
+        assert!(quiet["reason"].is_null() && quiet.get("saved_filters").is_none());
+        let only = json!({"applyOnlyToTargetVisuals":true,"targetVisualNames":["v"]});
+        let elsewhere = action(only, "p", "s", general(west.clone()));
+        assert!(elsewhere["reason"].is_null() && elsewhere.get("saved_filters").is_none());
+    }
+}
+
+#[test]
+fn bookmark_adds_visual_filters_only_beside_unchanged_ones() {
+    let authored = region_card(region_list(&["'East'", "'West'"]));
+    let added = region_card(region_list(&["'West'"]));
+    let page = json!({"name":"p","filters":[],"visualContainers":[
+        {"filters":[authored],"config":{"name":"v","singleVisual":{"visualType":"card"}}}
+    ]});
+    let report = Report {
+        sections: HashMap::from([("p".to_owned(), section(&page))]),
+        pages: std::slice::from_ref(&page),
+        bookmarks: &Value::Null,
+    };
+    let state = |filters: Value| {
+        let bookmark = json!({"explorationState":{"activeSection":"p","sections":{"p":{"visualContainers":{"v":{"filters":filters}}}}}});
+        bookmark_action(Some(&bookmark), &report, "p")
+    };
+    let kept = state(json!({"byExpr":[authored]}));
+    assert!(kept["reason"].is_null() && kept.get("saved_filters").is_none());
+    for order in [[&authored, &added], [&added, &authored]] {
+        let found = state(json!({"byExpr":order}));
+        assert!(found["reason"].is_null(), "{found}");
+        let filters = found["saved_filters"].as_array().unwrap();
+        assert_eq!(filters.len(), 1);
+        assert_eq!(filters[0]["slicer"], false);
+        assert_eq!(filters[0]["filter"]["Where"], added["filter"]["Where"]);
+    }
+    let mut ranking = added.clone();
+    ranking["filter"]["Where"][0]["Condition"] = json!({"In":{"Expressions":[],"Table":{}}});
+    for refused in [
+        json!({"byExpr":[added]}),
+        json!({"byExpr":[authored, ranking]}),
+        json!({"byExpr":[authored, added],"byName":[added]}),
+    ] {
+        assert_eq!(state(refused)["reason"], DATA_STATE);
+    }
+    let filters = json!({"byExpr":[added]});
+    for state in [
+        json!({"activeSection":"p","filters":filters,"sections":{}}),
+        json!({"activeSection":"p","sections":{"p":{"filters":filters}}}),
+    ] {
+        let bookmark = json!({"explorationState":state});
+        assert_eq!(
+            bookmark_action(Some(&bookmark), &report, "p")["reason"],
+            DATA_STATE
+        );
+    }
+}
+
 #[test]
 fn bookmark_ignores_deleted_sections_and_keeps_the_destination() {
     for target in ["p", "gone"] {
@@ -2857,7 +3149,7 @@ fn bookmark_ignores_deleted_sections_and_keeps_the_destination() {
             sections["p"] = json!({"visualContainers":{"other":{}}});
         }
         let bookmarks = json!([{"name":"a","displayName":"Go","explorationState":{"activeSection":target,"sections":sections}}]);
-        let actions = pbir_navigator(&json!({}), &bookmarks, &[("p".to_owned(), false)], "p");
+        let actions = pbir_navigator(&json!({}), &bookmarks, &[json!({"name":"p"})], "p");
         assert_eq!(
             actions[0],
             json!({"kind":"bookmark","target_page":target,"fields":[],"reason":null,"label":"Go"})
@@ -2879,14 +3171,13 @@ fn a_bookmark_navigator_lists_the_bookmarks_of_its_group() {
     ] {
         let value = json!({"expr":{"Literal":{"Value":format!("'{group}'")}}});
         let visual = json!({"objects":{"bookmarks":[{"properties":{"bookmarkGroup":value}}]}});
-        let found: Vec<String> =
-            pbir_navigator(&visual, &bookmarks, &[("p".to_owned(), false)], "p")
-                .iter()
-                .map(|item| {
-                    let reason = item["reason"].as_str().unwrap_or_default();
-                    format!("{} {reason}", item["label"].as_str().unwrap())
-                })
-                .collect();
+        let found: Vec<String> = pbir_navigator(&visual, &bookmarks, &[json!({"name":"p"})], "p")
+            .iter()
+            .map(|item| {
+                let reason = item["reason"].as_str().unwrap_or_default();
+                format!("{} {reason}", item["label"].as_str().unwrap())
+            })
+            .collect();
         assert_eq!(found, expected, "{group}");
     }
 }

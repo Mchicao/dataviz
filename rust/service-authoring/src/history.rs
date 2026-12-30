@@ -1,4 +1,5 @@
 use dataviz_pycompat::strip;
+use dataviz_semantic_authoring::interaction::withhold_saved_filters;
 use dataviz_service_core::{Permission, Scope, ServiceError, ServiceResult};
 use serde_json::{Value, json};
 
@@ -195,6 +196,7 @@ impl McpSession {
             })?;
         let mut result = json!({"schema_version":"1.0","project_id":project});
         result["version"] = detail;
+        withhold_saved_filters(&mut result);
         self.authorize_read_delivery(project, Some(version)).await?;
         let result = blocking(move || {
             assert_output_safe(&result)?;

@@ -1,0 +1,132 @@
+namespace dv.powerbi_compiler
+
+priv const SECURED: str = "the report limits which rows each person can see"
+priv const UNAVAILABLE_STATE: str = "bookmark changes data state"
+
+priv struct SavedAction {
+    action_id: str
+    visual: str
+    opens: str
+    filters: Vec<std.json.Value>
+}
+
+priv struct SavedCond {
+    place: u64
+    condition: Cond
+}
+
+priv fn saved_filters(action: std.json.Value) -> Vec<std.json.Value> { items_of(at(action, ["saved_filters"])) }
+
+priv fn is_secured(request: Request) -> bool {
+    for node in request.nodes { if node.tag == "security_role" { return true } }
+    false
+}
+
+priv fn saved_semantics(saved: std.json.Value, tables: Tables, mut work: Work) -> Option<Semantics> fails { Fail } {
+    let card = object_json([("field", at(saved, ["field"])), ("filter", at(saved, ["filter"]))])
+    let read = native_filter_semantics(card, tables, mut work) catch {
+        Fail { class, message } => {
+            if class.is_empty() { fail rejected(message) }
+            return .None
+        }
+    }
+    let .Some(semantics) = read else { return .None }
+    if semantics.len() != 1 { return .None }
+    let found = semantics[0].clone()
+    match found.operator {
+        "equals" => { found.operator = "in" }
+        "in" | "between" | "greater_than" | "greater_than_or_equals" | "less_than" | "less_than_or_equals" => {}
+        _ => return .None,
+    }
+    .Some(found)
+}
+
+priv fn filters_only(spec: Spec, token: str) -> bool {
+    let fields: Vec<RoleRef> = [entry.clone() for entry in spec.roles if entry.reference.starts_with("field:")]
+    fields.len() == 1 && fields[0].role == "filter_target" && fields[0].reference == "field:$token"
+}
+
+priv fn saved_scope(page: Page, place: u64, token: str) -> Option<Vec<str>> {
+    let spec = page.visuals[place].spec.clone()
+    if spec.kind != "slicer" { return .Some([spec.name]) }
+    if !filters_only(spec, token) { return .None }
+    let targets = slicer_filter_targets(page.rules, spec)
+    if targets.is_empty() && !default_slicer_targets(spec.name, page.rules, page.visuals).is_empty() { return .None }
+    .Some(targets)
+}
+
+priv fn saved_condition(saved: std.json.Value, page: Page, tables: Tables, tokens: Tokens, mut state: State) -> Option<SavedCond> fails { Fail } {
+    let .Some(native) = text_at(saved, ["visual"]) else { return .None }
+    let .Some(entity) = text_at(saved, ["field", "Column", "Expression", "SourceRef", "Entity"]) else { return .None }
+    let .Some(property) = text_at(saved, ["field", "Column", "Property"]) else { return .None }
+    let name = "${page.page_id}::$native"
+    let interactive = at(saved, ["slicer"]).as_bool() ?? false
+    let place: u64 = 0
+    while place < page.visuals.len() {
+        let spec = page.visuals[place].spec.clone()
+        if spec.name == name && !is_undrawn(spec) && (spec.kind == "slicer") == interactive { break }
+        place += 1
+    }
+    if place == page.visuals.len() { return .None }
+    let .Some(token) = field_token(tokens, entity, property, true) else { return .None }
+    let .Some(semantics) = saved_semantics(saved, tables, mut state.work)? else { return .None }
+    if semantics.clause_target != "$entity.$property" || std.text.split(semantics.clause_target, ".").len() != 2 { return .None }
+    let .Some(targets) = saved_scope(page, place, token) else { return .None }
+    .Some(SavedCond { place, condition: Cond {
+        filter_id: name, name: property, target_field: semantics.clause_target, operator: semantics.operator, values: semantics.values,
+        scope: if interactive { "page" } else { "visual" }, target_visual_ids: targets, interactive, inert: false,
+    } })
+}
+
+priv fn saved_conditions(filters: Vec<std.json.Value>, page: Page, tables: Tables, tokens: Tokens, mut state: State) -> Option<Vec<Cond>> fails { Fail } {
+    let read: Vec<SavedCond> = []
+    for saved in filters {
+        let .Some(found) = saved_condition(saved, page, tables, tokens, mut state)? else { return .None }
+        read.push(found)
+    }
+    let out: Vec<Cond> = []
+    for place in 0..page.visuals.len() {
+        let added: u64 = 0
+        for entry in read {
+            if entry.place != place { continue }
+            let condition = entry.condition.clone()
+            if !condition.interactive {
+                condition.filter_id = "bookmark:${condition.filter_id}:$added"
+                added += 1
+            }
+            out.push(condition)
+        }
+    }
+    .Some(out)
+}
+
+priv fn with_saved_filters(navigation: std.json.Value, conditions: Vec<Cond>) -> std.json.Value {
+    let parameters = at(navigation, ["parameters"])
+    set_member(mut parameters, "active_filters", conditions_json(conditions))
+    let out = navigation.clone()
+    set_member(mut out, "parameters", parameters)
+    out
+}
+
+priv fn apply_saved_filters(mut pages: Vec<Page>, tables: Tables, tokens: Tokens, mut state: State) fails { Fail } {
+    for i in 0..pages.len() {
+        for action in pages[i].saved.clone() {
+            let lowered: Option<Vec<Cond>> = .None
+            for page in pages {
+                if page.page_id != action.opens { continue }
+                lowered = saved_conditions(action.filters, page, tables, tokens, mut state)?
+                break
+            }
+            let navigations: Vec<std.json.Value> = []
+            for navigation in pages[i].navigations {
+                if text_at(navigation, ["action_id"]) != .Some(action.action_id.clone()) {
+                    navigations.push(navigation.clone())
+                } else if lowered is .Some(conditions) {
+                    navigations.push(with_saved_filters(navigation, conditions))
+                }
+            }
+            pages[i].navigations = navigations
+            if lowered.is_none() { note(mut state, "${action.visual}: its action could not be converted ($UNAVAILABLE_STATE)") }
+        }
+    }
+}

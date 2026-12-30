@@ -259,6 +259,117 @@ fn bookmarks_show_hide_and_reset_the_same_visuals() {
     assert_eq!(state(&reset, "chart")["objects"], json!({}));
 }
 
+fn exported_choice(filters: &Value, names: &Value) -> Exported {
+    let mut actions: Value = serde_json::from_str(STATE_ACTIONS).unwrap();
+    let page = &mut actions["pages"][0];
+    page["navigations"] = json!([{"trigger_source_id":"steps","kind":"bookmark","target_page_id":null,
+        "parameters":{"label":"Pick","resets_data":true,"reset_visuals":names,"active_filters":filters}}]);
+    let condition = |id: &str, scope: &str, operator: &str, field: &str, value: Value| json!({"filter_id":id,"name":"Side","target_field":field,"operator":operator,"values":[value],"scope":scope,"target_visual_ids":["chart"],"is_interactive_slicer":scope == "page"});
+    page["filters"] = json!([
+        condition("sides", "page", "in", "T.Side", json!("b")),
+        condition("kept", "visual", "less_than", "T.Number", json!(9)),
+    ]);
+    Exported::of([STATE_MODEL, STATE_DATA, STATE_REPORT, &actions.to_string()])
+}
+
+fn read_back(exported: &Exported) -> Vec<Value> {
+    let files = exported.0["files"].as_array().unwrap();
+    let read =
+        |file: &Value| serde_json::from_str::<Value>(file["content"].as_str().unwrap()).unwrap();
+    let under = |folder: &str, end: &str| -> Vec<Value> {
+        files
+            .iter()
+            .filter(|file| {
+                let path = file["relative_path"].as_str().unwrap();
+                path.contains(folder) && path.ends_with(end)
+            })
+            .map(read)
+            .collect()
+    };
+    let home = format!("pages/{}/", page_id("Home"));
+    let visuals = under(&home, "visual.json");
+    let page = under(&home, "page.json").remove(0);
+    let layout =
+        dataviz_core_pbi_analyzers::pbir_layout(&page, &visuals.iter().collect::<Vec<_>>());
+    let bookmarks = json!(under("bookmarks/", ".bookmark.json"));
+    dataviz_core_pbi_analyzers::pbir_navigator(&json!({}), &bookmarks, &[layout], &page_id("Home"))
+}
+
+fn choice(slicer: bool, operator: &str, values: Value) -> Value {
+    let (id, scope, field) = if slicer {
+        ("sides", "page", "T.Side")
+    } else {
+        ("bookmark:chart:0", "visual", "T.Number")
+    };
+    json!({"filter_id":id,"name":"Pick","target_field":field,"operator":operator,"values":values,"scope":scope,"target_visual_ids":["chart"],"is_interactive_slicer":slicer})
+}
+
+#[test]
+fn a_bookmark_brings_back_the_values_it_saved() {
+    let filters = json!([
+        choice(false, "greater_than", json!([1])),
+        choice(true, "in", json!(["a", null])),
+    ]);
+    let exported = exported_choice(&filters, &json!(["sides", "chart"]));
+    assert!(exported.told("interaction_bookmark").is_empty());
+    let actions = read_back(&exported);
+    let [action] = actions.as_slice() else {
+        panic!("{actions:?}")
+    };
+    assert!(action["reason"].is_null(), "{action}");
+    assert_eq!(action["resets_data"], true);
+    let saved = action["saved_filters"].as_array().unwrap();
+    assert_eq!(saved.len(), 2, "{action}");
+    for (id, slicer, property, condition) in [
+        (
+            "chart",
+            false,
+            "Number",
+            json!({"Comparison":{"ComparisonKind":1,"Right":{"Literal":{"Value":"1L"}}}}),
+        ),
+        (
+            "sides",
+            true,
+            "Side",
+            json!({"In":{"Values":[[{"Literal":{"Value":"'a'"}}],[{"Literal":{"Value":"null"}}]]}}),
+        ),
+    ] {
+        let found = saved.iter().find(|item| item["slicer"] == slicer).unwrap();
+        assert_eq!(found["visual"], visual_id("Home", id));
+        assert_eq!(found["field"]["Column"]["Property"], property);
+        let mut read = found["filter"]["Where"][0]["Condition"].clone();
+        for (kind, operand) in [("Comparison", "Left"), ("In", "Expressions")] {
+            if let Some(body) = read.get_mut(kind).and_then(Value::as_object_mut) {
+                body.remove(operand);
+            }
+        }
+        assert_eq!(read, condition);
+    }
+}
+
+#[test]
+fn a_bookmark_that_cannot_be_written_exactly_keeps_its_note() {
+    let all = json!(["sides", "chart"]);
+    let mut other = choice(true, "in", json!(["a"]));
+    other["filter_id"] = json!("list");
+    let mut elsewhere = choice(true, "in", json!([1]));
+    elsewhere["target_field"] = json!("T.Number");
+    let mut gone = choice(false, "in", json!([1]));
+    gone["target_visual_ids"] = json!(["gone"]);
+    for (filters, names) in [
+        (json!([choice(true, "between", json!(["a", "b"]))]), &all),
+        (json!([choice(true, "in", json!(["a"]))]), &json!(["chart"])),
+        (json!([other]), &json!(["list"])),
+        (json!([elsewhere]), &all),
+        (json!([choice(true, "in", json!(["a"])), gone]), &all),
+        (json!("a"), &all),
+    ] {
+        let exported = exported_choice(&filters, names);
+        assert_eq!(exported.told("interaction_bookmark"), ["home"], "{filters}");
+        assert!(exported.file(".bookmark.json").is_none());
+    }
+}
+
 #[test]
 fn a_bookmark_navigator_lists_only_the_bookmarks_that_work() {
     let exported = exported_state();

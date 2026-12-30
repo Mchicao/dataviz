@@ -407,6 +407,22 @@ fn reference_name(reference: &str) -> &str {
     reference.split_once(':').map_or("", |(_, name)| name)
 }
 
+fn control_style(control: &Py) -> Option<Object> {
+    let field = text_at(control, "field");
+    let is_discrete = field.ends_with(":nk") || field.ends_with(":ok");
+    let (style, selection) = match strip(text_at(control, "mode")) {
+        "dropdown" => ("dropdown", "single"),
+        "radiolist" => ("list", "single"),
+        "checkdropdown" => ("dropdown", "multi"),
+        "" if is_discrete && text_at(control, "type") == "filter" => ("list", "multi"),
+        _ => return None,
+    };
+    Some(Object::from_iter([
+        ("slicer_style".to_owned(), json!(style)),
+        ("selection_mode".to_owned(), json!(selection)),
+    ]))
+}
+
 #[derive(Default)]
 struct Directions {
     category: bool,
@@ -872,6 +888,11 @@ impl Styles {
         let runs = items_at(control, "text_runs");
         let mut look = self.text_box(dashboard, control, "control", runs, expand);
         look.properties.remove("paragraphs");
+        if control.attr("field").truthy()
+            && let Some(shown) = control_style(control)
+        {
+            look.show(shown);
+        }
         look
     }
 

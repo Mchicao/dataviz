@@ -1,7 +1,7 @@
 use crate::bookmarks::{Bookmark, navigator_group, navigator_objects};
 use crate::model::{
-    InteractionIR, PageInteractionSpec, PagePresentation, PresentationIR, VisualPresentation,
-    make_approx,
+    InteractionIR, PageInteractionSpec, PagePresentation, PresentationIR, SemanticModel,
+    VisualPresentation, make_approx,
 };
 use crate::pbir::{
     display_style, font_properties, has_nothing_to_show, image_objects, is_unreadable, page_id,
@@ -164,6 +164,7 @@ pub(crate) fn button_objects(visual: &VisualPresentation, goes_back: bool) -> Va
 pub(crate) struct Actions<'a> {
     page: &'a PagePresentation,
     pages: &'a [PagePresentation],
+    model: &'a SemanticModel,
     navigations: &'a [Value],
     linked: BTreeSet<usize>,
     pub(crate) bookmarks: Vec<Bookmark>,
@@ -174,14 +175,20 @@ impl<'a> Actions<'a> {
         interaction: Option<&'a PageInteractionSpec>,
         page: &'a PagePresentation,
         pages: &'a [PagePresentation],
+        model: &'a SemanticModel,
     ) -> Self {
         Self {
             page,
             pages,
+            model,
             navigations: interaction.map_or(&[], |page| page.navigations.as_slice()),
             linked: BTreeSet::new(),
             bookmarks: Vec::new(),
         }
+    }
+
+    fn read(&self, action: &Value, slot: usize, visual: &VisualPresentation) -> Option<Bookmark> {
+        Bookmark::read(action, slot, visual, self.page, self.pages, self.model)
     }
 
     fn export_navigator(
@@ -193,7 +200,7 @@ impl<'a> Actions<'a> {
         let group = navigator_group(self.page, visual);
         let listed = self.bookmarks.len();
         for (slot, action) in actions {
-            if let Some(bookmark) = Bookmark::read(action, *slot, visual, self.page, self.pages) {
+            if let Some(bookmark) = self.read(action, *slot, visual) {
                 self.bookmarks.push(bookmark.listed_in(&group));
                 self.linked.insert(*slot);
             }
@@ -223,7 +230,7 @@ impl<'a> Actions<'a> {
         let page_link = link(action, self.pages);
         let bookmark = match page_link {
             Some(_) => None,
-            None => Bookmark::read(action, slot, visual, self.page, self.pages),
+            None => self.read(action, slot, visual),
         };
         let Some(link) = page_link.or_else(|| bookmark.as_ref().map(Bookmark::link)) else {
             return;

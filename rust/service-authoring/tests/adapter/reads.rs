@@ -290,6 +290,15 @@ async fn history_detail_fails_closed_on_invalid_or_oversized_snapshots() {
         .await
         .unwrap();
     assert_eq!(result["version"]["id"], "v1");
+    let secured = s
+        .call(PROJECT, detail, json!({"version_id":"secured"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        secured["version"]["interaction"]["pages"],
+        json!([{"navigations":[]}])
+    );
+    assert!(!secured.to_string().contains("Sentinel"));
     failure(
         &s,
         detail,

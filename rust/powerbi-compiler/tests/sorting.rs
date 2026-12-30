@@ -1337,3 +1337,153 @@ fn ranked_text_is_left_out_unless_the_model_proves_it() {
         );
     }
 }
+
+fn saved(visual: &str, slicer: bool, property: &str, condition: &Value) -> Value {
+    let field =
+        json!({"Column":{"Expression":{"SourceRef":{"Entity":"Region"}},"Property":property}});
+    let filter =
+        json!({"From":[{"Name":"f","Entity":"Region","Type":0}],"Where":[{"Condition":condition}]});
+    json!({"visual":visual,"slicer":slicer,"field":field,"filter":filter})
+}
+
+fn listed(property: &str, literals: &[&str]) -> Value {
+    let rows: Vec<Value> = literals
+        .iter()
+        .map(|literal| json!([{"Literal":{"Value":literal}}]))
+        .collect();
+    json!({"In":{"Expressions":[{"Column":{"Expression":{"SourceRef":{"Source":"f"}},"Property":property}}],"Values":rows}})
+}
+
+fn compared(property: &str, kind: u8, literal: &str) -> Value {
+    json!({"Comparison":{"ComparisonKind":kind,"Left":{"Column":{"Expression":{"SourceRef":{"Source":"f"}},"Property":property}},"Right":{"Literal":{"Value":literal}}}})
+}
+
+fn saved_bookmark(filters: &[Value], extra: &Value, is_secured: bool) -> Value {
+    let request = REQUEST
+        .replace("NATIVE", "clusteredColumnChart")
+        .replace(
+            "BINDINGS",
+            r#"{"kind":"Column","entity":"Region","property":"Name","role":"Category"},{"kind":"Measure","entity":"Sales","property":"Total","role":"Y"}"#,
+        )
+        .replace("ORDER", "")
+        .replace(
+            r#"{"name":"Kind","expr":null}"#,
+            r#"{"name":"Kind","expr":null},{"name":"Full.Name","expr":null}"#,
+        );
+    let mut request: Value = serde_json::from_str(&request).unwrap();
+    let mut action =
+        json!({"kind":"bookmark","label":"Go","resets_data":true,"saved_filters":filters});
+    for (key, value) in extra.as_object().unwrap() {
+        action[key] = value.clone();
+    }
+    let slicer = json!([{"kind":"Column","entity":"Region","property":"Name","role":"Values"}]);
+    let nodes = request["nodes"].as_array_mut().unwrap();
+    for (name, native, raw) in [
+        ("s", "slicer", json!({"pbix_bindings":slicer})),
+        ("b", "actionButton", json!({"pbix_action":action})),
+        (
+            "h",
+            "card",
+            json!({"pbix_hidden":true,"pbix_bindings":[{"kind":"Measure","entity":"Sales","property":"Total","role":"Values"}]}),
+        ),
+    ] {
+        let index = nodes.len();
+        nodes.push(json!({"k":"visual","t":"visual","n":name,"i":"s","a":{"visual_type":native,"visual_id":name,"projections":null},"r":raw,"c":[]}));
+        nodes[10]["c"].as_array_mut().unwrap().push(json!(index));
+    }
+    if is_secured {
+        nodes.push(
+            json!({"k":"opaque","t":"security_role","n":"Team","i":"s","a":{},"r":null,"c":[]}),
+        );
+    }
+    serde_json::from_slice(&dataviz_powerbi_compiler::run(
+        request.to_string().as_bytes(),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn bookmark_applies_its_saved_values_to_their_real_scope() {
+    let output = saved_bookmark(
+        &[
+            saved("s", true, "Name", &listed("Name", &["'West'", "null"])),
+            saved("v", false, "Rank", &compared("Rank", 1, "3L")),
+            saved("v", false, "Kind", &compared("Kind", 0, "'Online'")),
+        ],
+        &json!({"reset_visuals":["s","v"]}),
+        false,
+    );
+    let found = &output["interaction"]["pages"][0]["navigations"];
+    assert_eq!(
+        found[0]["parameters"],
+        json!({"label":"Go","resets_data":true,"reset_visuals":["p::s","p::v"],"active_filters":[
+            {"filter_id":"bookmark:p::v:0","name":"Rank","target_field":"Region.Rank","operator":"greater_than","values":[3],
+             "scope":"visual","target_visual_ids":["p::v"],"is_interactive_slicer":false},
+            {"filter_id":"bookmark:p::v:1","name":"Kind","target_field":"Region.Kind","operator":"in","values":["Online"],
+             "scope":"visual","target_visual_ids":["p::v"],"is_interactive_slicer":false},
+            {"filter_id":"p::s","name":"Name","target_field":"Region.Name","operator":"in","values":["West",null],
+             "scope":"page","target_visual_ids":["p::v","p::b","p::h"],"is_interactive_slicer":true}
+        ]}),
+        "{output}"
+    );
+    assert!(
+        !output["notes"]
+            .to_string()
+            .contains("could not be converted")
+    );
+}
+
+#[test]
+fn bookmark_is_dropped_whole_when_one_saved_value_cannot_apply() {
+    let good = saved("s", true, "Name", &listed("Name", &["'Secret'"]));
+    let list = |property: &str| listed(property, &["'Secret'"]);
+    for bad in [
+        saved("s", true, "Kind", &list("Kind")),
+        saved("v", true, "Name", &list("Name")),
+        saved("s", false, "Name", &list("Name")),
+        saved("h", false, "Name", &list("Name")),
+        saved("gone", false, "Name", &list("Name")),
+        saved("v", false, "Absent", &list("Absent")),
+        saved("v", false, "Full.Name", &list("Full.Name")),
+        saved(
+            "v",
+            false,
+            "Name",
+            &json!({"Not":{"Expression":list("Name")}}),
+        ),
+        saved(
+            "v",
+            false,
+            "Name",
+            &json!({"Contains":{"Left":list("Name")["In"]["Expressions"][0],"Right":{"Literal":{"Value":"'Secret'"}}}}),
+        ),
+        saved("v", false, "Name", &listed("Name", &[])),
+    ] {
+        let output = saved_bookmark(&[good.clone(), bad.clone()], &json!({}), false);
+        let page = &output["interaction"]["pages"][0];
+        assert_eq!(page["navigations"], json!([]), "{bad}");
+        assert!(output["notes"].as_array().unwrap().contains(&json!(
+            "p::b: its action could not be converted (bookmark changes data state)"
+        )));
+        assert!(!output.to_string().contains("Secret"));
+    }
+    let lost = saved_bookmark(&[good], &json!({"target_page":"lost"}), false);
+    assert_eq!(lost["interaction"]["pages"][0]["navigations"], json!([]));
+}
+
+#[test]
+fn bookmark_of_a_secured_report_never_carries_its_values() {
+    let output = saved_bookmark(
+        &[saved("s", true, "Name", &listed("Name", &["'Secret'"]))],
+        &json!({"visibility":{"shown":["h"],"hidden":["v"]}}),
+        true,
+    );
+    assert_eq!(output["interaction"]["pages"][0]["navigations"], json!([]));
+    assert!(output["notes"].as_array().unwrap().contains(&json!(
+        "p::b: its action could not be converted (the report limits which rows each person can see)"
+    )));
+    assert!(!output.to_string().contains("Secret"));
+    let kept = saved_bookmark(&[], &json!({}), true);
+    let found = &kept["interaction"]["pages"][0]["navigations"][0]["parameters"];
+    assert_eq!(*found, json!({"label":"Go","resets_data":true}));
+}

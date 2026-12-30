@@ -4,6 +4,7 @@ use std::sync::{Arc, LazyLock};
 use async_trait::async_trait;
 use chrono::NaiveDate;
 use dataviz_pycompat::truthy;
+use dataviz_semantic_authoring::interaction::{drop_saved_filters, is_row_secured};
 use dataviz_semantic_authoring::value::text;
 use dataviz_semantic_authoring::{SemanticModel, Target};
 use dataviz_service_core::{Principal, ServiceError, ServiceResult};
@@ -352,6 +353,7 @@ impl VersionContent {
                 plan.unwrap_or(Value::Null),
                 version.presentation_ir.as_ref(),
                 version.interaction_ir.as_ref(),
+                version.semantic_model.as_ref(),
             ),
             results,
             credential_scan: scan,
@@ -757,11 +759,16 @@ pub fn viewer_plan(
     plan: Value,
     presentation: Option<&Value>,
     interaction: Option<&Value>,
+    semantic: Option<&Value>,
 ) -> Value {
     let issues = query_issues(&plan, presentation);
     let Value::Object(mut entries) = plan else {
         return plan;
     };
+    let is_secured = semantic.is_none_or(is_row_secured);
+    if is_secured && let Some(metadata) = entries.get_mut("metadata") {
+        drop_saved_filters(metadata);
+    }
     let mut metadata = match entries.get("metadata") {
         None => Map::new(),
         Some(Value::Object(metadata)) => metadata.clone(),
@@ -839,7 +846,17 @@ pub fn viewer_plan(
                     .as_str()
                     .is_some_and(|kind| NAVIGATION_KINDS.contains(&kind))
             })
-            .map(navigation)
+            .map(|action| {
+                if action["kind"] != "bookmark"
+                    || action["parameters"].get("active_filters").is_none()
+                {
+                    navigation(action)
+                } else if is_secured {
+                    withheld_navigation(action)
+                } else {
+                    saved_navigation(action, page, interaction)
+                }
+            })
             .collect();
         let drills: Vec<Value> = items(page, "drills")
             .iter()
@@ -912,6 +929,50 @@ fn navigation(action: &Value) -> Value {
             exposed["parameters"]["reset_visuals"] = names.clone();
         }
     }
+    exposed
+}
+
+fn withheld_navigation(action: &Value) -> Value {
+    json!({
+        "kind": "bookmark",
+        "trigger_source_id": action["trigger_source_id"],
+        "target_page_id": null,
+        "withheld": "row_security",
+    })
+}
+
+fn saved_navigation(action: &Value, page: &Value, interaction: &Value) -> Value {
+    let mut exposed = navigation(action);
+    let filters = &action["parameters"]["active_filters"];
+    let opened = action["target_page_id"]
+        .as_str()
+        .or(page["page_id"].as_str());
+    let published = items(interaction, "pages")
+        .iter()
+        .filter(|page| page["page_id"].as_str() == opened)
+        .flat_map(|page| items(page, "filters"))
+        .filter(|filter| {
+            filter["is_interactive_slicer"] == true
+                && !items(filter, "target_visual_ids").is_empty()
+        });
+    let owners: BTreeSet<&str> = published
+        .flat_map(|filter| {
+            let id = text(filter, "filter_id");
+            let owner = id
+                .rsplit_once("::")
+                .filter(|(_, index)| index.bytes().all(|byte| byte.is_ascii_digit()))
+                .map_or(id, |(owner, _)| owner);
+            [id, owner]
+        })
+        .collect();
+    let replaced: Vec<&str> = items(&action["parameters"], "active_filters")
+        .iter()
+        .filter(|filter| filter["is_interactive_slicer"] == true)
+        .map(|filter| text(filter, "filter_id"))
+        .filter(|id| owners.contains(id))
+        .collect();
+    exposed["parameters"]["active_filters"] = filters.clone();
+    exposed["parameters"]["replaced"] = json!(replaced);
     exposed
 }
 
@@ -1594,7 +1655,7 @@ mod tests {
         let plan = json!({"visuals":[{"name":"a"},{"name":"b","kind":"key_influencers","data_roles":{"value":"measure:Score"}},{"name":"c"},{"name":"d"}],"metadata":{"diagnostics":[{"kind":"query","name":"c","reason":"private field needs one active many-to-one path"},{"kind":"query","name":"d","reason":"unknown private cause"},{"kind":"query","name":"hidden","reason":"unambiguous entity"}]}});
         let presentation = json!({"pages":[{"visuals":[{"visual_id":"a","properties":{"query_unavailable_reason":"visual filter has no exact query translation"}}]}]});
         assert_eq!(
-            viewer_plan(plan, Some(&presentation), None)["metadata"]["query_issues"],
+            viewer_plan(plan, Some(&presentation), None, None)["metadata"]["query_issues"],
             json!([{"name":"a","reason":"unsupported_visual_filter"},{"name":"b","reason":"measure_influencer_target"},{"name":"c","reason":"missing_relationship"}])
         );
     }
@@ -1619,7 +1680,7 @@ mod tests {
             {"page_id": "z"},
         ]});
         assert_eq!(
-            viewer_plan(plan.clone(), None, Some(&interaction)).to_string(),
+            viewer_plan(plan.clone(), None, Some(&interaction), None).to_string(),
             concat!(
                 r#"{"visuals":[],"metadata":{"t":1,"interaction_ir":{"pages":[{"page_id":"p","#,
                 r#""navigations":[{"kind":"back","trigger_source_id":"v","target_page_id":null},"#,
@@ -1629,13 +1690,16 @@ mod tests {
                 r#""allow_drill_down":null,"allow_drill_up":null}]}]}}}"#
             )
         );
-        assert_eq!(viewer_plan(plan.clone(), None, None), plan);
+        assert_eq!(viewer_plan(plan.clone(), None, None, None), plan);
         let exposed = json!({"metadata": {"interaction_ir": {}}});
         assert_eq!(
-            viewer_plan(exposed.clone(), None, Some(&interaction)),
+            viewer_plan(exposed.clone(), None, Some(&interaction), None),
             exposed
         );
-        assert_eq!(viewer_plan(json!([]), None, Some(&interaction)), json!([]));
+        assert_eq!(
+            viewer_plan(json!([]), None, Some(&interaction), None),
+            json!([])
+        );
     }
 
     #[test]
@@ -1659,7 +1723,7 @@ mod tests {
             {"page_id": "q", "cross_filters": [rule("mixed", json!("filter"))]},
         ]});
         assert_eq!(
-            viewer_plan(plan, None, Some(&interaction))["metadata"],
+            viewer_plan(plan, None, Some(&interaction), None)["metadata"],
             json!({"interaction_ir": {"pages": [{
                 "page_id": "p", "navigations": [], "drills": [],
                 "cross_filters": [
@@ -1681,7 +1745,7 @@ mod tests {
             {"kind": "bookmark", "trigger_source_id": "f", "parameters": {"resets_data": true, "other": 1}},
             {"kind": "bookmark", "trigger_source_id": "g", "parameters": {"show": ["x"], "hide": [], "resets_data": true, "reset_visuals": ["x"]}},
         ]}]});
-        let viewed = viewer_plan(json!({"visuals": []}), None, Some(&interaction));
+        let viewed = viewer_plan(json!({"visuals": []}), None, Some(&interaction), None);
         assert_eq!(
             viewed["metadata"]["interaction_ir"]["pages"][0]["navigations"],
             json!([
@@ -1708,6 +1772,77 @@ mod tests {
         );
     }
 
+    fn saving_page() -> Value {
+        json!({"pages": [
+            {"page_id": "p", "navigations": [
+                {"kind": "bookmark", "trigger_source_id": "a", "target_page_id": null, "parameters": {
+                    "label": "Go", "resets_data": true, "reset_visuals": ["p::s"], "active_filters": [
+                        {"filter_id": "p::s", "target_field": "Sales.Region", "operator": "in", "values": ["Sentinel"],
+                         "scope": "page", "target_visual_ids": ["p::v"], "is_interactive_slicer": true},
+                        {"filter_id": "bookmark:p::v:1", "target_field": "Sales.Year", "operator": "in", "values": ["Sentinel"],
+                         "scope": "visual", "target_visual_ids": ["p::v"], "is_interactive_slicer": false},
+                    ],
+                }},
+                {"kind": "bookmark", "trigger_source_id": "b", "target_page_id": null, "parameters": {"resets_data": true}},
+                {"kind": "back", "trigger_source_id": "c", "parameters": {"active_filters": ["Sentinel"]}},
+            ], "filters": [
+                {"filter_id": "p::s::0", "target_visual_ids": ["p::v"], "is_interactive_slicer": true},
+                {"filter_id": "p::t", "target_visual_ids": ["p::v"], "is_interactive_slicer": true},
+            ]},
+        ]})
+    }
+
+    #[test]
+    fn viewer_plan_carries_the_values_a_bookmark_saved() {
+        let interaction = saving_page();
+        let semantic = json!({"rls_intents": []});
+        let viewed = viewer_plan(
+            json!({"visuals": []}),
+            None,
+            Some(&interaction),
+            Some(&semantic),
+        );
+        let found = &viewed["metadata"]["interaction_ir"]["pages"][0]["navigations"];
+        let saved = &interaction["pages"][0]["navigations"][0]["parameters"];
+        assert_eq!(
+            found[0]["parameters"]["active_filters"],
+            saved["active_filters"]
+        );
+        assert_eq!(found[0]["parameters"]["replaced"], json!(["p::s"]));
+        assert_eq!(found[0]["parameters"]["reset_visuals"], json!(["p::s"]));
+        assert_eq!(found[1]["parameters"], json!({"resets_data": true}));
+        assert!(found[2].get("parameters").is_none());
+    }
+
+    #[test]
+    fn viewer_plan_of_a_secured_version_withholds_saved_values() {
+        let interaction = saving_page();
+        let exposed = json!({"visuals": [], "metadata": {"interaction_ir": interaction}});
+        let secured = json!({"rls_intents": [{"name": "r"}]});
+        for semantic in [Some(&secured), Some(&Value::Null), None] {
+            let viewed = viewer_plan(json!({"visuals": []}), None, Some(&interaction), semantic);
+            assert!(!viewed.to_string().contains("Sentinel"), "{viewed}");
+            assert_eq!(
+                viewed["metadata"]["interaction_ir"]["pages"][0]["navigations"],
+                json!([
+                    {"kind": "bookmark", "trigger_source_id": "a", "target_page_id": null, "withheld": "row_security"},
+                    {"kind": "bookmark", "trigger_source_id": "b", "target_page_id": null, "parameters": {"resets_data": true}},
+                    {"kind": "back", "trigger_source_id": "c", "target_page_id": null},
+                ])
+            );
+            let kept = viewer_plan(exposed.clone(), None, None, semantic);
+            assert!(!kept.to_string().contains("Sentinel"), "{kept}");
+        }
+        for semantic_model in [Some(secured), None] {
+            let mut stored = content("1:a");
+            stored.version.semantic_model = semantic_model;
+            stored.version.interaction_ir = Some(interaction.clone());
+            stored.render_plan = Some(exposed.clone());
+            let documents = Arc::new(stored).into_documents(Arc::new(page("p", json!({}))), None);
+            assert!(!documents.plan.to_string().contains("Sentinel"));
+        }
+    }
+
     #[test]
     fn viewer_plan_carries_page_names_and_chosen_colors() {
         let visual = |id: &str, primary: &str, palette: &str| json!({"visual_id": id, "style": {"primary_color": primary, "color_palette": [palette]}});
@@ -1721,7 +1856,7 @@ mod tests {
             {"page_id": "same", "name": "same", "visuals": []},
         ]});
         assert_eq!(
-            viewer_plan(json!({"visuals": []}), Some(&presentation), None)["metadata"],
+            viewer_plan(json!({"visuals": []}), Some(&presentation), None, None)["metadata"],
             json!({
                 "page_titles": {"resumen": "Resumen de Ventas"},
                 "visual_accents": {"palette": "#7C3AED", "primary": "#ff0000"},
@@ -1763,7 +1898,7 @@ mod tests {
         ]}]});
         let plan = json!({"visuals": [{"name": "zone"}, {"name": "chart"}, {"name": "plain"}, {"name": "other"}]});
         assert_eq!(
-            viewer_plan(plan, Some(&presentation), None)["visuals"],
+            viewer_plan(plan, Some(&presentation), None, None)["visuals"],
             json!([
                 {"name": "zone", "look": {
                     "paragraphs": paragraphs,
@@ -1797,7 +1932,7 @@ mod tests {
             {"page_id": "c", "name": "c"},
         ]});
         assert_eq!(
-            viewer_plan(json!({"visuals": []}), Some(&presentation), None)["metadata"],
+            viewer_plan(json!({"visuals": []}), Some(&presentation), None, None)["metadata"],
             json!({"hidden_pages": ["a"]})
         );
     }
@@ -1806,11 +1941,11 @@ mod tests {
     fn viewer_plan_carries_the_dashboard_title() {
         let named = json!({"title": "Sales overview", "pages": []});
         assert_eq!(
-            viewer_plan(json!({"visuals": []}), Some(&named), None)["metadata"],
+            viewer_plan(json!({"visuals": []}), Some(&named), None, None)["metadata"],
             json!({"title": "Sales overview"})
         );
         let kept = json!({"visuals": [], "metadata": {"title": "Kept"}});
-        assert_eq!(viewer_plan(kept.clone(), Some(&named), None), kept);
+        assert_eq!(viewer_plan(kept.clone(), Some(&named), None, None), kept);
     }
 
     #[test]
@@ -1823,15 +1958,21 @@ mod tests {
         for origin in ["power_bi", "tableau", "studio"] {
             presentation["metadata"] = json!({"origin":origin});
             let plan = json!({"visuals":[],"metadata":{"origin":origin}});
-            assert_eq!(viewer_plan(plan.clone(), Some(&presentation), None), plan);
+            assert_eq!(
+                viewer_plan(plan.clone(), Some(&presentation), None, None),
+                plan
+            );
         }
         presentation["metadata"] = json!({"pbi_backgrounds":true});
         assert_eq!(
-            viewer_plan(json!({"visuals": []}), Some(&presentation), None)["metadata"],
+            viewer_plan(json!({"visuals": []}), Some(&presentation), None, None)["metadata"],
             json!({"pbi_backgrounds":true,"page_backgrounds": {"dark": "#222431", "white":"#ffffff"}})
         );
         let kept = json!({"visuals": [], "metadata": {"pbi_backgrounds":true,"page_backgrounds": {"dark": "#111111"}}});
-        assert_eq!(viewer_plan(kept.clone(), Some(&presentation), None), kept);
+        assert_eq!(
+            viewer_plan(kept.clone(), Some(&presentation), None, None),
+            kept
+        );
     }
 
     #[test]
@@ -1844,7 +1985,7 @@ mod tests {
             {"page_id": "plain", "name": "plain", "properties": {}},
         ]});
         let images = |presentation: &Value| {
-            viewer_plan(json!({"visuals": []}), Some(presentation), None)["metadata"]["page_images"]
+            viewer_plan(json!({"visuals": []}), Some(presentation), None, None)["metadata"]["page_images"]
                 .clone()
         };
         assert_eq!(
@@ -1865,14 +2006,14 @@ mod tests {
         };
         let edited = json!({"visuals": [], "metadata": {"derivation": "d"}});
         assert_eq!(
-            viewer_plan(edited.clone(), Some(&presentation("power_bi")), None)["metadata"],
+            viewer_plan(edited.clone(), Some(&presentation("power_bi")), None, None)["metadata"],
             json!({
                 "derivation": "d", "origin": "power_bi",
                 "page_titles": {"a1": "Sales overview", "b2": "Detail"},
             })
         );
         assert_eq!(
-            viewer_plan(edited, Some(&presentation("tableau")), None)["metadata"],
+            viewer_plan(edited, Some(&presentation("tableau")), None, None)["metadata"],
             json!({
                 "derivation": "d",
                 "page_titles": {"a1": "Sales overview", "b2": "Detail"},
@@ -1880,7 +2021,12 @@ mod tests {
         );
         let imported = json!({"metadata": {"origin": "power_bi", "page_titles": {"a1": "Kept"}}});
         assert_eq!(
-            viewer_plan(imported.clone(), Some(&presentation("power_bi")), None),
+            viewer_plan(
+                imported.clone(),
+                Some(&presentation("power_bi")),
+                None,
+                None
+            ),
             imported
         );
     }

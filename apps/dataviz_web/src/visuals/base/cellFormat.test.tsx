@@ -61,6 +61,13 @@ test('formats only matching detail refs, leaving selection and totals visible', 
   expect(view.getByText('6').style.backgroundImage).toBe('');
 });
 
+test('fixed table rows hide the rows that scroll behind them on a transparent card', () => {
+  const load = () => new Promise<never>(() => {});
+  const totalled = { ...visual, totals: { columns: [], rows: [0] } };
+  const view = render(<TableVisual totalsSource={{ first: {}, load, spec: { name: 'v', query: { group_by: [], select: [] } } as never }} visual={totalled} />);
+  expect(view.container.querySelector<HTMLElement>('tfoot td')!.style.background).toContain('--dv-surface');
+});
+
 test('formats a single measure across a simple matrix without requested totals', () => {
   const matrix = { ...visual, kind: 'matrix', roles: {
     row: { data: ['A', 'A'], ref: 'field:Item' },

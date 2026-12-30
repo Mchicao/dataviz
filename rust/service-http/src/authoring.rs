@@ -1,5 +1,6 @@
 use crate::{AuthoringWrite, Endpoint::*, Operations, ResourceRef, http::*, router::Context};
 use axum::{body::Body, http::Method, response::Response};
+use dataviz_semantic_authoring::interaction::withhold_saved_filters;
 use dataviz_semantic_authoring::{InteractionOperation, Operation, PresentationOperation};
 use dataviz_service_core::{Permission, Scope, ServiceError, ServiceResult};
 use dataviz_service_domain_core as domain;
@@ -78,6 +79,15 @@ fn tool_error(e: ServiceError) -> ServiceError {
     }
 }
 
+async fn deliver(status: u16, mut body: Value) -> ServiceResult<Response> {
+    let body = blocking(move || {
+        withhold_saved_filters(&mut body);
+        Ok(body)
+    })
+    .await?;
+    reply(status, body).await
+}
+
 impl Context {
     pub(crate) async fn authoring(&self, body: Body) -> ServiceResult<Response> {
         if matches!(self.endpoint, History | Detail) {
@@ -129,7 +139,7 @@ impl Context {
                     }
                     state = Value::Object([("head".to_owned(), head)].into_iter().collect());
                 }
-                let res = ok(state).await?;
+                let res = deliver(200, state).await?;
                 self.authorize_delivery(&r).await.map_err(hide_missing)?;
                 Ok(res)
             }
@@ -258,7 +268,7 @@ impl Context {
             data["next_cursor"] = next;
         }
         self.authorize_delivery(&r).await?;
-        let res = ok(data).await?;
+        let res = deliver(200, data).await?;
         self.authorize_delivery(&r).await?;
         Ok(res)
     }
@@ -354,7 +364,7 @@ impl Context {
             }
         }
         .map_err(|e| write_error(e, code))?;
-        reply(201, version).await
+        deliver(201, version).await
     }
     async fn publication(&self, body: Body) -> ServiceResult<Response> {
         let svc = || {
@@ -368,18 +378,24 @@ impl Context {
         match self.endpoint {
             Review => {
                 self.query_keys(&[], "INVALID_PUBLICATION_REVIEW")?;
-                ok(svc()?
-                    .review_candidate(p, candidate)
-                    .await
-                    .map_err(hide_missing)?)
+                deliver(
+                    200,
+                    svc()?
+                        .review_candidate(p, candidate)
+                        .await
+                        .map_err(hide_missing)?,
+                )
                 .await
             }
             Publish if self.method != Method::POST => {
                 self.query_keys(&[], "INVALID_PUBLICATION_REVIEW")?;
-                ok(svc()?
-                    .open_requests(p, &self.resource())
-                    .await
-                    .map_err(hide_missing)?)
+                deliver(
+                    200,
+                    svc()?
+                        .open_requests(p, &self.resource())
+                        .await
+                        .map_err(hide_missing)?,
+                )
                 .await
             }
             Activate => {
@@ -388,16 +404,19 @@ impl Context {
                 if !fields(&input, &["approval_id"]) || !text(&input["approval_id"], 1, 200) {
                     return Err(invalid(code));
                 }
-                ok(svc()?
-                    .activate(
-                        p,
-                        candidate,
-                        input["approval_id"].as_str().ok_or_else(|| invalid(code))?,
-                    )
-                    .await?)
+                deliver(
+                    200,
+                    svc()?
+                        .activate(
+                            p,
+                            candidate,
+                            input["approval_id"].as_str().ok_or_else(|| invalid(code))?,
+                        )
+                        .await?,
+                )
                 .await
             }
-            Approve => reply(201, svc()?.approve(p, candidate).await?).await,
+            Approve => deliver(201, svc()?.approve(p, candidate).await?).await,
             _ => {
                 let code = "INVALID_PUBLICATION_REQUEST";
                 let input = self.json(body, code).await?;
@@ -411,7 +430,7 @@ impl Context {
                 } else {
                     svc()?.request_publication(p, &r, target).await?
                 };
-                reply(201, result).await
+                deliver(201, result).await
             }
         }
     }
@@ -428,13 +447,16 @@ impl Context {
         let (tenant, project) = (&self.p.tenant_id, self.project());
         if self.endpoint == ProposalDetail {
             let id = self.id("proposal_id");
-            return ok(repository
-                .agent_proposal_detail(tenant, project, id)
-                .await?)
+            return deliver(
+                200,
+                repository
+                    .agent_proposal_detail(tenant, project, id)
+                    .await?,
+            )
             .await;
         }
         let items = repository.list_agent_proposals(tenant, project).await?;
-        ok(json!({"items": items})).await
+        deliver(200, json!({"items": items})).await
     }
     async fn decision(&self, body: Body) -> ServiceResult<Response> {
         self.authorize(Permission::Author).await?;
@@ -488,7 +510,7 @@ impl Context {
             }
             _ => return Err(error(404, "UNKNOWN_PROPOSAL_DECISION")),
         };
-        ok(result).await
+        deliver(200, result).await
     }
     async fn tool(&self, body: Body) -> ServiceResult<Response> {
         let mut args = self.json(body, INVALID).await?;

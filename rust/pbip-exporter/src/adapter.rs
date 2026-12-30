@@ -2300,7 +2300,7 @@ fn semantic_filter_target(
     ))
 }
 
-fn interaction_filter_target(
+pub(crate) fn interaction_filter_target(
     model: &SemanticModel,
     target_field: &str,
 ) -> Option<(String, String, String)> {
@@ -2473,7 +2473,7 @@ fn ranking_condition(
 const TABLE_CALCULATION_FILTER: &str =
     "a filter on a table calculation would change the rows that the calculation reads; not emitted";
 
-fn condition_filter(
+pub(crate) fn condition_filter(
     stable_key: &str,
     model: &SemanticModel,
     condition: &FilterCondition,
@@ -3177,7 +3177,7 @@ fn build_report(
         add_page_picture(&mut page_doc, page);
         files.push(json_file(format!("{page_dir}/page.json"), &page_doc)?);
 
-        let mut actions = Actions::new(page_inter, page, &presentation.pages);
+        let mut actions = Actions::new(page_inter, page, &presentation.pages, model);
         let mut saved_page = SavedPage::new(&page_doc);
         for (visual, tab_order) in page.visuals.iter().zip(tab_orders(&page.visuals)) {
             let (resolved, bind_notes) = resolve_bindings(&visual.bindings, model, case_surrogates);

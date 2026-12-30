@@ -1135,6 +1135,11 @@ impl Visual {
                 spec["properties"][key] = value.clone();
             }
         }
+        for key in ["slicer_style", "selection_mode"] {
+            if let Some(value) = shown.and_then(|style| style.get(key)) {
+                spec[key] = value.clone();
+            }
+        }
         Ok(spec)
     }
 }
@@ -6616,6 +6621,77 @@ mod tests {
         assert_eq!(bindings[1]["display_name"], "Area");
         assert_eq!(output["metadata"]["source"]["artifact_name"], "Book.twb");
         assert_eq!(output["capabilities"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn quick_filter_cards_keep_the_style_they_were_shown_in() {
+        let shown = |control: Value| {
+            let mut input = request(json!({}), json!({"type-v2": "worksheet"}), json!({}));
+            input["dashboards"][0]["attributes"] = tagged(json!({"controls": [control]}));
+            let output = compile(&input).unwrap();
+            let picked = |visual: &Value| {
+                let mut found = json!({});
+                for key in ["slicer_style", "selection_mode"] {
+                    if let Some(value) = visual.get(key) {
+                        found[key] = value.clone();
+                    }
+                }
+                found
+            };
+            let find = |visuals: &Value, key: &str| -> Value {
+                visuals
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|visual| visual[key] == "Dash::control_0")
+                    .unwrap_or_else(|| panic!("no control in {visuals}"))
+                    .clone()
+            };
+            let runtime = find(&output["visuals"], "name");
+            assert_eq!(runtime["kind"], "slicer");
+            let presented = find(&output["presentation_pages"][0]["visuals"], "visual_id");
+            (
+                picked(&runtime),
+                picked(&presented["properties"]["display_style"]),
+            )
+        };
+        for (control, expected) in [
+            (json!({"field": "Region"}), json!({})),
+            (
+                json!({"field": "none:Region:nk", "type": "filter"}),
+                json!({"slicer_style": "list", "selection_mode": "multi"}),
+            ),
+            (
+                json!({"field": "none:Region:nk", "type": "setmembership"}),
+                json!({}),
+            ),
+            (
+                json!({"field": "none:Region:qk", "type": "filter"}),
+                json!({}),
+            ),
+            (json!({"field": "Region", "mode": "slider"}), json!({})),
+            (json!({"field": "Region", "mode": "checklist"}), json!({})),
+            (
+                json!({"field": "Region", "mode": "dropdown"}),
+                json!({"slicer_style": "dropdown", "selection_mode": "single"}),
+            ),
+            (
+                json!({"field": "Region", "mode": " radiolist "}),
+                json!({"slicer_style": "list", "selection_mode": "single"}),
+            ),
+            (
+                json!({"field": "Region", "mode": "checkdropdown"}),
+                json!({"slicer_style": "dropdown", "selection_mode": "multi"}),
+            ),
+            (json!({"parameter": "Zone", "mode": "dropdown"}), json!({})),
+            (json!({"parameter": "Zone", "mode": "slider"}), json!({})),
+        ] {
+            assert_eq!(
+                shown(control.clone()),
+                (expected.clone(), expected),
+                "{control}"
+            );
+        }
     }
 
     #[test]

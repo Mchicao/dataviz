@@ -1,4 +1,8 @@
+import type { ReactNode } from 'react';
 import { isMarkRule } from '../interactions/markActions';
+import { usableFilter } from '../interactions/filterRules';
+import { slicerDefaults } from '../interactions/slicerDefaults';
+import type { FilterCondition } from '../interactions/types';
 import type { RenderPlan, VisualSpec } from '../runtime/types';
 import { tr } from '../uiText';
 import { FittedText } from '../visuals/base/FittedText';
@@ -7,8 +11,9 @@ export type ReportAction =
   | { readonly kind: 'back' }
   | { readonly kind: 'clear' }
   | { readonly kind: 'apply' }
+  | { readonly kind: 'withheld' }
   | { readonly kind: 'page'; readonly targetPageId: string | null }
-  | { readonly kind: 'bookmark'; readonly targetPageId: string | null; readonly show: readonly string[]; readonly hide: readonly string[]; readonly missingPageId?: string; readonly reset?: true | readonly string[] }
+  | { readonly kind: 'bookmark'; readonly targetPageId: string | null; readonly show: readonly string[]; readonly hide: readonly string[]; readonly missingPageId?: string; readonly reset?: true | readonly string[]; readonly filters?: readonly FilterCondition[] }
   | { readonly kind: 'drillthrough'; readonly targetPageId: string; readonly fields: readonly string[] };
 
 export interface DrillthroughSelection {
@@ -33,7 +38,16 @@ export interface NavigatorBookmark {
 
 export const isBookmarkNavigator = (spec: VisualSpec): boolean => spec.title === 'Bookmark navigator' && !spec.query;
 
-function bookmarkAction(navigation: Record<string, unknown>, pages: ReadonlySet<string>, marks = false): NavigatorBookmark['action'] | null {
+function savedFilters(plan: RenderPlan, parameters: Record<string, unknown> | null): readonly FilterCondition[] | null {
+  const filters = list(parameters?.active_filters) as FilterCondition[];
+  const names = new Set(plan.visuals.map(({ name }) => name));
+  const replaced = list(parameters?.replaced);
+  const replaceable = new Set<unknown>(replaced.length ? slicerDefaults(plan).map(({ slicer }) => slicer) : []);
+  return replaced.every((name) => replaceable.has(name))
+    && filters.every((filter) => usableFilter(filter) && names.has(filter.is_interactive_slicer ? filter.filter_id : filter.target_visual_ids?.[0] ?? '')) ? filters : null;
+}
+
+function bookmarkAction(plan: RenderPlan, navigation: Record<string, unknown>, pages: ReadonlySet<string>, marks = false): NavigatorBookmark['action'] | { readonly kind: 'withheld' } | null {
   const target = navigation.target_page_id;
   const targetPageId = typeof target === 'string' && pages.has(target) ? target : null;
   const parameters = record(navigation.parameters);
@@ -41,10 +55,12 @@ function bookmarkAction(navigation: Record<string, unknown>, pages: ReadonlySet<
   if (typeof target === 'string' && target && !targetPageId) {
     return { hide, kind: 'bookmark', missingPageId: target, show, targetPageId };
   }
+  const filters = savedFilters(plan, parameters);
+  if (navigation.withheld || !filters) {return { kind: 'withheld' };}
   const reset = parameters?.resets_data === true
     ? parameters.reset_visuals === undefined ? true : list(parameters.reset_visuals).map(String)
     : undefined;
-  return targetPageId || (!target && (marks || reset || show.length + hide.length)) ? { hide, kind: 'bookmark', reset, show, targetPageId } : null;
+  return targetPageId || (!target && (marks || reset || show.length + hide.length)) ? { ...(filters.length && { filters }), hide, kind: 'bookmark', reset, show, targetPageId } : null;
 }
 
 export function navigatorBookmarksFromPlan(plan: RenderPlan): Map<string, NavigatorBookmark[]> {
@@ -55,8 +71,8 @@ export function navigatorBookmarksFromPlan(plan: RenderPlan): Map<string, Naviga
     for (const rawNavigation of list(record(page)?.navigations)) {
       const navigation = record(rawNavigation);
       const label = record(navigation?.parameters)?.label;
-      const action = navigation?.kind === 'bookmark' && bookmarkAction(navigation, pages, true);
-      if (action && typeof label === 'string' && label.trim()) {
+      const action = navigation?.kind === 'bookmark' && bookmarkAction(plan, navigation, pages, true);
+      if (action && action.kind === 'bookmark' && typeof label === 'string' && label.trim()) {
         bookmarks.get(String(navigation.trigger_source_id))?.push({ action, label: label.trim() });
       }
     }
@@ -90,7 +106,7 @@ export function reportActionsFromPlan(plan: RenderPlan): Map<string, ReportActio
       } else if (navigation.kind === 'page_nav' && known) {
         actions.set(source, { kind: 'page', targetPageId: known });
       } else if (navigation.kind === 'bookmark') {
-        const action = bookmarkAction(navigation, pages);
+        const action = bookmarkAction(plan, navigation, pages);
         if (action) {actions.set(source, action);}
       }
     }
@@ -135,38 +151,41 @@ const defaultLabels = (): Record<ReportAction['kind'], string> => ({
   clear: tr('Borrar segmentaciones', 'Clear slicers'),
   drillthrough: tr('Obtener detalles', 'Drill through'),
   page: tr('Ir a página', 'Go to page'),
+  withheld: tr('Aplicar marcador', 'Apply bookmark'),
 });
 
 const ICONS: Partial<Record<ReportAction['kind'], string>> = { back: '←', drillthrough: '→' };
 
 export interface ReportActionButtonProps {
   readonly action: ReportAction;
+  readonly children?: ReactNode;
   readonly label?: string;
   readonly disabledReason?: string;
   readonly onActivate?: () => void;
 }
 
-export function reportActionLabel({ shape, title }: Pick<VisualSpec, 'shape' | 'title'>) {
+export function reportActionLabel({ image, shape, title }: Pick<VisualSpec, 'image' | 'shape' | 'title'>) {
+  if (title === 'image') {return image?.alt || undefined;}
   return shape?.text ?? (['actionButton', 'basicShape', 'shape'].includes(title ?? '') ? undefined : title);
 }
 
-export function ReportActionButton({ action, label, disabledReason, onActivate }: ReportActionButtonProps) {
+export function ReportActionButton({ action, children, label, disabledReason, onActivate }: ReportActionButtonProps) {
   const text = label?.trim() || ICONS[action.kind];
   const name = label?.trim() || defaultLabels()[action.kind];
   return (
     <button
-      aria-label={label?.trim() ? undefined : name}
-      data-blank={!text || undefined}
+      aria-label={label?.trim() && !children ? undefined : name}
+      data-blank={Boolean(children) || !text || undefined}
       className="dv-report-action-btn"
       data-action-kind={action.kind}
       inert={!onActivate}
       disabled={Boolean(disabledReason)}
       onClick={onActivate}
-      style={{ height: '100%', minHeight: 0, minWidth: 0, width: '100%', padding: '0 6px', overflow: 'hidden', whiteSpace: 'normal', containerType: 'inline-size' }}
+      style={{ height: '100%', minHeight: 0, minWidth: 0, width: '100%', padding: children ? 0 : '0 6px', overflow: 'hidden', whiteSpace: 'normal', containerType: 'inline-size' }}
       title={disabledReason ?? name}
       type="button"
     >
-      {text && <FittedText content={text}>{text}</FittedText>}
+      {children ?? (text && <FittedText content={text}>{text}</FittedText>)}
     </button>
   );
 }

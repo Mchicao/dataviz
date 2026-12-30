@@ -1,11 +1,11 @@
 import { tr } from '../uiText';
 import { missingPage, missingVisual, visualCaption } from './bookmarkLabels';
 import { isValidActiveSelection } from './bookmarks';
-import { filterTarget, validateField, validateFilter } from '../interactions/filterRules';
+import { filterTarget, usableFilter, validateField } from '../interactions/filterRules';
 import { navigationContracts } from '../interactions/navigation';
-import { hasInteractionsOff } from '../interactions/slicerDefaults';
+import { hasInteractionsOff, interactionPages, isObject } from '../interactions/slicerDefaults';
 import { navigatorFromContract } from '../visuals/advanced/navigatorContract';
-import type { VisualSpec } from '../runtime/types';
+import type { RenderPlan, VisualSpec } from '../runtime/types';
 import { slicerShown } from '../interactions/filterLabels';
 import { activeInteractionTargets, parameterTargets } from '../interactions/planTargets';
 import type { InteractionEngine } from '../interactions/engine';
@@ -138,9 +138,10 @@ function restoreNavigators(restored: BookmarkSnapshot, { payload: { plan } }: Sh
   return navigators;
 }
 
-function usableFilter(filter: FilterCondition) {
-  try {validateFilter(filter);} catch {return false;}
-  return filter.values === undefined || Array.isArray(filter.values);
+function isSavedByReport(plan: RenderPlan, { filter_id: id, target_field: field }: FilterCondition) {
+  const holds = (value: unknown): boolean => isObject(value) && (('filter_id' in value && value.filter_id === id && 'target_field' in value && value.target_field === field)
+    || Object.values(value).some(holds));
+  return interactionPages(plan.metadata).some(({ navigations }) => holds(navigations));
 }
 
 function restoreFilters(restored: BookmarkSnapshot, { payload: { plan, results }, pageId }: ShownReport, visuals: Visuals, navigators: Navigators, skipped: Set<string>) {
@@ -156,7 +157,7 @@ function restoreFilters(restored: BookmarkSnapshot, { payload: { plan, results }
     };
     const validSource = navigator ? navigator.filter?.targetField === filter.target_field
       : filter.is_interactive_slicer ? source?.kind === 'slicer' && !hasInteractionsOff(plan, source) && binds(source, filter)
-      : plan.visuals.some((visual) => binds(visual, filter));
+      : plan.visuals.some((visual) => binds(visual, filter)) || isSavedByReport(plan, filter);
     if (restored.targetPageId !== pageId && filter.scope !== 'workbook') {
       skipped.add(label || tr('un filtro de esa página', 'a filter on that page'));
       drop();
