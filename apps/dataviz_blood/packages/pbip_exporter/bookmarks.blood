@@ -8,6 +8,7 @@ pub struct SavedVisual {
     kind: str
     filters: Vec<std.json.Value>
     objects: Vec<(str, std.json.Value)>
+    order: Vec<std.json.Value>
     is_hidden: bool
 }
 
@@ -33,6 +34,7 @@ pub struct Bookmark {
     resets_data: bool
     reset_visuals: Option<Vec<str>>
     chosen: Vec<ChosenFilter>
+    orders: std.BTreeMap<str, Vec<std.json.Value>>
 }
 
 priv fn saved_filter(filter: std.json.Value) -> std.json.Value {
@@ -49,6 +51,15 @@ priv fn saved_filters(document: std.json.Value) -> Vec<std.json.Value> {
     [saved_filter(filter) for filter in values(any_value(document, "filterConfig"), "filters")]
 }
 
+priv fn order_key(expression: std.json.Value, descending: bool) -> std.json.Value {
+    object_value([("Direction", int_value(if descending { 2 } else { 1 })), ("Expression", expression.clone())])
+}
+
+priv fn saved_order(body: std.json.Value) -> Vec<std.json.Value> {
+    let definition = any_value(any_value(body, "query"), "sortDefinition")
+    [order_key(any_value(sort, "field"), text(sort, "direction", "") == "Descending") for sort in values(definition, "sort")]
+}
+
 pub fn SavedPage.new(document: std.json.Value) -> SavedPage { SavedPage { filters: saved_filters(document), visuals: [] } }
 
 pub fn SavedPage.add(mut page: SavedPage, source: str, id: str, document: std.json.Value) {
@@ -63,7 +74,7 @@ pub fn SavedPage.add(mut page: SavedPage, source: str, id: str, document: std.js
     }
     page.visuals.push(SavedVisual {
         source: source.clone(), id: id.clone(), kind, filters: saved_filters(document), objects,
-        is_hidden: flag(document, "isHidden", false),
+        order: saved_order(body), is_hidden: flag(document, "isHidden", false),
     })
 }
 
@@ -121,6 +132,54 @@ priv fn Export.chosen_filters(mut x: Export, parameters: std.json.Value, page: P
     .Some(chosen)
 }
 
+priv fn Export.sort_expression(x: Export, expression: std.json.Value, visual: Visual) -> Option<std.json.Value> {
+    let field = expression.clone()
+    let aggregation = ""
+    if text(expression, "kind", "") == "agg" {
+        let children = values(expression, "children")
+        if children.len() != 1 { return .None }
+        field = children[0].clone()
+        aggregation = any_value(expression, "name").as_str()?
+        if aggregate_function(aggregation).is_none() { return .None }
+    }
+    let kind = match text(field, "kind", "") {
+        "field_ref" => "column",
+        "measure_ref" if aggregation.is_empty() => "measure",
+        _ => return .None,
+    }
+    let name = any_value(field, "name").as_str()?
+    let owner = text(field, "entity", "")
+    for binding in visual.bindings {
+        if (binding.aggregation ?? "") != aggregation { continue }
+        let .Some(target) = x.interaction_target(binding.field_name) else { continue }
+        if target.kind != kind || target.property != name || (!owner.is_empty() && target.entity != owner) { continue }
+        let bound = target.clone()
+        if !aggregation.is_empty() { bound.kind = aggregation.clone() }
+        return .Some(target_field(bound, ""))
+    }
+    .None
+}
+
+priv fn Export.chosen_orders(x: Export, parameters: std.json.Value, page: Page) -> Option<std.BTreeMap<str, Vec<std.json.Value>>> {
+    let orders = std.BTreeMap.new<str, Vec<std.json.Value>>()
+    let sorts = any_value(parameters, "active_sorts")
+    if sorts.is_null() { return .Some(orders) }
+    if !sorts.is_array() { return .None }
+    for sort in values(parameters, "active_sorts") {
+        let id = any_value(sort, "visual_id").as_str()?
+        let place: u64 = 0
+        while place < page.visuals.len() && page.visuals[place].visual_id != id { place += 1 }
+        if place == page.visuals.len() || is_unreadable(page.visuals[place]) || !any_value(sort, "sort_by").is_array() { return .None }
+        let keys: Vec<std.json.Value> = []
+        for key in values(sort, "sort_by") {
+            let expression = x.sort_expression(any_value(key, "expression"), page.visuals[place])?
+            keys.push(order_key(expression, text(key, "direction", "") == "desc"))
+        }
+        orders.insert(id, keys)
+    }
+    .Some(orders)
+}
+
 priv fn choose(general: std.json.Value, filter: std.json.Value) -> std.json.Value {
     let entries: Vec<std.json.Value> = []
     let place: Option<u64> = .None
@@ -175,12 +234,16 @@ pub fn Export.read_bookmark(mut x: Export, action: std.json.Value, slot: u64, vi
         let is_reset = if reset_visuals is .Some(names) { has_text(names, filter.visual) } else { true }
         if !resets_data || !is_reset { return .None }
     }
+    let orders = x.chosen_orders(parameters, destination)?
+    for id in orders.keys_cloned() {
+        if !resets_data || (reset_visuals is .Some(names) && !has_text(names, id)) { return .None }
+    }
     let label = dv.pycompat.strip(text(parameters, "label", ""))
     if label.is_empty() { label = dv.pycompat.strip(shown_title(visual)) }
     if label.is_empty() { label = "Bookmark" }
     .Some(Bookmark {
         name: joined_digest(["bookmark", page.name.clone(), visual.visual_id.clone(), "$slot"])[0..20].clone(),
-        label, place, opens_page: !target.is_empty(), shown, hidden, resets_data, reset_visuals, chosen,
+        label, place, opens_page: !target.is_empty(), shown, hidden, resets_data, reset_visuals, chosen, orders,
     })
 }
 
@@ -199,7 +262,7 @@ priv fn Bookmark.resets(b: Bookmark, id: str) -> bool {
 
 priv fn by_expression(filters: Vec<std.json.Value>) -> std.json.Value { object_value([("byExpr", list_value(filters.clone()))]) }
 
-priv fn Bookmark.container(b: Bookmark, found: SavedVisual, changes_view: bool) -> std.json.Value {
+priv fn Bookmark.container(b: Bookmark, found: SavedVisual, changes_view: bool, sorted: bool) -> std.json.Value {
     let single: Vec<(str, std.json.Value)> = [("visualType", string_value(found.kind))]
     let container: Vec<(str, std.json.Value)> = []
     if b.resets(found.source) {
@@ -216,6 +279,10 @@ priv fn Bookmark.container(b: Bookmark, found: SavedVisual, changes_view: bool) 
         let merged: Vec<(str, std.json.Value)> = []
         if objects.len() > 0 { merged.push(("merge", objects)) }
         single.push(("objects", object_value(merged)))
+        if sorted {
+            let order = b.orders.get_cloned(found.source) ?? found.order.clone()
+            if !order.is_empty() { single.push(("orderBy", list_value(order))) }
+        }
         if !filters.is_empty() { container.push(("filters", by_expression(filters))) }
     }
     let is_hidden = has_text(b.hidden, found.source)
@@ -226,7 +293,7 @@ priv fn Bookmark.container(b: Bookmark, found: SavedVisual, changes_view: bool) 
     object_value(container)
 }
 
-priv fn Bookmark.document(b: Bookmark, pages: Vec<Page>, saved: Vec<SavedPage>, report: std.json.Value) -> std.json.Value {
+priv fn Bookmark.document(b: Bookmark, pages: Vec<Page>, saved: Vec<SavedPage>, report: std.json.Value, sorted: std.BTreeSet<(u64, str)>) -> std.json.Value {
     let state = saved[b.place].clone()
     let changes_view = !b.shown.is_empty() || !b.hidden.is_empty()
     let resets_page = b.resets_data && b.reset_visuals.is_none()
@@ -234,7 +301,7 @@ priv fn Bookmark.document(b: Bookmark, pages: Vec<Page>, saved: Vec<SavedPage>, 
     let containers: Vec<(str, std.json.Value)> = []
     for found in state.visuals {
         if !has_text(b.shown, found.source) && !has_text(b.hidden, found.source) && !b.resets(found.source) { continue }
-        containers.push((found.id.clone(), b.container(found, changes_view)))
+        containers.push((found.id.clone(), b.container(found, changes_view, sorted.contains((b.place, found.source.clone())))))
         targets.push(string_value(found.id))
     }
     let section_id = page_hash(pages[b.place].name)
@@ -281,13 +348,17 @@ pub fn Export.bookmark_files(
     mut x: Export, folder: str, bookmarks: Vec<Bookmark>, pages: Vec<Page>, saved: Vec<SavedPage>, report: std.json.Value,
 ) fails { ExportError } {
     let items: Vec<std.json.Value> = []
+    let sorted = std.BTreeSet.new<(u64, str)>()
+    for bookmark in bookmarks {
+        for id in bookmark.orders.keys_cloned() { let _ = sorted.insert((bookmark.place, id.clone())) }
+    }
     let at: u64 = 0
     while at < bookmarks.len() {
         let group = bookmarks[at].navigator.clone()
         let children: Vec<std.json.Value> = []
         while at < bookmarks.len() && bookmarks[at].navigator == group && (children.is_empty() || !group.is_empty()) {
             let bookmark = bookmarks[at].clone()
-            x.write_json("$folder/${bookmark.name}.bookmark.json", bookmark.document(pages, saved, report), "pbir_json")?
+            x.write_json("$folder/${bookmark.name}.bookmark.json", bookmark.document(pages, saved, report, sorted), "pbir_json")?
             children.push(string_value(bookmark.name))
             at += 1
         }

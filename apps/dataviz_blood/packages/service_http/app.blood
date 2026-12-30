@@ -34,6 +34,7 @@ priv fn family(endpoint: Endpoint) -> Option<Family> {
 }
 
 priv fn route_error(endpoint: Endpoint, problem: dv.service_core.ServiceError) -> Response needs { std.sys.Random, Journal } {
+    if !problem.correlated && oidc_detail(problem.code) is .Some(detail) && problem.message == detail { return failure(problem) }
     let .Some(names) = family(endpoint) else { return failure(problem) }
     let reads = endpoint is .History | .Detail
     if problem.code == "RESOURCE_NOT_FOUND" && !reads { return failure(denied()) }
@@ -70,9 +71,14 @@ priv fn dispatch(settings: Settings, request: Request, endpoint: Endpoint, path:
         .UploadLinkFile => return upload_link_file(settings, request)?,
         _ => {}
     }
-    let principal = authenticate(request.headers)?
+    let principal = authenticate(request.headers) catch { problem => {
+        if TokenVerifier.oidc() && problem.code == "OIDC_TOKEN_INVALID" { fail explained(401, problem.code, oidc_detail(problem.code) ?? "") }
+        fail problem
+    } }
     let context = Context {
         p: principal,
+        oidc: TokenVerifier.oidc(),
+        worker_tenants: settings.worker_tenants.clone(),
         endpoint,
         method: request.method.clone(),
         headers: request.headers.clone(),

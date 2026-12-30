@@ -2,6 +2,7 @@ namespace dv.semantic_authoring
 
 pub const INTERACTION_SCHEMA_VERSION: str = "1.1.0"
 priv const SAVED_FILTERS: str = "active_filters"
+priv const SAVED_SORTS: str = "active_sorts"
 
 @derive(Copy, Eq)
 pub enum InteractionTarget {
@@ -130,10 +131,12 @@ priv fn parse_navigation(raw: std.json.Value) -> std.json.Value fails { Invalid 
     keyed_object(raw, ["action_id", "trigger_source_id", "kind", "target_page_id", "target_url", "parameters"], label)?
     let parameters = member(raw, "parameters")
     let saved: Option<std.json.Value> = .None
+    let sorts: Option<std.json.Value> = .None
     if member(raw, "kind").as_str() == .Some("bookmark") && parameters.is_object() {
         let _ = flag_or(parameters, "resets_data", false, "bookmark parameters")?
         for key in ["show", "hide", "reset_visuals"] { string_items(parameters, key, "bookmark parameters")? }
         if parameters.get_view(SAVED_FILTERS).is_some() { saved = .Some(parse_saved_filters(parameters)?) }
+        if parameters.get_view(SAVED_SORTS).is_some() { sorts = .Some(parse_saved_sorts(parameters)?) }
     }
     let out = Record.new()
     out.put("action_id", identifier(raw, "action_id", label)?)
@@ -141,13 +144,74 @@ priv fn parse_navigation(raw: std.json.Value) -> std.json.Value fails { Invalid 
     out.put("kind", enum_or(raw, "kind", ["page_nav", "url_nav", "back", "bookmark", "clear_filters", "apply_filters"], .None, label)?)
     out.put("target_page_id", member(raw, "target_page_id"))
     out.put("target_url", member(raw, "target_url"))
-    if saved is .Some(filters) {
-        scan_properties(with_member(parameters, SAVED_FILTERS, std.json.Value.Null), "navigation parameters")?
-        out.put("parameters", with_member(parameters, SAVED_FILTERS, filters.clone()))
+    if saved.is_some() || sorts.is_some() {
+        if saved.is_some() { parameters = with_member(parameters, SAVED_FILTERS, std.json.Value.Null) }
+        if sorts.is_some() { parameters = with_member(parameters, SAVED_SORTS, std.json.Value.Null) }
+        scan_properties(parameters, "navigation parameters")?
+        if saved is .Some(filters) { parameters = with_member(parameters, SAVED_FILTERS, filters.clone()) }
+        if sorts is .Some(order) { parameters = with_member(parameters, SAVED_SORTS, order.clone()) }
+        out.put("parameters", parameters)
     } else {
         out.put("parameters", safe_properties(raw, "parameters", "navigation parameters")?)
     }
     out.finish()
+}
+
+priv fn is_sort_expression(expression: std.json.Value) -> bool {
+    let .Object { keys, values } = expression else { return false }
+    if text(expression, "name") == "" { return false }
+    for i in 0..keys.len() {
+        let value = values.get(i)
+        let valid = match keys.get(i) {
+            "kind" | "name" | "entity" | "data_type" => value.is_str(),
+            "children" => value.is_array(),
+            "value" => value.is_null(),
+            "op" => value.as_str() == .Some(""),
+            "distinct" => value.as_bool() == .Some(false),
+            _ => false,
+        }
+        if !valid { return false }
+    }
+    let children = entries(expression, "children", [])
+    match text(expression, "kind") {
+        "field_ref" | "measure_ref" => children.is_empty(),
+        "agg" => children.len() == 1 && text(children[0], "kind") == "field_ref" && is_sort_expression(children[0]),
+        _ => false,
+    }
+}
+
+priv fn parse_saved_key(key: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "bookmark parameters"
+    keyed_object(key, ["expression", "direction"], label)?
+    let expression = member(key, "expression")
+    if !is_sort_expression(expression) { fail invalid("bookmark parameters sort by a field or a measure") }
+    let out = Record.new()
+    out.put("expression", expression)
+    out.put("direction", enum_or(key, "direction", ["asc", "desc"], .None, label)?)
+    out.finish()
+}
+
+priv fn parse_saved_sorts(parameters: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "bookmark parameters"
+    if !member(parameters, SAVED_SORTS).is_array() { fail invalid("bookmark parameters active_sorts must be a list") }
+    if list_len(parameters, SAVED_SORTS) == 0 || member(parameters, "resets_data").as_bool() != .Some(true) {
+        fail invalid("bookmark active_sorts require a sort and resets_data")
+    }
+    let ids = std.BTreeSet.new<str>()
+    let sorts: Vec<std.json.Value> = []
+    for sort in entries(parameters, SAVED_SORTS, []) {
+        keyed_object(sort, ["visual_id", "sort_by"], label)?
+        let id = identifier(sort, "visual_id", label)?
+        if !ids.insert(text(sort, "visual_id").to_owned()) { fail invalid("bookmark active_sorts repeat a visual_id") }
+        let keys = parsed_items<Invalid>(sort, "sort_by", label, parse_saved_key)?
+        if keys.len() == 0 { fail invalid("bookmark active_sorts require a sort_by list") }
+        let out = Record.new()
+        out.put("visual_id", id)
+        out.put("sort_by", keys)
+        sorts.push(out.finish())
+    }
+    for sort in sorts { scan_properties(sort, label)? }
+    list_value(sorts)
 }
 
 priv fn is_saved_operator(operator: str) -> bool {

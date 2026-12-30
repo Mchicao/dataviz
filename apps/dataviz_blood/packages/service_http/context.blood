@@ -10,6 +10,8 @@ pub bundle Backend = {
 
 pub struct Context {
     p: dv.service_core.Principal
+    oidc: bool = false
+    worker_tenants: Option<Vec<str>> = .None
     endpoint: Endpoint
     method: str
     headers: Vec<Header>
@@ -67,7 +69,15 @@ pub fn Context.authorize(context: Context, permission: dv.service_core.Permissio
 }
 
 pub fn Context.consume(context: Context, units: u64) needs { RuntimeStore } fails { dv.service_core.ServiceError } {
-    RuntimeStore.consume_api_request(context.p.tenant_id, context.p.id, units)?
+    RuntimeStore.consume_api_request(context.p.tenant_id, context.p.id, units) catch { problem => {
+        if !context.oidc { fail problem }
+        if problem.code == "INTERNAL_ERROR" { fail dv.service_core.ServiceError.database_busy() }
+        if problem.status == 404 && problem.code == "RESOURCE_NOT_FOUND" && problem.message == dv.service_core.ServiceError.not_found("Tenant", context.p.tenant_id).message
+            || problem.status == 403 && problem.code == "ACCESS_DENIED" && problem.message == "Access denied. Tenant is suspended." {
+            fail onboarding_error("OIDC_ACCESS_DENIED")
+        }
+        fail problem
+    } }
 }
 
 pub fn Context.json(context: Context, code: str) -> std.json.Value needs { RequestBody, std.sys.Clock } fails { dv.service_core.ServiceError } {
@@ -105,8 +115,43 @@ pub fn Context.access(context: Context) -> Response needs { Backend } fails { dv
     ok(out.finish())?
 }
 
+pub fn Context.worker_admission_required(context: Context) -> bool {
+    context.is("POST") && (context.endpoint is .SubmitJob | .Upload | .UploadLinks | .UploadLinkFile | .Schedules | .DatasetSchedules)
+        && context.worker_tenants.is_some()
+}
+
+pub fn Context.admit_worker_request(context: Context, enabled: bool) needs { RuntimeStore, std.sys.Clock, AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    let .Some(tenants) = context.worker_tenants else { return () }
+    if !enabled { return context.consume(1)? }
+    context.unexpired()?
+    match context.endpoint {
+        .SubmitJob => {
+            context.scope([.Run])?
+            context.authorize_job_submission()?
+        }
+        .Upload | .UploadLinks | .UploadLinkFile => {
+            if context.endpoint != Endpoint.UploadLinkFile { context.scope([.Write, .Run])? }
+            context.authorize(.Write)?
+        }
+        .Schedules => {
+            context.scope([.Write])?
+            context.authorize(.ManageConnections)?
+        }
+        .DatasetSchedules => context.may_import()?,
+        _ => fail denied(),
+    }
+    if tenants.contains(context.p.tenant_id) { return context.consume(1)? }
+    if !RuntimeStore.tenant_active(context.p.tenant_id)? {
+        if context.oidc { fail onboarding_error("OIDC_ACCESS_DENIED") }
+        fail denied()
+    }
+    fail unavailable("WORKER_TENANT_UNSERVED")
+}
+
 pub fn Context.answer(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
-    if !(context.endpoint is .Batch | .Advanced | .History | .Detail) { context.consume(1)? }
+    if context.worker_admission_required() {
+        if !(context.endpoint is .Schedules | .DatasetSchedules) { context.admit_worker_request(true)? }
+    } else if !(context.endpoint is .Batch | .Advanced | .History | .Detail) { context.consume(1)? }
     match context.endpoint {
         .Connectors => {
             context.scope([.Read])?

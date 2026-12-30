@@ -32,6 +32,68 @@ test "imported text keeps pbir caption and color" {
     }
 }
 
+test "PBIR folders attach grouped bookmarks to navigators and buttons" {
+    provide { std.sys.MemFs } {
+        let p = Project { root: "/work/demo", limits: InputLimits {} }
+        let report = "/work/demo/Demo.Report"
+        let definition = "$report/definition"
+        let visuals = "$definition/pages/p1/visuals"
+        let link = r#"{"visualLink":[{"properties":{"show":{"expr":{"Literal":{"Value":"true"}}},"type":{"expr":{"Literal":{"Value":"'Bookmark'"}}},"bookmark":{"expr":{"Literal":{"Value":"'go'"}}}}}]}"#
+        let nav = r#"{"visualType":"bookmarkNavigator","objects":{"bookmarks":[{"properties":{"bookmarkGroup":{"expr":{"Literal":{"Value":"'g'"}}}}}]}}"#
+        for (id, body) in [("button", "{\"visualType\":\"actionButton\",\"vcObjects\":$link}"), ("card", "{\"visualType\":\"card\"}"), ("nav", nav.clone())] {
+            std.sys.Fs.make_dir_all("$visuals/$id")?
+            std.sys.Fs.write("$visuals/$id/visual.json", std.slice.to_vec<u8>("{\"name\":\"$id\",\"position\":{},\"visual\":$body}"))?
+        }
+        std.sys.Fs.make_dir_all("$definition/bookmarks")?
+        std.sys.Fs.write("$definition/pages/pages.json", std.slice.to_vec<u8>(r#"{"pageOrder":["p1"]}"#))?
+        std.sys.Fs.write("$definition/pages/p1/page.json", std.slice.to_vec<u8>(r#"{"name":"p1","displayName":"Home"}"#))?
+        std.sys.Fs.write("$definition/bookmarks/bookmarks.json", std.slice.to_vec<u8>(r#"{"items":[{"name":"g","displayName":"G","children":["go"]},{"name":"other"}]}"#))?
+        std.sys.Fs.write("$definition/bookmarks/go.bookmark.json", std.slice.to_vec<u8>(r#"{"name":"go","displayName":"Hide card","explorationState":{"activeSection":"p1","sections":{"p1":{"visualContainers":{"card":{"singleVisual":{"visualType":"card","objects":{},"display":{"mode":"hidden"}}}}}}}}"#))?
+        let pages = array(report_node(p, report)?, "children")
+        let children = array(pages[pages.len() - 1], "children")
+        assert children.len() == 3
+        let action = get(get(children[0], "raw_payload"), "pbix_action")
+        assert dv.json.same(action, std.json.Value.parse(r#"{"kind":"bookmark","target_page":"p1","fields":[],"reason":null,"visibility":{"shown":[],"hidden":["card"]},"resets_data":true}"#)?)
+        assert !has(get(children[1], "raw_payload"), "pbix_action")
+        let actions = array(get(children[2], "raw_payload"), "pbix_navigator")
+        assert actions.len() == 1 && s(actions[0], "label") == "Hide card"
+        put(mut action, "label", .Str("Hide card"))
+        assert dv.json.same(actions[0], action)
+    }
+}
+
+test "folder imports refuse reserved visual properties and leave deep bookmark groups empty" {
+    provide { std.sys.MemFs } {
+        place_project()?
+        let definition = "/work/demo/Demo.Report/definition"
+        let folder = "$definition/pages/p1/visuals/button"
+        std.sys.Fs.make_dir_all(folder)?
+        for key in ["pbix_action", "pbix_navigator", "pbix_other", "config", "original_query"] {
+            std.sys.Fs.write("$folder/visual.json", std.slice.to_vec<u8>("{\"$key\":{}}"))?
+            assert outcome(InputLimits {}).ends_with(": Reserved PBIR visual property")
+        }
+        std.sys.Fs.write("$folder/visual.json", std.slice.to_vec<u8>("{}"))?
+        std.sys.Fs.make_dir_all("$definition/bookmarks")?
+        let nested = "\"go\""
+        for i in 0..9 { nested = "{\"name\":\"g$i\",\"children\":[$nested]}" }
+        std.sys.Fs.write("$definition/bookmarks/bookmarks.json", std.slice.to_vec<u8>("{\"items\":[$nested]}"))?
+        assert !outcome(InputLimits {}).contains("Bookmark")
+    }
+}
+
+test "each bookmark file is read once and a missing one keeps its name" {
+    provide { std.sys.MemFs } {
+        let p = Project { root: "/work/demo", limits: InputLimits {} }
+        let folder = "/work/demo/bookmarks"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/bookmarks.json", std.slice.to_vec<u8>(r#"{"items":[{"name":"a"},{"name":"a"},{"name":"g","children":["a","gone","bad"]}]}"#))?
+        std.sys.Fs.write("$folder/a.bookmark.json", std.slice.to_vec<u8>(r#"{"name":"a","displayName":"First"}"#))?
+        std.sys.Fs.write("$folder/bad.bookmark.json", std.slice.to_vec<u8>(r#"{"name":"other"}"#))?
+        let expected = std.json.Value.parse(r#"[{"name":"a","displayName":"First"},{"name":"a"},{"name":"g","displayName":null,"children":[{"name":"a"},{"name":"gone"},{"name":"bad"}]}]"#)?
+        assert dv.json.same(bookmarks(p, "/work/demo")?, expected)
+    }
+}
+
 test "optional theme ignores unreadable candidates" {
     provide { std.sys.MemFs } {
         let p = Project { root: "/work/demo", limits: InputLimits { max_file_bytes: 64 } }

@@ -1,0 +1,131 @@
+namespace dv.dataviz_server
+
+priv const PROVISION_FAILED: str = "Tenant provisioning failed. Check the migrated database and operator login."
+priv const INVALID_PROVISION_KEYS: str = "DATAVIZ_JWKS_JSON must map trusted issuers to key sets."
+
+@derive(Eq)
+pub struct TenantRequest {
+    pub id: str
+    pub name: str
+    pub subject: str
+    pub issuer: Option<str>
+    pub dry_run: bool
+}
+
+priv fn valid_logto_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 || id.starts_with("--") { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn tenant_request(arguments: Vec<str>) -> TenantRequest fails { Refused } {
+    if arguments.len() < 7 || arguments.len() > 10 || arguments[1] != "--tenant-id" || arguments[3] != "--name" || arguments[5] != "--owner-subject" { fail refuse(USAGE) }
+    let dry_run = arguments.len() == 8 || arguments.len() == 10
+    if dry_run && arguments[arguments.len() - 1] != "--dry-run" { fail refuse(USAGE) }
+    let issuer: Option<str> = .None
+    if arguments.len() >= 9 {
+        let raw = arguments[8].clone()
+        if arguments[7] != "--owner-issuer" || raw.is_empty() || raw.starts_with("--") || dv.pycompat.strip(raw) != raw || dv.service_catalog.has_disallowed_control_chars(raw, false) { fail refuse(USAGE) }
+        issuer = .Some(raw)
+    }
+    let id = arguments[2].clone()
+    let name = arguments[4].clone()
+    let subject = arguments[6].clone()
+    if !valid_logto_id(id) { fail refuse("Invalid tenant ID. Use 1-128 ASCII letters, digits, underscores or hyphens.") }
+    if !valid_logto_id(subject) { fail refuse("Invalid owner subject. Supply the Logto user ID, not an email or scoped ID.") }
+    if name.is_empty() || name.char_count() > 100 || dv.pycompat.strip(name) != name || dv.service_catalog.has_disallowed_control_chars(name, false) {
+        fail refuse("Use a tenant name of 1-100 characters without controls or surrounding whitespace.")
+    }
+    TenantRequest { id, name, subject, issuer, dry_run }
+}
+
+priv fn tenant_owner_id(request: TenantRequest, keys: std.json.Value) -> str fails { Refused } {
+    let .Object { keys: issuers, values: sets } = keys else { fail refuse(INVALID_PROVISION_KEYS) }
+    if issuers.len() == 0 { fail refuse(INVALID_PROVISION_KEYS) }
+    if issuers.len() > 1 && request.issuer.is_none() { fail refuse("Multiple issuers configured. Supply --owner-issuer.") }
+    let issuer = request.issuer.clone() ?? issuers[0].clone()
+    if keys.get_view(issuer).is_none() { fail refuse("Unknown owner issuer in DATAVIZ_JWKS_JSON.") }
+    for i in 0..issuers.len() {
+        let name = issuers.get(i)
+        let set = sets.get(i)
+        if name.is_empty() || dv.pycompat.strip(name) != name || dv.service_catalog.has_disallowed_control_chars(name, false) || items(set, "keys").is_empty() { fail refuse(INVALID_PROVISION_KEYS) }
+        if issuers.len() > 1 || has(set, "tenant_ids") {
+            let ids = items(set, "tenant_ids")
+            if ids.is_empty() { fail refuse(INVALID_PROVISION_KEYS) }
+            if ids.any({ id => id.as_str() == .Some(request.id.clone()) }) != (name == issuer) {
+                fail refuse("The selected issuer must exclusively serve this tenant.")
+            }
+        }
+    }
+    if issuers.len() > 1 { dv.service_http.effective_principal_id(request.subject, .Some(issuer)) } else { request.subject.clone() }
+}
+
+@derive(sql.Row)
+priv struct TenantState {
+    name: str
+    status: str
+    assigned: bool
+}
+
+@derive(Eq)
+priv enum ProvisionResult {
+    Created
+    Preview
+    Exists
+    Inactive
+    Conflict
+    MissingOwner
+    UnsafeLogin
+}
+
+priv fn existing_tenant(request: TenantRequest, row: TenantState) -> ProvisionResult {
+    if row.status != "active" { return .Inactive }
+    if row.name != request.name { return .Conflict }
+    if !row.assigned { return .MissingOwner }
+    .Exists
+}
+
+priv fn insert_tenant(tx: dv.store.Tenant, request: TenantRequest, owner: str) -> ProvisionResult
+    needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let active = tx.scalar<bool>("SELECT row_security_active('public.tenants'::regclass) AND row_security_active('public.role_assignments'::regclass)", [])?
+    if !(active ?? false) { return .UnsafeLogin }
+    let key = dv.service_catalog.workspace_lock_key(request.id)
+    let _ = tx.exec("SELECT pg_advisory_xact_lock($$1::bigint)", [sql.int(key)])?
+    let row = tx.first<TenantState>(
+        "SELECT name, status, EXISTS (SELECT 1 FROM public.role_assignments WHERE tenant_id = $$1 AND resource_id = $$1 AND scope = 'organization' AND role = 'owner' AND principal_id = $$2) AS assigned FROM public.tenants WHERE id = $$1 FOR UPDATE",
+        [sql.text(request.id), sql.text(owner)],
+    )?
+    if row is .Some(found) { return existing_tenant(request, found) }
+    if request.dry_run { return .Preview }
+    let _ = tx.exec("INSERT INTO public.tenants(id, name) VALUES ($$1, $$2)", [sql.text(request.id), sql.text(request.name)])?
+    let _ = tx.exec("INSERT INTO public.role_assignments(tenant_id, principal_id, scope, resource_id, role) VALUES ($$1, $$2, 'organization', $$1, 'owner')", [sql.text(request.id), sql.text(owner)])?
+    .Created
+}
+
+priv fn provision_tenant(request: TenantRequest) needs { Host } fails { Refused } {
+    let keys = issuer_keys(secret("DATAVIZ_JWKS_JSON")?)?
+    let owner = tenant_owner_id(request, keys)?
+    let url = secret("DATAVIZ_ADMIN_DATABASE_URL")?
+    let config = dv.store.pool_config(url, 1) catch { _ => fail refuse(PROVISION_FAILED) }
+    let pool = sql.pg.Pool.open(config) catch { _ => fail refuse(PROVISION_FAILED) }
+    defer sql.pg.Pool.close(move pool)
+    let outcome = provide { sql.pg.Pooled(pool) } {
+        dv.store.tenant(request.id, |mut tx: dv.store.Tenant| -> ProvisionResult {
+            insert_tenant(tx, request, owner)?
+        }) catch { _ => fail refuse(PROVISION_FAILED) }
+    }
+    let result = match outcome {
+        .Created => "created tenant and first owner",
+        .Preview => "would create tenant and first owner",
+        .Exists => "already exists",
+        .Inactive => fail refuse("Tenant is inactive. Provisioning cannot reactivate it."),
+        .Conflict => fail refuse("Tenant ID already exists with a different name."),
+        .MissingOwner => fail refuse("Tenant already exists without this owner. An existing manager must grant access."),
+        .UnsafeLogin => fail refuse("Tenant and role row security must be active for the operator login."),
+    }
+    let id = request.id.clone()
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Tenant $id $result\nAdd $id to DATAVIZ_WORKER_TENANTS and recreate the API and worker together before importing.\n"))
+}

@@ -56,6 +56,8 @@ priv fn warned(move details: std.json.ObjectBuilder) -> TokenError {
 
 priv fn is_none_algorithm(name: str) -> bool { name == "none" || name == "NONE" || name == "None" }
 
+pub fn signing_algorithms() -> Vec<str> { ["RS256", "ES256", "ES384"] }
+
 priv fn validate_verifier_config(has_jwks: bool, audiences: Vec<str>, algorithms: Vec<str>) fails { InvalidConfig } {
     if !has_jwks { fail invalid("jwks_by_issuer must not be empty") }
     if audiences.is_empty() { fail invalid("trusted_audiences must not be empty") }
@@ -63,6 +65,7 @@ priv fn validate_verifier_config(has_jwks: bool, audiences: Vec<str>, algorithms
         if is_none_algorithm(name) || std.text.ascii_upper_str(name).starts_with("HS") {
             fail invalid("Algorithm '$name' is explicitly forbidden.")
         }
+        if !signing_algorithms().contains(name) { fail invalid("Unsupported OIDC signing algorithm.") }
     }
 }
 
@@ -105,7 +108,7 @@ priv fn key_candidates(keys: std.json.Value, kid: std.json.Value) -> Vec<u64> fa
 
 priv fn select_jwk(request: SelectRequest, algorithm: std.json.Value, kid: std.json.Value, unverified_issuer: std.json.Value, keys_by_issuer: std.json.Value) -> SelectedKey fails { Rejected, TokenError } {
     if request.token_empty { fail token_error("Token string must not be empty.") }
-    let permitted = algorithm.as_str() is .Some(name) && !is_none_algorithm(name) && request.allowed_algorithms.contains(name)
+    let permitted = algorithm.as_str() is .Some(name) && signing_algorithms().contains(name) && request.allowed_algorithms.contains(name)
     if !permitted { fail warned(warning("algorithm_not_permitted")) }
     if request.error_type is .Some(error_type) {
         let details = warning("signature_validation_failed")
@@ -248,7 +251,9 @@ priv fn validate_boundary_claims(boundary: Boundary, claims: std.json.Value) -> 
         fail warned(move details)
     }
     let expires = datetime_claim(claims, "exp")?
-    if exceeds_skew(now, expires, skew) { fail timed("token_expired", "exp_micros", expires, now) }
+    if now >= expires && skew.to_u64() <= std.u64.MAX / 1000000 && distance(now, expires) >= skew.to_u64() * 1000000 {
+        fail timed("token_expired", "exp_micros", expires, now)
+    }
     if optional_datetime(claims, "nbf")? is .Some(starts) && exceeds_skew(starts, now, skew) {
         fail timed("token_not_yet_valid", "nbf_micros", starts, now)
     }

@@ -92,3 +92,47 @@ test "snapshots hold the numbers the database returns" {
     assert shown_at(snapshot.payload, "interaction.global_filters.0.values") == "[10000000000000000.0,$wide,0.0]"
     assert parsed_documents(snapshot.payload)?.snapshot()?.checksum == snapshot.checksum
 }
+
+priv fn saved_action_ids(
+    base: CanonicalIr,
+    presentation: [dv.semantic_authoring.PresentationOperation],
+    interaction: dv.semantic_authoring.InteractionOperation,
+) -> Vec<str> fails { dv.service_core.ServiceError } {
+    let candidate = materialize_authoring_candidate(base, [], presentation, [interaction.clone()])?
+    validate_cross_ir_consistency(candidate)?
+    let page = at_path(candidate.interaction, "pages.0")
+    let ids: Vec<str> = []
+    for action in dv.semantic_authoring.entries(page, "navigations", []) { ids.push(dv.semantic_authoring.text(action, "action_id").to_owned()) }
+    ids
+}
+
+test "saving a secured page keeps the actions withheld from its editor" {
+    let base = report_with_saved_actions(ROW_SECURITY)?
+    let page = put_path(page_received_by_the_editor(base), "tooltips", "[]")?
+    assert !page.encode().contains("Sentinel") && at_path(page, "navigations").len() == 1
+    assert saved_action_ids(base, [], interaction_edit("update", page)?)? == ["a", "n", "z"]
+    let candidate = materialize_authoring_candidate(base, [], [], [interaction_edit("update", page)?])?
+    assert identical(at_path(candidate.interaction, "pages.0.navigations"), at_path(base.interaction, "pages.0.navigations"))
+    let emptied = put_path(page, "navigations", "[]")?
+    assert saved_action_ids(base, [], interaction_edit("update", emptied)?)? == ["a", "z"]
+    assert saved_action_ids(base, [], interaction_edit("remove", .Null)?)? == ["a", "z"]
+}
+
+test "an author can delete or replace a button with a withheld action" {
+    let base = report_with_saved_actions(ROW_SECURITY)?
+    let page = put_path(page_received_by_the_editor(base), "cross_filters", "[]")?
+    let deleted = dv.semantic_authoring.PresentationOperation.parse(sample_op("visual", "notes", ",\"page_id\":\"page-1\"")?)?
+    assert saved_action_ids(base, [deleted], interaction_edit("update", page)?)? == ["a", "n"]
+    let page_removal = dv.semantic_authoring.PresentationOperation.parse(sample_op("page", "page-1", "")?)?
+    assert saved_action_ids(base, [page_removal], interaction_edit("remove", .Null)?)?.is_empty()
+    let replaced = put_path(page, "navigations", "[{\"action_id\":\"new\",\"trigger_source_id\":\"bar\",\"kind\":\"back\"}]")?
+    assert saved_action_ids(base, [], interaction_edit("update", replaced)?)? == ["z", "new"]
+}
+
+test "an author who sees a saved action can delete it" {
+    let base = report_with_saved_actions("[]")?
+    let page = page_received_by_the_editor(base)
+    assert page.encode().contains("Sentinel")
+    let kept = put_path(page, "navigations", "[${shown_at(page, "navigations.1")},${shown_at(page, "navigations.2")}]")?
+    assert saved_action_ids(base, [], interaction_edit("update", kept)?)? == ["n", "z"]
+}

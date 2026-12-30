@@ -1,0 +1,79 @@
+namespace dv.core_pbi_analyzers
+
+priv fn pbir_query_agrees(key: str, saved: std.json.Value, query: std.json.Value) -> Option<bool> {
+    let .Object { keys: roles, values } = at(query, "queryState") else { return .None }
+    let aliases = std.BTreeMap.new<str, str>()
+    if key == "orderBy" {
+        let order = list(saved)?
+        let defined = list(along(query, ["sortDefinition", "sort"]))?
+        if order.is_empty() || order.len() != defined.len() { return .Some(false) }
+        for i in 0..order.len() {
+            let direction = match as_u64(at(order[i], "Direction")) {
+                .Some(1) => "Ascending",
+                .Some(2) => "Descending",
+                _ => return .Some(false),
+            }
+            if !is_text(at(defined[i], "direction"), direction) || !matches_query(at(order[i], "Expression"), at(defined[i], "field"), aliases) { return .Some(false) }
+        }
+        return .Some(true)
+    }
+    if !saved.is_object() { return .None }
+    let count_roles: u64 = 0
+    for i in 0..roles.len() {
+        let items = list(at(values.get(i), "projections"))?
+        if !items.any({ item => at(item, "active").is_bool() }) { continue }
+        let chosen = items.any({ item => is_bool(at(item, "active"), true) })
+        let .Some(found) = list(at(saved, roles.get(i))) else { return .Some(false) }
+        let index: u64 = 0
+        for item in items {
+            if is_bool(at(item, "active"), false) || (chosen && !is_bool(at(item, "active"), true)) { continue }
+            if index >= found.len() || !matches_query(found[index], at(item, "field"), aliases) { return .Some(false) }
+            index += 1
+        }
+        if index == 0 || index != found.len() { return .Some(false) }
+        count_roles += 1
+    }
+    .Some(count_roles > 0 && count_roles == saved.len())
+}
+
+priv fn authored_fields(authored: std.json.Value) -> Option<Vec<Field>> {
+    let single = at(authored, "single")
+    if !has(single, "prototypeQuery") && at(single, "query").is_object() {
+        let .Object { values, .. } = along(single, ["query", "queryState"]) else { return .None }
+        let fields: Vec<Field> = []
+        let aliases = std.BTreeMap.new<str, str>()
+        for i in 0..values.len() {
+            for item in list(at(values.get(i), "projections"))? { fields.push(projection(at(item, "field"), aliases)?) }
+        }
+        if fields.is_empty() { return .None }
+        return .Some(fields)
+    }
+    let data = embedded(at(authored, "query"))?
+    let shape = at(head(at(data, "Commands")), "SemanticQueryDataShapeCommand")
+    let (bound, _, _) = query_bindings(single, shape, at(single, "visualType").as_str() ?? "")
+    let found = bound?
+    .Some([binding.field.clone() for binding in found.bindings])
+}
+
+priv fn save_order(value: std.json.Value, authored: std.json.Value, mut saved: Saved) fails { StateError } {
+    let .Some(items) = list(value) else { fail state_error(DATA_STATE) }
+    if items.is_empty() || authored_query("orderBy", value, authored) == .Some(true) { return }
+    let .Some(fields) = authored_fields(authored) else { fail state_error(SORT_STATE) }
+    let aliases = sources(along(authored, ["single", "prototypeQuery"])) ?? std.BTreeMap.new<str, str>()
+    let seen = std.BTreeSet.new<u64>()
+    let keys: Vec<std.json.Value> = []
+    for item in items {
+        let direction = match as_u64(at(item, "Direction")) {
+            .Some(1) => "asc",
+            .Some(2) => "desc",
+            _ => fail state_error(SORT_STATE),
+        }
+        let .Some(field) = projection(at(item, "Expression"), aliases) else { fail state_error(SORT_STATE) }
+        let index: u64 = 0
+        while index < fields.len() && !same_field(fields[index], field) { index += 1 }
+        if index == fields.len() { fail state_error(SORT_STATE) }
+        if seen.insert(index) { keys.push(record([("index", count(index)), ("direction", text(direction))])) }
+    }
+    if !saved.is_opened { fail state_error(DATA_STATE) }
+    saved.sorts.push(record([("visual", text(saved.visual)), ("keys", array(keys))]))
+}

@@ -37,8 +37,10 @@ priv fn is_link_id(id: str) -> bool {
 }
 
 pub fn Context.create_link(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
-    context.scope([.Write, .Run])?
-    context.authorize(.Write)?
+    if !context.worker_admission_required() {
+        context.scope([.Write, .Run])?
+        context.authorize(.Write)?
+    }
     context.query_keys([], LINK_REQUEST)?
     let input = context.json(LINK_REQUEST)?
     if !fields(input, ["source_name"]) { fail invalid(LINK_REQUEST) }
@@ -107,6 +109,7 @@ priv fn upload_link_file(settings: Settings, request: Request) -> Response needs
     let .Some(link) = RuntimeStore.usable_upload_link(tenant, link_digest(token))? else { fail link_refused() }
     let context = Context {
         p: link_principal(link),
+        worker_tenants: settings.worker_tenants.clone(),
         endpoint: .UploadLinkFile,
         method: request.method.clone(),
         headers: request.headers.clone(),
@@ -115,8 +118,12 @@ priv fn upload_link_file(settings: Settings, request: Request) -> Response needs
         authorizer: Authorizer.new(settings.issuer_scoped),
         origin: public_origin(settings),
     }
-    context.consume(1)?
-    context.authorize(.Write)?
+    if context.worker_admission_required() {
+        context.admit_worker_request(true)?
+    } else {
+        context.consume(1)?
+        context.authorize(.Write)?
+    }
     let format = upload_format(link.source_name)?
     if request.method != "POST" {
         let out = Record.new()

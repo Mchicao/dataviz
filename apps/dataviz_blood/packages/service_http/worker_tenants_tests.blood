@@ -1,0 +1,45 @@
+namespace dv.service_http
+
+layer RuntimeStore.Coverage: RuntimeStore {
+    fn ready() -> bool { true }
+    fn tenant_active(tenant_id: str) -> bool { tenant_id == "alpha" }
+    fn consume_api_request(tenant_id: str, principal_id: str, units: u64) fails { dv.service_core.ServiceError } {
+        fail invalid("UNEXPECTED_QUOTA_CHARGE")
+    }
+    fn can_run_version_jobs(tenant_id: str, principal_id: str, project_id: str, version_id: str) -> bool { project_id == "p1" }
+}
+
+test "only authorized worker requests disclose a coverage gap and never reserve quota" {
+    provide { std.sys.Clock.Test, AuthorizationRepository.Memory, RuntimeStore.Coverage } {
+        let context = Context {
+            p: dv.service_core.Principal {
+                id: "user", tenant_id: "alpha", issuer: "issuer", audiences: [], scopes: [.Admin],
+                roles: [], email: .None, expires_at: std.time.Timestamp { ns: 4102444800000000000 },
+            },
+            endpoint: .Upload, method: "POST", headers: [], params: [], origin: "https://example.org",
+            path: [PathValue { name: "project_id", value: "p1" }], authorizer: Authorizer.new(false),
+        }
+        assert !context.worker_admission_required()
+        context.worker_tenants = .Some(["alpha"])
+        assert context.worker_admission_required()
+        assert (try context.admit_worker_request(true)) is .Err(problem) && problem.status == 403
+        context.worker_tenants = .Some(["beta"])
+        assert (try context.admit_worker_request(true)) is .Err(problem) && problem.status == 403
+        context.authorizer.grant(Assignment { principal_id: "user", tenant_id: "alpha", issuer: .None, scope: .Project, resource_id: "p1" }, .Owner)?
+        let writes: Vec<Endpoint> = [.SubmitJob, .Upload, .UploadLinks, .UploadLinkFile, .Schedules, .DatasetSchedules]
+        for endpoint in writes {
+            context.endpoint = endpoint
+            assert (try context.admit_worker_request(true)) is .Err(problem) && problem.status == 503 && problem.code == "WORKER_TENANT_UNSERVED"
+        }
+        context.p.tenant_id = "inactive"
+        assert (try context.admit_worker_request(true)) is .Err(problem) && problem.status == 403
+        let allowed: Vec<Endpoint> = [.Job, .CancelJob, .DatasetCancel, .PowerBiFile, .DatasetRuns]
+        for endpoint in allowed {
+            context.endpoint = endpoint
+            assert !context.worker_admission_required()
+        }
+        context.endpoint = .UploadLinkFile
+        context.method = "GET"
+        assert !context.worker_admission_required()
+    }
+}

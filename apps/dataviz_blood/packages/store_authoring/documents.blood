@@ -181,6 +181,86 @@ pub fn canonical_ir_snapshot(
     ir.snapshot()?
 }
 
+priv fn entry_of(items: [std.json.Value], key: str, id: str) -> Option<std.json.Value> {
+    for item in items {
+        if dv.semantic_authoring.text(item, key) == id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+priv fn is_replaced(actions: [std.json.Value], stored: [std.json.Value], trigger: str) -> bool {
+    for action in actions {
+        if dv.semantic_authoring.text(action, "trigger_source_id") == trigger
+            && entry_of(stored, "action_id", dv.semantic_authoring.text(action, "action_id").to_owned()).is_none() { return true }
+    }
+    false
+}
+
+priv fn kept_actions(stored: [std.json.Value], sent: [std.json.Value], visuals: [std.json.Value]) -> Vec<std.json.Value> {
+    let leading: Vec<std.json.Value> = []
+    let following = std.BTreeMap.new<str, Vec<std.json.Value>>()
+    let previous: Option<str> = .None
+    for action in stored {
+        let id = dv.semantic_authoring.text(action, "action_id").to_owned()
+        if entry_of(sent, "action_id", id).is_some() {
+            previous = .Some(id)
+            continue
+        }
+        let trigger = dv.semantic_authoring.text(action, "trigger_source_id").to_owned()
+        if dv.semantic_authoring.member(action, "parameters").get_view("active_filters").is_none()
+            || entry_of(visuals, "visual_id", trigger).is_none() || is_replaced(sent, stored, trigger) { continue }
+        if previous is .Some(anchor) {
+            let after = following.get_cloned(anchor) ?? []
+            after.push(action.clone())
+            following.insert(anchor.clone(), after)
+        } else {
+            leading.push(action.clone())
+        }
+    }
+    let out = leading
+    for action in sent {
+        out.push(action.clone())
+        for kept in following.get_cloned(dv.semantic_authoring.text(action, "action_id").to_owned()) ?? [] { out.push(kept.clone()) }
+    }
+    out
+}
+
+priv fn page_of_actions(page_id: str, actions: Vec<std.json.Value>) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("page_id", dv.semantic_authoring.string(page_id))
+    for key in ["selections", "filters", "cross_filters", "drills", "tooltips"] { out.put(key, dv.semantic_authoring.list_value([])) }
+    out.put("navigations", dv.semantic_authoring.list_value(actions.clone()))
+    out.finish()
+}
+
+priv fn keep_withheld_actions(base: CanonicalIr, presentation: std.json.Value, interaction: std.json.Value) -> std.json.Value {
+    if base.semantic.section(.RlsIntent).is_empty() { return interaction.clone() }
+    let stored_pages = dv.semantic_authoring.entries(base.interaction, "pages", [])
+    let presented_pages = dv.semantic_authoring.entries(presentation, "pages", [])
+    let edited_pages = dv.semantic_authoring.entries(interaction, "pages", [])
+    let pages: Vec<std.json.Value> = []
+    for page in edited_pages {
+        let id = dv.semantic_authoring.text(page, "page_id").to_owned()
+        let stored = entry_of(stored_pages, "page_id", id) ?? std.json.Value.Null
+        let presented = entry_of(presented_pages, "page_id", id) ?? std.json.Value.Null
+        let sent = dv.semantic_authoring.entries(page, "navigations", [])
+        let actions = kept_actions(
+            dv.semantic_authoring.entries(stored, "navigations", []), sent, dv.semantic_authoring.entries(presented, "visuals", []),
+        )
+        pages.push(if actions.len() == sent.len() { page.clone() } else {
+            dv.semantic_authoring.with_member(page, "navigations", dv.semantic_authoring.list_value(actions))
+        })
+    }
+    for stored in stored_pages {
+        let id = dv.semantic_authoring.text(stored, "page_id").to_owned()
+        if entry_of(edited_pages, "page_id", id).is_some() { continue }
+        let presented = entry_of(presented_pages, "page_id", id) ?? std.json.Value.Null
+        let actions = kept_actions(dv.semantic_authoring.entries(stored, "navigations", []), [], dv.semantic_authoring.entries(presented, "visuals", []))
+        if !actions.is_empty() { pages.push(page_of_actions(id, actions)) }
+    }
+    dv.semantic_authoring.with_member(interaction, "pages", dv.semantic_authoring.list_value(pages))
+}
+
 pub fn materialize_authoring_candidate(
     base: CanonicalIr,
     semantic_ops: [dv.semantic_authoring.Operation],
@@ -193,6 +273,7 @@ pub fn materialize_authoring_candidate(
         let presentation = dv.semantic_authoring.materialize_presentation(base.presentation, presentation_ops, budget)?
         if !presentation_ops.is_empty() { dv.semantic_authoring.prune_deleted_scopes(mut semantic, base.presentation, presentation) }
         let interaction = dv.semantic_authoring.materialize_interactions(base.interaction, interaction_ops, budget)?
+        if !interaction_ops.is_empty() { interaction = keep_withheld_actions(base, presentation, interaction) }
         if !presentation_ops.is_empty() { interaction = dv.semantic_authoring.prune_slicer_conditions(interaction, base.presentation, presentation) }
         CanonicalIr {
             semantic, presentation,

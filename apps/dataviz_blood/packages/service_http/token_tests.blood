@@ -4,16 +4,40 @@ priv const NOW: i64 = 1700000000
 
 priv fn encoded(text: str) -> str { std.enc.base64_str(std.bytes.of_str(text), .UrlNoPad) }
 
-priv fn rsa_key(kid: str) -> str {
+priv fn rsa_key(kid: str, byte: u8) -> str {
     let modulus: Vec<u8> = []
-    for _i in 0..256u64 { modulus.push(145) }
+    for _i in 0..256u64 { modulus.push(byte) }
     "{\"kty\":\"RSA\",\"kid\":\"$kid\",\"alg\":\"RS256\",\"e\":\"AQAB\",\"n\":\"${std.enc.base64_str(modulus, .UrlNoPad)}\"}"
 }
 
 priv fn json(text: str) -> std.json.Value fails { dv.service_core.ServiceError } { parse_json(std.bytes.of_str(text), "TEST")? }
 
 priv fn keyset() -> std.json.Value fails { dv.service_core.ServiceError } {
-    json("{\"one\":{\"keys\":[${rsa_key("first")},${rsa_key("second")}]},\"two\":{\"keys\":[${rsa_key("first")}]}}")?
+    let other = rsa_key("first", 147)
+    json("{\"one\":{\"tenant_ids\":[\"tenant\"],\"keys\":[${rsa_key("first", 145)},${rsa_key("second", 145)}]},\"two\":{\"tenant_ids\":[\"other\"],\"keys\":[$other]}}")?
+}
+
+test "multiple issuers require disjoint tenants and signing keys" {
+    let sets = keyset()?
+    let two = member(sets, "two")
+    for wrong in ["[]", "null", "[\"tenant\"]", "[\"*\"]", "[\" other \" ]"] {
+        let changed = with_member(sets, "two", with_member(two, "tenant_ids", json(wrong)?))
+        assert (try VerifierKeys.new(changed, ["aud"])) is .Err(_)
+    }
+    assert (try VerifierKeys.new(with_member(sets, "two", without_members(two, ["tenant_ids"])), ["aud"])) is .Err(_)
+    let shared = with_member(two, "keys", member(member(sets, "one"), "keys"))
+    assert (try VerifierKeys.new(with_member(sets, "two", move shared), ["aud"])) is .Err(_)
+    let keys = VerifierKeys.new(sets, ["aud"])?
+    let signer_ids = Record.new()
+    let other = read_issuer("one", two, mut signer_ids)?
+    let updated = keys.clone()
+    assert !replace_keys(mut updated, 0, other, signer_ids.finish())
+    let claims = json("{\"iss\":\"one\",\"aud\":\"aud\",\"sub\":\"alice\",\"exp\":1700000060}")?
+    assert (try principal_of(keys, claims, NOW * 1000000)) is .Err(problem) && problem.code == "OIDC_TENANT_REQUIRED"
+    for tenant in ["other", "unknown"] {
+        let wrong = with_member(claims, "tenant_id", string(tenant))
+        assert (try principal_of(keys, wrong, NOW * 1000000)) is .Err(problem) && problem.code == "OIDC_ACCESS_DENIED"
+    }
 }
 
 test "only an unambiguous key from the claimed issuer can be used" {
@@ -45,7 +69,7 @@ test "signed claims still require tenant audience and valid numeric dates" {
     assert principal.expires_at.ns == 1700000060000000000
     let cases: Vec<(str, str)> = [
         ("exp", "1699999990"), ("iat", "1700000001"), ("nbf", "1700000001"), ("exp", "true"),
-        ("exp", "{\"kind\":\"datetime\",\"micros\":0}"), ("tenant_id", "\" \""), ("aud", "\"other\""), ("iss", "\"other\""),
+        ("exp", "{\"kind\":\"datetime\",\"micros\":0}"), ("tenant_id", "123"), ("aud", "\"other\""), ("iss", "\"other\""),
     ]
     for (name, value) in cases {
         let claims = with_member(original, name, json(value)?)
@@ -59,13 +83,13 @@ priv fn signer() -> [u8; 32] {
     out
 }
 
-priv fn der_part(der: [u8], mut at: u64) -> Vec<u8> {
+priv fn der_part(der: [u8], mut at: u64, width: u64) -> Vec<u8> {
     let len = der[at + 1].to_u64()
     let bytes = std.slice.to_vec(der[at + 2..at + 2 + len])
     at += 2 + len
-    if bytes.len() > 32 { bytes = std.slice.to_vec(bytes[bytes.len() - 32..bytes.len()]) }
+    if bytes.len() > width { bytes = std.slice.to_vec(bytes[bytes.len() - width..bytes.len()]) }
     let out: Vec<u8> = []
-    for _ in bytes.len()..32 { out.push(0) }
+    for _ in bytes.len()..width { out.push(0) }
     out.push_bytes(bytes)
     out
 }
@@ -74,10 +98,13 @@ priv fn signed_token(header: str, claims: str) -> str {
     let message = "${encoded(header)}.${encoded(claims)}"
     let digest: [u8; 32] = [0; 32]
     std.crypto.sha256_into(std.bytes.of_str(message), mut digest)
-    let der = tls.ecdsa_p256_sign(signer(), digest)
+    signed_der(message, tls.ecdsa_p256_sign(signer(), digest), 32)
+}
+
+priv fn signed_der(message: str, der: [u8], width: u64) -> str {
     let at: u64 = 2
-    let raw = der_part(der, mut at)
-    for b in der_part(der, mut at) { raw.push(b) }
+    let raw = der_part(der, mut at, width)
+    for b in der_part(der, mut at, width) { raw.push(b) }
     "$message.${std.enc.base64_str(raw, .UrlNoPad)}"
 }
 
@@ -87,6 +114,29 @@ priv fn curve_keys() -> std.json.Value fails { dv.service_core.ServiceError } {
     let x = std.enc.base64_str(point.view_range(1, 33), .UrlNoPad)
     let y = std.enc.base64_str(point.view_range(33, 65), .UrlNoPad)
     json("{\"one\":{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"$x\",\"y\":\"$y\",\"kid\":\"k\"}]}}")?
+}
+
+test "Logto P-384 signing keys work alone and alongside RSA and cannot substitute for P-256" {
+    let scalar: [u8; 48] = [1; 48]
+    let point = std.bytes.Bytes.new()
+    tls.p384_public(scalar, mut point)
+    let x = std.enc.base64_str(point.view_range(1, 49), .UrlNoPad)
+    let y = std.enc.base64_str(point.view_range(49, 97), .UrlNoPad)
+    let key = "{\"kty\":\"EC\",\"crv\":\"P-384\",\"x\":\"$x\",\"y\":\"$y\",\"kid\":\"k\"}"
+    let claims = "{\"iss\":\"one\",\"aud\":\"aud\",\"sub\":\"alice\",\"tenant_id\":\"tenant\",\"exp\":1700000060}"
+    let message = "${encoded("{\"alg\":\"ES384\",\"kid\":\"k\"}")}.${encoded(claims)}"
+    let signature = tls.ecdsa_p384_sign(scalar, std.crypto.sha384(std.bytes.of_str(message)))
+    let token = signed_der(message, signature, 48)
+    let wrong = signed_token("{\"alg\":\"ES256\",\"kid\":\"k\"}", claims)
+    let now = NOW * 1000000000
+    for entries in [key.clone(), "$key,${rsa_key("rsa", 145)}"] {
+        let keys = VerifierKeys.new(json("{\"one\":{\"keys\":[$entries]}}")?, ["aud"])?
+        assert keys.verify(token, now)?.id == "alice"
+        assert (try keys.verify(wrong, now)) is .Err(_)
+    }
+    let small = VerifierKeys.new(curve_keys()?, ["aud"])?
+    assert (try small.verify(token, now)) is .Err(_)
+    assert (try read_key(with_member(json(key)?, "alg", string("ES256")))) is .Err(_)
 }
 
 test "an ES256 token is accepted only as it was signed" {
@@ -114,6 +164,61 @@ test "an ES256 token is accepted only as it was signed" {
     }
     assert (try keys.verify(token, at + 80 * 1000000000)) is .Ok(_)
     assert (try keys.verify(token, at + 95 * 1000000000)) is .Err(_)
+}
+
+priv layer JwksSource.Test(document: str): JwksSource {
+    fn fetch(uri: str) -> std.bytes.Bytes fails { dv.service_core.ServiceError } {
+        if uri != "https://trusted.test/keys" { fail token_error() }
+        bytes_of(document)
+    }
+}
+
+priv fn subject_of(state: std.sync.Mutex<VerifierKeys>, token: str) -> str needs { std.sys.Clock, JwksSource } {
+    match try rotating_verify(state, token) {
+        .Ok(principal) => principal.id.clone(),
+        .Err(problem) => problem.code.clone(),
+    }
+}
+
+test "unknown signing keys refresh only from a safe configured address and respect cooldown" {
+    let original = member(curve_keys()?, "one")
+    for safe in ["http://logto:3001/oidc/jwks", "http://127.0.0.1/keys", "http://10.0.0.2/keys", "http://[fd00::1]/keys", "https://example.test/keys"] {
+        assert refresh_uri(with_member(original, "jwks_uri", string(safe)))?.is_some()
+    }
+    for bad in ["http://example.test/keys", "http://192.0.2.10/keys", "http://172.32.0.1/keys", "http://[2001:db8::1]/keys", "file:///keys", "https://user@example.test/keys", "https://example.test/keys#bad", "http://127.0.0.1.example.test/keys"] {
+        assert (try refresh_uri(with_member(original, "jwks_uri", string(bad)))) is .Err(_)
+    }
+    let settings = single("one", with_member(original, "jwks_uri", string("https://trusted.test/keys")))
+    let keys = VerifierKeys.new(settings, ["aud"])?
+    let state = std.sync.Mutex.new<VerifierKeys>(keys.clone())
+    let claims = "{\"iss\":\"one\",\"aud\":\"aud\",\"sub\":\"alice\",\"tenant_id\":\"tenant\",\"exp\":4102444800}"
+    let token = signed_token("{\"alg\":\"ES256\",\"kid\":\"new\"}", claims)
+    let old = signed_token("{\"alg\":\"ES256\",\"kid\":\"k\"}", claims)
+    let updated = original.encode().replace("\"k\"", "\"new\"")
+    provide { std.sys.Clock.Test, JwksSource.Test(updated) } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: NOW * 1000000000 })
+        let forged = signed_token("{\"alg\":\"ES256\",\"kid\":\"unknown\"}", claims)
+        assert (try rotating_verify(state, "${forged}x")) is .Err(problem) && problem.code == "OIDC_TOKEN_INVALID"
+        assert subject_of(state, token) == "alice"
+        let unassigned = signed_token("{\"alg\":\"ES256\",\"kid\":\"new\"}", claims.replace("\"tenant_id\":\"tenant\",", ""))
+        assert (try rotating_verify(state, unassigned)) is .Err(problem) && problem.code == "OIDC_TENANT_REQUIRED"
+        assert subject_of(state, token) == "alice"
+        assert (try rotating_verify(state, old)) is .Err(_)
+    }
+    let _ = state.into_inner()
+    let retained = std.sync.Mutex.new<VerifierKeys>(keys.clone())
+    provide { std.sys.Clock.Test, JwksSource.Test("{\"keys\":[]}") } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: NOW * 1000000000 })
+        assert (try rotating_verify(retained, token)) is .Err(_)
+        assert subject_of(retained, old) == "alice"
+    }
+    provide { std.sys.Clock.Test, JwksSource.Test(updated) } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: NOW * 1000000000 })
+        assert (try rotating_verify(retained, token)) is .Err(_)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 60000000000 })
+        assert subject_of(retained, token) == "alice"
+    }
+    let _ = retained.into_inner()
 }
 
 layer TokenVerifier.Echo: TokenVerifier {

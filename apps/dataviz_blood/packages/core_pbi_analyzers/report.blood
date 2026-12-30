@@ -121,9 +121,12 @@ priv fn bound_chart_title(fields: Vec<Binding>) -> Option<str> {
     .Some("$value · $category")
 }
 
+priv fn container_objects(single: std.json.Value) -> std.json.Value {
+    at(single, if has(single, "vcObjects") { "vcObjects" } else { "visualContainerObjects" })
+}
+
 priv fn title_properties(single: std.json.Value) -> std.json.Value {
-    let container = if has(single, "vcObjects") { "vcObjects" } else { "visualContainerObjects" }
-    at(head(along(single, [container, "title"])), "properties")
+    at(head(at(container_objects(single), "title")), "properties")
 }
 
 priv fn title_text(single: std.json.Value) -> Option<str> {
@@ -246,13 +249,7 @@ priv fn visual_query(visual: std.json.Value) -> std.json.Value fails { Failure }
     query.clone()
 }
 
-priv fn describe_query(
-    single: std.json.Value,
-    shape: std.json.Value,
-    kind: str,
-    mut title: Option<str>,
-    mut position: std.json.Value,
-) {
+priv fn query_bindings(single: std.json.Value, shape: std.json.Value, kind: str) -> (Option<QueryShape>, std.json.Value, bool) {
     let command = at(shape, "Query")
     let prototype = at(single, "prototypeQuery")
     let grouping: Option<std.json.Value> = if has(shape, "Binding") { .Some(at(shape, "Binding")) } else { .None }
@@ -265,20 +262,29 @@ priv fn describe_query(
     if kind == "slicer" && grouping is .Some(asked) {
         if range_slicer(query, asked) is .Some(shown) { grouping = .Some(shown.clone()) }
     }
-    let empty = QueryShape { bindings: [], is_unsupported: false, omits_blank_groups: false, omits_empty_items: false }
-    let found = bindings(single, query, grouping) ?? empty
+    (bindings(single, query, grouping), if has(command, "OrderBy") { command } else { prototype }, resolved.is_some())
+}
+
+priv fn describe_query(
+    single: std.json.Value,
+    shape: std.json.Value,
+    kind: str,
+    mut title: Option<str>,
+    mut position: std.json.Value,
+) {
+    let (bound, sort, overlay) = query_bindings(single, shape, kind)
+    let found = bound ?? QueryShape { bindings: [], is_unsupported: false, omits_blank_groups: false, omits_empty_items: false }
     if found.is_unsupported || (found.bindings.is_empty() && has_unsupported_grouping(at(shape, "Binding"))) {
         position = with_member(position, "pbix_query_shape_unsupported", flag(true))
     }
     if found.omits_blank_groups { position = with_member(position, "pbix_blank_groups_omitted", flag(true)) }
     if found.omits_empty_items { position = with_member(position, "pbix_empty_items_omitted", flag(true)) }
-    if resolved.is_some() && !found.bindings.is_empty() { position = with_member(position, "pbix_overlay_omitted", flag(true)) }
+    if overlay && !found.bindings.is_empty() { position = with_member(position, "pbix_overlay_omitted", flag(true)) }
     let properties = title_properties(single)
     if title.is_none() && kind.ends_with("Chart") && at(properties, "text").is_null()
         && literal(at(properties, "show")) != .Some("false") {
         title = bound_chart_title(found.bindings)
     }
-    let sort = if has(command, "OrderBy") { command } else { prototype }
     let order = at(sort, "OrderBy")
     if has(sort, "OrderBy") && !(order.is_array() && order.len() == 0) {
         if order_by(sort, found.bindings, kind) is .Some(items) {

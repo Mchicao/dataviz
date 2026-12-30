@@ -21,9 +21,22 @@ test "defaults match the python service" {
         let settings = ServiceSettings.from_environment()?
         assert settings.port == 8000
         assert settings.audiences == ["dataviz", "other"]
+        assert settings.worker_tenants.is_none()
         assert !settings.s3.allow_http
         assert settings.motion.is_none() && settings.workspace_accept_url.is_none()
         assert staging_directory()? == ".cache/dataset_snapshots"
+    }
+}
+
+test "API worker coverage uses the worker tenant parser" {
+    let key = "DATAVIZ_WORKER_TENANTS"
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(environment([(key.clone(), " a, b, a ")])?) } {
+        assert ServiceSettings.from_environment()?.worker_tenants == .Some(["a", "b"])
+    }
+    for value in ["", " , ", "*", "a,*"] {
+        provide { std.sys.SystemFs, std.sys.Env.Fixed(environment([(key.clone(), value.clone())])?) } {
+            assert (try ServiceSettings.from_environment()) is .Err(_)
+        }
     }
 }
 
@@ -49,6 +62,8 @@ test "unsafe or partial values are rejected" {
         ("DATAVIZ_DATABASE_URL", "", "Set exactly one of DATAVIZ_DATABASE_URL or DATAVIZ_DATABASE_URL_FILE"),
         ("DATAVIZ_S3_BUCKET_FILE", "/x", "Set exactly one of DATAVIZ_S3_BUCKET or DATAVIZ_S3_BUCKET_FILE"),
         ("DATAVIZ_JWKS_JSON", "{", "DATAVIZ_JWKS_JSON must be valid JSON"),
+        ("DATAVIZ_JWKS_JSON", "{\"issuer\":{},\"issuer\":{}}", "DATAVIZ_JWKS_JSON must be valid JSON"),
+        ("DATAVIZ_JWKS_JSON", "{\"issuer\":{\"tenant_ids\":[],\"tenant_ids\":[]}}", "DATAVIZ_JWKS_JSON must be valid JSON"),
         ("DATAVIZ_JWKS_JSON", "{}", "DATAVIZ_JWKS_JSON must map issuers to JWKS documents"),
         ("DATAVIZ_JWKS_JSON", "[1]", "DATAVIZ_JWKS_JSON must map issuers to JWKS documents"),
         ("PORT", "70000", "PORT must be between 1 and 65535"),
@@ -60,6 +75,19 @@ test "unsafe or partial values are rejected" {
         provide { std.sys.SystemFs, std.sys.Env.Fixed(environment([(name.clone(), value.clone())])?) } {
             assert (try ServiceSettings.from_environment()) is .Err(problem) && problem.reason == message
         }
+    }
+}
+
+test "signing documents reject redirects and oversized bodies" {
+    let uri = "https://issuer.test/keys"
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(hop_reply(302, "https://elsewhere.test/keys", "")?))
+        assert (try signing_document(uri)) is .Err(_)
+        assert http.ClientStubCtrl.requests().len() == 1
+        http.ClientStubCtrl.set_default_reply(.Some(hop_reply(200, "", std.text.repeat("a", 262145))?))
+        assert (try signing_document(uri)) is .Err(_)
+        http.ClientStubCtrl.set_default_reply(.Some(hop_reply(200, "", "{}")?))
+        assert signing_document(uri)?.to_str()? == "{}"
     }
 }
 

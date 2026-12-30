@@ -146,8 +146,9 @@ priv fn page_node(archive: PbixArchive, members: PbirMembers, report: str, page:
 
 priv fn is_navigator(node: dv.service_migration.SourceNode) -> bool { text_field(node.attributes, "visual_type") == .Some("bookmarkNavigator") }
 
-priv fn read_bookmark(archive: PbixArchive, members: PbirMembers, id: std.json.Value) -> std.json.Value {
+priv fn read_bookmark(archive: PbixArchive, members: PbirMembers, id: std.json.Value, mut seen: std.BTreeSet<str>) -> std.json.Value {
     let name = id.as_str() ?? ""
+    if !seen.insert(name.clone()) { return single_member("name", .Str { value: name }) }
     read_definition_json(archive, members.bookmarks, "bookmarks/$name.bookmark.json", .Some(name.clone())) catch {
         _ => single_member("name", .Str { value: name })
     }
@@ -156,23 +157,30 @@ priv fn read_bookmark(archive: PbixArchive, members: PbirMembers, id: std.json.V
 priv fn bookmark_tree(archive: PbixArchive, members: PbirMembers) -> std.json.Value {
     let listing = read_definition_json(archive, members.bookmarks, "bookmarks/bookmarks.json", .None) catch { _ => return .Null }
     let items: Vec<std.json.Value> = []
+    let seen = std.BTreeSet.new<str>()
     for item in list_field(listing, "items") ?? [] {
         let .Some(children) = list_field(item, "children") else {
-            items.push(read_bookmark(archive, members, field_of(item, "name")))
+            items.push(read_bookmark(archive, members, field_of(item, "name"), mut seen))
             continue
         }
         let group = std.json.object()
         put(mut group, "name", field_of(item, "name"))
         put(mut group, "displayName", field_of(item, "displayName"))
-        put(mut group, "children", json_list(children, |id| read_bookmark(archive, members, id)))
+        let leaves: Vec<std.json.Value> = []
+        for id in children { leaves.push(read_bookmark(archive, members, id, mut seen)) }
+        put(mut group, "children", json_list(leaves, |leaf| leaf.clone()))
         items.push(group.finish())
     }
     json_list(items, |item| item.clone())
 }
 
-priv fn add_navigators(archive: PbixArchive, members: PbirMembers, mut nodes: Vec<dv.service_migration.SourceNode>) {
+priv fn has_action(node: dv.service_migration.SourceNode) -> bool {
+    node.raw_payload is .Some(raw) && dv.core_pbi_analyzers.has_pbir_link(raw)
+}
+
+priv fn add_actions(archive: PbixArchive, members: PbirMembers, mut nodes: Vec<dv.service_migration.SourceNode>) {
     let used = false
-    for page in nodes { for node in page.children { if is_navigator(node) { used = true } } }
+    for page in nodes { for node in page.children { if is_navigator(node) || has_action(node) { used = true } } }
     if !used { return }
     let bookmarks = bookmark_tree(archive, members)
     let pages: Vec<std.json.Value> = []
@@ -182,11 +190,21 @@ priv fn add_navigators(archive: PbixArchive, members: PbirMembers, mut nodes: Ve
         if page.raw_payload is .Some(raw) { pages.push(dv.core_pbi_analyzers.pbir_layout(raw, visuals)) }
     }
     for i in 0..nodes.len() {
+        let .Some(id) = text_field(nodes[i].attributes, "page_id") else { continue }
         for j in 0..nodes[i].children.len() {
-            if !is_navigator(nodes[i].children[j]) { continue }
+            let navigator = is_navigator(nodes[i].children[j])
+            let linked = has_action(nodes[i].children[j])
+            if !navigator && !linked { continue }
             let .Some(raw) = nodes[i].children[j].raw_payload else { continue }
-            let actions = dv.core_pbi_analyzers.pbir_navigator(field_of(raw, "visual"), bookmarks, pages, text_field(nodes[i].attributes, "page_id") ?? "")
-            nodes[i].children[j].raw_payload = .Some(with_entry(raw, "pbix_navigator", json_list(actions, |item| item.clone())))
+            let updated = raw.clone()
+            if navigator {
+                let actions = dv.core_pbi_analyzers.pbir_navigator(field_of(raw, "visual"), bookmarks, pages, id)
+                updated = with_entry(updated, "pbix_navigator", json_list(actions, |item| item.clone()))
+            }
+            if linked && dv.core_pbi_analyzers.pbir_action(raw, bookmarks, pages, id) is .Some(action) {
+                updated = with_entry(updated, "pbix_action", action.clone())
+            }
+            nodes[i].children[j].raw_payload = .Some(updated)
         }
     }
 }
@@ -200,7 +218,7 @@ pub fn read_embedded_report(archive: PbixArchive, name: str) -> EmbeddedReport f
     listing.raw_payload = .Some(metadata)
     let pages: Vec<dv.service_migration.SourceNode> = []
     for page in order { pages.push(page_node(archive, members, name, page)?) }
-    add_navigators(archive, members, mut pages)
+    add_actions(archive, members, mut pages)
     let config = pbix_node(["report", name.clone(), "config"], "unknown", "report_config", "report.json")
     config.raw_payload = .Some(read_embedded_member(archive, members, "report.json", .None)?)
     let report = pbix_node(["report", name.clone()], "datasource", "report", name)

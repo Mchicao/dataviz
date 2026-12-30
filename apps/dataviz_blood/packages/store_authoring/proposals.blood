@@ -136,23 +136,28 @@ priv fn listed_proposal(row: ListedRow, identity: std.json.Value, high_cost: boo
 pub fn save_agent_proposal(proposal: Proposal) -> Proposal needs { sql.Db } fails { dv.service_core.ServiceError } {
     let checked = proposal.validated()?.normalized()
     let prepared = prepare_proposal(checked)?
-    dv.store.tenant(checked.tenant_id, |mut tx: dv.store.Tenant| { save_proposal_in(tx, checked, prepared)? })?
-    checked
+    dv.store.tenant(checked.tenant_id, |mut tx: dv.store.Tenant| -> Proposal { save_proposal_in(tx, checked, prepared)? })?
 }
 
-priv fn save_proposal_in(tx: dv.store.Tenant, proposal: Proposal, prepared: PreparedProposal) needs { sql.Db } fails { dv.service_core.ServiceError } {
+priv fn save_proposal_in(tx: dv.store.Tenant, sent: Proposal, checked: PreparedProposal) -> Proposal needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let proposal = sent.clone()
+    let prepared = checked.clone()
     let existing = tx.first<ProposalReplay>(
         "SELECT status, proposal_sha256, proposal_payload FROM agent_proposals WHERE tenant_id=$$1 AND proposal_id=$$2 FOR SHARE",
         [sql.text(proposal.tenant_id), sql.text(proposal.proposal_id)],
     )?
-    if existing is .Some(row) {
-        if !is_proposal_replay(row, prepared)? { fail conflict("The proposal_id is already bound to different immutable content.") }
-        return
-    }
     let found = tx.first<BaseRow>(
         "SELECT id, checksum, semantic_model, presentation_ir, interaction_ir FROM versions WHERE tenant_id=$$1 AND project_id=$$2 AND version_number=$$3::bigint FOR SHARE",
         [sql.text(proposal.tenant_id), sql.text(proposal.project_id), sql.int(proposal.base_version)],
     )?
+    if found is .Some(base) && !proposal.interaction_ops.is_empty() {
+        proposal = keeping_withheld_actions(proposal, stored_ir(base.semantic_model, base.presentation_ir, base.interaction_ir)?)?
+        prepared = prepare_proposal(proposal)?
+    }
+    if existing is .Some(row) {
+        if !is_proposal_replay(row, prepared)? { fail conflict("The proposal_id is already bound to different immutable content.") }
+        return proposal
+    }
     let .Some(base) = found else { fail dv.service_core.ServiceError.not_found("Version", std.text.show(proposal.base_version)) }
     let base_ir = stored_ir(base.semantic_model, base.presentation_ir, base.interaction_ir)?
     validate_proposal_base(proposal, base_ir, base.checksum, prepared.candidate_checksum)?
@@ -170,6 +175,7 @@ priv fn save_proposal_in(tx: dv.store.Tenant, proposal: Proposal, prepared: Prep
             dv.store_platform.json_param(prepared.payload), sql.text(prepared.digest), sql.text(proposal.author), sql.text(proposal.created_at),
         ],
     )?
+    proposal
 }
 
 pub fn list_agent_proposals(tenant_id: str, project_id: str) -> Vec<std.json.Value> needs { sql.Db } fails { dv.service_core.ServiceError } {

@@ -173,6 +173,88 @@ priv fn exported_choice(filters: str, names: str) -> std.json.Value {
     any_value(project_output(STATE_MODEL, STATE_DATA, ",\"presentation\":$STATE_REPORT,\"interaction\":$actions"), "project")
 }
 
+priv fn exported_order(expression: str, extra: str) -> std.json.Value {
+    let report = STATE_REPORT.replace("\"role\":\"y_axis\"", "\"role\":\"y_axis\",\"sort_order\":\"asc\"")
+    let sorts = "[{\"visual_id\":\"chart\",\"sort_by\":[{\"expression\":$expression,\"direction\":\"desc\"}]}]"
+    let action = r#""trigger_source_id":"steps","kind":"bookmark","target_page_id":null"#
+    let chosen = "{$action,\"parameters\":{\"label\":\"Sort\",\"resets_data\":true,\"active_sorts\":$sorts$extra}}"
+    let published = "{$action,\"parameters\":{\"label\":\"Published\",\"resets_data\":true}}"
+    let actions = "{\"schema_version\":\"1.1.0\",\"pages\":[{\"page_id\":\"home\",\"navigations\":[$chosen,$published]}]}"
+    any_value(project_output(STATE_MODEL, STATE_DATA, ",\"presentation\":$report,\"interaction\":$actions"), "project")
+}
+
+priv fn read_back(project: std.json.Value) -> Vec<std.json.Value> {
+    let id = page_hash("Home")
+    let visuals: Vec<std.json.Value> = []
+    let bookmarks: Vec<std.json.Value> = []
+    for file in values(project, "files") {
+        let path = text(file, "relative_path", "")
+        let visual = path.contains("pages/$id/") && path.ends_with("visual.json")
+        if !visual && !path.ends_with(".bookmark.json") { continue }
+        let reader = Reader {}
+        let document = reader.any(text(file, "content", "")) catch { Fault { .. } => return [] }
+        if visual { visuals.push(document) } else { bookmarks.push(document) }
+    }
+    let layout = dv.core_pbi_analyzers.pbir_layout(detail_file(project, "pages/$id/page.json"), visuals)
+    dv.core_pbi_analyzers.pbir_navigator(object_value([]), list_value(bookmarks), [layout], id)
+}
+
+test "a bookmark round trip keeps its chosen order and restores the published order" {
+    let project = exported_order(r#"{"kind":"measure_ref","name":"Total","entity":""}"#, "")
+    assert told_by(project, "interaction_bookmark").is_empty()
+    let actions = read_back(project)
+    assert actions.len() == 2
+    let labels: Vec<str> = []
+    for action in actions {
+        assert any_value(action, "reason").is_null()
+        let label = text(action, "label", "")
+        labels.push(label.clone())
+        if label == "Published" {
+            assert action.get_view("saved_sorts").is_none()
+        } else {
+            let saved = values(action, "saved_sorts")
+            assert saved.len() == 1 && text(saved[0], "visual", "") == visual_hash("Home", "chart")
+            assert text(at_path(saved[0], "keys/first"), "direction", "") == "desc"
+        }
+    }
+    assert labels.contains("Published") && labels.contains("Sort")
+    let group = values(state_file(project, "bookmarks.json"), "items")[0].clone()
+    for child in values(group, "children") {
+        let document = state_file(project, "${child.as_str() ?? ""}.bookmark.json")
+        let order = at_path(saved_visual(document, "chart"), "orderBy/first")
+        if text(document, "displayName", "") == "Sort" {
+            assert compact_json(any_value(order, "Direction")) == "2" && text(at_path(order, "Expression/Measure"), "Property", "") == "Total"
+        } else {
+            assert compact_json(any_value(order, "Direction")) == "1" && text(at_path(order, "Expression/Column"), "Property", "") == "Side"
+        }
+    }
+}
+
+test "unbound and out of scope bookmark sorts are reported without changing other resets" {
+    for (expression, extra) in [
+        (r#"{"kind":"field_ref","name":"Number","entity":"T"}"#, ""),
+        (r#"{"kind":"measure_ref","name":"Total"}"#, ",\"reset_visuals\":[\"sides\"]"),
+    ] {
+        let project = exported_order(expression, extra)
+        assert told_by(project, "interaction_bookmark") == ["home"]
+        let actions = read_back(project)
+        assert actions.len() == 1 && text(actions[0], "label", "") == "Published"
+        assert !trip_text(project, ".bookmark.json").contains("orderBy")
+    }
+}
+
+test "a split visual carries its saved order to each new panel" {
+    let reader = Reader {}
+    let action = reader.any(r#"{"parameters":{"resets_data":true,"reset_visuals":["v"],"active_sorts":[{"visual_id":"v","sort_by":[{"expression":{"kind":"measure_ref","name":"Total"},"direction":"asc"}]}]}}"#)?
+    let split = PanelSplit { page_id: "p", source: "v", added: ["a", "b"] }
+    let parameters = any_value(followed_navigation(action, split), "parameters")
+    assert compact_json(any_value(parameters, "reset_visuals")) == r#"["v","a","b"]"#
+    let sorts = values(parameters, "active_sorts")
+    assert [text(sort, "visual_id", "") for sort in sorts] == ["v", "a", "b"]
+    for sort in sorts { assert dv.json.same(any_value(sort, "sort_by"), any_value(sorts[0], "sort_by")) }
+    assert parameters.get_view("active_filters").is_none()
+}
+
 test "a bookmark keeps the values it saved" {
     let project = exported_choice("[${choice(false, "greater_than", "[1]")},${choice(true, "in", "[\"a\",null]")}]", "[\"sides\",\"chart\"]")
     assert told_by(project, "interaction_bookmark").is_empty()

@@ -3,10 +3,28 @@ namespace dv.service_http
 priv const IDENTITY_PROTOCOL: str = "dataviz.service_identity.v1"
 priv const MAX_TOKEN_BYTES: u64 = 65536
 priv const DATE_LIMIT_SECONDS: f64 = 253402300800.0
-priv const COORDINATE_BYTES: u64 = 32
 
 pub shareable service TokenVerifier {
+    fn oidc() -> bool { false }
     fn verify(token: str) -> dv.service_core.Principal fails { dv.service_core.ServiceError };
+}
+
+pub shareable service JwksSource {
+    fn fetch(uri: str) -> std.bytes.Bytes fails { dv.service_core.ServiceError };
+}
+
+priv fn oidc_detail(code: str) -> Option<str> {
+    match code {
+        "OIDC_TOKEN_INVALID" => .Some("OIDC token failed boundary validation."),
+        "OIDC_TENANT_REQUIRED" => .Some("Select an organization or ask an administrator to add you to one."),
+        "OIDC_ROLE_REQUIRED" => .Some("Accept a workspace invitation or ask an administrator for access."),
+        "OIDC_ACCESS_DENIED" => .Some("Access is unavailable for this organization. Contact your administrator."),
+        _ => .None,
+    }
+}
+
+priv fn onboarding_error(code: str) -> dv.service_core.ServiceError {
+    explained(403, code, oidc_detail(code) ?? "")
 }
 
 pub fn token_error() -> dv.service_core.ServiceError { dv.service_core.ServiceError.new("OIDC token failed boundary validation.", 401, "OIDC_TOKEN_INVALID") }
@@ -20,6 +38,9 @@ priv struct Key {
 priv struct IssuerKeys {
     issuer: str
     keys: Vec<Key>
+    tenants: Vec<str>
+    uri: Option<str>
+    retry_at: u64 = 0
 }
 
 pub struct VerifierKeys {
@@ -75,12 +96,18 @@ priv fn declares_other_use(entry: std.json.Value, algorithm: str) -> bool {
     !list_items(operations).any({ item => item.as_str_view() is .Some(name) && name == "verify" })
 }
 
+priv fn curve_for(algorithm: str) -> tls.Curve {
+    if algorithm == "ES384" { tls.Curve.P384 } else { tls.Curve.P256 }
+}
+
 priv fn read_key(entry: std.json.Value) -> Key fails { dv.service_core.ServiceError } {
     let kind = text_of(entry, "kty")
     let algorithm = if kind == "RSA" {
         "RS256"
     } else if kind == "EC" && same_text(entry, "crv", "P-256") {
         "ES256"
+    } else if kind == "EC" && same_text(entry, "crv", "P-384") {
+        "ES384"
     } else {
         fail bad_verifier()
     }
@@ -93,20 +120,77 @@ priv fn read_key(entry: std.json.Value) -> Key fails { dv.service_core.ServiceEr
     if !(member(entry, names.0).is_str() && member(entry, names.1).is_str()) { fail bad_verifier() }
     let .Some(first) = url_bytes(text_of(entry, names.0)) else { fail bad_verifier() }
     let .Some(second) = url_bytes(text_of(entry, names.1)) else { fail bad_verifier() }
-    Key { algorithm, first, second }
+    if kind == "RSA" {
+        if first.is_empty() || second.is_empty() || first[0] == 0 || second[0] == 0
+            || first[first.len() - 1] % 2 == 0 || second[second.len() - 1] % 2 == 0
+            || (second.len() == 1 && second[0] == 1) { fail bad_verifier() }
+        return Key { algorithm, first, second }
+    }
+    let curve = curve_for(algorithm)
+    if first.len() != curve.len() || second.len() != curve.len() { fail bad_verifier() }
+    let point: Vec<u8> = [4]
+    point.push_bytes(first)
+    point.push_bytes(second)
+    if !tls.ec_point_valid(curve, point) { fail bad_verifier() }
+    Key { algorithm, first: move point, second: [] }
+}
+
+priv fn internal_jwks_host(host: str) -> bool {
+    let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse_bytes(host)
+    if literal is .Some(address) {
+        return match address {
+            .V4(v4) => v4.addr >> 24 == 127 || v4.addr >> 24 == 10 || v4.addr >> 20 == 0xac1 || v4.addr >> 16 == 0xc0a8,
+            .V6(v6) => (v6.hi == 0 && v6.lo == 1) || v6.hi >> 57 == 0x7e || v6.hi >> 54 == 0x3fa,
+        }
+    }
+    if host.is_empty() || !std.text.is_ascii_alpha(host.byte(0)) { return false }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn refresh_uri(set: std.json.Value) -> Option<str> fails { dv.service_core.ServiceError } {
+    if !has(set, "jwks_uri") { return .None }
+    let raw = text_of(set, "jwks_uri")
+    let url = std.url.parse(raw) catch { _ => fail bad_verifier() }
+    if !url.userinfo.is_empty() || url.host.is_empty() || url.fragment.is_some() { fail bad_verifier() }
+    if url.scheme == "http" {
+        let host = if url.host.starts_with("[") && url.host.ends_with("]") { url.host[1..url.host.len() - 1].clone() } else { url.host.clone() }
+        if !internal_jwks_host(host) { fail bad_verifier() }
+    } else if url.scheme != "https" { fail bad_verifier() }
+    .Some(raw)
+}
+
+priv fn distinct_signers(known: Vec<IssuerKeys>, issuer: str, keys: Vec<Key>) -> bool {
+    for entry in known {
+        if entry.issuer == issuer { continue }
+        for existing in entry.keys {
+            for key in keys {
+                if key.algorithm == existing.algorithm && key.first == existing.first && key.second == existing.second { return false }
+            }
+        }
+    }
+    true
 }
 
 priv fn read_issuer(issuer: str, set: std.json.Value, mut ids: Record) -> IssuerKeys fails { dv.service_core.ServiceError } {
     let entries = list_items(member(set, "keys"))
-    if trimmed(issuer).is_empty() || issuer != trimmed(issuer) || entries.is_empty() { fail bad_verifier() }
+    if trimmed(issuer).is_empty() || issuer != trimmed(issuer) || has_control(issuer) || entries.is_empty() || entries.len() > 128 { fail bad_verifier() }
     let keys: Vec<Key> = []
     let names: Vec<std.json.Value> = []
+    let used: Vec<str> = []
     for entry in entries {
         keys.push(read_key(entry)?)
-        names.push(member(entry, "kid"))
+        let id = member(entry, "kid")
+        if id.as_str() is .Some(name) && is_blank(name) { fail bad_verifier() }
+        if used.contains(id.encode()) { fail bad_verifier() }
+        used.push(id.encode())
+        names.push(move id)
     }
     ids.put(issuer, list_value(move names))
-    IssuerKeys { issuer: issuer.clone(), keys }
+    IssuerKeys { issuer: issuer.clone(), keys, tenants: [], uri: .None }
 }
 
 pub fn VerifierKeys.configured(jwks_by_issuer: std.json.Value, audiences: Vec<str>, algorithms: Vec<str>, skew: i64) -> VerifierKeys fails { dv.service_core.ServiceError } {
@@ -118,17 +202,36 @@ pub fn VerifierKeys.configured(jwks_by_issuer: std.json.Value, audiences: Vec<st
     let answer = ask_identity(move request)?
     if same_text(answer, "status", "value_error") { fail dv.service_core.ServiceError.bad_request(text_of(answer, "message")) }
     if !same_text(answer, "status", "ok") || algorithms.is_empty() || skew < 0 || skew > 2147483647
-        || algorithms.any({ name => name != "RS256" && name != "ES256" }) || audiences.any({ name => is_blank(name) }) {
+        || audiences.any({ name => is_blank(name) }) {
         fail bad_verifier()
     }
     let ids = Record.new()
     let known: Vec<IssuerKeys> = []
-    for i in 0..issuers.len() { known.push(read_issuer(issuers.get(i), sets.get(i), mut ids)?) }
+    let assigned: Vec<str> = []
+    for i in 0..issuers.len() {
+        let set = sets.get(i)
+        let entry = read_issuer(issuers.get(i), set, mut ids)?
+        if !distinct_signers(known, entry.issuer, entry.keys) { fail bad_verifier() }
+        if has(set, "tenant_ids") || issuers.len() > 1 {
+            let tenants = list_items(member(set, "tenant_ids"))
+            if tenants.is_empty() { fail dv.service_core.ServiceError.bad_request("Configure disjoint tenant_ids for every OIDC issuer.") }
+            for item in tenants {
+                let .Some(id) = item.as_str() else { fail bad_verifier() }
+                if is_blank(id) || id != trimmed(id) || has_control(id) || id == "*" || assigned.contains(id) {
+                    fail dv.service_core.ServiceError.bad_request("Configure disjoint tenant_ids for every OIDC issuer.")
+                }
+                assigned.push(id.clone())
+                entry.tenants.push(move id)
+            }
+        }
+        entry.uri = refresh_uri(set)?
+        known.push(move entry)
+    }
     VerifierKeys { issuers: known, ids: ids.finish(), audiences: audiences.clone(), algorithms: algorithms.clone(), skew }
 }
 
 pub fn VerifierKeys.new(jwks_by_issuer: std.json.Value, audiences: Vec<str>) -> VerifierKeys fails { dv.service_core.ServiceError } {
-    VerifierKeys.configured(jwks_by_issuer, audiences, ["RS256", "ES256"], 30)?
+    VerifierKeys.configured(jwks_by_issuer, audiences, dv.service_identity.signing_algorithms(), 30)?
 }
 
 priv fn select_key(keys: VerifierKeys, header: std.json.Value, claims: std.json.Value) -> (str, u64, u64) fails { dv.service_core.ServiceError } {
@@ -169,24 +272,27 @@ priv fn der_integer(mut out: Vec<u8>, bytes: [u8]) {
 
 priv fn der_signature(raw: [u8]) -> Vec<u8> {
     let body: Vec<u8> = []
-    der_integer(mut body, raw[0..COORDINATE_BYTES])
-    der_integer(mut body, raw[COORDINATE_BYTES..raw.len()])
+    let width = raw.len() / 2
+    der_integer(mut body, raw[0..width])
+    der_integer(mut body, raw[width..raw.len()])
     let out: Vec<u8> = [48, body.len().to_u8()]
     for b in body { out.push(b) }
     out
 }
 
 priv fn signature_holds(key: Key, message: str, signature: Vec<u8>) -> bool {
-    let digest: [u8; 32] = [0; 32]
-    std.crypto.sha256_into(std.bytes.of_str(message), mut digest)
     if key.algorithm == "RS256" {
+        let digest = std.crypto.sha256(std.bytes.of_str(message))
         return (try tls.rsa_pkcs1_verify(key.first, key.second, tls.HashAlg.Sha256, digest, signature)) is .Ok(_)
     }
-    if signature.len() != COORDINATE_BYTES * 2 || key.first.len() != COORDINATE_BYTES || key.second.len() != COORDINATE_BYTES { return false }
-    let point: Vec<u8> = [4]
-    for b in key.first { point.push(b) }
-    for b in key.second { point.push(b) }
-    (try tls.ecdsa_verify(tls.Curve.P256, point, digest, der_signature(signature))) is .Ok(_)
+    let curve = curve_for(key.algorithm)
+    if signature.len() != curve.len() * 2 { return false }
+    if curve == tls.Curve.P384 {
+        let digest = std.crypto.sha384(std.bytes.of_str(message))
+        return (try tls.ecdsa_verify(curve, key.first, digest, der_signature(signature))) is .Ok(_)
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(message))
+    (try tls.ecdsa_verify(curve, key.first, digest, der_signature(signature))) is .Ok(_)
 }
 
 priv fn seconds_claim(claims: std.json.Value, name: str) -> Option<f64> {
@@ -250,8 +356,17 @@ priv fn principal_of(keys: VerifierKeys, claims: std.json.Value, now_micros: i64
     request.put("now_micros", std.json.Value.from_i64(now_micros))
     request.put("claims", dated(relevant(claims))?)
     let answer = ask_identity(move request) catch { _ => fail token_error() }
+    let tenant = member(claims, "tenant_id")
+    if same_text(member(answer, "warning"), "code", "missing_or_empty_tenant_id") && (tenant.is_null() || tenant.is_str()) {
+        fail onboarding_error("OIDC_TENANT_REQUIRED")
+    }
     if !same_text(answer, "status", "ok") { fail token_error() }
     let found = member(answer, "result")
+    for entry in keys.issuers {
+        if same_text(found, "issuer", entry.issuer) && !entry.tenants.is_empty() && !entry.tenants.contains(text_of(found, "tenant_id")) {
+            fail onboarding_error("OIDC_ACCESS_DENIED")
+        }
+    }
     let .Some(micros) = member(found, "expires_at_micros").as_i64() else { fail token_error() }
     let scopes: Vec<dv.service_core.Scope> = []
     for name in text_items(member(found, "scopes")) {
@@ -291,8 +406,66 @@ pub fn VerifierKeys.verify(keys: VerifierKeys, token: str, now_ns: i64) -> dv.se
     principal_of(keys, claims, now_ns / 1000)?
 }
 
-pub layer TokenVerifier.Jwt(move keys: VerifierKeys): TokenVerifier needs { std.sys.Clock } {
-    fn verify(token: str) -> dv.service_core.Principal fails { dv.service_core.ServiceError } { keys.verify(token, std.time.wall_ns())? }
+priv fn refresh_target(keys: VerifierKeys, token: str) -> Option<u64> {
+    if token.len() > MAX_TOKEN_BYTES { return .None }
+    let parts = std.text.trim(token).split(".")
+    if parts.len() != 3 || parts[2].is_empty() { return .None }
+    let .Ok(header) = (try token_part(parts[0])) else { return .None }
+    let .Ok(claims) = (try token_part(parts[1])) else { return .None }
+    let kid = text_of(header, "kid")
+    if is_blank(kid) || !keys.algorithms.contains(text_of(header, "alg")) { return .None }
+    for i in 0..keys.issuers.len() {
+        let entry = keys.issuers[i]
+        if entry.uri.is_some() && same_text(claims, "iss", entry.issuer) && !text_items(member(keys.ids, entry.issuer)).contains(kid) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn replace_keys(mut keys: VerifierKeys, index: u64, replacement: IssuerKeys, ids: std.json.Value) -> bool {
+    if !distinct_signers(keys.issuers, replacement.issuer, replacement.keys) { return false }
+    keys.issuers[index].keys = replacement.keys.clone()
+    keys.ids = with_member(keys.ids, replacement.issuer, member(ids, replacement.issuer))
+    true
+}
+
+priv fn rotating_verify(state: std.sync.Mutex<VerifierKeys>, token: str) -> dv.service_core.Principal needs { std.sys.Clock, JwksSource } fails { dv.service_core.ServiceError } {
+    let keys = state.with { mut held => held.clone() }
+    let .Some(index) = refresh_target(keys, token) else { return keys.verify(token, std.time.wall_ns())? }
+    let now = std.sys.Clock.now()
+    let permitted = false
+    state.with { mut held =>
+        if now >= held.issuers[index].retry_at {
+            held.issuers[index].retry_at = std.u64.saturating_add(now, 60000000000)
+            permitted = true
+        }
+    }
+    let .Some(uri) = keys.issuers[index].uri else { fail token_error() }
+    if !permitted {
+        let current = state.with { mut held => held.clone() }
+        return current.verify(token, std.time.wall_ns())?
+    }
+    let raw = JwksSource.fetch(uri) catch { _ => fail token_error() }
+    if raw.len() > 262144 { fail token_error() }
+    let document = parse_json(raw.view_of(), "OIDC_TOKEN_INVALID") catch { _ => fail token_error() }
+    let names = Record.new()
+    let replacement = read_issuer(keys.issuers[index].issuer, document, mut names) catch { _ => fail token_error() }
+    let ids = names.finish()
+    let installed: Option<VerifierKeys> = state.with { mut held =>
+        if replace_keys(mut held, index, replacement, ids) { .Some(held.clone()) } else { .None }
+    }
+    let .Some(current) = installed else { fail token_error() }
+    current.verify(token, std.time.wall_ns())?
+}
+
+priv fn shared_keys(keys: VerifierKeys) -> std.sync.Mutex<VerifierKeys> { std.sync.Mutex.new(keys.clone()) }
+
+pub layer TokenVerifier.Jwt(move keys: VerifierKeys): TokenVerifier needs { std.sys.Clock, JwksSource } {
+    let state: std.sync.Mutex<VerifierKeys> = shared_keys(keys)
+    fn oidc() -> bool { true }
+    fn verify(token: str) -> dv.service_core.Principal fails { dv.service_core.ServiceError } {
+        if !keys.issuers.any({ entry => entry.uri.is_some() }) { return keys.verify(token, std.time.wall_ns())? }
+        rotating_verify(state, token)?
+    }
 }
 
 priv fn authenticate(headers: Vec<Header>) -> dv.service_core.Principal needs { TokenVerifier } fails { dv.service_core.ServiceError } {

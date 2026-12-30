@@ -1,0 +1,68 @@
+namespace dv.pbir_importer
+
+priv fn bookmark_leaf(p: Project, dir: str, name: str, mut seen: std.BTreeSet<str>) -> std.json.Value needs { std.sys.Fs } {
+    let placeholder = obj([("name", .Str(name.clone()))])
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name == "." || name == ".." || name.contains("\0") { return placeholder }
+    if !seen.insert(name.clone()) { return placeholder }
+    let document = optional_object(p, join(dir, "$name.bookmark.json")) catch { _ => return placeholder }
+    if s(document, "name") != name { return placeholder }
+    document
+}
+
+priv fn bookmark_tree(p: Project, dir: str, items: Vec<std.json.Value>, depth: u64, mut seen: std.BTreeSet<str>) -> std.json.Value needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    if depth > 8 { return arr(out) }
+    for item in items {
+        let name = item.as_str() ?? s(item, "name")
+        if get(item, "children").is_array() {
+            let children = bookmark_tree(p, dir, array(item, "children"), depth + 1, mut seen)
+            out.push(obj([("name", .Str(name.clone())), ("displayName", get(item, "displayName")), ("children", children)]))
+        } else {
+            out.push(bookmark_leaf(p, dir, name, mut seen))
+        }
+    }
+    arr(out)
+}
+
+priv fn bookmarks(p: Project, definition: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let dir = join(definition, "bookmarks")
+    if !is_dir_inside(p, dir)? { return .Null }
+    let listing = optional_object(p, join(dir, "bookmarks.json"))?
+    let seen = std.BTreeSet.new<str>()
+    bookmark_tree(p, dir, array(listing, "items"), 0, mut seen)
+}
+
+priv fn add_actions(mut nodes: Vec<std.json.Value>, saved: std.json.Value) {
+    let layouts: Vec<std.json.Value> = []
+    for page in nodes {
+        if !has(get(page, "attributes"), "page_id") { continue }
+        let visuals: Vec<std.json.Value> = []
+        for visual in array(page, "children") {
+            if s(visual, "kind") != "visual" { continue }
+            let raw = get(visual, "raw_payload")
+            put(mut raw, "name", get(get(visual, "attributes"), "visual_id"))
+            visuals.push(move raw)
+        }
+        layouts.push(dv.core_pbi_analyzers.pbir_layout(get(page, "raw_payload"), visuals))
+    }
+    for i in 0..nodes.len() {
+        let .Some(id) = get(get(nodes[i], "attributes"), "page_id").as_str() else { continue }
+        let children = array(nodes[i], "children")
+        let changed = false
+        for j in 0..children.len() {
+            if s(children[j], "kind") != "visual" { continue }
+            let raw = get(children[j], "raw_payload")
+            let navigator = s(get(children[j], "attributes"), "visual_type") == "bookmarkNavigator"
+            let linked = dv.core_pbi_analyzers.has_pbir_link(raw)
+            if !navigator && !linked { continue }
+            if navigator {
+                let actions = dv.core_pbi_analyzers.pbir_navigator(get(raw, "visual"), saved, layouts, id)
+                put(mut raw, "pbix_navigator", arr(actions))
+            }
+            if linked && dv.core_pbi_analyzers.pbir_action(raw, saved, layouts, id) is .Some(action) { put(mut raw, "pbix_action", action.clone()) }
+            put(mut children[j], "raw_payload", move raw)
+            changed = true
+        }
+        if changed { put(mut nodes[i], "children", arr(children)) }
+    }
+}

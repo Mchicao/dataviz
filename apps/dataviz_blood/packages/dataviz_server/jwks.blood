@@ -1,0 +1,27 @@
+namespace dv.dataviz_server
+
+priv fn signing_document(uri: str) -> std.bytes.Bytes needs { http.Client } fails { dv.service_core.ServiceError } {
+    let request = http.ClientRequest {
+        method: .Get, url: uri.clone(), headers: http.ClientHeaders.new(), body: http.ClientBody.Empty,
+        timeout: http.ClientTimeout { connect_ms: 5000, headers_ms: 5000, total_ms: 5000, idle_ms: 5000 },
+        max_response_bytes: 262144,
+    }
+    let opened = http.Client.open(request) catch { _ => fail dv.service_http.token_error() }
+    let (status, _, body) = opened.into_parts()
+    defer http.Client.close_body_quiet(move body)
+    if status != 200 { fail dv.service_http.token_error() }
+    let out = std.bytes.Bytes.new()
+    loop {
+        let chunk = http.Client.read_body(mut body, 16384) catch { _ => fail dv.service_http.token_error() }
+        if out.len() + chunk.data.len() > 262144 { fail dv.service_http.token_error() }
+        out.push_bytes(chunk.data.view_of())
+        if chunk.done { return out }
+    }
+}
+
+pub layer JwksSource.Direct: dv.service_http.JwksSource needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    fn fetch(uri: str) -> std.bytes.Bytes fails { dv.service_core.ServiceError } {
+        let config = http.ClientReactorConfig.default().with_max_idle_per_host(0).with_allow_http(uri.starts_with("http://")).with_allow_private_ips(true)
+        provide { http.DnsLookup, dv.service_connectors.DualStack, http.Client.Reactor(config) } { signing_document(uri)? }
+    }
+}

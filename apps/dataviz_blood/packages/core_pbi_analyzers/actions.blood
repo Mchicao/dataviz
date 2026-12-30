@@ -8,6 +8,7 @@ priv const DATA_STATE: str = "bookmark changes data state"
 priv const DISPLAY_STATE: str = "bookmark changes display state"
 priv const MISSING_PAGE: str = "bookmark page is missing"
 priv const OTHER_PAGE: str = "bookmark changes a page that it does not open"
+priv const SORT_STATE: str = "bookmark sorts by a field that the visual does not show"
 
 priv struct Section {
     kind: i64
@@ -31,6 +32,7 @@ priv struct Saved {
     visual: str
     is_opened: bool
     filters: Vec<std.json.Value>
+    sorts: Vec<std.json.Value> = []
 }
 
 priv struct BookmarkEffect {
@@ -38,6 +40,7 @@ priv struct BookmarkEffect {
     resets_data: bool
     reset_visuals: Option<Vec<str>>
     saved_filters: Vec<std.json.Value>
+    saved_sorts: Vec<std.json.Value> = []
     shown: std.BTreeSet<str>
     hidden: std.BTreeSet<str>
 }
@@ -209,6 +212,7 @@ priv fn matches_query(saved: std.json.Value, definition: std.json.Value, aliases
 
 priv fn authored_query(key: str, saved: std.json.Value, authored: std.json.Value) -> Option<bool> {
     let visual = at(authored, "single")
+    if !has(visual, "prototypeQuery") && at(visual, "query").is_object() { return pbir_query_agrees(key, saved, at(visual, "query")) }
     if !query_agrees(key, saved, visual, at(visual, "prototypeQuery"))? { return .Some(false) }
     let data = embedded(at(authored, "query"))?
     let command = along(head(at(data, "Commands")), ["SemanticQueryDataShapeCommand", "Query"])
@@ -325,7 +329,8 @@ priv fn single_visual_state(value: std.json.Value, authored: std.json.Value, sco
                 if !is_text(at(values.get(i), "mode"), "hidden") { fail state_error(DISPLAY_STATE) }
                 hidden = true
             },
-            "activeProjections" | "orderBy" => if scope.data && authored_query(keys.get(i), values.get(i), authored) != .Some(true) { fail state_error(DATA_STATE) },
+            "activeProjections" => if scope.data && authored_query(keys.get(i), values.get(i), authored) != .Some(true) { fail state_error(DATA_STATE) },
+            "orderBy" => if scope.data { save_order(values.get(i), authored, mut saved)? },
             "expansionStates" => if scope.data { fail state_error(DATA_STATE) },
             _ => fail state_error(UNSUPPORTED_STATE),
         }
@@ -385,6 +390,7 @@ priv fn section_visuals(value: std.json.Value, name: str, report: Report, scope:
         let saved = Saved { visual: keys.get(i).clone(), is_opened: name == scope.opens, filters: [] }
         let hidden = visual_state(visual, own, scope, mut saved)?
         for filter in saved.filters { effect.saved_filters.push(filter.clone()) }
+        for sort in saved.sorts { effect.saved_sorts.push(sort.clone()) }
         if scope.display { set_flag(mut effect, keys.get(i), hidden) }
     }
 }
@@ -509,6 +515,7 @@ priv fn applied_bookmark(bookmark: std.json.Value, report: Report, page_id: str)
     if effect.resets_data { found = with_member(found, "resets_data", flag(true)) }
     if effect.reset_visuals is .Some(names) { found = with_member(found, "reset_visuals", array([text(name) for name in names])) }
     if effect.resets_data && !effect.saved_filters.is_empty() { found = with_member(found, "saved_filters", array(effect.saved_filters.clone())) }
+    if effect.resets_data && !effect.saved_sorts.is_empty() { found = with_member(found, "saved_sorts", array(effect.saved_sorts.clone())) }
     if effect.shown.is_empty() && effect.hidden.is_empty() { return found }
     with_member(found, "visibility", record([("shown", name_list(effect.shown)), ("hidden", name_list(effect.hidden))]))
 }
@@ -580,17 +587,30 @@ pub fn pbir_layout(page: std.json.Value, visuals: Vec<std.json.Value>) -> std.js
     record([("name", at(page, "name")), ("type", at(page, "type")), ("filters", pbir_cards(page)), ("visualContainers", array(containers))])
 }
 
-pub fn pbir_navigator(visual: std.json.Value, bookmarks: std.json.Value, pages: Vec<std.json.Value>, page_id: str) -> Vec<std.json.Value> {
+priv fn pbir_report(pages: Vec<std.json.Value>, bookmarks: std.json.Value) -> Report {
     let sections = std.BTreeMap.new<str, Section>()
     for page in pages {
         let .Some(id) = at(page, "name").as_str() else { continue }
         sections.insert(id, Section { kind: if is_text(at(page, "type"), "Tooltip") { TOOLTIP_PAGE } else { 0 }, drillthrough: .None })
     }
-    navigator_actions(visual, Report { sections, pages: pages.clone(), bookmarks: bookmarks.clone() }, page_id)
+    Report { sections, pages: pages.clone(), bookmarks: bookmarks.clone() }
+}
+
+pub fn pbir_navigator(visual: std.json.Value, bookmarks: std.json.Value, pages: Vec<std.json.Value>, page_id: str) -> Vec<std.json.Value> {
+    navigator_actions(visual, pbir_report(pages, bookmarks), page_id)
+}
+
+pub fn has_pbir_link(document: std.json.Value) -> bool {
+    let single = at(document, "visual")
+    along(single, ["visualContainerObjects", "visualLink"]).is_array() || along(single, ["vcObjects", "visualLink"]).is_array()
+}
+
+pub fn pbir_action(document: std.json.Value, bookmarks: std.json.Value, pages: Vec<std.json.Value>, page_id: str) -> Option<std.json.Value> {
+    visual_action(at(document, "visual"), pbir_report(pages, bookmarks), page_id)
 }
 
 priv fn visual_action(single: std.json.Value, report: Report, page_id: str) -> Option<std.json.Value> {
-    let entries = list(along(single, ["vcObjects", "visualLink"]))?
+    let entries = list(at(container_objects(single), "visualLink"))?
     if literal(link_property(entries, "show")) != .Some("true") { return .None }
     let .Some(kind) = literal_text(link_property(entries, "type")) else {
         return .Some(refused_action("unsupported", "action type is not a literal"))

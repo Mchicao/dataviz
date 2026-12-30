@@ -1,0 +1,122 @@
+namespace dv.powerbi_compiler
+
+priv const SORT_UNAVAILABLE: str = "bookmark sorts by a field that the visual does not show"
+
+priv struct SavedSortAction {
+    action_id: str
+    visual: str
+    opens: str
+    sorts: Vec<std.json.Value>
+}
+
+priv struct SortSlots {
+    shown: Vec<(str, Option<str>)>
+    physical: Option<Vec<(str, Option<str>)>>
+}
+
+priv struct SavedKey {
+    reference: str
+    aggregate: Option<str>
+    direction: str
+}
+
+priv fn sort_slots(raw: std.json.Value, tokens: Tokens, roles: Vec<RoleRef>) -> SortSlots fails { Fail } {
+    let shown = [(role.reference.clone(), role.aggregate.clone()) for role in roles]
+    let physical: Option<Vec<(str, Option<str>)>> = .None
+    if !at(raw, ["pbix_bindings"]).is_array() {
+        if pbir_bindings(raw, tokens)? is .Some(pairs) {
+            physical = .Some([(pair.reference.clone(), pair.aggregate.clone()) for pair in pairs])
+        }
+    }
+    SortSlots { shown, physical }
+}
+
+priv fn saved_keys(slots: SortSlots, order: std.json.Value) -> Option<Vec<SavedKey>> {
+    let keys: Vec<SavedKey> = []
+    let seen = std.BTreeSet.new<str>()
+    let fields = slots.physical ?? slots.shown
+    for item in items_of(order) {
+        let direction = pbix_direction(item)?
+        if has(item, "measure") { return .None }
+        let index = u64_of(at(item, ["index"]))?
+        if index >= fields.len() { return .None }
+        let (reference, aggregate) = fields[index].clone()
+        if !seen.insert(reference.clone()) { return .None }
+        let shown = false
+        for (name, op) in slots.shown {
+            if name != reference { continue }
+            if op != aggregate { return .None }
+            shown = true
+        }
+        if !shown { return .None }
+        keys.push(SavedKey { reference, aggregate, direction })
+    }
+    if keys.is_empty() { .None } else { .Some(keys) }
+}
+
+priv fn sort_by_json(request: Request, lookup: Lookup, keys: Vec<SavedKey>, mut work: Work) -> std.json.Value fails { Fail } {
+    let read = std.BTreeMap.new<str, ()>()
+    let sorts: Vec<std.json.Value> = []
+    for key in keys {
+        let expression = resolve(request, lookup, after_colon(key.reference), mut read, mut work)?
+        if key.aggregate is .Some(op) {
+            if !is_plain_field(expression) { fail value_error("binding aggregation requires an allowed aggregate over a field") }
+            expression = aggregate_of(expression, op)
+        }
+        if expression.kind != "field_ref" && expression.kind != "measure_ref" { fail value_error("a saved sort requires a field or a measure") }
+        sorts.push(object_json([("expression", resolved_json(expression)), ("direction", text_json(key.direction))]))
+    }
+    list_json(sorts)
+}
+
+priv fn saved_orders(action: SavedSortAction, page: Page, request: Request, lookup: Lookup, mut work: Work) -> Option<std.json.Value> fails { Fail } {
+    let sorted: Vec<std.json.Value> = []
+    for saved in action.sorts {
+        tick(mut work)?
+        let native = text_at(saved, ["visual"]) ?? ""
+        let name = "${page.page_id}::$native"
+        let keys: Option<Vec<SavedKey>> = .None
+        for visual in page.visuals {
+            if visual.spec.name == name && !is_undrawn(visual.spec) {
+                keys = saved_keys(visual.slots, at(saved, ["keys"]))
+                break
+            }
+        }
+        let .Some(order) = keys else { return .None }
+        let sorts = sort_by_json(request, lookup, order, mut work) catch {
+            Fail { class, message } => {
+                if class.is_empty() { fail rejected(message) }
+                return .None
+            }
+        }
+        sorted.push(object_json([("visual_id", text_json(name)), ("sort_by", sorts)]))
+    }
+    .Some(list_json(sorted))
+}
+
+priv fn apply_saved_sorts(mut pages: Vec<Page>, request: Request, lookup: Lookup, mut state: State) fails { Fail } {
+    for i in 0..pages.len() {
+        for action in pages[i].sorted.clone() {
+            let lowered: Option<std.json.Value> = .None
+            for page in pages {
+                if page.page_id != action.opens { continue }
+                lowered = saved_orders(action, page, request, lookup, mut state.work)?
+                break
+            }
+            let navigations: Vec<std.json.Value> = []
+            for navigation in pages[i].navigations {
+                if text_at(navigation, ["action_id"]) != .Some(action.action_id.clone()) {
+                    navigations.push(navigation.clone())
+                } else if lowered is .Some(sorts) {
+                    let parameters = at(navigation, ["parameters"])
+                    set_member(mut parameters, "active_sorts", sorts.clone())
+                    let out = navigation.clone()
+                    set_member(mut out, "parameters", parameters)
+                    navigations.push(out)
+                }
+            }
+            pages[i].navigations = navigations
+            if lowered.is_none() { note(mut state, "${action.visual}: its action could not be converted ($SORT_UNAVAILABLE)") }
+        }
+    }
+}

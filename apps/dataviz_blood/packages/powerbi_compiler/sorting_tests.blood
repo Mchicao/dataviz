@@ -203,6 +203,93 @@ priv fn saved_bookmark(filters: Vec<str>, extra: str, secured: bool) -> std.json
     read(run(source).to_str() catch { std.Malformed { .. } => "null" })?
 }
 
+priv fn saved_sort(visual: str, keys: str, secured: bool) -> std.json.Value fails { Fail } {
+    saved_bookmark([], ",\"saved_sorts\":[{\"visual\":\"$visual\",\"keys\":$keys}]", secured)?
+}
+
+priv fn bookmark_navigations(output: std.json.Value) -> Vec<std.json.Value> {
+    items_of(at(items_of(at(output, ["interaction", "pages"]))[0], ["navigations"]))
+}
+
+priv fn assert_saved_key(output: std.json.Value, name: str, direction: str) {
+    let parameters = at(bookmark_navigations(output)[0], ["parameters"])
+    assert at(parameters, ["resets_data"]).as_bool() == .Some(true) && !has(parameters, "active_filters")
+    let sorts = items_of(at(parameters, ["active_sorts"]))
+    assert sorts.len() == 1 && text_at(sorts[0], ["visual_id"]) == .Some("p::v")
+    let keys = items_of(at(sorts[0], ["sort_by"]))
+    assert keys.len() == 1 && text_at(keys[0], ["direction"]) == .Some(direction.clone())
+    for visual in items_of(at(output, ["body", "visuals"])) {
+        if text_at(visual, ["name"]) != .Some("p::v") { continue }
+        for item in items_of(at(visual, ["query", "select"])) {
+            let expression = at(item, ["expression"])
+            if sort_name(expression) != name { continue }
+            assert equal(expression, at(keys[0], ["expression"]))
+            return
+        }
+    }
+    assert false
+}
+
+test "a bookmark keeps individual and combined field and measure sorts even with row security" {
+    let first = r#"{"index":0,"direction":"desc"}"#
+    let second = r#"{"index":1,"direction":"asc"}"#
+    for secured in [false, true] {
+        assert_saved_key(saved_sort("v", "[$first]", secured)?, "Name", "desc")
+        assert_saved_key(saved_sort("v", "[$second]", secured)?, "Total", "asc")
+    }
+    let output = saved_sort("v", "[$first,$second]", false)?
+    let sorts = items_of(at(bookmark_navigations(output)[0], ["parameters", "active_sorts"]))
+    let keys = items_of(at(sorts[0], ["sort_by"]))
+    assert keys.len() == 2 && sort_name(at(keys[0], ["expression"])) == "Name" && sort_name(at(keys[1], ["expression"])) == "Total"
+    assert !at(output, ["notes"]).encode().contains("could not be converted")
+}
+
+test "a bookmark drops the entire action when its sort cannot be bound" {
+    let first = r#"{"index":0,"direction":"desc"}"#
+    let reason = "p::b: its action could not be converted (bookmark sorts by a field that the visual does not show)"
+    for (visual, keys) in [
+        ("v", "[${first.replace("0", "7")}]"), ("v", r#"[{"measure":"Total","direction":"desc"}]"#),
+        ("v", "[${first.replace("desc", "sideways")}]"), ("v", "[$first,${first.replace("desc", "asc")}]"), ("v", "[]"),
+        ("gone", "[$first]"), ("h", "[$first]"), ("b", "[$first]"),
+    ] {
+        let output = saved_sort(visual, keys, false)?
+        assert bookmark_navigations(output).is_empty() && items_of(at(output, ["notes"])).contains(text_json(reason))
+    }
+    let both = saved_bookmark([saved_value("s", true, "Name", saved_list("Name", ["'Secret'"]))], ",\"saved_sorts\":[{\"visual\":\"v\",\"keys\":[$first]},{\"visual\":\"gone\",\"keys\":[$first]}]", false)?
+    assert bookmark_navigations(both).is_empty() && !both.encode().contains("Secret")
+}
+
+test "PBIR saved sorts count inactive projections before the displayed measure" {
+    let name = r#"{"Column":{"Expression":{"SourceRef":{"Entity":"Region"}},"Property":"Name"}}"#
+    let total = r#"{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Total"}}"#
+    let category = "[{\"field\":$name,\"queryRef\":\"Region.Name\"},{\"field\":${name.replace("Name", "Kind")},\"queryRef\":\"Region.Kind\",\"active\":false}]"
+    let state = "{\"Category\":{\"projections\":$category},\"Y\":{\"projections\":[{\"field\":$total,\"queryRef\":\"Sales.Total\"}]}}"
+    let raw = "{\"x\":0,\"visual\":{\"visualType\":\"clusteredColumnChart\",\"query\":{\"queryState\":$state,\"sortDefinition\":{\"sort\":[{\"field\":$name,\"direction\":\"Ascending\"}]}}}}"
+    let button = saved_node("b", "actionButton", r#"{"pbix_action":{"kind":"bookmark","resets_data":true,"saved_sorts":[{"visual":"v","keys":[{"index":2,"direction":"desc"}]}]}}"#)
+    let source = SORTED_REQUEST.replace("NATIVE", "clusteredColumnChart").replace("{\"pbix_bindings\":[BINDINGS]ORDER}", raw)
+        .replace("\"c\":[11]", "\"c\":[11,12]").replace("],\"variation_levels\"", "$button],\"variation_levels\"")
+    assert_saved_key(read(run(source).to_str() catch { std.Malformed { .. } => "null" })?, "Total", "desc")
+}
+
+test "saved sort expressions require a field or measure and unambiguous aggregation" {
+    let source = SORTED_REQUEST.replace("NATIVE", "card").replace("BINDINGS", "").replace("ORDER", "").replace("\"parameters\":[]", "\"parameters\":[\"Pick\"]")
+    let request = parse_request(read(source)?)?
+    let lookup = build_lookup(request.model)
+    let work = plenty()
+    let key = SavedKey { reference: "field:Amount", aggregate: .Some("sum"), direction: "asc" }
+    let sorts = object_json([("keys", sort_by_json(request, lookup, [key.clone()], mut work)?)])
+    assert sort_name(at(items_of(at(sorts, ["keys"]))[0], ["expression"])) == "sum(Amount)"
+    key.reference = "measure:Total"
+    let measured: Option<std.json.Value> = try sort_by_json(request, lookup, [key.clone()], mut work)
+    assert measured.is_none()
+    key.reference = "field:Pick"
+    key.aggregate = .None
+    let parameter: Option<std.json.Value> = try sort_by_json(request, lookup, [key], mut work)
+    assert parameter.is_none()
+    let slots = SortSlots { shown: [("field:Amount", .Some("sum")), ("field:Amount", .None)], physical: .None }
+    assert saved_keys(slots, read(r#"[{"index":0,"direction":"desc"}]"#)?).is_none()
+}
+
 test "a bookmark applies its saved values to their real scope" {
     let output = saved_bookmark([
         saved_value("s", true, "Name", saved_list("Name", ["'West'", "null"])),

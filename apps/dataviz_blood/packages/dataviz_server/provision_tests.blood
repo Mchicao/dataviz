@@ -1,0 +1,36 @@
+namespace dv.dataviz_server
+
+test "tenant command accepts only bounded IDs and a public name" {
+    let args: Vec<str> = ["provision-tenant", "--tenant-id", "org_1-A", "--name", "Tést", "--owner-subject", "user_42", "--owner-issuer", "one", "--dry-run"]
+    assert parse_command(args)? == Command.Provision { request: TenantRequest { id: "org_1-A", name: "Tést", subject: "user_42", issuer: .Some("one"), dry_run: true } }
+    for id in ["", " ", "*", "a,b", "../id", "a\n", "x.y", "é", "user@example.org", "one#two", "--dry-run"] {
+        assert (try parse_command(["provision-tenant", "--tenant-id", id.clone(), "--name", "A", "--owner-subject", "user"])) is .Err(_)
+        assert (try parse_command(["provision-tenant", "--tenant-id", "org", "--name", "A", "--owner-subject", id.clone()])) is .Err(_)
+    }
+    for name in ["", " A", "a\nb"] {
+        assert (try parse_command(["provision-tenant", "--tenant-id", "a", "--name", name.clone(), "--owner-subject", "user"])) is .Err(_)
+    }
+    assert (try parse_command(["provision-tenant", "--tenant-id", "a", "--name", "A", "--owner", "other"])) is .Err(_)
+}
+
+test "tenant provisioning scopes owners to the configured issuer and never reassigns" {
+    let request = TenantRequest { id: "org", name: "Name", subject: "owner", issuer: .None, dry_run: false }
+    let single = issuer_keys("{\"one\":{\"keys\":[{}]}}")?
+    let multi = issuer_keys("{\"one\":{\"keys\":[{}],\"tenant_ids\":[\"org\"]},\"two\":{\"keys\":[{}],\"tenant_ids\":[\"other\"]}}")?
+    assert tenant_owner_id(request, single)? == "owner"
+    assert (try tenant_owner_id(request, multi)) is .Err(_)
+    request.issuer = .Some("one")
+    assert tenant_owner_id(request, single)? == "owner"
+    assert tenant_owner_id(request, multi)? == "one#owner"
+    request.issuer = .Some("two")
+    assert (try tenant_owner_id(request, single)) is .Err(_)
+    assert (try tenant_owner_id(request, multi)) is .Err(_)
+    let row = TenantState { name: "Name", status: "active", assigned: true }
+    assert existing_tenant(request, row) == .Exists
+    row.assigned = false
+    assert existing_tenant(request, row) == .MissingOwner
+    row.name = "Different"
+    assert existing_tenant(request, row) == .Conflict
+    row.status = "suspended"
+    assert existing_tenant(request, row) == .Inactive
+}

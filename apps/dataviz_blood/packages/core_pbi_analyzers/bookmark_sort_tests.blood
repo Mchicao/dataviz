@@ -1,0 +1,62 @@
+namespace dv.core_pbi_analyzers
+
+priv fn sorted_action(pages: Vec<std.json.Value>, section_id: str, single: str, options: str) -> std.json.Value {
+    let state = "{\"$section_id\":{\"visualContainers\":{\"v\":{\"singleVisual\":$single}}}}"
+    let items = json("[{\"name\":\"go\",\"options\":$options,\"explorationState\":{\"activeSection\":\"p\",\"sections\":$state}}]")
+    bookmark_action(.Some("go"), pbir_report(pages, items), "p")
+}
+
+test "PBIR links in both visual containers lower a visible button only" {
+    let link = r#"{"visualLink":[{"properties":{"show":{"expr":{"Literal":{"Value":"true"}}},"type":{"expr":{"Literal":{"Value":"'Bookmark'"}}},"bookmark":{"expr":{"Literal":{"Value":"'Go'"}}}}}]}"#
+    let items = json(r#"[{"name":"Go","explorationState":{"activeSection":"p","sections":{"p":{"visualContainers":{"card":{"singleVisual":{"display":{"mode":"hidden"}}}}}}}}]"#)
+    let card = json(r#"{"name":"card","visual":{"visualType":"card"}}"#)
+    for key in ["visualContainerObjects", "vcObjects"] {
+        let button = "{\"name\":\"button\",\"visual\":{\"visualType\":\"actionButton\",\"$key\":$link}}"
+        let pages: Vec<std.json.Value> = [pbir_layout(json(r#"{"name":"p"}"#), [json(button), card.clone()])]
+        let action = pbir_action(json(button), items, pages, "p") ?? std.json.Value.Null
+        assert dv.json.same(action, json(r#"{"kind":"bookmark","target_page":"p","fields":[],"reason":null,"visibility":{"shown":[],"hidden":["card"]},"resets_data":true}"#))
+        assert pbir_action(card, items, pages, "p").is_none()
+        assert pbir_action(json(button.replace("true", "false")), items, pages, "p").is_none()
+    }
+}
+
+test "a PBIX bookmark binds its saved order to the projected slots only" {
+    let region_column = r#"{"Column":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Region"}}"#
+    let sales = r#"{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Sales"}}"#
+    let query = r#"{"From":[{"Name":"s","Entity":"Sales","Type":0}],"Select":[{"Name":"Region","Column":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Region"}},{"Name":"Month","Column":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Month"}},{"Name":"Sales","Measure":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Sales"}}]}"#
+    let single = "{\"visualType\":\"barChart\",\"prototypeQuery\":$query,\"projections\":{\"Category\":[{\"queryRef\":\"Region\"}],\"Y\":[{\"queryRef\":\"Sales\"}]}}"
+    let shape = "{\"Query\":$query,\"Binding\":{\"Primary\":{\"Groupings\":[{\"Projections\":[0,2]}]}}}"
+    let page = json("{\"name\":\"p\",\"visualContainers\":[{\"config\":{\"name\":\"v\",\"singleVisual\":$single},\"query\":{\"Commands\":[{\"SemanticQueryDataShapeCommand\":$shape}]}}]}")
+    let pages: Vec<std.json.Value> = [page.clone(), with_member(page, "name", text("q"))]
+    let first = "{\"Direction\":2,\"Expression\":$sales}"
+    let next = "{\"Direction\":1,\"Expression\":$region_column}"
+    let state = "{\"orderBy\":[$first,$next,$next]}"
+    let found = sorted_action(pages, "p", state, "{}")
+    assert is_bool(at(found, "resets_data"), true)
+    assert dv.json.same(at(found, "saved_sorts"), json(r#"[{"visual":"v","keys":[{"index":1,"direction":"desc"},{"index":0,"direction":"asc"}]}]"#))
+    let quiet = sorted_action(pages, "p", state, r#"{"suppressData":true}"#)
+    assert at(quiet, "reason").is_null() && !has(quiet, "saved_sorts")
+    assert is_text(at(sorted_action(pages, "q", state, "{}"), "reason"), DATA_STATE)
+    for bad in [next.replace("Region", "Month"), next.replace("Region", "Gone"), next.replace(":1", ":0"), next.replace(region_column, "{}") ] {
+        let refused = sorted_action(pages, "p", "{\"orderBy\":[$bad]}", "{}")
+        assert is_text(at(refused, "reason"), SORT_STATE) && !has(refused, "saved_sorts")
+    }
+}
+
+test "a PBIR bookmark compares active projections and indexes the physical order" {
+    let region_column = r#"{"Column":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Region"}}"#
+    let month = region_column.replace("Region", "Month")
+    let sales = r#"{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Sales"}}"#
+    let state = "{\"Category\":{\"projections\":[{\"field\":$region_column},{\"field\":$month,\"active\":false}]},\"Y\":{\"projections\":[{\"field\":$sales}]}}"
+    let query = "{\"queryState\":$state,\"sortDefinition\":{\"sort\":[{\"field\":$region_column,\"direction\":\"Ascending\"}]}}"
+    let chart = json("{\"name\":\"v\",\"visual\":{\"visualType\":\"barChart\",\"query\":$query}}")
+    let pages: Vec<std.json.Value> = [pbir_layout(json(r#"{"name":"p"}"#), [chart])]
+    let kept = "{\"activeProjections\":{\"Category\":[$region_column]},\"orderBy\":[{\"Direction\":1,\"Expression\":$region_column}]}"
+    let unchanged = sorted_action(pages, "p", kept, "{}")
+    assert at(unchanged, "reason").is_null() && !has(unchanged, "saved_sorts")
+    assert is_text(at(sorted_action(pages, "p", kept.replace(region_column, month), "{}"), "reason"), DATA_STATE)
+    let order = "{\"orderBy\":[{\"Direction\":2,\"Expression\":$sales}]}"
+    let found = sorted_action(pages, "p", order, "{}")
+    assert dv.json.same(at(found, "saved_sorts"), json(r#"[{"visual":"v","keys":[{"index":2,"direction":"desc"}]}]"#))
+    assert is_text(at(sorted_action(pages, "p", order.replace("Sales", "Gone"), "{}"), "reason"), SORT_STATE)
+}
