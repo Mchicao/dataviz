@@ -290,6 +290,38 @@ test('a bound text box uses only the current remote measure in the editor', () =
   expect(pending.results).toEqual({});
 });
 
+test('a ranked text box uses remote winners in the editor and shows edited text immediately', () => {
+  const { model, presentation } = getHeadVersion(createAuthoringDocument());
+  const title = '… had the highest Close % at …';
+  const paragraphs = [{ runs: [{ text: '…', value_ref: 'field:__inline_1' }, { text: ' had the highest Close % at ' }, { text: '…', value_ref: 'field:__inline_2' }] }];
+  const note = { ...createVisual('text_box', 0, { id: 'note', title, data_roles: {} }), look: { paragraphs }, look_title: title };
+  const data = { 'field:__inline_1': ['Peyton Davis'], 'field:__inline_2': ['0.692'] };
+  const payload = {
+    plan: {
+      schema_version: RENDER_PLAN_SCHEMA_VERSION,
+      visuals: [{
+        name: 'note',
+        kind: 'text_box',
+        data_roles: { value: 'field:__inline_1', value_2: 'field:__inline_2' },
+        look: { paragraphs },
+        role_formats: { 'field:__inline_2': '0.0%' },
+        title,
+      }],
+    },
+    results: { schema_version: RUNTIME_RESULTS_SCHEMA_VERSION, visuals: { note: data } },
+  } as const;
+  const runtime = { baseline: [note], payload, status: 'ready' as const };
+  const rendered = remoteCanvasRender({ ...presentation, visuals: [note] }, model, runtime);
+  expect(rendered.states).toEqual(['ready']);
+  expect(rendered.results[note.name]).toEqual(data);
+  expect(rendered.plan.visuals[0].data_roles).toEqual({ value: 'field:__inline_1', value_2: 'field:__inline_2' });
+  expect(remoteCanvasRender({ ...presentation, visuals: [note] }, model, { ...runtime, modelChanged: true }).states).toEqual(['pending-change']);
+  const edited = remoteCanvasRender({ ...presentation, visuals: [{ ...note, title: 'Edited headline' }] }, model, runtime);
+  expect(edited.states).toEqual(['ready']);
+  expect(edited.plan.visuals[0].look?.paragraphs).toBeUndefined();
+  expect(edited.plan.visuals[0].title).toBe('Edited headline');
+});
+
 test('the editor shows the saved numeric slicer value even when its display name differs from its ID', () => {
   const { model, presentation } = getHeadVersion(createAuthoringDocument());
   const pick = createVisual('slicer', 0, { id: 'pick', name: 'Adjustment', data_roles: { value: 'field:Rate' } });

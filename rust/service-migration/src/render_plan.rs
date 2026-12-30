@@ -239,6 +239,21 @@ pub fn bridged_lookups(model: &Value) -> Option<Value> {
     dataviz_render_plan::bridged_lookups(active_relationships(model))
 }
 
+pub fn unique_keys(model: &Value) -> BTreeMap<&str, BTreeSet<&str>> {
+    let mut keys: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for relationship in active_relationships(model) {
+        if text(relationship, "cardinality") == "many_to_one"
+            && text(relationship, "join_key_mode") != "date_part"
+            && let [Value::String(key)] = items(relationship, "to_fields")
+        {
+            keys.entry(text(relationship, "to_entity"))
+                .or_default()
+                .insert(key);
+        }
+    }
+    keys
+}
+
 pub fn filter_reach(model: &Value) -> BTreeMap<&str, BTreeSet<&str>> {
     dataviz_render_plan::filter_reach(
         items(model, "entities")
@@ -571,6 +586,27 @@ mod tests {
             "from_entity": from, "to_entity": to, "cardinality": cardinality,
             "cross_filter": cross_filter, "active": true
         })
+    }
+
+    #[test]
+    fn only_the_target_of_an_active_many_to_one_relationship_is_unique() {
+        let link = |cardinality: &str, fields: Value| {
+            let mut link = relationship("Sales", "People", cardinality, "single");
+            link["to_fields"] = fields;
+            link
+        };
+        let mut inactive = link("many_to_one", json!(["Email"]));
+        inactive["active"] = json!(false);
+        let mut truncated = link("many_to_one", json!(["Hired"]));
+        truncated["join_key_mode"] = json!("date_part");
+        let model = json!({"relationships": [
+            link("many_to_one", json!(["Id"])),
+            link("many_to_many", json!(["Team"])),
+            link("many_to_one", json!(["Region", "Number"])),
+            inactive,
+            truncated,
+        ]});
+        assert_eq!(json!(unique_keys(&model)), json!({"People": ["Id"]}));
     }
 
     #[test]

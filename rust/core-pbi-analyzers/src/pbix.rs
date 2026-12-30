@@ -1285,6 +1285,7 @@ pub(crate) struct TextLine<'a> {
 pub(crate) struct TextBox<'a> {
     pub(crate) lines: Vec<TextLine<'a>>,
     pub(crate) has_calculated_values: bool,
+    pub(crate) omits_lines: bool,
 }
 
 pub(crate) fn clean_run_text(raw: &str) -> Cow<'_, str> {
@@ -1299,6 +1300,7 @@ pub(crate) fn text_box(single: &Value) -> Option<TextBox<'_>> {
     let paragraphs = single["objects"]["general"][0]["properties"]["paragraphs"].as_array()?;
     let mut lines = Vec::new();
     let (mut has_calculated_values, mut has_text) = (false, false);
+    let mut omits_lines = false;
     for paragraph in paragraphs {
         let source = paragraph["textRuns"].as_array()?;
         let mut runs = Vec::new();
@@ -1323,6 +1325,8 @@ pub(crate) fn text_box(single: &Value) -> Option<TextBox<'_>> {
         }
         if !has_conditional || has_visible {
             lines.push(TextLine { paragraph, runs });
+        } else {
+            omits_lines = true;
         }
     }
     if has_calculated_values
@@ -1338,6 +1342,7 @@ pub(crate) fn text_box(single: &Value) -> Option<TextBox<'_>> {
     (has_text || !has_calculated_values).then_some(TextBox {
         lines,
         has_calculated_values,
+        omits_lines,
     })
 }
 

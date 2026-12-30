@@ -3,6 +3,7 @@ use crate::bookmarks::navigator_objects;
 use crate::colors::{COLOR_MEASURE, SHADE_MEASURE};
 use crate::conversions::power_bi_format;
 use crate::formatting::is_wildcard;
+use crate::inline_text::InlineText;
 use crate::model::{
     ExportError, PagePresentation, ParsedNumber, VisualPresentation, canonical_int_str,
     decode_nonfinite_marker, format_f64_python, parse_json_number, py_repr_str, sha256_hex,
@@ -285,7 +286,8 @@ pub(crate) fn visual_type_mapping(
         "pivot_matrix" | "matrix" => Some(("pivotTable", true)),
         "slicer_filter" | "slicer" => Some((native_slicer(visual).unwrap_or("slicer"), true)),
         "text_box" => {
-            if has_valid_bindings(resolved_bindings) && !inline_measures(visual, resolved_bindings)
+            if has_valid_bindings(resolved_bindings)
+                && InlineText::read(visual, resolved_bindings).is_none()
             {
                 Some(("tableEx", false))
             } else {
@@ -2763,92 +2765,13 @@ fn styled_text_paragraph(text: &str, style_source: &Value) -> Value {
     Value::Object(para)
 }
 
-fn inline_binding<'a>(run: &Value, bindings: &'a [ResolvedBinding]) -> Option<&'a ResolvedBinding> {
-    let name = run["measure_ref"].as_str()?.strip_prefix("measure:")?;
-    bindings
-        .iter()
-        .find(|binding| binding.kind == "measure" && binding.name == name)
-}
-
-fn inline_measures(visual: &VisualPresentation, bindings: &[ResolvedBinding]) -> bool {
-    let count = bindings.len();
-    if !(1..=8).contains(&count)
-        || (!visual.bindings.is_empty() && visual.bindings.len() != count)
-        || !has_inline_value_roles(bindings)
-        || bindings.iter().any(|binding| {
-            let aggregation = binding.aggregation.as_deref().unwrap_or_default();
-            binding.name.is_empty()
-                || binding.table.is_empty()
-                || (count > 1 && !aggregation.is_empty())
-        })
-    {
-        return false;
-    }
-    let mut found = BTreeSet::new();
-    for paragraph in visual.properties["paragraphs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        if paragraph.get("textRuns").is_some() {
-            return false;
-        }
-        for run in paragraph["runs"].as_array().into_iter().flatten() {
-            if count > 1
-                && (run.get("cases").is_some() || run.get("value").is_some_and(|v| !v.is_string()))
-            {
-                return false;
-            }
-            if run.get("measure_ref").is_some() {
-                let Some(binding) = inline_binding(run, bindings) else {
-                    return false;
-                };
-                if !found.insert(&binding.name) || run["text"] != "…" || run.get("value").is_some()
-                {
-                    return false;
-                }
-            }
-        }
-    }
-    found.len() == count
-}
-
-fn has_inline_value_roles(bindings: &[ResolvedBinding]) -> bool {
-    if bindings.iter().all(|b| b.role == "value") {
-        return true;
-    }
-    bindings.iter().any(|b| b.role == "value")
-        && (2..=bindings.len()).all(|i| {
-            let role = format!("value_{i}");
-            bindings.iter().any(|b| b.role == role)
-        })
-}
-
-fn textbox_value(binding: &ResolvedBinding, id: &str) -> Value {
-    let name = format!("{}.{}", binding.table, binding.name);
-    let query = json!({
-        "Version": 2, "From": [{"Name": "o", "Entity": binding.table, "Type": 0}],
-        "Select": [{"Measure": {"Expression": {"SourceRef": {"Source": "o"}},
-            "Property": binding.name}, "Name": name}]
-    });
-    let mut properties = json!({"expr": {"expr": {
-        "Aggregation": {"Expression": {"Column": {"Expression": {"Subquery": {"Query": query}},
-            "Property": name}}, "Function": 3},
-        "Annotations": {"NaturalLanguage": {"version": 1, "kind": "NaturalLanguage",
-            "annotation": {"name": id, "utterance": binding.name}}}
-    }}});
-    if let Some(format) = binding.format_string.as_deref().filter(|s| !s.is_empty()) {
-        properties["formatString"] = pbir_format::text_literal(&power_bi_format(format));
-    }
-    json!({"properties": properties, "selector": {"id": id}})
-}
-
 fn rich_paragraphs(
     visual: &VisualPresentation,
     bindings: &[ResolvedBinding],
     values: &mut Vec<Value>,
 ) -> Option<Vec<Value>> {
     let items = visual.properties["paragraphs"].as_array()?;
+    let inline = InlineText::read(visual, bindings);
     let mut out = Vec::new();
     for item in items {
         let Some(runs_src) = item["textRuns"]
@@ -2868,13 +2791,14 @@ fn rich_paragraphs(
                 run
             };
             let mut run_obj = Map::new();
-            let value = if let Some(binding) = inline_binding(run, bindings) {
-                let id = if values.is_empty() {
-                    "Value".to_owned()
-                } else {
-                    format!("Value{}", values.len() + 1)
-                };
-                values.push(textbox_value(binding, &id));
+            let id = if values.is_empty() {
+                "Value".to_owned()
+            } else {
+                format!("Value{}", values.len() + 1)
+            };
+            let entry = inline.as_ref().and_then(|text| text.value(run, &id));
+            let value = if let Some(entry) = entry {
+                values.push(entry);
                 json!({"propertyIdentifier": {"objectName": "values", "propertyName": "expr"},
                     "selector": {"id": id}})
             } else {

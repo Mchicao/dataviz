@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { InterpretedVisual, RenderPlan } from '../../runtime/types';
 import { MatrixVisual } from '../advanced/MatrixVisual';
+import { PageTooltipOverlay } from '../advanced/PageTooltip';
 import { renderPlan } from './registry';
 import { TableVisual } from './TableVisual';
 import { TextVisual } from './TextVisual';
@@ -193,6 +194,91 @@ describe('text boxes with links', () => {
     expect(container.textContent).toBe('Sales $2,400 at 18.5%');
     expect(screen.getByText('$2,400').style.fontWeight).toBe('700');
     expect(screen.getByText('18.5%').style.fontStyle).toBe('italic');
+  });
+
+  it('places ranked value_ref winners verbatim or formatted alongside plain measures', () => {
+    const plan: RenderPlan = {
+      metadata: { origin: 'power_bi' },
+      schema_version: '2.1.0',
+      visuals: [{
+        data_roles: { value: 'field:__inline_1', value_2: 'field:__inline_2', value_3: 'measure:Total' },
+        kind: 'text_box',
+        look: {
+          paragraphs: [{
+            runs: [
+              { bold: true, text: '…', value_ref: 'field:__inline_1' },
+              { text: ' had the highest Close % for a manager at ' },
+              { italic: true, text: '…', value_ref: 'field:__inline_2' },
+              { text: ' out of ' },
+              { measure_ref: 'measure:Total', text: '…' },
+            ],
+          }],
+        },
+        name: 'winner',
+        query: {
+          from_datasource: 'Sales',
+          group_by: [],
+          select: [
+            { alias: '__inline_1', expression: { kind: 'modify', name: 'add_filter', children: [] } },
+            { alias: '__inline_2', expression: { kind: 'modify', name: 'add_filter', children: [] } },
+            { alias: 'Total', expression: { kind: 'measure_ref', name: 'Total' } },
+          ],
+        },
+        role_formats: { 'field:__inline_2': '0.0%', 'measure:Total': '$#,##0' },
+        title: '… had the highest Close % for a manager at … out of …',
+      }],
+    };
+    const renderWith = (values: Record<string, string | number | null | (string | number | null)[]>) => render(<>{renderPlan(plan, {
+      schema_version: '2.0.0',
+      visuals: { winner: values },
+    })}</>);
+    const first = renderWith({ 'field:__inline_1': 'Peyton Davis', 'field:__inline_2': '0.692', 'measure:Total': '4500' });
+    expect(first.container.textContent).toBe('Peyton Davis had the highest Close % for a manager at 69.2% out of $4,500');
+    expect(screen.getByText('Peyton Davis').style.fontWeight).toBe('700');
+    expect(screen.getByText('69.2%').style.fontStyle).toBe('italic');
+    expect(first.container.innerHTML).not.toContain('__inline_');
+    first.unmount();
+
+    const leadingZero = renderWith({ 'field:__inline_1': '007', 'field:__inline_2': '6.92e-1', 'measure:Total': 100 });
+    expect(leadingZero.container.textContent).toBe('007 had the highest Close % for a manager at 69.2% out of $100');
+    leadingZero.unmount();
+
+    const linkWinner = renderWith({ 'field:__inline_1': 'https://example.com', 'field:__inline_2': null, 'measure:Total': '' });
+    expect(linkWinner.container.textContent).toBe('https://example.com had the highest Close % for a manager at … out of …');
+    expect(screen.queryByRole('link')).toBeNull();
+    linkWinner.unmount();
+
+    const tooltip = render(<PageTooltipOverlay
+      sourceSpec={plan.visuals[0]}
+      state={{ isVisible: true, position: { x: 10, y: 10 }, sourceVisualId: 'winner', targetPageId: 'Details', tooltipId: 'tt_winner' }}
+      targetResults={{ schema_version: '2.0.0', visuals: { winner: { 'field:__inline_1': 'Peyton Davis', 'measure:Total': 4500 } } }}
+    />);
+    expect(tooltip.container.textContent).not.toContain('__inline_');
+    expect(tooltip.container.textContent).toContain('Total');
+    tooltip.unmount();
+  });
+
+  it('fails closed atomically on invalid, ambiguous, or non-scalar value_ref bindings', () => {
+    const pair = [{ runs: [{ text: '…', value_ref: 'field:__inline_1' }, { text: ' / ' }, { measure_ref: 'measure:B', text: '…' }] }];
+    const withRun = (run: Record<string, unknown>) => [{ runs: [run as { text: string }, { text: ' / ' }, { measure_ref: 'measure:B', text: '…' }] }];
+    const cases: InterpretedVisual[] = [
+      { ...visual('text_box', '… / …', { value: { data: '007', ref: 'field:__inline_1' }, value_2: { data: 2, ref: 'measure:B' } }), look: { paragraphs: withRun({ measure_ref: 'measure:A', text: '…', value_ref: 'field:__inline_1' }) } },
+      { ...visual('text_box', '… / …', { value: { data: '007', ref: 'field:Manager' }, value_2: { data: 2, ref: 'measure:B' } }), look: { paragraphs: withRun({ text: '…', value_ref: 'field:Manager' }) } },
+      { ...visual('text_box', '… / …', { value: { data: '007', ref: 'field:__inline_0' }, value_2: { data: 2, ref: 'measure:B' } }), look: { paragraphs: withRun({ text: '…', value_ref: 'field:__inline_0' }) } },
+      { ...visual('text_box', '… / …', { value: { data: '007', ref: 'field:__inline_9' }, value_2: { data: 2, ref: 'measure:B' } }), look: { paragraphs: withRun({ text: '…', value_ref: 'field:__inline_9' }) } },
+      { ...visual('text_box', '… / …', { value: { data: '007', ref: 'field:__inline_1' }, value_2: { data: '008', ref: 'field:__inline_1' } }), look: { paragraphs: [{ runs: [{ text: '…', value_ref: 'field:__inline_1' }, { text: ' / ' }, { text: '…', value_ref: 'field:__inline_1' }] }] } },
+      { ...visual('text_box', '… / …', { value: { data: ['A', 'B'], ref: 'field:__inline_1' }, value_2: { data: 2, ref: 'measure:B' } }), look: { paragraphs: pair } },
+      { ...visual('text_box', '… / …', { value: { data: undefined, ref: 'field:__inline_1' }, value_2: { data: 2, ref: 'measure:B' } }), look: { paragraphs: pair } },
+      { ...visual('text_box', '… / …', { value: { data: [], ref: 'field:__inline_1' }, value_2: { data: 2, ref: 'measure:B' } }), look: { paragraphs: pair } },
+      { ...visual('text_box', '… / …', { value: { data: [{ unrelated: 'x' }], ref: 'field:__inline_1' }, value_2: { data: 2, ref: 'measure:B' } }), look: { paragraphs: pair } },
+      { ...visual('text_box', '… / …', { value: { data: [['A']] as never, ref: 'field:__inline_1' }, value_2: { data: 2, ref: 'measure:B' } }), look: { paragraphs: pair } },
+      { ...visual('text_box', '… / …', { value: { data: { status: 'data_unavailable' } as never, ref: 'field:__inline_1' }, value_2: { data: 2, ref: 'measure:B' } }), look: { paragraphs: pair } },
+    ];
+    for (const input of cases) {
+      const { container, unmount } = render(<TextVisual visual={input} />);
+      expect(container.textContent).toBe('… / …');
+      unmount();
+    }
   });
 
   it('opens a safe link and covers the text it repeats', () => {

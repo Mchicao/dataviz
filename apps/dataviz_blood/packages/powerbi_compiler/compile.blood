@@ -100,9 +100,14 @@ priv fn interaction_document(request: Request, pages: Vec<Page>, global_filters:
     ])
 }
 
-priv fn visual_entry(spec: Spec, visual: PresVisual, query: std.json.Value) -> std.json.Value {
+priv fn visual_entry(spec: Spec, visual: PresVisual, query: std.json.Value) -> std.json.Value fails { Fail } {
     let roles = members()
-    for entry in spec.roles { put_text(mut roles, entry.role, entry.reference) }
+    let ranked = dv.render_plan.ranked_values(visual.properties) catch { dv.render_plan.Failure { message } => fail value_error(message) }
+    if ranked.is_empty() {
+        for entry in spec.roles { put_text(mut roles, entry.role, entry.reference) }
+    } else {
+        for entry in dv.render_plan.inline_roles([known.reference.clone() for known in spec.roles], ranked) { put_text(mut roles, entry.0, entry.1) }
+    }
     let entry = members()
     put_text(mut entry, "name", spec.name)
     put_text(mut entry, "kind", spec.kind)
@@ -113,10 +118,13 @@ priv fn visual_entry(spec: Spec, visual: PresVisual, query: std.json.Value) -> s
     if visual.tab_index != 0 { put(mut entry, "tab_order", std.json.Value.from_i64(visual.tab_index)) }
     put(mut entry, "query", query.clone())
     put(mut entry, "forecast", .Null)
-    if spec.kind == "text_box" && visual.bindings.len() > 1 {
+    if spec.kind == "text_box" && (visual.bindings.len() > 1 || !ranked.is_empty()) {
         let formats = members()
         for binding in visual.bindings {
             if binding.format_string is .Some(format) { put_text(mut formats, "measure:${binding.field_name}", format) }
+        }
+        for value in ranked {
+            if value.format is .Some(format) { put_text(mut formats, dv.render_plan.inline_reference(value.position), format) }
         }
         let values = finish(move formats)
         if values.len() > 0 { put(mut entry, "role_formats", values) }
@@ -166,10 +174,10 @@ priv fn plan_visuals(request: Request, pages: Vec<Page>, global_filters: Vec<Con
                     .Null
                 }
             }
-            if query.is_null() && entry.spec.kind == "text_box" && !entry.spec.roles.is_empty() && (at(request.nodes[entry.node_index].raw, ["pbix_style", "calculated_text"]).as_bool() ?? false) {
+            if query.is_null() && entry.spec.kind == "text_box" && has_text_values(entry.spec, visual) && (at(request.nodes[entry.node_index].raw, ["pbix_style", "calculated_text"]).as_bool() ?? false) {
                 note(mut state, "${entry.spec.name}: $CALCULATED_TEXT")
             }
-            let drawn = visual_entry(entry.spec, visual, query)
+            let drawn = visual_entry(entry.spec, visual, query)?
             if dv.render_plan.loses_totals(drawn) {
                 note(mut state, "${entry.spec.name}: its totals are not shown because the visual filters by a calculated value and they could not be calculated exactly")
             }

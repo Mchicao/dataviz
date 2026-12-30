@@ -36,11 +36,21 @@ priv fn cell_reference(field: std.json.Value, index: Index, roles: Vec<RoleRef>)
     if found { .Some(key) } else { .None }
 }
 
-priv fn cell_color(expr: std.json.Value) -> Option<str> {
+priv fn cell_text(expr: std.json.Value) -> Option<str> {
     let token = cell_only(cell_only(expr, "Literal")?, "Value")?.as_str()?
-    if token.len() != 9 || !token.starts_with("'#") || !token.ends_with("'") { return .None }
-    for i in 2..8 { if !bg_hex_digit(token.byte(i)) { return .None } }
-    .Some(token[1..8].clone())
+    if token.len() < 2 || !token.starts_with("'") || !token.ends_with("'") { return .None }
+    .Some(token[1..token.len() - 1].clone())
+}
+
+priv fn cell_is_own(expr: std.json.Value, field: std.json.Value) -> bool {
+    equal(expr, field) || equal(expr, one_member("SelectRef", one_member("Field", field.clone())))
+}
+
+priv fn cell_color(expr: std.json.Value) -> Option<str> {
+    let hex = cell_text(expr)?
+    if hex.len() != 7 || !hex.starts_with("#") { return .None }
+    for i in 1..7 { if !bg_hex_digit(hex.byte(i)) { return .None } }
+    .Some(hex)
 }
 
 priv fn cell_solid(value: std.json.Value) -> Option<std.json.Value> {
@@ -72,12 +82,7 @@ priv fn cell_bars(value: std.json.Value) -> Option<std.json.Value> {
 
 priv fn cell_scale(value: std.json.Value, field: std.json.Value) -> Option<std.json.Value> {
     let rule = cell_only(cell_solid(value)?, "FillRule")?
-    let input = at(rule, ["Input"])
-    if !object_of_size(rule, 2) { return .None }
-    if !equal(input, field) {
-        let selected = cell_only(cell_only(input, "SelectRef")?, "Field")?
-        if !equal(selected, field) { return .None }
-    }
+    if !object_of_size(rule, 2) || !cell_is_own(at(rule, ["Input"]), field) { return .None }
     let gradient = cell_only(at(rule, ["FillRule"]), "linearGradient2")?
     let out = members()
     for key in ["min", "max"] {
@@ -92,38 +97,124 @@ priv fn cell_scale(value: std.json.Value, field: std.json.Value) -> Option<std.j
     .Some(finish(move out))
 }
 
+priv fn is_column_edge(value: std.json.Value, field: std.json.Value, function: u64) -> bool {
+    let input = at(value, ["ScopedEval", "Expression", "Aggregation", "Expression", "ScopedEval", "Expression"])
+    if !cell_is_own(input, field) { return false }
+    let nothing: Vec<std.json.Value> = []
+    let scope = list_json([one_member("AllRolesRef", finish(members()))])
+    let rows = one_member("ScopedEval", object_json([("Expression", input), ("Scope", scope)]))
+    let edge = one_member("Aggregation", object_json([("Expression", rows), ("Function", count_json(function))]))
+    equal(value, one_member("ScopedEval", object_json([("Expression", edge), ("Scope", list_json(move nothing))])))
+}
+
+priv fn icon_limit(value: std.json.Value, field: std.json.Value) -> Option<std.json.Value> {
+    if cell_only(value, "RangePercent") is .Some(range) {
+        if !object_of_size(range, 3) || !is_column_edge(at(range, ["Min"]), field, 3) || !is_column_edge(at(range, ["Max"]), field, 4) { return .None }
+        return .Some(one_member("percent", at(range, ["Percent"])))
+    }
+    let token = cell_only(cell_only(value, "Literal")?, "Value")?.as_str()?
+    if !token.ends_with("D") && !token.ends_with("L") && !token.ends_with("M") { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(token[0..token.len() - 1])
+    let number = parsed?
+    if !std.f64.is_finite(number) { return .None }
+    .Some(one_member("value", float_json(number)))
+}
+
+priv fn icon_bound(condition: std.json.Value, field: std.json.Value) -> Option<(str, std.json.Value)> {
+    let comparison = cell_only(condition, "Comparison")?
+    if !object_of_size(comparison, 3) || !cell_is_own(at(comparison, ["Left"]), field) { return .None }
+    let bound = match u64_of(at(comparison, ["ComparisonKind"]))? {
+        1 => "gt",
+        2 => "gte",
+        3 => "lt",
+        4 => "lte",
+        _ => return .None,
+    }
+    .Some((bound.clone(), icon_limit(at(comparison, ["Right"]), field)?))
+}
+
+priv fn icon_rule(entry: std.json.Value, field: std.json.Value) -> Option<std.json.Value> {
+    if !object_of_size(entry, 2) { return .None }
+    let out = members()
+    put_text(mut out, "icon", cell_text(at(entry, ["Value"]))?)
+    let condition = at(entry, ["Condition"])
+    let parts: Vec<std.json.Value> = [condition.clone()]
+    if cell_only(condition, "And") is .Some(both) {
+        if !object_of_size(both, 2) { return .None }
+        parts = [at(both, ["Left"]), at(both, ["Right"])]
+    }
+    let last = ""
+    for part in parts {
+        let found = icon_bound(part, field)?
+        if found.0 == last { return .None }
+        last = found.0.clone()
+        put(mut out, found.0, found.1.clone())
+    }
+    .Some(finish(move out))
+}
+
+priv fn cell_icons(value: std.json.Value, field: std.json.Value) -> Option<std.json.Value> {
+    let layout = "before"
+    for key in keys_of(value) {
+        let option = at(value, [key.clone()])
+        if key == "layout" {
+            layout = match cell_text(cell_only(option, "expr")?)? {
+                "Before" => "before",
+                "After" => "after",
+                "IconOnly" => "only",
+                _ => return .None,
+            }
+        } else if key == "verticalAlignment" {
+            let place = cell_text(cell_only(option, "expr")?)?
+            if place != "Top" && place != "Middle" && place != "Bottom" { return .None }
+        } else if key != "kind" && key != "value" {
+            return .None
+        }
+    }
+    if !is_text(at(value, ["kind"]), "Icon") { return .None }
+    let cases = cell_only(cell_only(cell_only(at(value, ["value"]), "expr")?, "Conditional")?, "Cases")?
+    let rules: Vec<std.json.Value> = []
+    for entry in items_of(cases) { rules.push(icon_rule(entry, field)?) }
+    let out = object_json([("layout", text_json(layout)), ("rules", list_json(move rules))])
+    if !dv.render_plan.fits_cell_icons(out) { return .None }
+    .Some(out)
+}
+
 priv fn cell_formats(entries: Vec<std.json.Value>, index: Index, roles: Vec<RoleRef>) -> std.json.Value {
-    let bars = std.BTreeMap.new<str, std.json.Value>()
-    let scales = std.BTreeMap.new<str, std.json.Value>()
+    let found = std.BTreeMap.new<str, std.json.Value>()
     let seen = std.BTreeMap.new<str, ()>()
     let totals = list_json([one_member("dataViewWildcard", one_member("matchingOption", count_json(2)))])
     let detail = list_json([one_member("dataViewWildcard", one_member("matchingOption", count_json(1)))])
     for entry in entries {
         let card = text_at(entry, ["card"]) ?? ""
         let properties = at(entry, ["properties"])
-        if card != "columnFormatting" && (card != "values" || !has(properties, "backColor")) { continue }
         let selector = at(entry, ["selector"])
-        if equal(at(selector, ["data"]), totals) { continue }
-        let field = at(selector, ["field"])
-        let .Some(key) = cell_reference(field, index, roles) else { continue }
-        let identity = "$card:$key"
-        if seen.contains(identity) {
-            if card == "columnFormatting" { let _ = bars.remove(key) } else { let _ = scales.remove(key) }
-            continue
-        }
-        seen.insert(identity, ())
-        if selector.len() != 1 && (selector.len() != 2 || !equal(at(selector, ["data"]), detail)) { continue }
-        if card == "columnFormatting" {
-            if cell_bars(at(properties, ["dataBars"])) is .Some(value) { bars.insert(key.clone(), value.clone()) }
-        } else if cell_scale(at(properties, ["backColor"]), field) is .Some(value) {
-            scales.insert(key.clone(), value.clone())
+        for (kind, owner, name) in [("bars", "columnFormatting", "dataBars"), ("scale", "values", "backColor"), ("icons", "values", "icon")] {
+            if card != owner || !has(properties, name) || equal(at(selector, ["data"]), totals) { continue }
+            let field = at(selector, ["field"])
+            let .Some(key) = cell_reference(field, index, roles) else { continue }
+            let identity = "$kind:$key"
+            if seen.contains(identity) {
+                let _ = found.remove(identity)
+                continue
+            }
+            seen.insert(identity.clone(), ())
+            if selector.len() != 1 && (selector.len() != 2 || !equal(at(selector, ["data"]), detail)) { continue }
+            let value = at(properties, [name.clone()])
+            let format = match kind {
+                "bars" => cell_bars(value),
+                "scale" => cell_scale(value, field),
+                _ => cell_icons(value, field),
+            }
+            if format is .Some(kept) { found.insert(identity.clone(), kept.clone()) }
         }
     }
     let cells = members()
     for entry in roles {
         let cell = members()
-        if bars.get_cloned(entry.reference) is .Some(value) { put(mut cell, "bars", value.clone()) }
-        if scales.get_cloned(entry.reference) is .Some(value) { put(mut cell, "scale", value.clone()) }
+        for kind in ["bars", "scale", "icons"] {
+            if found.get_cloned("$kind:${entry.reference}") is .Some(value) { put(mut cell, kind, value.clone()) }
+        }
         if cell.keys.len() > 0 { put(mut cells, entry.reference, finish(move cell)) }
     }
     finish(move cells)

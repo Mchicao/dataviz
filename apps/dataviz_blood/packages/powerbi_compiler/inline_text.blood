@@ -1,0 +1,106 @@
+namespace dv.powerbi_compiler
+
+priv struct InlineText {
+    roles: Vec<RoleRef>
+    ranked: Vec<dv.render_plan.RankedValue>
+}
+
+priv fn no_inline_text() -> InlineText { InlineText { roles: [], ranked: [] } }
+
+priv fn has_text_values(spec: Spec, visual: PresVisual) -> bool { !spec.roles.is_empty() || has(visual.properties, "inline_values") }
+
+priv fn inline_items(style: std.json.Value) -> Vec<std.json.Value> {
+    let found: Vec<str> = []
+    for key in ["inline_measure", "inline_measures", "inline_values"] { if has(style, key) { found.push(key.clone()) } }
+    if found.len() != 1 { return [] }
+    if found[0] == "inline_measure" { return [at(style, ["inline_measure"])] }
+    let items = items_of(at(style, [found[0].clone()]))
+    let fewest: u64 = if found[0] == "inline_values" { 1 } else { 2 }
+    if items.len() < fewest || items.len() > dv.render_plan.MAX_INLINE_VALUES { [] } else { items }
+}
+
+priv fn inline_format(item: std.json.Value) -> Option<str> {
+    let format = text_at(item, ["format_string"])?
+    if format.is_empty() || format.len() > 256 { .None } else { .Some(format) }
+}
+
+priv fn filled_at(item: std.json.Value, key: str) -> Option<str> {
+    let found = text_at(item, [key.clone()])?
+    if found.trim().is_empty() { .None } else { .Some(found) }
+}
+
+priv fn ranked_item(item: std.json.Value, position: u64) -> Option<dv.render_plan.RankedValue> {
+    let column = filled_at(item, "column")
+    let format = inline_format(item)
+    if (format ?? "").trim().is_empty() { format = .None }
+    let direction = filled_at(item, "direction")?
+    if has(item, "column") && (column.is_none() || format.is_some()) { return .None }
+    if direction != "asc" && direction != "desc" { return .None }
+    .Some(dv.render_plan.RankedValue {
+        position, entity: filled_at(item, "entity")?, key: filled_at(item, "key")?, column,
+        measure: filled_at(item, "measure")?, is_descending: direction == "desc", format,
+    })
+}
+
+priv fn is_exact_measure(request: Request, index: Index, entity: str, name: str, mut state: State) -> bool fails { Fail } {
+    if entity.is_empty() || name.is_empty() || index.measures.get_cloned(name) != .Some(entity.clone()) { return false }
+    let found = false
+    for metric in request.model.metrics {
+        if metric.name != name { continue }
+        if found || metric.entity != entity { return false }
+        found = true
+    }
+    if !found { return false }
+    sortable_measure(request, name, mut state.work)?
+}
+
+priv fn is_plain_column(index: Index, entity: str, name: str) -> bool {
+    let .Some(expression) = index.field_expressions.get_cloned((entity.clone(), name.clone())) else { return false }
+    expression.is_none()
+}
+
+priv fn is_exact_rank(request: Request, index: Index, value: dv.render_plan.RankedValue, owner: str, mut state: State) -> bool fails { Fail } {
+    if !is_plain_column(index, value.entity, value.key) { return false }
+    if value.column is .Some(column) && column != value.key {
+        let is_unique = false
+        for key in items_of(at(request.model.unique_keys, [value.entity.clone()])) { if is_text(key, value.key) { is_unique = true } }
+        if !is_unique || !is_plain_column(index, value.entity, column) { return false }
+    }
+    is_exact_measure(request, index, owner, value.measure, mut state)?
+}
+
+priv fn inline_text(request: Request, index: Index, style: std.json.Value, mut state: State) -> InlineText fails { Fail } {
+    let items = inline_items(style)
+    if items.is_empty() { return no_inline_text() }
+    let runs: Vec<std.json.Value> = []
+    for paragraph in items_of(at(style, ["paragraphs"])) {
+        for run in items_of(at(paragraph, ["runs"])) { if has_any(run, ["measure_ref", "value_ref"]) { runs.push(run.clone()) } }
+    }
+    if runs.len() != items.len() { return no_inline_text() }
+    let plain: Vec<str> = []
+    let ranked: Vec<dv.render_plan.RankedValue> = []
+    for i in 0..items.len() {
+        if text_at(runs[i], ["text"]) != .Some("…") { return no_inline_text() }
+        if has(items[i], "key") {
+            if text_at(runs[i], ["value_ref"]) != .Some(dv.render_plan.inline_reference(i + 1)) || has(runs[i], "measure_ref") { return no_inline_text() }
+            let .Some(value) = ranked_item(items[i], i + 1) else { return no_inline_text() }
+            if !is_exact_rank(request, index, value, text_at(items[i], ["measure_entity"]) ?? "", mut state)? { return no_inline_text() }
+            if value.column.is_none() && value.format.is_none() {
+                let own = index.metric_formats.get_cloned("measure:${value.measure}") ?? ""
+                if !own.trim().is_empty() && own.len() <= 256 { value.format = .Some(own) }
+            }
+            ranked.push(value)
+        } else {
+            let name = text_at(items[i], ["property"]) ?? ""
+            let reference = "measure:$name"
+            if text_at(runs[i], ["measure_ref"]) != .Some(reference.clone()) || has(runs[i], "value_ref") || plain.contains(reference) { return no_inline_text() }
+            if !is_exact_measure(request, index, text_at(items[i], ["entity"]) ?? "", name, mut state)? { return no_inline_text() }
+            plain.push(reference)
+        }
+    }
+    let roles: Vec<RoleRef> = []
+    for entry in dv.render_plan.inline_roles(plain, ranked) {
+        if plain.contains(entry.1) { roles.push(RoleRef { role: entry.0.clone(), reference: entry.1.clone(), aggregate: .None, label: .None, hides_total: false }) }
+    }
+    InlineText { roles, ranked }
+}

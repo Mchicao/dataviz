@@ -37,7 +37,9 @@ interface VisualDataFormatProps {
 
 export function VisualDataFormat({ formatOf, isMetric, isPowerBi, labelOf, onChange, planned, selected }: VisualDataFormatProps) {
   const query = planned?.query as { limit?: number | null; select?: { alias?: string; expression?: { kind?: string } }[]; sort_by?: unknown[] } | null | undefined;
-  const roles = Object.entries(selected.data_roles).map(([role, ref]) => ({ name: nameOf(ref), role: role.replace(/_\d+$/, '') }));
+  const roles = Object.entries(selected.data_roles)
+    .map(([role, ref]) => ({ name: nameOf(ref), role: role.replace(/_\d+$/, '') }))
+    .filter(({ name }) => !/^__inline_\d+$/.test(name));
   const isMeasure = (name: string) => isMetric(name)
     || (query?.select ?? []).some(({ alias, expression }) => alias === name && expression?.kind !== 'field_ref');
   const namesIn = (accepted: readonly string[]) => [...new Set(roles.filter(({ role }) => accepted.includes(role)).map(({ name }) => name))];

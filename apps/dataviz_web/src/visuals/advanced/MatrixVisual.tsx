@@ -214,6 +214,13 @@ const PivotMatrix: React.FC<MatrixVisualProps> = (props) => {
     cellRows.set(cellKey, cellRows.has(cellKey) ? undefined : sourceRow);
   });
   const select = matrixSelection({ ...props, visual: loaded });
+  const pbiMatrix = Boolean(visual.clustered_measures);
+  const explicitBg = visual.properties?.background_color;
+  const customBackground = typeof explicitBg === 'string' && explicitBg !== 'transparent' && !/^#fff(?:fff)?(?:ff)?$/i.test(explicitBg);
+  const bandRows = pbiMatrix && !scale && !customBackground;
+  const boldTotals = pbiMatrix && visual.properties?.bold !== false;
+  const totalCellStyle = boldTotals ? boldNumericStyle : numericStyle;
+  const footerCellStyle = pbiMatrix ? { ...totalCellStyle, borderTop: '1px solid var(--dv-card-border, #d8e0e7)' } : numericStyle;
 
   if (matrix.rowHeaders.length === 0 || matrix.colHeaders.length === 0) {
     return (
@@ -254,7 +261,7 @@ const PivotMatrix: React.FC<MatrixVisualProps> = (props) => {
     const rowState = select(rowRole ? [{ fieldRef: rowRole.ref, value: rowVal }] : [], rowText, undefined, true, { x: 0, y: rIdx + 1 });
     if (rowState.selectable) {hasSelectable = true;}
     return (
-      <tr key={rHeader}>
+      <tr key={rHeader} style={bandRows && rIdx % 2 === 1 ? pbiRowBandStyle : undefined}>
         <th
           role="rowheader"
           scope="row"
@@ -292,7 +299,7 @@ const PivotMatrix: React.FC<MatrixVisualProps> = (props) => {
         {showSubtotals && (
           <td
             className="dataviz-matrix-cell dataviz-matrix-row-total"
-            style={numericStyle}
+            style={totalCellStyle}
             aria-label={tr(`Total de ${rHeader}: ${format(matrix.rowTotals[rHeader])}`, `${rHeader} Total: ${format(matrix.rowTotals[rHeader])}`)}
           >
             {format(matrix.rowTotals[rHeader])}
@@ -322,7 +329,7 @@ const PivotMatrix: React.FC<MatrixVisualProps> = (props) => {
             </th>
             {colHeaderNodes}
             {showSubtotals && (
-              <th role="columnheader" scope="col" className="dataviz-matrix-total-header" style={numericStyle}>
+              <th role="columnheader" scope="col" className="dataviz-matrix-total-header" style={totalCellStyle}>
                 Total
               </th>
             )}
@@ -334,14 +341,14 @@ const PivotMatrix: React.FC<MatrixVisualProps> = (props) => {
         {showSubtotals && (
           <tfoot>
             <tr className="dataviz-matrix-footer-row">
-              <th role="rowheader" scope="row" className="dataviz-matrix-total-header" style={numericStyle}>
+              <th role="rowheader" scope="row" className="dataviz-matrix-total-header" style={footerCellStyle}>
                 Total
               </th>
               {matrix.colHeaders.map((col) => (
                 <td
                   key={`total-${col}`}
                   className="dataviz-matrix-cell dataviz-matrix-col-total"
-                  style={numericStyle}
+                  style={footerCellStyle}
                   aria-label={tr(`Total de la columna ${col}: ${format(matrix.colTotals[col])}`, `Column Total for ${col}: ${format(matrix.colTotals[col])}`)}
                 >
                   {format(matrix.colTotals[col])}
@@ -349,7 +356,7 @@ const PivotMatrix: React.FC<MatrixVisualProps> = (props) => {
               ))}
               <td
                 className="dataviz-matrix-cell dataviz-matrix-grand-total"
-                style={numericStyle}
+                style={footerCellStyle}
                 aria-label={tr(`Total general: ${format(matrix.grandTotal)}`, `Grand Total: ${format(matrix.grandTotal)}`)}
               >
                 {format(matrix.grandTotal)}
@@ -364,3 +371,5 @@ const PivotMatrix: React.FC<MatrixVisualProps> = (props) => {
 };
 
 const numericStyle: React.CSSProperties = { textAlign: 'right' };
+const boldNumericStyle: React.CSSProperties = { fontWeight: 700, textAlign: 'right' };
+const pbiRowBandStyle: React.CSSProperties = { backgroundColor: 'var(--dv-row-band, #f3f2f1)' };

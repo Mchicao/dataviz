@@ -10,6 +10,7 @@ mod colors;
 mod conversions;
 pub mod dax;
 mod formatting;
+mod inline_text;
 mod kept_rows;
 mod labels;
 mod layout;

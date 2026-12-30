@@ -229,7 +229,7 @@ priv fn visual_type(visual: Visual, bindings: Vec<ResolvedBinding>) -> Option<Vi
         "table" => ("tableEx", true),
         "pivot_matrix" | "matrix" => ("pivotTable", true),
         "slicer_filter" | "slicer" => ("slicer", true),
-        "text_box" => if has_valid_bindings(bindings) && !inline_measures(visual, bindings) { ("tableEx", false) } else { ("textbox", true) },
+        "text_box" => if has_valid_bindings(bindings) && inline_text(visual, bindings).is_none() { ("tableEx", false) } else { ("textbox", true) },
         "image" => ("image", true),
         "shape" => ("shape", true),
         "decomposition_tree" => ("decompositionTreeVisual", true),
@@ -2092,74 +2092,10 @@ priv fn styled_text_paragraph(content: str, style_source: std.json.Value) -> std
     object_value(para)
 }
 
-priv fn inline_binding(run: std.json.Value, bindings: Vec<ResolvedBinding>) -> Option<u64> {
-    let .Some(reference) = any_value(run, "measure_ref").as_str() else { return .None }
-    for i in 0..bindings.len() {
-        if bindings[i].kind == "measure" && reference == "measure:${bindings[i].name}" { return .Some(i) }
-    }
-    .None
-}
-
-priv fn has_inline_value_roles(bindings: Vec<ResolvedBinding>) -> bool {
-    if !bindings.any(|binding| binding.role != "value") { return true }
-    if !bindings.any(|binding| binding.role == "value") { return false }
-    for i in 2..bindings.len() + 1 {
-        let role = "value_$i"
-        if !bindings.any(|binding| binding.role == role) { return false }
-    }
-    true
-}
-
-priv fn inline_measures(visual: Visual, bindings: Vec<ResolvedBinding>) -> bool {
-    let count = bindings.len()
-    if count == 0 || count > 8 || (!visual.bindings.is_empty() && visual.bindings.len() != count) || !has_inline_value_roles(bindings) { return false }
-    for binding in bindings {
-        if binding.name.is_empty() || binding.table.is_empty() || (count > 1 && !(binding.aggregation ?? "").is_empty()) { return false }
-    }
-    let found: Vec<str> = []
-    for paragraph in values(visual.properties, "paragraphs") {
-        if paragraph.get_view("textRuns").is_some() { return false }
-        for run in values(paragraph, "runs") {
-            if count > 1 && (run.get_view("cases").is_some() || (run.get_view("value").is_some() && any_value(run, "value").as_str().is_none())) { return false }
-            if run.get_view("measure_ref").is_some() {
-                let .Some(i) = inline_binding(run, bindings) else { return false }
-                if has_text(found, bindings[i].name) || text(run, "text", "") != "…" || run.get_view("value").is_some() { return false }
-                found.push(bindings[i].name.clone())
-            }
-        }
-    }
-    found.len() == count
-}
-
-priv fn textbox_selector(id: str) -> std.json.Value { object_value([("id", string_value(id))]) }
-
-priv fn textbox_value(binding: ResolvedBinding, id: str) -> std.json.Value {
-    let name = "${binding.table}.${binding.name}"
-    let source = object_value([("SourceRef", object_value([("Source", string_value("o"))]))])
-    let measure = object_value([("Expression", source), ("Property", string_value(binding.name))])
-    let query = object_value([
-        ("Version", int_value(2)),
-        ("From", list_value([object_value([("Name", string_value("o")), ("Entity", string_value(binding.table)), ("Type", int_value(0))])])),
-        ("Select", list_value([object_value([("Measure", measure), ("Name", string_value(name))])])),
-    ])
-    let subquery = object_value([("Subquery", object_value([("Query", query)]))])
-    let column = object_value([("Column", object_value([("Expression", subquery), ("Property", string_value(name))]))])
-    let language = object_value([
-        ("version", int_value(1)), ("kind", string_value("NaturalLanguage")),
-        ("annotation", object_value([("name", string_value(id)), ("utterance", string_value(binding.name))])),
-    ])
-    let expression = object_value([
-        ("Aggregation", object_value([("Expression", column), ("Function", int_value(3))])),
-        ("Annotations", object_value([("NaturalLanguage", language)])),
-    ])
-    let props: Vec<(str, std.json.Value)> = [("expr", object_value([("expr", expression)]))]
-    if !binding.format_string.is_empty() { props.push(("formatString", dv.powerbi_compiler.pbir_text_literal(power_bi_format(binding.format_string)))) }
-    object_value([("properties", object_value(props)), ("selector", textbox_selector(id))])
-}
-
 priv fn rich_paragraphs(visual: Visual, bindings: Vec<ResolvedBinding>, mut entries: Vec<std.json.Value>) -> Option<Vec<std.json.Value>> {
     let items = values(visual.properties, "paragraphs")
     if items.is_empty() { return .None }
+    let inline = inline_text(visual, bindings)
     let out: Vec<std.json.Value> = []
     for item in items {
         let runs_src = values(item, "textRuns")
@@ -2171,9 +2107,10 @@ priv fn rich_paragraphs(visual: Visual, bindings: Vec<ResolvedBinding>, mut entr
             let .Some(val) = val_opt else { continue }
             let style_src = any_value(run, "textStyle")
             if !style_src.is_object() { style_src = run.clone() }
-            let content = if inline_binding(run, bindings) is .Some(i) {
-                let id = if entries.is_empty() { "Value" } else { "Value${entries.len() + 1}" }
-                entries.push(textbox_value(bindings[i], id))
+            let id = if entries.is_empty() { "Value" } else { "Value${entries.len() + 1}" }
+            let written: Option<std.json.Value> = if inline is .Some(found) { inline_entry(found, bindings, run, id) } else { .None }
+            let content = if written is .Some(entry) {
+                entries.push(entry.clone())
                 let identifier = object_value([("objectName", string_value("values")), ("propertyName", string_value("expr"))])
                 object_value([("propertyIdentifier", identifier), ("selector", textbox_selector(id))])
             } else { string_value(val) }

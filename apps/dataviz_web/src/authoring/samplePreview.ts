@@ -171,7 +171,7 @@ type VisualShape = Pick<VisualLayoutSpec, 'kind' | 'data_roles'>;
 
 export function isScalarVisual({ kind, data_roles }: VisualShape): boolean {
   return kind === 'card' || kind === 'kpi' || kind === 'gauge'
-    || ((kind === 'multi_row_card' || kind === 'text_box') && !Object.values(data_roles).some((ref) => ref.startsWith('field:')));
+    || ((kind === 'multi_row_card' || kind === 'text_box') && !Object.values(data_roles).some((ref) => ref.startsWith('field:') && !/^field:__inline_\d+$/.test(ref)));
 }
 
 const SOURCE_ROW_KINDS = new Set(['density', 'heatmap', 'polygon', 'sankey', 'sunburst']);

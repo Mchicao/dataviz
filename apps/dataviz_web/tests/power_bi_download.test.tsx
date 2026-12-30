@@ -76,6 +76,7 @@ describe('Power BI download', () => {
     ['interaction_bookmark', 'Páginas sin botones de marcadores'],
     ['interaction_selection', 'Páginas sin acciones de selección'],
     ['interaction_tooltip', 'Páginas sin acciones de información emergente'],
+    ['inline_text', 'Textos que pierden valores calculados'],
   ])('tells the %s change in Spanish', async (kind, label) => {
     const notices = [{ code: 'POWER_BI_EXPORT_NOTE', message: 'English.', params: { kind, count: 1, names: ['Ventas'], more: 0 } }];
     service({ [POWER_BI]: [() => reply({ ...summary, notices })] }, ['author'], 'es');

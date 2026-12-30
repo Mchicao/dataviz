@@ -1,0 +1,199 @@
+namespace dv.core_pbi_analyzers
+
+priv const RANKED_RUN: str = r#"{"value":{"propertyIdentifier":{"objectName":"values","propertyName":"expr"},"selector":{"id":"<id>"}}}"#
+priv const RANKED_ENTRY: str = r#"{"properties":{"expr":{"expr":{"Aggregation":{"Expression":{"Column":{"Expression":{"Subquery":{"Query":<query>}},"Property":"<shown>"}},"Function":3},"Annotations":{}}}<format>},"selector":{"id":"<id>"}}"#
+priv const RANKED_ORDER: str = r#"[{"Direction":2,"Expression":{"Measure":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Win Rate"}}}]"#
+priv const RANKED_KEY: str = r#"{"Column":{"Expression":{"SourceRef":{"Source":"p"}},"Property":"Id"},"Name":"People.Id"}"#
+priv const RANKED_INNER: str = r#"{"Version":2,"From":[{"Name":"s","Entity":"Sales","Type":0},{"Name":"p","Entity":"People","Type":0}],"Select":[<key>],"OrderBy":<order>,"Top":1}"#
+priv const RANKED_WHERE: str = r#"[{"Condition":{"In":{"Expressions":[{"Column":{"Expression":{"SourceRef":{"Source":"p"}},"Property":"Id"}}],"Table":{"SourceRef":{"Source":"subquery"}}}}}]"#
+priv const RANKED_NAMES: str = r#"{"Column":{"Expression":{"SourceRef":{"Source":"p"}},"Property":"Name"},"Name":"People.Name"}"#
+priv const RANKED_TEAMS: str = r#"{"Column":{"Expression":{"SourceRef":{"Source":"p"}},"Property":"Team"},"Name":"People.Team"}"#
+priv const RANKED_GOALS: str = r#"{"Measure":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Goal"},"Name":"Sales.Goal"}"#
+priv const RANKED_RATES: str = r#"{"Measure":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Win Rate"},"Name":"Sales.Win Rate"}"#
+priv const RANKED_FORMAT: str = r#","formatString":{"expr":{"Literal":{"Value":"'0.0%'"}}}"#
+
+priv struct RankedParts {
+    selected: str
+    shown: str
+    format: str
+    inner: str
+    outer_order: str
+    filter: str
+    from: str
+    more: str
+}
+
+priv fn name_parts() -> RankedParts {
+    RankedParts {
+        selected: "$RANKED_TEAMS,$RANKED_NAMES,$RANKED_GOALS"
+        shown: "People.Name"
+        format: ""
+        inner: RANKED_INNER.replace("<key>", RANKED_KEY).replace("<order>", RANKED_ORDER)
+        outer_order: ",\"OrderBy\":$RANKED_ORDER"
+        filter: RANKED_WHERE
+        from: r#"{"Name":"p","Entity":"People","Type":0},{"Name":"s","Entity":"Sales","Type":0}"#
+        more: ""
+    }
+}
+
+priv fn rate_parts() -> RankedParts {
+    let parts = name_parts()
+    parts.selected = RANKED_RATES
+    parts.shown = "Sales.Win Rate"
+    parts.format = RANKED_FORMAT
+    parts
+}
+
+priv fn ranked_entry(id: str, parts: RankedParts) -> str {
+    let query = "{\"Version\":2,\"From\":[${parts.from},{\"Name\":\"subquery\",\"Expression\":{\"Subquery\":{\"Query\":${parts.inner}}},\"Type\":2}],\"Select\":[${parts.selected}],\"Where\":${parts.filter}${parts.outer_order}${parts.more}}"
+    RANKED_ENTRY.replace("<query>", query).replace("<shown>", parts.shown).replace("<format>", parts.format).replace("<id>", id)
+}
+
+priv fn ranked_box(names: str, rates: str) -> str {
+    let plain = RANKED_ENTRY.replace("<query>", r#"{"Version":2,"From":[{"Name":"s","Entity":"Sales","Type":0}],"Select":[{"Measure":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Total"},"Name":"Sales.Total"}]}"#).replace("<shown>", "Sales.Total").replace("<format>", "").replace("<id>", "Value2")
+    let conditional = r#"{"properties":{"expr":{"expr":{"Transform":{}}}},"selector":{"id":"Case"}}"#
+    let first = RANKED_RUN.replace("<id>", "Value")
+    let second = RANKED_RUN.replace("<id>", "Value3")
+    let third = RANKED_RUN.replace("<id>", "Value2")
+    "{\"visualType\":\"textbox\",\"objects\":{\"general\":[{\"properties\":{\"paragraphs\":[{\"textRuns\":[{\"cases\":[],\"defaultCase\":{\"textRuns\":[]}},{\"value\":\"\\ufeff\"}]},{\"textRuns\":[$first,{\"value\":\" led with \"},$second,{\"value\":\" of \"},$third]}]}}],\"values\":[$plain,$conditional,$rates,$names]}}"
+}
+
+priv fn whole_box() -> str { ranked_box(ranked_entry("Value", name_parts()), ranked_entry("Value3", rate_parts())) }
+
+priv fn is_read(source: str) -> bool {
+    let style = std.json.object().finish()
+    text_style(json(source), mut style)
+    assert at(style, "calculated_text").as_bool() == .Some(true)
+    assert !has(style, "inline_measure") && !has(style, "inline_measures")
+    has(style, "inline_values") && has(style, "paragraphs")
+}
+
+priv fn reads_with(parts: RankedParts, is_name: bool) -> bool {
+    if is_name { return is_read(ranked_box(ranked_entry("Value", parts), ranked_entry("Value3", rate_parts()))) }
+    is_read(ranked_box(ranked_entry("Value", name_parts()), ranked_entry("Value3", parts)))
+}
+
+priv fn keeps_selected(start: RankedParts, selected: str, is_name: bool) -> bool {
+    let parts = start.clone()
+    parts.selected = selected.clone()
+    reads_with(parts, is_name)
+}
+
+test "a text box names the first group of a measure" {
+    let style = std.json.object().finish()
+    text_style(json(whole_box()), mut style)
+    assert equal(at(style, "inline_values"), json(r#"[{"entity":"People","key":"Id","column":"Name","measure_entity":"Sales","measure":"Win Rate","direction":"desc"},{"entity":"People","key":"Id","measure_entity":"Sales","measure":"Win Rate","direction":"desc","format_string":"0.0%"},{"entity":"Sales","property":"Total"}]"#))
+    assert equal(at(style, "paragraphs"), json(r#"[{"runs":[{"text":"…","font_size_pt":10.5,"value_ref":"field:__inline_1"},{"text":" led with ","font_size_pt":10.5},{"text":"…","font_size_pt":10.5,"value_ref":"field:__inline_2"},{"text":" of ","font_size_pt":10.5},{"text":"…","font_size_pt":10.5,"measure_ref":"measure:Total"}]}]"#))
+    assert at(style, "omitted_text").as_bool() == .Some(true)
+}
+
+test "unused values need a paragraph that was left out" {
+    let conditional = r#"{"textRuns":[{"cases":[],"defaultCase":{"textRuns":[]}},{"value":"\ufeff"}]},"#
+    let whole = whole_box().replace(conditional, "")
+    assert whole != whole_box() && !is_read(whole)
+    let style = std.json.object().finish()
+    text_style(json(whole.replace(r#"{"properties":{"expr":{"expr":{"Transform":{}}}},"selector":{"id":"Case"}},"#, "")), mut style)
+    assert has(style, "inline_values") && !has(style, "omitted_text")
+    assert !is_read(whole_box().replace(r#"{"value":" of "}"#, r#"{"cases":[]}"#))
+    assert !is_read(ranked_box(ranked_entry("Value", name_parts()), ranked_entry("Value", rate_parts())))
+}
+
+test "only the exact first group query is read" {
+    let upward = RANKED_ORDER.replace(r#""Direction":2"#, r#""Direction":1"#)
+    for start in [name_parts(), rate_parts()] {
+        let is_name = start.shown == "People.Name"
+        assert reads_with(start, is_name)
+        let lowest = start.clone()
+        lowest.inner = start.inner.replace(RANKED_ORDER, upward)
+        lowest.outer_order = start.outer_order.replace(RANKED_ORDER, upward)
+        assert reads_with(lowest, is_name)
+        for change in [
+            (r#""Top":1"#, r#""Top":2"#),
+            (r#""Top":1"#, r#""Top":"1""#),
+            (r#""Version":2"#, r#""Version":1"#),
+            (r#""Version":2"#, r#""Version":2,"Where":[]"#),
+            (r#""Direction":2"#, r#""Direction":3"#),
+            (r#""Direction":2"#, r#""Direction":1"#),
+            ("Win Rate", "Goal"),
+            (RANKED_ORDER, "[]"),
+            (r#"[{"Direction":2"#, r#"[{"Direction":2,"Expression":{"Measure":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Goal"}}},{"Direction":2"#),
+            (r#"{"Measure""#, r#"{"Column""#),
+            (RANKED_KEY, "$RANKED_KEY,$RANKED_TEAMS"),
+            (r#""Property":"Id""#, r#""Property":"Team""#),
+            (r#""Entity":"People""#, r#""Entity":"Other""#),
+        ] {
+            let changed = start.clone()
+            changed.inner = start.inner.replace(change.0, change.1)
+            assert changed.inner != start.inner
+            assert !reads_with(changed, is_name)
+        }
+        for more in [r#","Top":1"#, r#","Transform":[]"#] {
+            let changed = start.clone()
+            changed.more = more.clone()
+            assert !reads_with(changed, is_name)
+        }
+        for change in [
+            (RANKED_WHERE, "[]"),
+            (r#"{"In""#, r#"{"Not":{},"In""#),
+            (r#""Source":"subquery""#, r#""Source":"p""#),
+            (r#""Property":"Id""#, r#""Property":"Team""#),
+        ] {
+            let changed = start.clone()
+            changed.filter = start.filter.replace(change.0, change.1)
+            assert changed.filter != start.filter
+            assert !reads_with(changed, is_name)
+        }
+        let opposite = start.clone()
+        opposite.outer_order = start.outer_order.replace(RANKED_ORDER, upward)
+        let repeated = start.clone()
+        repeated.from = start.from.replace(r#""Name":"s""#, r#""Name":"p""#)
+        let unnamed = start.clone()
+        unnamed.shown = "Other"
+        assert !reads_with(opposite, is_name) && !reads_with(repeated, is_name) && !reads_with(unnamed, is_name)
+    }
+    assert !is_read(whole_box().replace(r#""Function":3"#, r#""Function":4"#))
+    assert !is_read(whole_box().replace(r#"{"expr":{"Aggregation""#, r#"{"expr":{"ExprContext":{},"Aggregation""#))
+}
+
+test "other selected items are allowed only when the result cannot change" {
+    let id = RANKED_NAMES.replace(r#""Property":"Name""#, r#""Property":"Id""#)
+    let away = RANKED_NAMES.replace(r#""Source":"p""#, r#""Source":"s""#)
+    let other = RANKED_GOALS.replace("Sales.Goal", "Sales.Win Rate")
+    for case in [
+        (id.clone(), true), ("$id,$RANKED_GOALS", true), ("$id,$RANKED_TEAMS", false), (away, false),
+    ] {
+        assert keeps_selected(name_parts(), case.0, true) == case.1
+    }
+    for case in [
+        ("$RANKED_RATES,$RANKED_GOALS", true), ("$RANKED_RATES,$RANKED_TEAMS", false), ("$RANKED_RATES,$RANKED_RATES", false), (other, false),
+    ] {
+        assert keeps_selected(rate_parts(), case.0, false) == case.1
+    }
+    let parts = name_parts()
+    parts.outer_order = ""
+    assert !is_read(ranked_box(ranked_entry("Value", parts), ranked_entry("Value3", rate_parts())))
+    parts = name_parts()
+    parts.format = RANKED_FORMAT
+    assert !is_read(ranked_box(ranked_entry("Value", parts), ranked_entry("Value3", rate_parts())))
+}
+
+test "every named table must be used" {
+    let rate = rate_parts()
+    rate.outer_order = ""
+    assert is_read(ranked_box(ranked_entry("Value", name_parts()), ranked_entry("Value3", rate)))
+    let name = name_parts()
+    name.outer_order = ""
+    name.selected = RANKED_NAMES
+    assert !is_read(ranked_box(ranked_entry("Value", name), ranked_entry("Value3", rate)))
+    name.from = r#"{"Name":"p","Entity":"People","Type":0}"#
+    assert is_read(ranked_box(ranked_entry("Value", name), ranked_entry("Value3", rate)))
+}
+
+priv const EXPORTED_BOX: str = r##"{"visualType":"textbox","objects":{"values":[{"properties":{"expr":{"expr":{"Aggregation":{"Expression":{"Column":{"Expression":{"Subquery":{"Query":{"Version":2,"From":[{"Name":"k","Entity":"People","Type":0},{"Name":"m","Entity":"Sales","Type":0},{"Name":"subquery","Expression":{"Subquery":{"Query":{"Version":2,"From":[{"Name":"k","Entity":"People","Type":0},{"Name":"m","Entity":"Sales","Type":0}],"Select":[{"Column":{"Expression":{"SourceRef":{"Source":"k"}},"Property":"Id"},"Name":"People.Id"}],"OrderBy":[{"Direction":2,"Expression":{"Measure":{"Expression":{"SourceRef":{"Source":"m"}},"Property":"Total"}}}],"Top":1}}},"Type":2}],"Select":[{"Column":{"Expression":{"SourceRef":{"Source":"k"}},"Property":"Name"},"Name":"People.Name"}],"Where":[{"Condition":{"In":{"Expressions":[{"Column":{"Expression":{"SourceRef":{"Source":"k"}},"Property":"Id"}}],"Table":{"SourceRef":{"Source":"subquery"}}}}}],"OrderBy":[{"Direction":2,"Expression":{"Measure":{"Expression":{"SourceRef":{"Source":"m"}},"Property":"Total"}}}]}}},"Property":"People.Name"}},"Function":3},"Annotations":{"NaturalLanguage":{"version":1,"kind":"NaturalLanguage","annotation":{"name":"Value","utterance":"Name of the Id with the highest Total"}}}}}},"selector":{"id":"Value"}},{"properties":{"expr":{"expr":{"Aggregation":{"Expression":{"Column":{"Expression":{"Subquery":{"Query":{"Version":2,"From":[{"Name":"o","Entity":"Sales","Type":0}],"Select":[{"Measure":{"Expression":{"SourceRef":{"Source":"o"}},"Property":"Total"},"Name":"Sales.Total"}]}}},"Property":"Sales.Total"}},"Function":3},"Annotations":{"NaturalLanguage":{"version":1,"kind":"NaturalLanguage","annotation":{"name":"Value2","utterance":"Total"}}}}}},"selector":{"id":"Value2"}},{"properties":{"expr":{"expr":{"Aggregation":{"Expression":{"Column":{"Expression":{"Subquery":{"Query":{"Version":2,"From":[{"Name":"k","Entity":"People","Type":0},{"Name":"subquery","Expression":{"Subquery":{"Query":{"Version":2,"From":[{"Name":"k","Entity":"People","Type":0}],"Select":[{"Column":{"Expression":{"SourceRef":{"Source":"k"}},"Property":"Id"},"Name":"People.Id"}],"OrderBy":[{"Direction":1,"Expression":{"Measure":{"Expression":{"SourceRef":{"Source":"k"}},"Property":"Staff"}}}],"Top":1}}},"Type":2}],"Select":[{"Measure":{"Expression":{"SourceRef":{"Source":"k"}},"Property":"Staff"},"Name":"People.Staff"}],"Where":[{"Condition":{"In":{"Expressions":[{"Column":{"Expression":{"SourceRef":{"Source":"k"}},"Property":"Id"}}],"Table":{"SourceRef":{"Source":"subquery"}}}}}]}}},"Property":"People.Staff"}},"Function":3},"Annotations":{"NaturalLanguage":{"version":1,"kind":"NaturalLanguage","annotation":{"name":"Value3","utterance":"Staff of the Id with the lowest Staff"}}}}},"formatString":{"expr":{"Literal":{"Value":"'0.0%'"}}}},"selector":{"id":"Value3"}}],"general":[{"properties":{"paragraphs":[{"textRuns":[{"value":{"propertyIdentifier":{"objectName":"values","propertyName":"expr"},"selector":{"id":"Value"}}},{"value":" sold "},{"value":{"propertyIdentifier":{"objectName":"values","propertyName":"expr"},"selector":{"id":"Value2"}}},{"value":" "},{"value":{"propertyIdentifier":{"objectName":"values","propertyName":"expr"},"selector":{"id":"Value3"}}}]}]}}]}}"##
+
+test "an exported text box is read again with the same groups" {
+    let style = std.json.object().finish()
+    text_style(json(EXPORTED_BOX), mut style)
+    assert equal(at(style, "inline_values"), json(r#"[{"entity":"People","key":"Id","column":"Name","measure_entity":"Sales","measure":"Total","direction":"desc"},{"entity":"Sales","property":"Total"},{"entity":"People","key":"Id","measure_entity":"People","measure":"Staff","direction":"asc","format_string":"0.0%"}]"#))
+    assert !has(style, "omitted_text")
+}

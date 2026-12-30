@@ -228,6 +228,7 @@ function carriedProperties(
   if (!unchangedBindings) {for (const key of QUERY_METADATA_KEYS) {delete carried[key];}}
   if (!sameKind) {delete carried.pbir_visual_type;}
   if (!sameTitle) {delete carried.paragraphs;}
+  if (!sameTitle || !sameKind || !unchangedBindings) {delete carried.inline_values;}
   return carried;
 }
 

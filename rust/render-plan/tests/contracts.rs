@@ -1108,6 +1108,97 @@ fn every_visual_property_has_an_example_for_the_web_editor() {
 }
 
 #[test]
+fn ranked_text_shares_the_roles_of_plain_measures() {
+    let ranked = |position: usize| {
+        json!({"value_ref":format!("field:__inline_{position}"),"entity":"sales","key":"region",
+        "measure":"margin","direction":"desc"})
+    };
+    let mut named = ranked(1);
+    named["column"] = json!("region_name");
+    let request = |bindings: Value, values: Value| {
+        let mut input = formatted_request("text_box", bindings);
+        input["model"]["metrics"][0]["format_string"] = json!("$#,##0");
+        input["model"]["metrics"][2]["format_string"] = json!("0.0%");
+        input["model"]["entities"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"region_name","hidden":false,"expression":null}));
+        input["presentation"]["pages"][0]["visuals"][0]["properties"] =
+            json!({"inline_values":values});
+        input
+    };
+    let plain = json!([binding("revenue", "value", Value::Null, "")]);
+    let output = compile(&request(plain.clone(), json!([named, ranked(3)]))).unwrap();
+    let visual = &output["visuals"][0];
+    assert_eq!(
+        visual["data_roles"],
+        json!({"value":"field:__inline_1","value_2":"measure:revenue","value_3":"field:__inline_3"})
+    );
+    assert_eq!(
+        visual["role_formats"],
+        json!({"measure:revenue":"$#,##0","field:__inline_3":"0.0%"})
+    );
+    assert_eq!(visual["query"]["group_by"], json!([]));
+    assert_eq!(visual["query"]["from_datasource"], "sales");
+    let aliases: Vec<&str> = visual["query"]["select"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["alias"].as_str())
+        .collect();
+    assert_eq!(aliases, ["revenue", "__inline_1", "__inline_3"]);
+
+    let mut own = ranked(1);
+    own["format_string"] = json!("0%");
+    let alone = compile(&request(json!([]), json!([own]))).unwrap();
+    assert_eq!(
+        alone["visuals"][0]["role_formats"],
+        json!({"field:__inline_1":"0%"})
+    );
+
+    let mut calculated = request(json!([]), json!([ranked(1)]));
+    calculated["model"]["entities"][0]["fields"][0]["expression"] = json!({"kind":"literal","name":"","entity":"","value":"a","data_type":"string","op":"","distinct":false,"children":[]});
+    let output = compile(&calculated).unwrap();
+    assert_eq!(output["visuals"][0]["query"], Value::Null);
+    assert_eq!(
+        output["visuals"][0]["data_roles"],
+        json!({"value":"field:__inline_1"})
+    );
+
+    let changed = |key: &str, value: Value| {
+        let mut entry = ranked(1);
+        entry[key] = value;
+        json!([entry])
+    };
+    let nine: Vec<Value> = (1..=9).map(ranked).collect();
+    for (bindings, values) in [
+        (json!([]), json!([])),
+        (json!([]), json!(nine)),
+        (json!([]), json!([ranked(2)])),
+        (plain.clone(), json!([ranked(3)])),
+        (json!([]), json!([ranked(1), ranked(1)])),
+        (json!([]), json!([ranked(2), ranked(1)])),
+        (json!([]), changed("value_ref", json!("field:__inline_01"))),
+        (json!([]), changed("direction", json!("down"))),
+        (json!([]), changed("key", json!(""))),
+        (json!([]), changed("column", Value::Null)),
+        (json!([]), changed("query", json!({}))),
+        (
+            json!([binding("revenue", "tooltip", Value::Null, "")]),
+            json!([ranked(1)]),
+        ),
+    ] {
+        assert!(
+            compile(&request(bindings, values.clone())).is_err(),
+            "{values}"
+        );
+    }
+    let mut table = request(json!([]), json!([ranked(1)]));
+    table["presentation"]["pages"][0]["visuals"][0]["intent"] = json!("table");
+    assert!(compile(&table).is_err());
+}
+
+#[test]
 fn tab_order_is_independent_of_geometry() {
     let mut input = formatted_request(
         "table",
@@ -1233,6 +1324,69 @@ fn cell_formats_accept_only_bound_style_shapes_and_solid_colors() {
         json!({"measure:revenue":{"scale":{"min":"#000000","max":"#FFFFFF","query":"raw"}}}),
     ] {
         assert!(drawn(invalid).is_err());
+    }
+}
+
+#[test]
+fn cell_icons_accept_only_closed_bounded_rules() {
+    let drawn = |icons: Value| {
+        let mut input = formatted_request(
+            "table",
+            json!([binding("revenue", "value", Value::Null, "")]),
+        );
+        let formats = json!({"measure:revenue": {
+            "bars": {"positive":"#00aaff"},
+            "scale": {"min":"#FFFFFF", "max":"#D4EDFC"},
+            "icons": icons
+        }});
+        input["presentation"]["pages"][0]["visuals"][0]["properties"] =
+            json!({"display_style": {"cell_formats": formats}});
+        compile(&input)
+            .map(|output| output["visuals"][0]["cell_formats"]["measure:revenue"]["icons"].clone())
+    };
+    let rule = json!({"icon":"A1","gte":{"percent":0.5}});
+    for layout in ["before", "after", "only"] {
+        let icons = json!({"layout":layout,"rules":[
+            {"icon":"SignalBarFull","gte":{"percent":1}},
+            {"icon":"Circle25","gt":{"percent":0},"lte":{"value":-2.5}},
+            {"icon":"x","lt":{"value":100}}
+        ]});
+        assert_eq!(drawn(icons.clone()).expect("cell icons"), icons);
+    }
+    let longest = format!("A{}", "b".repeat(63));
+    let full = vec![json!({"icon":longest,"lt":{"value":1}}); 16];
+    assert!(drawn(json!({"layout":"before","rules":full})).is_ok());
+    for invalid in [
+        json!(null),
+        json!({}),
+        json!({"rules":[rule]}),
+        json!({"layout":"Before","rules":[rule]}),
+        json!({"layout":"before","rules":[]}),
+        json!({"layout":"before","rules":rule}),
+        json!({"layout":"before","rules":vec![rule.clone(); 17]}),
+        json!({"layout":"before","rules":[rule],"align":"top"}),
+    ] {
+        assert!(drawn(invalid.clone()).is_err(), "{invalid}");
+    }
+    for invalid in [
+        json!({"icon":"A"}),
+        json!({"gte":{"value":1}}),
+        json!({"icon":"","gte":{"value":1}}),
+        json!({"icon":"1A","gte":{"value":1}}),
+        json!({"icon":"A-b","gte":{"value":1}}),
+        json!({"icon":format!("{longest}b"),"gte":{"value":1}}),
+        json!({"icon":"A","gt":{"value":1},"gte":{"value":1}}),
+        json!({"icon":"A","lt":{"value":1},"lte":{"value":1}}),
+        json!({"icon":"A","gte":{"value":1},"color":"#000000"}),
+        json!({"icon":"A","gte":1}),
+        json!({"icon":"A","gte":{}}),
+        json!({"icon":"A","gte":{"value":"1"}}),
+        json!({"icon":"A","gte":{"percent":1.01}}),
+        json!({"icon":"A","gte":{"percent":-0.01}}),
+        json!({"icon":"A","gte":{"percent":0.5,"value":1}}),
+    ] {
+        let icons = json!({"layout":"before","rules":[rule, invalid]});
+        assert!(drawn(icons).is_err(), "{invalid}");
     }
 }
 

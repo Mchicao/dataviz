@@ -1210,3 +1210,130 @@ fn textbox_queries_only_one_verified_inline_measure() {
         }
     }
 }
+
+fn ranked_text(change: impl Fn(String) -> String) -> Value {
+    let style = r#","pbix_style":{"calculated_text":true,"omitted_text":true,"inline_values":[{"entity":"Region","key":"Rank","column":"Name","measure_entity":"Sales","measure":"Other","direction":"desc"},{"entity":"Sales","property":"Total","format_string":"$0"},{"entity":"Region","key":"Rank","measure_entity":"Sales","measure":"Other","direction":"desc","format_string":"0.0%"},{"entity":"Region","key":"Kind","measure_entity":"Sales","measure":"Total","direction":"asc"}],"paragraphs":[{"runs":[{"text":"…","value_ref":"field:__inline_1"},{"text":" of "},{"text":"…","measure_ref":"measure:Total"}]},{"runs":[{"text":"…","value_ref":"field:__inline_3"},{"text":"…","value_ref":"field:__inline_4"}]}]}"#;
+    let request = REQUEST
+        .replace("NATIVE", "textbox")
+        .replace("BINDINGS", "")
+        .replace("ORDER", style)
+        .replace(
+            r#""parameters":[]"#,
+            r#""unique_keys":{"Region":["Rank"]},"parameters":[]"#,
+        );
+    let request = change(request);
+    serde_json::from_slice(&dataviz_powerbi_compiler::run(request.as_bytes())).unwrap()
+}
+
+#[test]
+fn a_text_box_queries_the_first_group_next_to_plain_measures() {
+    let output = ranked_text(|request| request);
+    let visual = &output["body"]["visuals"][0];
+    assert_eq!(
+        visual["data_roles"],
+        json!({"value":"field:__inline_1","value_2":"measure:Total","value_3":"field:__inline_3","value_4":"field:__inline_4"})
+    );
+    assert_eq!(
+        visual["role_formats"],
+        json!({"measure:Total":"$0","field:__inline_3":"0.0%","field:__inline_4":"0"})
+    );
+    let query = &visual["query"];
+    assert_eq!(query["from_datasource"], "Sales");
+    assert_eq!(query["group_by"], json!([]));
+    let select: Vec<_> = query["select"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["alias"].as_str().unwrap(), named(&item["expression"])))
+        .collect();
+    let kept = |key: &str, measure: &str, order: &str| {
+        format!(
+            "among_values({key},top_values(filter_values(table_values({key}),({measure},)),,{order}))"
+        )
+    };
+    let best = kept("Rank", "Other", "descending(Other)");
+    let least = kept("Kind", "Total", "Total");
+    assert_eq!(
+        select,
+        [
+            ("Total", "Total".to_owned()),
+            (
+                "__inline_1",
+                format!("add_filter(min_values(row_value(Name),table_values(Name)),{best})")
+            ),
+            ("__inline_3", format!("add_filter(Other,{best})")),
+            ("__inline_4", format!("add_filter(Total,{least})")),
+        ]
+    );
+    let shown = &output["presentation"]["pages"][0]["visuals"][0];
+    assert_eq!(
+        shown["properties"]["inline_values"],
+        json!([
+            {"value_ref":"field:__inline_1","entity":"Region","key":"Rank","column":"Name","measure":"Other","direction":"desc"},
+            {"value_ref":"field:__inline_3","entity":"Region","key":"Rank","measure":"Other","direction":"desc","format_string":"0.0%"},
+            {"value_ref":"field:__inline_4","entity":"Region","key":"Kind","measure":"Total","direction":"asc","format_string":"0"},
+        ])
+    );
+    assert_eq!(shown["bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["bindings"][0]["binding_id"], "p::v::value_2_0");
+    let text = output.to_string();
+    assert!(text.contains("part of its narrative was not imported"));
+    assert!(!text.contains("shows “…” instead"));
+}
+
+#[test]
+fn ranked_text_is_left_out_unless_the_model_proves_it() {
+    let replaced = |from: &'static str, to: &'static str| {
+        ranked_text(move |request| request.replace(from, to))
+    };
+    for (from, to) in [
+        (
+            r#""unique_keys":{"Region":["Rank"]}"#,
+            r#""unique_keys":{"Region":["Name"]}"#,
+        ),
+        (r#""unique_keys":{"Region":["Rank"]},"#, ""),
+        (
+            r#"{"name":"Rank","expr":null}"#,
+            r#"{"name":"Rank","expr":1}"#,
+        ),
+        (
+            r#"{"name":"Name","expr":null}"#,
+            r#"{"name":"Name","expr":1}"#,
+        ),
+        (r#""measure":"Other""#, r#""measure":"Mixed""#),
+        (r#""measure":"Other""#, r#""measure":"Absent""#),
+        (
+            r#""measure_entity":"Sales""#,
+            r#""measure_entity":"Region""#,
+        ),
+        (r#""key":"Kind""#, r#""key":"Absent""#),
+        (r#""key":"Kind""#, r#""key":" ""#),
+        (r#""direction":"asc""#, r#""direction":"up""#),
+        (
+            r#""column":"Name""#,
+            r#""column":"Name","format_string":"0""#,
+        ),
+        ("field:__inline_3", "field:__inline_2"),
+        (r#","value_ref":"field:__inline_4""#, ""),
+        (
+            r#""value_ref":"field:__inline_4""#,
+            r#""value_ref":"field:__inline_4","measure_ref":"measure:Total""#,
+        ),
+        (
+            r#""pbix_style":{"#,
+            r#""pbix_style":{"inline_measures":[],"#,
+        ),
+        (
+            r#""pbix_bindings":[]"#,
+            r#""pbix_query_shape_unsupported":true"#,
+        ),
+    ] {
+        let output = replaced(from, to);
+        let visual = &output["body"]["visuals"][0];
+        assert_eq!(visual["query"], Value::Null, "{from} {to}");
+        assert!(
+            output.to_string().contains("shows “…” instead"),
+            "{from} {to}"
+        );
+    }
+}

@@ -27,6 +27,7 @@ function summarizeVisualContext(
   const allowedFields = fields && fields.length > 0 ? new Set(fields) : null;
   for (const [key, rawVal] of Object.entries(results)) {
     const cleanKey = key.replace(/^(field|measure|entity):/, '');
+    if (/^__inline_\d+$/.test(cleanKey)) {continue;}
     if (allowedFields && !allowedFields.has(cleanKey) && !allowedFields.has(key)) {continue;}
     const val = Array.isArray(rawVal) ? rawVal[0] : rawVal;
     if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {

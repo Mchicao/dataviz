@@ -1887,6 +1887,91 @@ mod tests {
         );
     }
 
+    fn first(key: Value, column: Option<Value>, measure: Value, descending: bool) -> Value {
+        let known = compare("ne", measure.clone(), literal(Value::Null));
+        let rows = modify("table_values", "", "", json!([key]));
+        let competing = modify("filter_values", "", "", json!([rows, known]));
+        let order = if descending {
+            modify("descending", "", "", json!([measure]))
+        } else {
+            measure.clone()
+        };
+        let top = modify(
+            "top_values",
+            "",
+            "",
+            json!([competing, literal(json!(1)), order]),
+        );
+        let kept = modify("among_values", "", "", json!([key, top]));
+        let shown = column.map_or(measure, |column| {
+            let value = modify("row_value", "", "", json!([column]));
+            let rows = modify("table_values", "", "", json!([column]));
+            modify("min_values", "", "", json!([value, rows]))
+        });
+        modify("add_filter", "", "", json!([shown, kept]))
+    }
+
+    #[tokio::test]
+    async fn the_first_group_shows_its_name_and_the_measure_of_every_tied_key() {
+        let item = field("Product", "Item");
+        let color = field("Product", "Color");
+        let launched = field("Product", "Launched");
+        let over_amount =
+            |low: i64| json!([{"op":"gte","values":[low],"expression":field("Sales", "Amount")}]);
+        let in_month =
+            |month: &str| json!([{"op":"eq","values":[month],"expression":field("Date", "Month")}]);
+        for (filters, descending, expected) in [
+            (
+                json!([]),
+                true,
+                json!({"name":"red","value":30,"tied":"blue","rows":4,"day":"2023-01-01"}),
+            ),
+            (
+                json!([]),
+                false,
+                json!({"name":"blue","value":5,"tied":"blue","rows":4,"day":"2023-01-02"}),
+            ),
+            (
+                over_amount(5),
+                false,
+                json!({"name":"red","value":30,"tied":"red","rows":2,"day":"2023-01-01"}),
+            ),
+            (
+                in_month("03"),
+                true,
+                json!({"name":"blue","value":4,"tied":"blue","rows":1,"day":"2023-01-02"}),
+            ),
+            (
+                in_month("04"),
+                true,
+                json!({"name":null,"value":null,"tied":null,"rows":null,"day":null}),
+            ),
+        ] {
+            let count = rows_of("Sales");
+            let measures = [
+                (
+                    "name",
+                    first(color.clone(), Some(color.clone()), total(), descending),
+                ),
+                ("value", first(color.clone(), None, total(), descending)),
+                (
+                    "tied",
+                    first(item.clone(), Some(color.clone()), count.clone(), descending),
+                ),
+                ("rows", first(item.clone(), None, count, descending)),
+                (
+                    "day",
+                    first(item.clone(), Some(launched.clone()), total(), descending),
+                ),
+            ];
+            assert_eq!(
+                run(json!([]), filters.clone(), &measures).await,
+                Some(json!([expected])),
+                "{filters} {descending}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn ties_share_a_rank_and_stay_in_the_top_rows() {
         let month = field("Date", "Month");

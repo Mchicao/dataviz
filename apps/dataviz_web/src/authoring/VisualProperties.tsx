@@ -286,7 +286,7 @@ export default function VisualProperties({ canvas, isPowerBi, model, planned, se
     const assigned = wellValue(well);
     const unassigned = well.optional || !assigned ? <option disabled={!well.optional} value="">{tr('— Sin asignar —', '— Unassigned —')}</option> : null;
     const available = well.source === 'fields' ? fields : [...metrics, ...numericFields];
-    const retained = assigned && !available.some((option) => option.ref === assigned)
+    const retained = assigned && !/^field:__inline_\d+$/.test(assigned) && !available.some((option) => option.ref === assigned)
       ? <option disabled value={assigned}>{metricOf(assigned)?.label ?? fields.find((field) => field.ref === assigned)?.label ?? nameOf(assigned)}</option>
       : null;
     const taken = new Set(isAnalysisKind(selected.kind)
@@ -356,7 +356,7 @@ export default function VisualProperties({ canvas, isPowerBi, model, planned, se
 
       {selected.kind === 'shape' && <FigureProperties figure={selected.figure ?? { form: 'rectangle' }} key={selected.id} onChange={(figure) => patchSelected({ figure }, tr('Cambiar forma', 'Change shape'))} />}
 
-      {selected.kind !== 'shape' && <section className="dv-property-section">
+      {selected.kind !== 'shape' && !Object.values(selected.data_roles).some((ref) => /^field:__inline_\d+$/.test(ref)) && <section className="dv-property-section">
         <h2>{tr('Campos del visual', 'Visual fields')}</h2>
         {shownWells.map((well) => (
           <label key={`${well.role}-${well.label}`}>

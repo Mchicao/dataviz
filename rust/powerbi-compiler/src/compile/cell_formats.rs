@@ -3,6 +3,12 @@ use crate::pbir_format::{bool_literal, integer_literal, solid_color};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
+const RULES: [(&str, &str, &str); 3] = [
+    ("bars", "columnFormatting", "dataBars"),
+    ("scale", "values", "backColor"),
+    ("icons", "values", "icon"),
+];
+
 fn only<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     let map = value.as_object()?;
     if map.len() != 1 {
@@ -53,9 +59,17 @@ fn reference(
         .then_some(key)
 }
 
-fn color(expr: &Value) -> Option<&str> {
+fn quoted(expr: &Value) -> Option<&str> {
     let token = only(only(expr, "Literal")?, "Value")?.as_str()?;
-    let hex = token.strip_prefix('\'')?.strip_suffix('\'')?;
+    token.strip_prefix('\'')?.strip_suffix('\'')
+}
+
+fn is_own(expr: &Value, field: &Value) -> bool {
+    expr == field || *expr == json!({"SelectRef":{"Field":field}})
+}
+
+fn color(expr: &Value) -> Option<&str> {
+    let hex = quoted(expr)?;
     (hex.len() == 7 && hex.starts_with('#') && hex[1..].bytes().all(|b| b.is_ascii_hexdigit()))
         .then_some(hex)
 }
@@ -84,10 +98,7 @@ fn bars(value: &Value) -> Option<Value> {
 
 fn scale(value: &Value, field: &Value) -> Option<Value> {
     let rule = only(solid_expr(value)?, "FillRule")?;
-    let input = &rule["Input"];
-    if rule.as_object()?.len() != 2
-        || (input != field && only(only(input, "SelectRef")?, "Field")? != field)
-    {
+    if rule.as_object()?.len() != 2 || !is_own(&rule["Input"], field) {
         return None;
     }
     let gradient = only(&rule["FillRule"], "linearGradient2")?;
@@ -106,6 +117,101 @@ fn scale(value: &Value, field: &Value) -> Option<Value> {
     Some(out)
 }
 
+fn is_column_edge(value: &Value, field: &Value, function: u64) -> bool {
+    let rows = &value["ScopedEval"]["Expression"]["Aggregation"]["Expression"];
+    let input = &rows["ScopedEval"]["Expression"];
+    let expected = json!({"ScopedEval":{
+        "Expression":{"Aggregation":{
+            "Expression":{"ScopedEval":{"Expression":input,"Scope":[{"AllRolesRef":{}}]}},
+            "Function":function
+        }},
+        "Scope":[]
+    }});
+    is_own(input, field) && *value == expected
+}
+
+fn icon_limit(value: &Value, field: &Value) -> Option<Value> {
+    if let Some(range) = only(value, "RangePercent") {
+        return (range.as_object()?.len() == 3
+            && is_column_edge(&range["Min"], field, 3)
+            && is_column_edge(&range["Max"], field, 4))
+        .then(|| json!({"percent":range["Percent"]}));
+    }
+    let number = only(only(value, "Literal")?, "Value")?
+        .as_str()?
+        .strip_suffix(['D', 'L', 'M'])?
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())?;
+    Some(json!({"value":number}))
+}
+
+fn icon_bound(condition: &Value, field: &Value) -> Option<(&'static str, Value)> {
+    let comparison = only(condition, "Comparison")?;
+    if comparison.as_object()?.len() != 3 || !is_own(&comparison["Left"], field) {
+        return None;
+    }
+    let bound = match comparison["ComparisonKind"].as_u64()? {
+        1 => "gt",
+        2 => "gte",
+        3 => "lt",
+        4 => "lte",
+        _ => return None,
+    };
+    Some((bound, icon_limit(&comparison["Right"], field)?))
+}
+
+fn icon_rule(case: &Value, field: &Value) -> Option<Value> {
+    let condition = &case["Condition"];
+    if case.as_object()?.len() != 2 {
+        return None;
+    }
+    let mut rule = Map::from_iter([("icon".to_owned(), json!(quoted(&case["Value"])?))]);
+    let parts = match only(condition, "And") {
+        Some(both) if both.as_object()?.len() == 2 => vec![&both["Left"], &both["Right"]],
+        Some(_) => return None,
+        None => vec![condition],
+    };
+    for part in parts {
+        let (bound, limit) = icon_bound(part, field)?;
+        if rule.insert(bound.to_owned(), limit).is_some() {
+            return None;
+        }
+    }
+    Some(Value::Object(rule))
+}
+
+fn icons(value: &Value, field: &Value) -> Option<Value> {
+    let mut layout = "before";
+    for (key, option) in value.as_object()? {
+        match key.as_str() {
+            "kind" if option == "Icon" => {}
+            "layout" => {
+                layout = match quoted(only(option, "expr")?)? {
+                    "Before" => "before",
+                    "After" => "after",
+                    "IconOnly" => "only",
+                    _ => return None,
+                }
+            }
+            "verticalAlignment"
+                if matches!(quoted(only(option, "expr")?)?, "Top" | "Middle" | "Bottom") => {}
+            "value" => {}
+            _ => return None,
+        }
+    }
+    let rules = only(
+        only(only(&value["value"], "expr")?, "Conditional")?,
+        "Cases",
+    )?
+    .as_array()?
+    .iter()
+    .map(|case| icon_rule(case, field))
+    .collect::<Option<Vec<_>>>()?;
+    let icons = json!({"layout":layout,"rules":rules});
+    (value["kind"] == "Icon" && dataviz_render_plan::fits_cell_icons(&icons)).then_some(icons)
+}
+
 pub(super) fn cell_formats(
     entries: &[Value],
     tokens: &Tokens,
@@ -115,14 +221,15 @@ pub(super) fn cell_formats(
 ) -> Option<Value> {
     let mut cells = Map::new();
     let mut seen = HashSet::new();
-    for entry in entries {
-        let properties = &entry["properties"];
-        let (kind, value) = match entry["card"].as_str() {
-            Some("columnFormatting") => ("bars", &properties["dataBars"]),
-            Some("values") if properties.get("backColor").is_some() => {
-                ("scale", &properties["backColor"])
-            }
-            _ => continue,
+    for (entry, (kind, card, name)) in entries
+        .iter()
+        .flat_map(|entry| RULES.map(|rule| (entry, rule)))
+    {
+        let Some(value) = entry["properties"]
+            .get(name)
+            .filter(|_| entry["card"] == card)
+        else {
+            continue;
         };
         let selector = &entry["selector"];
         if selector["data"] == json!([{"dataViewWildcard":{"matchingOption":2}}]) {
@@ -144,10 +251,10 @@ pub(super) fn cell_formats(
         if !detail {
             continue;
         }
-        let format = if kind == "bars" {
-            bars(value)
-        } else {
-            scale(value, field)
+        let format = match kind {
+            "bars" => bars(value),
+            "scale" => scale(value, field),
+            _ => icons(value, field),
         };
         if let Some(format) = format {
             cells.entry(key).or_insert_with(|| json!({}))[kind] = format;

@@ -24,7 +24,7 @@ use dataviz_service_migration::{
         TemplateReport,
     },
     pyjson::repr_character,
-    render_plan::{bridged_lookups, direct_lookups, filter_reach, related_lookups},
+    render_plan::{bridged_lookups, direct_lookups, filter_reach, related_lookups, unique_keys},
     source_ast::{POWER_BI, SCHEMA_VERSION as SOURCE_AST_SCHEMA_VERSION, SourceAst, SourceNode},
 };
 use dataviz_service_pbix as pbix;
@@ -1149,6 +1149,7 @@ fn build_model_request(model: &Value, tables: &mut TextTables) -> ServiceResult<
         "relationships": relationships,
         "lookups": lookups,
         "filter_reach": reach,
+        "unique_keys": unique_keys(model),
         "entities": entities,
         "metrics": metrics,
         "parameters": parameters,

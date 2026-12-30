@@ -8,7 +8,7 @@ use crate::ports::PbipNote;
 use crate::powerbi_runtime::warning;
 use crate::tableau_titles::FieldTitles;
 
-const CHANGES: [(&str, &str); 34] = [
+const CHANGES: [(&str, &str); 35] = [
     ("missing_field", "fields without data on {} visuals"),
     ("aggregation", "the aggregation of a field on {} visuals"),
     ("color", "colors by a parameter on {} visuals"),
@@ -41,6 +41,7 @@ const CHANGES: [(&str, &str); 34] = [
         "hidden_sort",
         "the order of {} visuals sorted by a field they do not show",
     ),
+    ("inline_text", "calculated values in the text of {} visuals"),
     ("forecast", "forecasts on {} visuals"),
     ("filter", "{} filters"),
     (

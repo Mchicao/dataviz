@@ -1,8 +1,13 @@
 mod aggregations;
 mod compiler;
+mod inline_values;
 mod stacking;
 pub use aggregations::add_role_aggregations;
 pub use compiler::{SHARED_FORMAT_KINDS, analysis_plan, needs_operands, role_formats, role_labels};
+pub use inline_values::{
+    MAX_INLINE_VALUES, RankedValue, check_inline_values, inline_reference, inline_roles,
+    ranked_values,
+};
 pub use stacking::{Layer, stacking};
 
 use serde::de::{MapAccess, Visitor};
@@ -833,6 +838,9 @@ pub fn reads_rows_only(filters: &[Value]) -> bool {
     !filters.iter().any(reads_aggregate)
 }
 
+pub const RANKED_FACTS: &str =
+    "a ranked value over several related facts has no exact query translation";
+
 pub const HIDDEN_RANKING: &str =
     "ranking by a field outside the visual has no exact query translation";
 
@@ -902,7 +910,7 @@ fn check_native_formatting(value: &Value) -> Result<()> {
     Ok(())
 }
 
-pub const VISUAL_PROPERTIES: [&str; 13] = [
+pub const VISUAL_PROPERTIES: [&str; 14] = [
     "shape",
     "map_style",
     "image",
@@ -916,6 +924,7 @@ pub const VISUAL_PROPERTIES: [&str; 13] = [
     "keep_blank_rows",
     "display_style",
     "native_formatting",
+    "inline_values",
 ];
 
 const SECONDARY_ROLES: [&str; 6] = ["series", "color", "column", "tooltip", "size", "label"];
@@ -1088,6 +1097,48 @@ fn is_solid(value: &Value) -> bool {
     is_hex_color(value) && value.as_str().is_some_and(|color| color.len() == 7)
 }
 
+const MAX_CELL_ICONS: usize = 16;
+
+fn is_icon_name(value: &Value) -> bool {
+    value.as_str().is_some_and(|name| {
+        name.len() <= 64
+            && name.starts_with(|first: char| first.is_ascii_alphabetic())
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+fn is_icon_limit(limit: &Value) -> bool {
+    let number = |key: &str| limit[key].as_f64().filter(|number| number.is_finite());
+    limit.as_object().is_some_and(|map| map.len() == 1)
+        && (number("value").is_some()
+            || number("percent").is_some_and(|share| (0.0..=1.0).contains(&share)))
+}
+
+fn is_icon_rule(rule: &Value) -> bool {
+    let bounds = ["gt", "gte", "lt", "lte"];
+    let Ok(entries) = keys(rule, &["icon"], &bounds) else {
+        return false;
+    };
+    let has = |key: &str| entries.contains_key(key);
+    is_icon_name(&rule["icon"])
+        && entries.len() > 1
+        && !(has("gt") && has("gte"))
+        && !(has("lt") && has("lte"))
+        && bounds
+            .iter()
+            .all(|key| entries.get(*key).is_none_or(is_icon_limit))
+}
+
+pub fn fits_cell_icons(icons: &Value) -> bool {
+    keys(icons, &["layout", "rules"], &[]).is_ok()
+        && ["before", "after", "only"]
+            .iter()
+            .any(|layout| icons["layout"] == *layout)
+        && icons["rules"].as_array().is_some_and(|rules| {
+            (1..=MAX_CELL_ICONS).contains(&rules.len()) && rules.iter().all(is_icon_rule)
+        })
+}
+
 fn check_cell_formats(formats: &Value) -> Result<()> {
     let entries = formats.as_object().ok_or("cell formats")?;
     if !(1..=MAX_FORMATTING_ENTRIES).contains(&entries.len()) {
@@ -1095,7 +1146,7 @@ fn check_cell_formats(formats: &Value) -> Result<()> {
     }
     for (field, format) in entries {
         if !matches!(field.split_once(':'), Some(("field" | "measure", name)) if !name.is_empty() && !name.contains(['\r', '\n']))
-            || keys(format, &[], &["bars", "scale"])?.is_empty()
+            || keys(format, &[], &["bars", "scale", "icons"])?.is_empty()
         {
             return Err("cell format".into());
         }
@@ -1116,6 +1167,9 @@ fn check_cell_formats(formats: &Value) -> Result<()> {
             {
                 return Err("cell scale".into());
             }
+        }
+        if !format.get("icons").is_none_or(fits_cell_icons) {
+            return Err("cell icons".into());
         }
     }
     Ok(())
@@ -1563,6 +1617,7 @@ fn validate(request: &Value) -> Result<()> {
                 if let Some(entries) = visual["properties"].get("native_formatting") {
                     check_native_formatting(entries)?;
                 }
+                check_inline_values(visual)?;
                 if visual["properties"]
                     .get("keep_blank_rows")
                     .is_some_and(|flag| flag != true)

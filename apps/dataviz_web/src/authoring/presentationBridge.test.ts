@@ -189,8 +189,15 @@ describe('presentation bridge query metadata on save', () => {
     const [visual] = base.pages[0].visuals;
     const styled = (cell_formats: unknown) => ({ ...visual, properties: { ...visual.properties, display_style: { cell_formats } } });
     const bars = { negative: '#ff0011', positive: '#00aaff', reverse: false };
+    const icons = {
+      layout: 'before' as const,
+      rules: [
+        { gte: { percent: 0.75 }, icon: 'SignalBarFull' },
+        { gte: { percent: 0.25 }, icon: 'Circle25', lt: { percent: 0.75 } },
+      ],
+    };
     const scale = { max: '#D4EDFC', min: '#FFFFFF', null_as_zero: true };
-    const cell_formats = { 'measure:Revenue': { bars, scale } };
+    const cell_formats = { 'measure:Revenue': { bars, icons, scale } };
     base.pages[0].visuals = [styled(cell_formats)];
     expect(() => validateCanonicalPresentationIR(base)).not.toThrow();
     const saved = updatePresentationIRFromSnapshot(base, presentationFromIR(base), 'doc');
@@ -198,7 +205,20 @@ describe('presentation bridge query metadata on save', () => {
     const rebound = visualToIR({ ...layout('matrix'), data_roles: { value: 'measure:Profit' } }, styled(cell_formats));
     expect(rebound.properties.display_style).toBeUndefined();
     expect(base.pages[0].visuals[0].properties.display_style).toEqual({ cell_formats });
-    for (const invalid of [{}, { bars: { positive: 'url(invalid)' } }, { bars: { ...bars, token: 'x' } }, { scale: { ...scale, null_as_zero: 1 } }]) {
+    for (const invalid of [
+      {},
+      { bars: { positive: 'url(invalid)' } },
+      { bars: { ...bars, token: 'x' } },
+      { icons: { layout: 'side', rules: icons.rules } },
+      { icons: { layout: 'before', rules: [] } },
+      { icons: { layout: 'before', rules: [{ icon: 'SignalBarFull' }] } },
+      { icons: { layout: 'before', rules: [{ gt: { percent: 0.1 }, gte: { percent: 0.2 }, icon: 'SignalBarFull' }] } },
+      { icons: { layout: 'before', rules: [{ gte: { percent: 1.5 }, icon: 'SignalBarFull' }] } },
+      { icons: { layout: 'before', rules: [{ gte: { percent: 0.5, value: 1 }, icon: 'SignalBarFull' }] } },
+      { icons: { layout: 'before', rules: [{ gte: { value: 1 }, icon: '1BadIcon' }] } },
+      { icons: { layout: 'before', rules: [{ gte: { value: 1 }, icon: 'SignalBarFull', token: 'x' }] } },
+      { scale: { ...scale, null_as_zero: 1 } },
+    ]) {
       expect(() => validateCanonicalVisual(styled({ 'measure:Revenue': invalid }))).toThrow(/cell_formats/);
     }
   });
@@ -294,5 +314,78 @@ describe('presentation bridge preserves canonical fields on save', () => {
     expect(saved.properties).not.toHaveProperty('query_limit');
     expect(saved.properties.source_object_id).toBe('obj-1');
     expect(() => validateCanonicalVisual(saved)).not.toThrow();
+  });
+});
+
+describe('presentation bridge inline ranked text metadata', () => {
+  const inline_values = [
+    { value_ref: 'field:__inline_1', entity: 'Sales', key: 'Manager', column: 'Manager', measure: 'Close %', direction: 'desc' },
+    { value_ref: 'field:__inline_2', entity: 'Sales', key: 'Manager', measure: 'Close %', direction: 'desc', format_string: '0.0%' },
+  ];
+  const paragraphs = [{
+    runs: [
+      { bold: true, text: '…', value_ref: 'field:__inline_1' },
+      { text: ' had the highest Close % at ' },
+      { text: '…', value_ref: 'field:__inline_2' },
+    ],
+  }];
+
+  function rankedBox(): CanonicalVisualPresentation {
+    const base = visualToIR({ ...layout('text_box'), data_roles: {}, title: '… had the highest Close % at …' });
+    return { ...base, properties: { ...base.properties, inline_values, paragraphs } };
+  }
+
+  it('keeps paragraphs and inline_values unchanged when text is not edited and drops both on text edit or kind change', () => {
+    const base = rankedBox();
+    expect(() => validateCanonicalVisual(base)).not.toThrow();
+    const shown = visualFromIR(base);
+    expect(shown.data_roles).toEqual({});
+
+    const moved = visualToIR({ ...shown, geometry: { ...shown.geometry, x: 50 } }, base);
+    expect(moved.properties.paragraphs).toEqual(paragraphs);
+    expect(moved.properties.inline_values).toEqual(inline_values);
+    expect(() => validateCanonicalVisual(moved)).not.toThrow();
+
+    const edited = visualToIR({ ...shown, title: 'Custom note' }, base);
+    expect(edited.properties).not.toHaveProperty('paragraphs');
+    expect(edited.properties).not.toHaveProperty('inline_values');
+    expect(() => validateCanonicalVisual(edited)).not.toThrow();
+
+    const switched = visualToIR({ ...shown, kind: 'bar' }, base);
+    expect(switched.properties).not.toHaveProperty('inline_values');
+    expect(() => validateCanonicalVisual(switched)).not.toThrow();
+  });
+
+  it('validates inline_values and paragraph value_ref strictly against the backend contract', () => {
+    const base = rankedBox();
+    const entry = inline_values[1];
+    const withProps = (properties: Record<string, unknown>, extra: Partial<CanonicalVisualPresentation> = {}) => ({
+      ...base, ...extra, properties: { ...base.properties, ...properties },
+    });
+    const nine = Array.from({ length: 9 }, (_, index) => ({ ...entry, value_ref: `field:__inline_${index + 1}` }));
+    for (const bad of [
+      withProps({ inline_values: [] }),
+      withProps({ inline_values: null }),
+      withProps({ inline_values: nine }),
+      withProps({ inline_values: [{ ...entry, value_ref: 'field:__inline_2' }] }),
+      withProps({ inline_values: [{ ...entry, value_ref: 'field:__inline_1' }, { ...entry, value_ref: 'field:__inline_1' }] }),
+      withProps({ inline_values: [{ ...entry, value_ref: 'field:__inline_2' }, { ...entry, value_ref: 'field:__inline_1' }] }),
+      withProps({ inline_values: [{ ...entry, value_ref: 'field:__inline_0' }] }),
+      withProps({ inline_values: [{ ...entry, value_ref: 'field:__inline_01' }] }),
+      withProps({ inline_values: [{ ...entry, direction: 'down' }] }),
+      withProps({ inline_values: [{ ...entry, key: ' ' }] }),
+      withProps({ inline_values: [{ ...entry, column: 'Manager' }] }),
+      withProps({ inline_values: [{ ...entry, column: null }] }),
+      withProps({ inline_values: [{ ...entry, format_string: '0'.repeat(257) }] }),
+      withProps({ inline_values: [{ ...entry, query: {} }] }),
+      withProps({ inline_values: [{ ...entry, value_ref: 'field:__inline_1' }] }, { intent: 'table' }),
+      withProps({ inline_values: [{ ...entry, value_ref: 'field:__inline_1' }] }, {
+        bindings: [{ binding_id: 'b1', field_name: 'Sales', role: 'tooltip', aggregation: null, format_string: null, display_name: 'Sales', sort_order: null }],
+      }),
+      withProps({ paragraphs: [{ runs: [{ measure_ref: 'measure:Sales', text: '…', value_ref: 'field:__inline_1' }] }] }),
+      withProps({ paragraphs: [{ runs: [{ text: '…', value_ref: 'field:Manager' }] }] }),
+    ]) {
+      expect(() => validateCanonicalVisual(bad)).toThrow();
+    }
   });
 });

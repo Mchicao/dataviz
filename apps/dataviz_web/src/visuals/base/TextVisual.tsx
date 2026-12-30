@@ -3,16 +3,25 @@ import type { InterpretedRole, InterpretedVisual, TextParagraph, TextRun } from 
 import type { VisualProps } from './types';
 import { FittedText } from './FittedText';
 import { useMeasuredSize } from './measuredSize';
-import { columnForRef, formatScalar, roleFormat, scalarForRef } from './data';
+import { formatScalar, roleFormat, scalarForRef } from './data';
 import { isOpaqueHex } from './surfaceContrast';
 
 const LINE = 1.15;
 const MAX_FONT = 16;
 const MIN_FONT = 9;
 const MEASURE_PREFIX = 'measure:';
+const INLINE_VALUE = /^field:__inline_[1-8]$/;
+const DECIMAL = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
-function isMeasureRef(ref: string | undefined): ref is string {
-  return typeof ref === 'string' && ref.startsWith(MEASURE_PREFIX) && ref.length > MEASURE_PREFIX.length;
+function slotRef(run: TextRun): { kind: 'measure' | 'value'; ref: string } | null | undefined {
+  const { measure_ref: measure, value_ref: value } = run;
+  if (measure === undefined && value === undefined) {return undefined;}
+  if (measure !== undefined && value !== undefined) {return null;}
+  if (measure !== undefined) {
+    return typeof measure === 'string' && measure.startsWith(MEASURE_PREFIX) && measure.length > MEASURE_PREFIX.length
+      ? { kind: 'measure', ref: measure } : null;
+  }
+  return typeof value === 'string' && INLINE_VALUE.test(value) ? { kind: 'value', ref: value } : null;
 }
 
 export function textFontSize(text: string, width: number, height: number): number {
@@ -48,7 +57,7 @@ function withRuns(paragraphs: readonly TextParagraph[]): React.ReactNode {
             fontStyle: run.italic ? 'italic' : 'normal',
             fontWeight: run.bold ? 700 : 400,
             textDecoration: run.underline ? 'underline' : undefined,
-          }}>{run.measure_ref === undefined ? withLinks(run.text) : run.text}</span>
+          }}>{run.measure_ref === undefined && run.value_ref === undefined ? withLinks(run.text) : run.text}</span>
         );
       })}
     </span>
@@ -62,24 +71,39 @@ function resolveParagraphs(
   roles: readonly InterpretedRole[],
 ): readonly TextParagraph[] | undefined {
   if (!source || !slots.length || slots.length > 8 || roles.length !== slots.length) {return source;}
-  const pending = new Set(slots.map((slot) => slot.measure_ref));
-  if (pending.size !== slots.length || slots.some((slot) => slot.text !== '…')) {return source;}
+  const pending = new Map<string, 'measure' | 'value'>();
+  for (const slot of slots) {
+    const parsed = slotRef(slot);
+    if (!parsed || slot.text !== '…' || pending.has(parsed.ref)) {return source;}
+    pending.set(parsed.ref, parsed.kind);
+  }
   const formatted = new Map<string, string>();
   for (const { ref, data } of roles) {
-    if (!isMeasureRef(ref) || !pending.delete(ref) || data === undefined) {return source;}
-    if (Array.isArray(data) && data.length !== 1) {return source;}
-    const row = Array.isArray(data) ? data[0] : undefined;
-    if (row && typeof row === 'object' && !Object.hasOwn(row, ref)) {return source;}
-    const scalar = row && typeof row === 'object' ? row[ref] : columnForRef(ref, data)[0];
+    const kind = pending.get(ref);
+    if (!kind || !pending.delete(ref) || data === undefined) {return source;}
+    if (Array.isArray(data)) {
+      if (data.length !== 1) {return source;}
+    } else if (data !== null && typeof data === 'object') {return source;}
+    const entry = Array.isArray(data) ? data[0] : data;
+    if (entry !== null && typeof entry === 'object' && (Array.isArray(entry) || !Object.hasOwn(entry, ref))) {return source;}
+    const scalar = entry !== null && typeof entry === 'object' ? entry[ref] : entry;
+    if (scalar !== null && scalar !== undefined && typeof scalar === 'object') {return source;}
     if (scalar === null || scalar === undefined || scalar === '' || (typeof scalar === 'number' && !Number.isFinite(scalar))) {continue;}
-    const format = slots.length === 1 ? roleFormat(visual, ref) : visual.role_formats?.[ref];
-    formatted.set(ref, formatScalar(scalar, ref, format));
+    if (kind === 'value') {
+      const format = visual.role_formats?.[ref];
+      const numeric = format && typeof scalar === 'string' && DECIMAL.test(scalar.trim()) ? Number(scalar) : scalar;
+      formatted.set(ref, format ? formatScalar(numeric, ref, format) : String(scalar));
+    } else {
+      const format = slots.length === 1 ? roleFormat(visual, ref) : visual.role_formats?.[ref];
+      formatted.set(ref, formatScalar(scalar, ref, format));
+    }
   }
   if (formatted.size === 0) {return source;}
   return source.map((paragraph) => ({
     ...paragraph,
     runs: paragraph.runs.map((run) => {
-      const text = run.measure_ref === undefined ? undefined : formatted.get(run.measure_ref);
+      const ref = run.measure_ref ?? run.value_ref;
+      const text = ref === undefined ? undefined : formatted.get(ref);
       return text === undefined ? run : { ...run, text };
     }),
   }));
@@ -88,7 +112,7 @@ function resolveParagraphs(
 export const TextVisual: React.FC<VisualProps> = ({ visual }) => {
   const { ref: frame, width, height, measured } = useMeasuredSize();
   const source = visual.look?.paragraphs;
-  const slots = source?.flatMap(({ runs }) => runs.filter((run) => run.measure_ref !== undefined)) ?? [];
+  const slots = source?.flatMap(({ runs }) => runs.filter((run) => run.measure_ref !== undefined || run.value_ref !== undefined)) ?? [];
   const roles = Object.values(visual.roles);
   const paragraphs = resolveParagraphs(visual, source, slots, roles);
   const values = slots.length ? [] : roles

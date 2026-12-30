@@ -65,6 +65,7 @@ const changes = new Map([
   ['visual', 'Gráficos que cambian de tipo'],
   ['unreadable', 'Gráficos con ajustes que no se pudieron leer; sus números pueden cambiar'],
   ['hidden_sort', 'Gráficos que pierden el orden por un campo que no muestran'],
+  ['inline_text', 'Textos que pierden valores calculados'],
   ['forecast', 'Gráficos sin pronóstico'],
   ['filter', 'Filtros omitidos'],
   ['formula_blank', 'Campos calculados con parte de la fórmula en blanco'],

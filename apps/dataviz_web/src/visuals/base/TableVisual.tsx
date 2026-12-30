@@ -6,7 +6,8 @@ import { tr } from '../../uiText';
 import { refNames, useChartMarks, visualSid } from './chartPrimitives';
 import { inkOn } from './markPrimitives';
 import { measureColor } from './measureColor';
-import { cellFormat, EXACT_NUMBER } from './cellFormat';
+import { cellFormat, cellIcon, EXACT_NUMBER } from './cellFormat';
+import { renderCellValue } from './cellIcons';
 import { linkFor } from './imageLink';
 import { displayTitle } from './title';
 import { useVisualWindow } from './useVisualWindow';
@@ -41,6 +42,10 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, tota
   const [start, setStart] = React.useState(0);
   const source = Object.values(first.roles)[0]?.data;
   React.useLayoutEffect(() => setStart(0), [source]);
+  const isPowerBi = Boolean(visual.clustered_measures);
+  const background = visual.properties?.background_color;
+  const hasBands = isPowerBi && (background === undefined || background === 'transparent' || /^#fff(?:fff)?(?:ff)?$/i.test(String(background)));
+  const totalCell = isPowerBi && visual.properties?.bold !== false ? boldTotalStyle : totalStyle;
   const title = paging && visual.title === 'tableEx' ? '' : displayTitle(visual.title, visual.name);
   const entries = Object.entries(visual.roles);
   const twins = visual.kind === 'table' ? entries.filter(([name, role]) => /^color(?:_\d+)?$/.test(name) && entries.some(([other, { ref }]) => other !== name && !other.startsWith('color') && ref === role.ref)) : [];
@@ -48,8 +53,10 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, tota
   const incomplete = footer || (visual.row_limited && visual === first);
   const cols = entries.filter((entry) => !twins.includes(entry)).map(([roleName, role]) => {
     const values = columnForRef(role.ref, role.data);
+    const format = incomplete ? undefined : visual.cell_formats?.[role.ref];
     return {
-      paint: cellFormat(incomplete ? undefined : visual.cell_formats?.[role.ref], values),
+      icon: cellIcon(format, values),
+      paint: cellFormat(format, values),
       key: roleName,
       name: visual.role_labels?.[role.ref] ?? (paging || visual.kind === 'matrix' || visual.kind === 'custom_visual' || visual.kind === 'map'
         || ('value_2' in visual.roles && /^value(?:_\d+)?$/.test(roleName))
@@ -160,7 +167,7 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, tota
     return (
       <tr
         aria-rowindex={scrollable ? i + 2 : undefined}
-        style={scrollable ? { height: rowHeight } : undefined}
+        style={{ ...(scrollable && { height: rowHeight }), ...(hasBands && !isSelected && i % 2 === 1 && bandStyle) }}
         aria-selected={isSelected || undefined}
         className={isSelected ? 'dv-table-row--selected' : undefined}
         data-dv-mark={activate ? `${i}:${String(selectableValue)}` : undefined}
@@ -179,11 +186,12 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, tota
       >
         {cols.map((c) => {
           const text = formatCell(c.values[i], formatOf(c), c.ref);
-          const paint = isSelected ? undefined : c.paint(c.values[i]);
-          const tint = isSelected || paint?.backgroundColor ? undefined : shadeStyle(tints.get(c.ref)?.fillAt(i));
+          const tintFill = isSelected ? undefined : tints.get(c.ref)?.fillAt(i);
+          const paint = isSelected ? undefined : c.paint(c.values[i], tintFill);
+          const tint = isSelected || paint?.backgroundColor ? undefined : shadeStyle(tintFill);
           return (
             <td key={c.key} style={{ ...align(c.alignRight, cellStyle), ...tint, ...paint }} title={text}>
-              {linkFor(c.values[i]) ?? text}
+              {renderCellValue(linkFor(c.values[i]) ?? text, c.icon(c.values[i]))}
             </td>
           );
         })}
@@ -240,7 +248,7 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, tota
               <tfoot>
                 <tr>
                   {cols.map((c) => (
-                    <td key={c.key} style={align(c.alignRight, totalStyle)}>
+                    <td key={c.key} style={align(c.alignRight, totalCell)}>
                       {c === labelled ? 'Total' : formatCell(total?.[c.ref] ?? '', formatOf(c), c.ref)}
                     </td>
                   ))}
@@ -385,6 +393,9 @@ const cellStyle: React.CSSProperties = {
 const totalStyle: React.CSSProperties = {
   ...cellStyle, background: 'var(--dv-card-bg, #fff)', borderTop: '1px solid var(--dv-card-border, #d8e0e7)', bottom: 0, fontWeight: 600, position: 'sticky',
 };
+
+const boldTotalStyle: React.CSSProperties = { ...totalStyle, fontWeight: 700 };
+const bandStyle: React.CSSProperties = { backgroundColor: 'var(--dv-row-band, #f3f2f1)' };
 
 const align = (numeric: boolean, style: React.CSSProperties): React.CSSProperties => (
   numeric ? { ...style, textAlign: 'right' } : style

@@ -103,6 +103,8 @@ export function decimalNumbers(data: InterpretedRole['data']): InterpretedRole['
 function pickRenderProperties(properties: VisualRenderProperties | undefined): VisualRenderProperties | undefined {
   if (!properties) {return undefined;}
   const picked: VisualRenderProperties = {};
+  if (properties.background_color !== undefined) {picked.background_color = properties.background_color;}
+  if (properties.bold !== undefined) {picked.bold = properties.bold;}
   if (properties.show_category_labels !== undefined) {picked.show_category_labels = properties.show_category_labels;}
   if (properties.show_data_labels !== undefined) {picked.show_data_labels = properties.show_data_labels;}
   return Object.keys(picked).length > 0 ? picked : undefined;

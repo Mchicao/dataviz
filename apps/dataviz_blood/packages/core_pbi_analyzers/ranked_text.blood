@@ -1,0 +1,208 @@
+namespace dv.core_pbi_analyzers
+
+priv const MAX_INLINE_VALUES: u64 = 8
+
+priv struct FirstGroup {
+    key: (str, str)
+    measure: (str, str)
+    direction: str
+}
+
+priv struct Sources {
+    entities: Vec<(str, str)>
+    subquery: Option<(str, std.json.Value)>
+}
+
+priv fn is_ranked(value: std.json.Value) -> bool { has(value, "key") }
+
+priv fn inline_values(single: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !is_text(at(single, "visualType"), "textbox") { return .None }
+    let objects = at(single, "objects")
+    let _ = only_item(at(objects, "general"))?
+    let found = text_box(single)?
+    let runs: Vec<std.json.Value> = []
+    for line in found.lines {
+        for candidate in list_or_empty(at(line.paragraph, "textRuns")) {
+            if has(candidate, "cases") { return .None }
+            if at(candidate, "value").as_str().is_none() { runs.push(candidate.clone()) }
+        }
+    }
+    let entries = list(at(objects, "values"))?
+    if runs.len() > MAX_INLINE_VALUES || runs.len() > entries.len() { return .None }
+    if runs.len() != entries.len() && !found.omits_lines { return .None }
+    let values: Vec<std.json.Value> = []
+    let names = std.BTreeSet.new<str>()
+    for run in runs {
+        let selector = along(run, ["value", "selector"])
+        let matching: Vec<std.json.Value> = []
+        for candidate in entries {
+            if equal(at(candidate, "selector"), selector) { matching.push(candidate.clone()) }
+        }
+        if matching.len() != 1 { return .None }
+        let value = inline_value(run, matching[0])?
+        if !is_ranked(value) && !names.insert(std.text.ascii_lower_str(at(value, "property").as_str()?)) { return .None }
+        values.push(value)
+    }
+    .Some(values)
+}
+
+priv fn inline_value(run: std.json.Value, entry: std.json.Value) -> Option<std.json.Value> {
+    let shown = at(run, "value")
+    let target = at(shown, "propertyIdentifier")
+    let selector = at(shown, "selector")
+    let _ = filled_text(at(selector, "id"))?
+    if !has_only_keys(run, ["value", "textStyle"]) || !has_only_keys(shown, ["propertyIdentifier", "selector"]) { return .None }
+    if !has_only_keys(target, ["objectName", "propertyName"]) || !has_only_keys(selector, ["id"]) { return .None }
+    if !is_text(at(target, "objectName"), "values") || !is_text(at(target, "propertyName"), "expr") { return .None }
+
+    let properties = at(entry, "properties")
+    if !has_only_keys(entry, ["properties", "selector"]) || !equal(at(entry, "selector"), selector) { return .None }
+    if !has_only_keys(properties, ["expr", "formatString"]) || !has_only_keys(at(properties, "expr"), ["expr"]) { return .None }
+    if has(properties, "formatString") && along(properties, ["formatString", "expr", "Literal", "Value"]).as_str().is_none() { return .None }
+
+    let expr = along(properties, ["expr", "expr"])
+    let aggregation = at(expr, "Aggregation")
+    let column = along(aggregation, ["Expression", "Column"])
+    let subquery = along(column, ["Expression", "Subquery"])
+    let query = at(subquery, "Query")
+    if !has_only_keys(expr, ["Aggregation", "Annotations"]) || !has_only_keys(aggregation, ["Expression", "Function"]) { return .None }
+    if !is_number(at(aggregation, "Function"), 3) || !has_only_keys(at(aggregation, "Expression"), ["Column"]) { return .None }
+    if !has_only_keys(column, ["Expression", "Property"]) || !has_only_keys(at(column, "Expression"), ["Subquery"]) { return .None }
+    if !has_only_keys(subquery, ["Query"]) || !is_number(at(query, "Version"), 2) { return .None }
+
+    let name = filled_text(at(column, "Property"))?
+    let is_plain = has_only_keys(query, ["Version", "From", "Select"])
+    let value = if is_plain { inline_measure(query, name)? } else { inline_rank(query, name)? }
+    if has(value, "column") && has(properties, "formatString") { return .None }
+    if along(properties, ["formatString", "expr", "Literal", "Value"]).as_str() is .Some(raw) && raw.len() <= 256 {
+        value = with_member(value, "format_string", text(theme_unquote(raw)))
+    }
+    .Some(value)
+}
+
+priv fn inline_measure(query: std.json.Value, shown: str) -> Option<std.json.Value> {
+    let source = only_item(at(query, "From"))?
+    let selected = only_item(at(query, "Select"))?
+    let measure = at(selected, "Measure")
+    let alias = filled_text(at(source, "Name"))?
+    if !has_only_keys(source, ["Name", "Entity", "Type"]) || (has(source, "Type") && !is_number(at(source, "Type"), 0)) { return .None }
+    if !has_only_keys(selected, ["Measure", "Name", "NativeReferenceName"]) || !has_only_keys(measure, ["Expression", "Property"]) { return .None }
+    if filled_text(at(selected, "Name"))? != shown { return .None }
+    if !equal(at(measure, "Expression"), record([("SourceRef", record([("Source", text(alias))]))])) { return .None }
+    .Some(record([("entity", text(filled_text(at(source, "Entity"))?)), ("property", text(filled_text(at(measure, "Property"))?))]))
+}
+
+priv fn read_sources(from: std.json.Value) -> Option<Sources> {
+    let entities: Vec<(str, str)> = []
+    let subquery: Option<(str, std.json.Value)> = .None
+    let aliases = std.BTreeSet.new<str>()
+    for source in list(from)? {
+        let alias = filled_text(at(source, "Name"))?
+        if !aliases.insert(alias.clone()) { return .None }
+        if has(source, "Entity") {
+            if !has_only_keys(source, ["Name", "Entity", "Type"]) || (has(source, "Type") && !is_number(at(source, "Type"), 0)) { return .None }
+            entities.push((alias, filled_text(at(source, "Entity"))?))
+        } else {
+            let expression = at(source, "Expression")
+            let nested = at(expression, "Subquery")
+            if subquery.is_some() || !has_only_keys(source, ["Name", "Expression", "Type"]) || !is_number(at(source, "Type"), 2) { return .None }
+            if !has_only_keys(expression, ["Subquery"]) || !has_only_keys(nested, ["Query"]) { return .None }
+            subquery = .Some((alias, at(nested, "Query")))
+        }
+    }
+    .Some(Sources { entities, subquery })
+}
+
+priv fn source_property(sources: Sources, mut used: std.BTreeSet<str>, expression: std.json.Value, kind: str) -> Option<(str, str)> {
+    let found = at(expression, kind)
+    let owner = at(found, "Expression")
+    let reference = at(owner, "SourceRef")
+    if !has_only_keys(found, ["Expression", "Property"]) || !has_only_keys(owner, ["SourceRef"]) || !has_only_keys(reference, ["Source"]) { return .None }
+    let alias = filled_text(at(reference, "Source"))?
+    let name = filled_text(at(found, "Property"))?
+    for entity in sources.entities {
+        if entity.0 == alias {
+            used.insert(alias)
+            return .Some((entity.1.clone(), name))
+        }
+    }
+    .None
+}
+
+priv fn source_order(sources: Sources, mut used: std.BTreeSet<str>, orders: std.json.Value) -> Option<((str, str), str)> {
+    let order = only_item(orders)?
+    let expression = at(order, "Expression")
+    if !has_only_keys(order, ["Direction", "Expression"]) || !has_only_keys(expression, ["Measure"]) { return .None }
+    let direction = ""
+    if is_number(at(order, "Direction"), 1) { direction = "asc" }
+    if is_number(at(order, "Direction"), 2) { direction = "desc" }
+    if direction.is_empty() { return .None }
+    .Some((source_property(sources, mut used, expression, "Measure")?, direction))
+}
+
+priv fn first_group(query: std.json.Value) -> Option<FirstGroup> {
+    if !has_only_keys(query, ["Version", "From", "Select", "OrderBy", "Top"]) { return .None }
+    if !is_number(at(query, "Version"), 2) || !is_number(at(query, "Top"), 1) { return .None }
+    let sources = read_sources(at(query, "From"))?
+    let selected = only_item(at(query, "Select"))?
+    let _ = filled_text(at(selected, "Name"))?
+    if sources.subquery.is_some() || !has_only_keys(selected, ["Column", "Name", "NativeReferenceName"]) { return .None }
+    let used = std.BTreeSet.new<str>()
+    let key = source_property(sources, mut used, selected, "Column")?
+    let order = source_order(sources, mut used, at(query, "OrderBy"))?
+    if used.len() != sources.entities.len() { return .None }
+    .Some(FirstGroup { key, measure: order.0, direction: order.1 })
+}
+
+priv fn inline_rank(query: std.json.Value, shown: str) -> Option<std.json.Value> {
+    if !has_only_keys(query, ["Version", "From", "Select", "Where", "OrderBy"]) { return .None }
+    let sources = read_sources(at(query, "From"))?
+    let subquery = sources.subquery?
+    let group = first_group(subquery.1)?
+    let used = std.BTreeSet.new<str>()
+    let filter = only_item(at(query, "Where"))?
+    let condition = along(filter, ["Condition", "In"])
+    let filtered = only_item(at(condition, "Expressions"))?
+    if !has_only_keys(filter, ["Condition"]) || !has_only_keys(at(filter, "Condition"), ["In"]) { return .None }
+    if !has_only_keys(condition, ["Expressions", "Table"]) || !has_only_keys(filtered, ["Column"]) { return .None }
+    if !equal(at(condition, "Table"), record([("SourceRef", record([("Source", text(subquery.0))]))])) { return .None }
+    if source_property(sources, mut used, filtered, "Column")? != group.key { return .None }
+    let is_ordered = has(query, "OrderBy")
+    if is_ordered {
+        let order = source_order(sources, mut used, at(query, "OrderBy"))?
+        if order.0 != group.measure || order.1 != group.direction { return .None }
+    }
+
+    let names = std.BTreeSet.new<str>()
+    let target: Option<(str, (str, str))> = .None
+    let other_columns = false
+    let other_measures = false
+    for selected in list(at(query, "Select"))? {
+        let name = filled_text(at(selected, "Name"))?
+        let kind = if has(selected, "Column") { "Column" } else { "Measure" }
+        if !names.insert(name.clone()) || !has_only_keys(selected, [kind.clone(), "Name", "NativeReferenceName"]) { return .None }
+        let property = source_property(sources, mut used, selected, kind)?
+        if kind == "Column" && property.0 != group.key.0 { return .None }
+        if name == shown {
+            target = .Some((kind, property))
+        } else if kind == "Column" {
+            other_columns = true
+        } else {
+            other_measures = true
+        }
+    }
+    let found = target?
+    let is_column = found.0 == "Column"
+    if is_column {
+        if (other_columns && found.1.1 == group.key.1) || (other_measures && !is_ordered) { return .None }
+    } else if found.1 != group.measure || other_columns {
+        return .None
+    }
+    if used.len() != sources.entities.len() { return .None }
+    let value = record([
+        ("entity", text(group.key.0)), ("key", text(group.key.1)), ("measure_entity", text(group.measure.0)),
+        ("measure", text(group.measure.1)), ("direction", text(group.direction)),
+    ])
+    if is_column { value = with_member(value, "column", text(found.1.1)) }
+    .Some(value)
+}

@@ -1,0 +1,65 @@
+namespace dv.render_plan
+
+priv const RANKED_SAMPLE: str = r#"{"value_ref":"field:__inline_<n>","entity":"sales","key":"region","measure":"margin","direction":"desc"}"#
+priv const REGION_NAME: str = r#",{"name":"region_name","hidden":false,"expression":null}"#
+
+priv fn ranked_at(position: u64) -> str { RANKED_SAMPLE.replace("<n>", "$position") }
+
+priv fn ranked_text_box(intent: str, bindings: str, values: str) -> Synthetic {
+    let metrics = "${metric("revenue", "$$#,##0", total())},${metric("cost", "", total())},${metric("margin", "0.0%", total())}"
+    let out = formatted_with("table", bindings, metrics)
+    out.entities = entity("sales", "$FIELDS$AMOUNT$REGION_NAME")
+    out.presentation = page(intent, "{\"inline_values\":[$values]}", bindings)
+    out
+}
+
+test "ranked text shares the roles of plain measures" {
+    let plain = bind("revenue", "value", "", "")
+    let named = ranked_at(1).replace("\"measure\"", "\"column\":\"region_name\",\"measure\"")
+    let visual = at(compiled(source_of(ranked_text_box("text_box", plain, "$named,${ranked_at(3)}")))?, "visuals/0")
+    assert shows(visual, "data_roles", r#"{"value":"field:__inline_1","value_2":"measure:revenue","value_3":"field:__inline_3"}"#)?
+    assert shows(visual, "role_formats", r#"{"measure:revenue":"$#,##0","field:__inline_3":"0.0%"}"#)?
+    assert shows(visual, "query/group_by", "[]")? && shows(visual, "query/from_datasource", "\"sales\"")?
+    assert at(visual, "query/select").len() == 3
+    for (index, alias) in [("0", "revenue"), ("1", "__inline_1"), ("2", "__inline_3")] {
+        assert shows(visual, "query/select/$index/alias", "\"$alias\"")?
+    }
+    let measure = node("measure_ref", "margin", "", "", "")
+    let key = node("field_ref", "region", "sales", "", "")
+    let column = node("field_ref", "region_name", "sales", "", "")
+    let known = node("binary", "", "", "ne", "$measure,${node("literal", "", "", "", "")}")
+    let one = node("literal", "", "", "", "").replace("\"value\":null", "\"value\":1")
+    let competing = node("modify", "filter_values", "", "", "${node("modify", "table_values", "", "", key)},$known")
+    let top = node("modify", "top_values", "", "", "$competing,$one,${node("modify", "descending", "", "", measure)}")
+    let kept = node("modify", "among_values", "", "", "$key,$top")
+    let shown = node("modify", "min_values", "", "", "${node("modify", "row_value", "", "", column)},${node("modify", "table_values", "", "", column)}")
+    assert shows(visual, "query/select/1/expression", node("modify", "add_filter", "", "", "$shown,$kept"))?
+    assert shows(visual, "query/select/2/expression", node("modify", "add_filter", "", "", "$measure,$kept"))?
+}
+
+test "one ranked value keeps its own format and falls back without a query" {
+    let own = ranked_at(1).replace("\"desc\"", "\"desc\",\"format_string\":\"0%\"")
+    assert shows(compiled(source_of(ranked_text_box("text_box", "", own)))?, "visuals/0/role_formats", r#"{"field:__inline_1":"0%"}"#)?
+    let calculated = ranked_text_box("text_box", "", ranked_at(1))
+    calculated.entities = entity("sales", "{\"name\":\"region\",\"hidden\":false,\"expression\":${node("literal", "", "", "", "")}}$AMOUNT")
+    let visual = at(compiled(source_of(calculated))?, "visuals/0")
+    assert at(visual, "query").is_null()
+    assert shows(visual, "data_roles", r#"{"value":"field:__inline_1"}"#)?
+}
+
+test "ranked text accepts only its closed shape" {
+    let plain = bind("revenue", "value", "", "")
+    let one = ranked_at(1)
+    let nine: Vec<str> = []
+    for i in 0..9u64 { nine.push(ranked_at(i + 1)) }
+    assert !refused(source_of(ranked_text_box("text_box", "", one)))?
+    for (bindings, values) in [
+        ("", ""), ("", std.text.join(nine, ",")), ("", ranked_at(2)), (plain, ranked_at(3)), ("", "$one,$one"), ("", "${ranked_at(2)},$one"),
+        ("", one.replace("__inline_1", "__inline_01")), ("", one.replace("desc", "down")), ("", one.replace("\"region\"", "\"\"")),
+        ("", one.replace("\"desc\"", "\"desc\",\"column\":null")), ("", one.replace("\"desc\"", "\"desc\",\"query\":{}")),
+        ("", one.replace("\"desc\"", "\"desc\",\"column\":\"region_name\",\"format_string\":\"0\"")), (bind("revenue", "tooltip", "", ""), one.clone()),
+    ] {
+        assert refused(source_of(ranked_text_box("text_box", bindings, values)))?
+    }
+    assert refused(source_of(ranked_text_box("table", "", one)))?
+}

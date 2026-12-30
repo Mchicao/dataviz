@@ -80,7 +80,9 @@ export function remoteCanvasRender(
   const results: Record<string, QueryResults> = {};
   const analysis: { spec: VisualSpec; data?: QueryResults }[] = [];
   const states = presentation.visuals.map((visual, index): RemoteVisualDataState => {
-    if (visual.kind === 'shape' || (visual.kind === 'text_box' && !Object.keys(visual.data_roles).length)) {
+    const hasDynamicText = visual.kind === 'text_box' && visual.look_title === visual.title
+      && Boolean(visual.look?.paragraphs?.some(({ runs }) => runs.some((run) => run.measure_ref !== undefined || run.value_ref !== undefined)));
+    if (visual.kind === 'shape' || (visual.kind === 'text_box' && !Object.keys(visual.data_roles).length && !hasDynamicText)) {
       visuals.push(local.visuals[index]);
       return 'ready';
     }

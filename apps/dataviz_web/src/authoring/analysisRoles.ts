@@ -95,10 +95,11 @@ function uprightRoles(roles: Readonly<Record<string, string>>, numericRefs: read
 export function rolesForKindChange(
   fromKind: string,
   toKind: string,
-  roles: Readonly<Record<string, string>>,
+  rawRoles: Readonly<Record<string, string>>,
   categoricalFields: readonly string[] = [],
   numericRefs: readonly string[] = [],
 ): Record<string, string> {
+  const roles = Object.fromEntries(Object.entries(rawRoles).filter(([, ref]) => !/^field:__inline_\d+$/.test(ref)));
   if (BAR_KINDS.has(fromKind) && !BAR_KINDS.has(toKind)) {
     return rolesForKindChange('column', toKind, uprightRoles(roles, numericRefs), categoricalFields, numericRefs);
   }

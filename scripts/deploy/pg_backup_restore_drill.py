@@ -83,6 +83,7 @@ PG_ENV = {
     "sslrootcert": "PGSSLROOTCERT",
     "sslcert": "PGSSLCERT",
     "sslkey": "PGSSLKEY",
+    "gssencmode": "PGGSSENCMODE",
 }
 
 
@@ -96,6 +97,7 @@ def _parameters(dsn: str) -> dict[str, str]:
     if (
         params.keys() - PG_ENV.keys()
         or "hostaddr" in params
+        or "gssencmode" in params
         or not params.get("user")
         or not params.get("host")
         or "," in params["host"]
@@ -123,6 +125,7 @@ def _parameters(dsn: str) -> dict[str, str]:
     )
     if check.returncode:
         raise PostgresTransportError(check.stderr.strip())
+    params["gssencmode"] = "disable"
     return params
 
 

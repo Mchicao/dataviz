@@ -103,8 +103,26 @@ export interface FigureSpec {
   readonly text?: string | null;
 }
 
+export type CellIconBound =
+  | { readonly percent: number; readonly value?: never }
+  | { readonly value: number; readonly percent?: never };
+
+export interface CellIconRule {
+  readonly icon: string;
+  readonly gt?: CellIconBound;
+  readonly gte?: CellIconBound;
+  readonly lt?: CellIconBound;
+  readonly lte?: CellIconBound;
+}
+
+export interface CellIcons {
+  readonly layout: 'before' | 'after' | 'only';
+  readonly rules: readonly CellIconRule[];
+}
+
 export interface CellFormat {
   readonly bars?: { readonly positive: string; readonly negative?: string; readonly reverse?: boolean };
+  readonly icons?: CellIcons;
   readonly scale?: { readonly min: string; readonly max: string; readonly null_as_zero?: boolean };
 }
 
@@ -122,6 +140,7 @@ export interface PlanStyle {
 export interface TextRun {
   readonly text: string;
   readonly measure_ref?: string;
+  readonly value_ref?: string;
   readonly bold?: boolean;
   readonly color?: string;
   readonly font_family?: string;

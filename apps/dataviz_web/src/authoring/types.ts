@@ -1630,6 +1630,31 @@ function hasCarrierKey(value: unknown): boolean {
   return isRecord(value) && Object.entries(value).some(([key, item]) => FORBIDDEN_CARRIER_KEYS.has(key) || hasCarrierKey(item));
 }
 
+const INLINE_VALUE_KEYS = new Set(['value_ref', 'entity', 'key', 'column', 'measure', 'direction', 'format_string']);
+const INLINE_VALUE_REF = /^field:__inline_([1-8])$/;
+
+function inlineValuePositions(value: unknown): number[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 8) {return null;}
+  const positions: number[] = [];
+  let previous = 0;
+  for (const entry of value) {
+    if (!isRecord(entry) || Object.keys(entry).some((key) => !INLINE_VALUE_KEYS.has(key))) {return null;}
+    const filled = (key: string) => typeof entry[key] === 'string' && entry[key].trim().length > 0;
+    const match = typeof entry.value_ref === 'string' ? INLINE_VALUE_REF.exec(entry.value_ref) : null;
+    if (!match || !filled('entity') || !filled('key') || !filled('measure')
+      || (entry.direction !== 'asc' && entry.direction !== 'desc')) {return null;}
+    const hasColumn = Object.hasOwn(entry, 'column');
+    const hasFormat = Object.hasOwn(entry, 'format_string');
+    if (hasColumn && (!filled('column') || hasFormat)) {return null;}
+    if (hasFormat && (!filled('format_string') || (entry.format_string as string).length > 256)) {return null;}
+    const position = Number(match[1]);
+    if (position <= previous) {return null;}
+    previous = position;
+    positions.push(position);
+  }
+  return positions;
+}
+
 function validateSafeProperties(props: unknown, context: string): Record<string, unknown> {
   if (!isRecord(props)) {throw new Error(`${context} properties must be an object`);}
   for (const k of Object.keys(props)) {
@@ -1679,13 +1704,25 @@ function validateSafeProperties(props: unknown, context: string): Record<string,
       for (const line of v) {validateSafeProperties(line, `${context} ${k}`);}
       continue;
     }
+    if (context === 'visual' && k === 'inline_values') {
+      if (!inlineValuePositions(v)) {throw new TypeError('Invalid visual inline_values');}
+      continue;
+    }
     if (k === 'paragraphs' && Array.isArray(v)) {
       for (const paragraph of v) {
         const record: Record<string, unknown> = isRecord(paragraph) ? paragraph : {};
         const { runs, ...style } = record;
         if (!Array.isArray(runs)) {throw new Error(`${context} ${k} must list runs`);}
         validateSafeProperties(style, `${context} ${k}`);
-        for (const run of runs) {validateSafeProperties(run, `${context} ${k}`);}
+        for (const run of runs) {
+          const safe = validateSafeProperties(run, `${context} ${k}`);
+          if (safe.measure_ref !== undefined && safe.value_ref !== undefined) {
+            throw new Error(`${context} ${k} run cannot carry both measure_ref and value_ref`);
+          }
+          if (safe.value_ref !== undefined && (typeof safe.value_ref !== 'string' || !INLINE_VALUE_REF.test(safe.value_ref))) {
+            throw new Error(`${context} ${k} run has invalid value_ref`);
+          }
+        }
       }
       continue;
     }
@@ -1797,6 +1834,19 @@ export function validateCanonicalVisual(payload: unknown): CanonicalVisualPresen
   }
   if (payload.properties !== undefined) {
     const properties = validateSafeProperties(payload.properties, 'visual');
+    if (properties.inline_values !== undefined) {
+      const positions = inlineValuePositions(properties.inline_values);
+      const list = bindings as Record<string, unknown>[];
+      const count = list.length + (positions?.length ?? 0);
+      const plain = list.every((binding) => (
+        binding.role === 'value'
+        && (binding.aggregation === null || binding.aggregation === undefined)
+        && (binding.sort_order === null || binding.sort_order === undefined)
+      ));
+      if (!positions || payload.intent !== 'text_box' || count > 8 || positions[positions.length - 1] > count || !plain) {
+        throw new TypeError('Invalid visual inline_values');
+      }
+    }
     const rawCustomSpec = properties.custom_visual_spec;
     if (payload.intent === 'custom_visual') {
       if (rawCustomSpec !== undefined && rawCustomSpec !== null) {

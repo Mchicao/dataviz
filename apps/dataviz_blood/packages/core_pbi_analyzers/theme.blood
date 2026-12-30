@@ -7,7 +7,6 @@ priv const MAX_COLOR_TEXT: u64 = 64
 priv const TEXT_BOX_SIZE_PT: f64 = 10.5
 priv const MAX_TRANSPARENCY_TEXT: u64 = 32
 priv const MAX_THEME_NAME: u64 = 128
-priv const MAX_INLINE_MEASURES: u64 = 8
 
 priv fn theme_unquote(raw: str) -> str {
     if raw.len() >= 2 && raw.starts_with("'") && raw.ends_with("'") {
@@ -143,18 +142,6 @@ priv fn container_title_properties(single: std.json.Value) -> std.json.Value {
     at(head(at(container, "title")), "properties")
 }
 
-priv struct InlineMeasure {
-    entity: str
-    property: str
-    format_string: Option<str>
-}
-
-priv fn inline_value(measure: InlineMeasure) -> std.json.Value {
-    let inline = record([("entity", text(measure.entity)), ("property", text(measure.property))])
-    if measure.format_string is .Some(found) { inline = with_member(inline, "format_string", text(found)) }
-    inline
-}
-
 priv fn has_only_keys(value: std.json.Value, allowed: [str]) -> bool {
     let .Object { keys, .. } = value else { return false }
     for i in 0..keys.len() {
@@ -174,77 +161,7 @@ priv fn filled_text(value: std.json.Value) -> Option<str> {
     if found.trim().is_empty() { .None } else { .Some(found.clone()) }
 }
 
-priv fn inline_measures(single: std.json.Value) -> Option<Vec<InlineMeasure>> {
-    if !is_text(at(single, "visualType"), "textbox") { return .None }
-    let objects = at(single, "objects")
-    let general = only_item(at(objects, "general"))?
-    let runs: Vec<std.json.Value> = []
-    for paragraph in list(along(general, ["properties", "paragraphs"]))? {
-        for candidate in list(at(paragraph, "textRuns"))? {
-            if has(candidate, "cases") { return .None }
-            if at(candidate, "value").as_str().is_none() { runs.push(candidate.clone()) }
-        }
-    }
-    let entries = list(at(objects, "values"))?
-    if runs.len() > MAX_INLINE_MEASURES || runs.len() != entries.len() { return .None }
-    let measures: Vec<InlineMeasure> = []
-    for run in runs {
-        let selector = along(run, ["value", "selector"])
-        let entry: std.json.Value = .Null
-        for candidate in entries {
-            if equal(at(candidate, "selector"), selector) { entry = candidate.clone() }
-        }
-        let measure = inline_measure(run, entry)?
-        let name = std.text.ascii_lower_str(measure.property)
-        for known in measures {
-            if std.text.ascii_lower_str(known.property) == name { return .None }
-        }
-        measures.push(measure)
-    }
-    .Some(measures)
-}
-
-priv fn inline_measure(run: std.json.Value, entry: std.json.Value) -> Option<InlineMeasure> {
-    let shown = at(run, "value")
-    let target = at(shown, "propertyIdentifier")
-    let selector = at(shown, "selector")
-    let _ = filled_text(at(selector, "id"))?
-    if !has_only_keys(run, ["value", "textStyle"]) || !has_only_keys(shown, ["propertyIdentifier", "selector"]) { return .None }
-    if !has_only_keys(target, ["objectName", "propertyName"]) || !has_only_keys(selector, ["id"]) { return .None }
-    if !is_text(at(target, "objectName"), "values") || !is_text(at(target, "propertyName"), "expr") { return .None }
-
-    let properties = at(entry, "properties")
-    if !has_only_keys(entry, ["properties", "selector"]) || !equal(at(entry, "selector"), selector) { return .None }
-    if !has_only_keys(properties, ["expr", "formatString"]) || !has_only_keys(at(properties, "expr"), ["expr"]) { return .None }
-    if has(properties, "formatString") && along(properties, ["formatString", "expr", "Literal", "Value"]).as_str().is_none() { return .None }
-
-    let expr = along(properties, ["expr", "expr"])
-    let aggregation = at(expr, "Aggregation")
-    let column = along(aggregation, ["Expression", "Column"])
-    let subquery = along(column, ["Expression", "Subquery"])
-    let query = at(subquery, "Query")
-    if !has_only_keys(expr, ["Aggregation", "Annotations"]) || !has_only_keys(aggregation, ["Expression", "Function"]) { return .None }
-    if !is_number(at(aggregation, "Function"), 3) || !has_only_keys(at(aggregation, "Expression"), ["Column"]) { return .None }
-    if !has_only_keys(column, ["Expression", "Property"]) || !has_only_keys(at(column, "Expression"), ["Subquery"]) { return .None }
-    if !has_only_keys(subquery, ["Query"]) || !has_only_keys(query, ["Version", "From", "Select"]) { return .None }
-    if !is_number(at(query, "Version"), 2) { return .None }
-
-    let source = only_item(at(query, "From"))?
-    let selected = only_item(at(query, "Select"))?
-    let measure = at(selected, "Measure")
-    let alias = filled_text(at(source, "Name"))?
-    if !has_only_keys(source, ["Name", "Entity", "Type"]) || (has(source, "Type") && !is_number(at(source, "Type"), 0)) { return .None }
-    if !has_only_keys(selected, ["Measure", "Name", "NativeReferenceName"]) || !has_only_keys(measure, ["Expression", "Property"]) { return .None }
-    if filled_text(at(selected, "Name"))? != filled_text(at(column, "Property"))? { return .None }
-    if !equal(at(measure, "Expression"), record([("SourceRef", record([("Source", text(alias))]))])) { return .None }
-    let format_string: Option<str> = .None
-    if along(properties, ["formatString", "expr", "Literal", "Value"]).as_str() is .Some(raw) && raw.len() <= 256 {
-        format_string = .Some(theme_unquote(raw))
-    }
-    .Some(InlineMeasure { entity: filled_text(at(source, "Entity"))?, property: filled_text(at(measure, "Property"))?, format_string })
-}
-
-priv fn styled_paragraphs(single: std.json.Value, measures: Vec<InlineMeasure>) -> Option<std.json.Value> {
+priv fn styled_paragraphs(single: std.json.Value, values: Vec<std.json.Value>) -> Option<std.json.Value> {
     let _ = text_box_title(single)?
     let title_props = container_title_properties(single)
     let styles: Vec<str> = []
@@ -278,9 +195,14 @@ priv fn styled_paragraphs(single: std.json.Value, measures: Vec<InlineMeasure>) 
             let key = std.json.encode(shown)
             if visible && !styles.contains(key) { styles.push(key) }
             let worded = with_member(shown, "text", text(part))
-            if next < measures.len() && at(run, "value").is_object() {
-                worded = with_member(worded, "measure_ref", text("measure:${measures[next].property}"))
+            if next < values.len() && at(run, "value").is_object() {
+                let value = values[next]
                 next += 1
+                worded = if is_ranked(value) {
+                    with_member(worded, "value_ref", text("field:__inline_$next"))
+                } else {
+                    with_member(worded, "measure_ref", text("measure:${at(value, "property").as_str() ?? ""}"))
+                }
             }
             runs.push(worded)
         }
@@ -289,7 +211,7 @@ priv fn styled_paragraphs(single: std.json.Value, measures: Vec<InlineMeasure>) 
         if has(line, "text_align") { built.push("align", at(line, "text_align")) }
         lines.push(built.finish())
     }
-    if !measures.is_empty() || styles.len() > 1 { .Some(std.json.Value.List { items: lines }) } else { .None }
+    if !values.is_empty() || styles.len() > 1 { .Some(std.json.Value.List { items: lines }) } else { .None }
 }
 
 pub fn text_style(single: std.json.Value, mut out: std.json.Value) {
@@ -325,8 +247,8 @@ pub fn text_style(single: std.json.Value, mut out: std.json.Value) {
             }
         }
         if !color.is_empty() { out = with_member(out, "text_color", text(color)) }
-        let measures = inline_measures(single) ?? []
-        if styled_paragraphs(single, measures) is .Some(paragraphs) {
+        let values = inline_values(single) ?? []
+        if styled_paragraphs(single, values) is .Some(paragraphs) {
             let look = std.json.object()
             for key in ["text_align", "vertical_align"] {
                 if has(out, key) { look.push(key, at(out, key)) }
@@ -337,13 +259,17 @@ pub fn text_style(single: std.json.Value, mut out: std.json.Value) {
                 }
             }
             look.push("paragraphs", paragraphs)
-            if measures.len() == 1 {
-                look.push("inline_measure", inline_value(measures[0]))
-            } else if measures.len() > 1 {
-                let inline: Vec<std.json.Value> = []
-                for measure in measures { inline.push(inline_value(measure)) }
-                look.push("inline_measures", array(inline))
+            let omits_lines = !values.is_empty() && text_box(single) is .Some(found) && found.omits_lines
+            let ranked = false
+            for value in values { if is_ranked(value) { ranked = true } }
+            if ranked {
+                look.push("inline_values", array(values))
+            } else if values.len() == 1 {
+                look.push("inline_measure", values[0])
+            } else if values.len() > 1 {
+                look.push("inline_measures", array(values))
             }
+            if omits_lines { look.push("omitted_text", flag(true)) }
             out = look.finish()
         }
     } else if kind == "actionButton" {

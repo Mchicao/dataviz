@@ -221,14 +221,64 @@ fn filled_text(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.trim().is_empty())
 }
 
-fn inline_measures(single: &Value) -> Option<Vec<InlineMeasure<'_>>> {
+struct InlineRank<'a> {
+    entity: &'a str,
+    key: &'a str,
+    column: Option<&'a str>,
+    measure_entity: &'a str,
+    measure: &'a str,
+    direction: &'static str,
+    raw_format: Option<&'a str>,
+}
+
+enum InlineValue<'a> {
+    Measure(InlineMeasure<'a>),
+    Ranked(InlineRank<'a>),
+}
+
+impl InlineValue<'_> {
+    fn to_value(&self) -> Value {
+        match self {
+            Self::Measure(measure) => measure.to_value(),
+            Self::Ranked(rank) => {
+                let mut value = json!({"entity": rank.entity, "key": rank.key,
+                    "measure_entity": rank.measure_entity, "measure": rank.measure,
+                    "direction": rank.direction});
+                if let Some(column) = rank.column {
+                    value["column"] = json!(column);
+                }
+                if let Some(raw) = rank.raw_format {
+                    value["format_string"] = json!(unquote(raw));
+                }
+                value
+            }
+        }
+    }
+
+    fn reference(&self, position: usize) -> (String, Value) {
+        match self {
+            Self::Measure(measure) => (
+                "measure_ref".into(),
+                json!(format!("measure:{}", measure.property)),
+            ),
+            Self::Ranked(_) => (
+                "value_ref".into(),
+                json!(format!("field:__inline_{position}")),
+            ),
+        }
+    }
+}
+
+fn inline_values(single: &Value) -> Option<Vec<InlineValue<'_>>> {
     if single["visualType"] != "textbox" {
         return None;
     }
     let objects = &single["objects"];
+    only_item(&objects["general"])?;
+    let text = crate::pbix::text_box(single)?;
     let mut runs = Vec::new();
-    for paragraph in only_item(&objects["general"])?["properties"]["paragraphs"].as_array()? {
-        for run in paragraph["textRuns"].as_array()? {
+    for line in &text.lines {
+        for run in line.paragraph["textRuns"].as_array().into_iter().flatten() {
             if run.get("cases").is_some() {
                 return None;
             }
@@ -238,28 +288,37 @@ fn inline_measures(single: &Value) -> Option<Vec<InlineMeasure<'_>>> {
         }
     }
     let entries = objects["values"].as_array()?;
-    if runs.len() > MAX_INLINE_MEASURES || runs.len() != entries.len() {
+    if runs.len() > MAX_INLINE_MEASURES
+        || runs.len() > entries.len()
+        || (runs.len() != entries.len() && !text.omits_lines)
+    {
         return None;
     }
-    let mut measures = Vec::<InlineMeasure<'_>>::new();
+    let mut values = Vec::<InlineValue<'_>>::new();
     for run in runs {
         let selector = &run["value"]["selector"];
-        let entry = entries
+        let mut matching = entries
             .iter()
-            .find(|entry| entry["selector"] == *selector)?;
-        let measure = inline_measure(run, entry)?;
-        if measures
-            .iter()
-            .any(|known| known.property.eq_ignore_ascii_case(measure.property))
+            .filter(|entry| entry["selector"] == *selector);
+        let entry = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        let value = inline_value(run, entry)?;
+        if let InlineValue::Measure(measure) = &value
+            && values.iter().any(|known| {
+                matches!(known, InlineValue::Measure(known)
+                    if known.property.eq_ignore_ascii_case(measure.property))
+            })
         {
             return None;
         }
-        measures.push(measure);
+        values.push(value);
     }
-    Some(measures)
+    Some(values)
 }
 
-fn inline_measure<'a>(run: &Value, entry: &'a Value) -> Option<InlineMeasure<'a>> {
+fn inline_value<'a>(run: &Value, entry: &'a Value) -> Option<InlineValue<'a>> {
     let shown = &run["value"];
     let selector = &shown["selector"];
     filled_text(&selector["id"])?;
@@ -289,11 +348,28 @@ fn inline_measure<'a>(run: &Value, entry: &'a Value) -> Option<InlineMeasure<'a>
         && has_only_keys(column, &["Expression", "Property"])
         && has_only_keys(&column["Expression"], &["Subquery"])
         && has_only_keys(subquery, &["Query"])
-        && has_only_keys(query, &["Version", "From", "Select"])
         && query["Version"].as_u64() == Some(2);
     if !has_known_shape {
         return None;
     }
+    let shown = filled_text(&column["Property"])?;
+    let raw_format = properties
+        .pointer("/formatString/expr/Literal/Value")
+        .and_then(Value::as_str)
+        .filter(|raw| raw.len() <= 256);
+    if has_only_keys(query, &["Version", "From", "Select"]) {
+        return inline_measure(query, shown, raw_format).map(InlineValue::Measure);
+    }
+    let rank = inline_rank(query, shown, raw_format)?;
+    (rank.column.is_none() || properties.get("formatString").is_none())
+        .then_some(InlineValue::Ranked(rank))
+}
+
+fn inline_measure<'a>(
+    query: &'a Value,
+    shown: &str,
+    raw_format: Option<&'a str>,
+) -> Option<InlineMeasure<'a>> {
     let source = only_item(&query["From"])?;
     let selected = only_item(&query["Select"])?;
     let measure = &selected["Measure"];
@@ -303,7 +379,7 @@ fn inline_measure<'a>(run: &Value, entry: &'a Value) -> Option<InlineMeasure<'a>
             .get("Type")
             .is_none_or(|kind| kind.as_u64() == Some(0))
         && has_only_keys(selected, &["Measure", "Name", "NativeReferenceName"])
-        && filled_text(&selected["Name"])? == filled_text(&column["Property"])?
+        && filled_text(&selected["Name"])? == shown
         && has_only_keys(measure, &["Expression", "Property"])
         && measure["Expression"] == json!({"SourceRef": {"Source": alias}});
     if !is_direct {
@@ -312,19 +388,194 @@ fn inline_measure<'a>(run: &Value, entry: &'a Value) -> Option<InlineMeasure<'a>
     Some(InlineMeasure {
         entity: filled_text(&source["Entity"])?,
         property: filled_text(&measure["Property"])?,
-        raw_format: properties
-            .pointer("/formatString/expr/Literal/Value")
-            .and_then(Value::as_str)
-            .filter(|raw| raw.len() <= 256),
+        raw_format,
     })
 }
 
-fn styled_paragraphs(single: &Value, measures: &[InlineMeasure<'_>]) -> Option<Vec<Value>> {
+type Property<'a> = (&'a str, &'a str);
+
+#[derive(Default)]
+struct Sources<'a> {
+    entities: Vec<(&'a str, &'a str, bool)>,
+    subquery: Option<(&'a str, &'a Value)>,
+}
+
+impl<'a> Sources<'a> {
+    fn read(from: &'a Value) -> Option<Self> {
+        let mut sources = Self::default();
+        for source in from.as_array()? {
+            let alias = filled_text(&source["Name"])?;
+            let is_repeated = sources.entities.iter().any(|(known, ..)| *known == alias)
+                || sources.subquery.is_some_and(|(known, _)| known == alias);
+            if is_repeated {
+                return None;
+            }
+            if source.get("Entity").is_some() {
+                let is_table = has_only_keys(source, &["Name", "Entity", "Type"])
+                    && source
+                        .get("Type")
+                        .is_none_or(|kind| kind.as_u64() == Some(0));
+                if !is_table {
+                    return None;
+                }
+                let entity = filled_text(&source["Entity"])?;
+                sources.entities.push((alias, entity, false));
+            } else {
+                let subquery = &source["Expression"]["Subquery"];
+                let is_subquery = has_only_keys(source, &["Name", "Expression", "Type"])
+                    && source["Type"].as_u64() == Some(2)
+                    && has_only_keys(&source["Expression"], &["Subquery"])
+                    && has_only_keys(subquery, &["Query"])
+                    && sources.subquery.is_none();
+                if !is_subquery {
+                    return None;
+                }
+                sources.subquery = Some((alias, &subquery["Query"]));
+            }
+        }
+        Some(sources)
+    }
+
+    fn property(&mut self, expression: &'a Value, kind: &str) -> Option<Property<'a>> {
+        let found = &expression[kind];
+        let source = &found["Expression"]["SourceRef"];
+        if !has_only_keys(found, &["Expression", "Property"])
+            || !has_only_keys(&found["Expression"], &["SourceRef"])
+            || !has_only_keys(source, &["Source"])
+        {
+            return None;
+        }
+        let alias = filled_text(&source["Source"])?;
+        let (_, entity, is_used) = self
+            .entities
+            .iter_mut()
+            .find(|(known, ..)| *known == alias)?;
+        *is_used = true;
+        Some((entity, filled_text(&found["Property"])?))
+    }
+
+    fn order(&mut self, orders: &'a Value) -> Option<(Property<'a>, &'static str)> {
+        let order = only_item(orders)?;
+        if !has_only_keys(order, &["Direction", "Expression"])
+            || !has_only_keys(&order["Expression"], &["Measure"])
+        {
+            return None;
+        }
+        let direction = match order["Direction"].as_u64()? {
+            1 => "asc",
+            2 => "desc",
+            _ => return None,
+        };
+        Some((self.property(&order["Expression"], "Measure")?, direction))
+    }
+
+    fn are_all_used(&self) -> bool {
+        self.entities.iter().all(|(_, _, is_used)| *is_used)
+    }
+}
+
+fn first_group(query: &Value) -> Option<(Property<'_>, Property<'_>, &'static str)> {
+    let has_known_shape = has_only_keys(query, &["Version", "From", "Select", "OrderBy", "Top"])
+        && query["Version"].as_u64() == Some(2)
+        && query["Top"].as_u64() == Some(1);
+    if !has_known_shape {
+        return None;
+    }
+    let mut sources = Sources::read(&query["From"])?;
+    let selected = only_item(&query["Select"])?;
+    filled_text(&selected["Name"])?;
+    if sources.subquery.is_some()
+        || !has_only_keys(selected, &["Column", "Name", "NativeReferenceName"])
+    {
+        return None;
+    }
+    let key = sources.property(selected, "Column")?;
+    let (measure, direction) = sources.order(&query["OrderBy"])?;
+    sources.are_all_used().then_some((key, measure, direction))
+}
+
+fn inline_rank<'a>(
+    query: &'a Value,
+    shown: &str,
+    raw_format: Option<&'a str>,
+) -> Option<InlineRank<'a>> {
+    if !has_only_keys(query, &["Version", "From", "Select", "Where", "OrderBy"]) {
+        return None;
+    }
+    let mut sources = Sources::read(&query["From"])?;
+    let (subquery, inner) = sources.subquery?;
+    let (key, measure, direction) = first_group(inner)?;
+    let filter = only_item(&query["Where"])?;
+    let condition = &filter["Condition"]["In"];
+    let filtered = only_item(&condition["Expressions"])?;
+    let is_member_filter = has_only_keys(filter, &["Condition"])
+        && has_only_keys(&filter["Condition"], &["In"])
+        && has_only_keys(condition, &["Expressions", "Table"])
+        && condition["Table"] == json!({"SourceRef": {"Source": subquery}})
+        && has_only_keys(filtered, &["Column"])
+        && sources.property(filtered, "Column")? == key;
+    let is_ordered = query.get("OrderBy").is_some();
+    if !is_member_filter
+        || (is_ordered && sources.order(&query["OrderBy"])? != (measure, direction))
+    {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut target = None;
+    let (mut other_columns, mut other_measures) = (false, false);
+    for selected in query["Select"].as_array()? {
+        let name = filled_text(&selected["Name"])?;
+        let kind = ["Column", "Measure"]
+            .into_iter()
+            .find(|kind| selected.get(kind).is_some())?;
+        if names.contains(&name) || !has_only_keys(selected, &[kind, "Name", "NativeReferenceName"])
+        {
+            return None;
+        }
+        names.push(name);
+        let property = sources.property(selected, kind)?;
+        if kind == "Column" && property.0 != key.0 {
+            return None;
+        }
+        if name == shown {
+            target = Some((kind, property));
+        } else if kind == "Column" {
+            other_columns = true;
+        } else {
+            other_measures = true;
+        }
+    }
+    let column = match target? {
+        ("Column", (_, column)) => {
+            if (other_columns && column == key.1) || (other_measures && !is_ordered) {
+                return None;
+            }
+            Some(column)
+        }
+        (_, property) => {
+            if property != measure || other_columns {
+                return None;
+            }
+            None
+        }
+    };
+    sources.are_all_used().then_some(InlineRank {
+        entity: key.0,
+        key: key.1,
+        column,
+        measure_entity: measure.0,
+        measure: measure.1,
+        direction,
+        raw_format,
+    })
+}
+
+fn styled_paragraphs(single: &Value, values: &[InlineValue<'_>]) -> Option<Vec<Value>> {
     crate::pbix::text_box_title(single)?;
     let title_props = container_title_properties(single);
     let mut styles = Vec::<Map<String, Value>>::new();
     let mut lines = Vec::new();
-    let mut remaining = measures.iter();
+    let mut remaining = (1..).zip(values);
     for source in crate::pbix::text_box(single)?.lines {
         let heading = source.paragraph.is_null();
         let line_props = if heading {
@@ -367,12 +618,9 @@ fn styled_paragraphs(single: &Value, measures: &[InlineMeasure<'_>]) -> Option<V
             }
             style.insert("text".into(), Value::String(text.into_owned()));
             if run["value"].is_object()
-                && let Some(measure) = remaining.next()
+                && let Some((position, value)) = remaining.next()
             {
-                style.insert(
-                    "measure_ref".into(),
-                    json!(format!("measure:{}", measure.property)),
-                );
+                style.extend([value.reference(position)]);
             }
             runs.push(Value::Object(style));
         }
@@ -382,7 +630,7 @@ fn styled_paragraphs(single: &Value, measures: &[InlineMeasure<'_>]) -> Option<V
         }
         lines.push(Value::Object(shown));
     }
-    (!measures.is_empty() || styles.len() > 1).then_some(lines)
+    (!values.is_empty() || styles.len() > 1).then_some(lines)
 }
 
 pub fn text_style(single: &Value) -> Map<String, Value> {
@@ -429,8 +677,8 @@ pub fn text_style(single: &Value) -> Map<String, Value> {
         if let Some(hex) = color {
             out.insert("text_color".into(), json!(hex));
         }
-        let measures = inline_measures(single).unwrap_or_default();
-        if let Some(paragraphs) = styled_paragraphs(single, &measures) {
+        let values = inline_values(single).unwrap_or_default();
+        if let Some(paragraphs) = styled_paragraphs(single, &values) {
             let first = paragraphs
                 .iter()
                 .filter_map(|paragraph| paragraph["runs"].as_array())
@@ -452,15 +700,28 @@ pub fn text_style(single: &Value) -> Map<String, Value> {
                 }
             }
             out.insert("paragraphs".into(), Value::Array(paragraphs));
-            match measures.as_slice() {
+            let is_ranked = values
+                .iter()
+                .any(|value| matches!(value, InlineValue::Ranked(_)));
+            match values.as_slice() {
                 [] => {}
-                [measure] => {
+                [measure] if !is_ranked => {
                     out.insert("inline_measure".into(), measure.to_value());
                 }
                 several => {
-                    let inline = several.iter().map(InlineMeasure::to_value).collect();
-                    out.insert("inline_measures".into(), Value::Array(inline));
+                    let inline = several.iter().map(InlineValue::to_value).collect();
+                    let key = if is_ranked {
+                        "inline_values"
+                    } else {
+                        "inline_measures"
+                    };
+                    out.insert(key.into(), Value::Array(inline));
                 }
+            }
+            if !values.is_empty()
+                && crate::pbix::text_box(single).is_some_and(|text| text.omits_lines)
+            {
+                out.insert("omitted_text".into(), json!(true));
             }
         }
     } else if kind == Some("actionButton") {
@@ -725,6 +986,9 @@ where
     }
     merge_report_theme(base_name, base_doc.as_ref(), custom_doc.as_ref())
 }
+
+#[cfg(test)]
+mod ranked_tests;
 
 #[cfg(test)]
 mod tests {

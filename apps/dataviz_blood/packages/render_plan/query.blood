@@ -27,6 +27,7 @@ priv struct DatePart {
 }
 
 priv struct Draft {
+    ranked: Vec<RankedValue>
     roles: Roles
     projections: Projections
     sort_by: Vec<SortKey>
@@ -168,6 +169,41 @@ priv fn read_binding(lookup: ModelLookup, properties: std.json.Value, binding: s
     if is_date_part(expression) { draft.parts.push(DatePart { is_across: role != "row" && role != "y_axis", expression: expression.clone() }) }
     project(mut draft.projections, alias, move expression)
     add_role(mut draft.roles, role.to_owned(), target)
+}
+
+priv fn shared_roles(roles: Roles, ranked: Vec<RankedValue>) -> Roles {
+    if ranked.is_empty() { return roles.clone() }
+    let plain: Vec<str> = []
+    for entry in roles.entries { plain.push(entry.1.clone()) }
+    let out = empty_roles()
+    for entry in inline_roles(plain, ranked) {
+        out.keys.insert(entry.0.clone(), ())
+        out.entries.push(entry.clone())
+    }
+    out
+}
+
+priv fn is_ranked(draft: Draft, alias: str) -> bool {
+    for value in draft.ranked { if inline_alias(value.position) == alias { return true } }
+    false
+}
+
+priv fn read_ranked(lookup: ModelLookup, mut draft: Draft, mut budget: Budget) fails { Failure } {
+    let ranked = draft.ranked.clone()
+    for value in ranked {
+        let alias = inline_alias(value.position)
+        if draft.projections.positions.contains(alias) { fail failure("binding aliases collide") }
+        if !lookup.metrics.contains(value.measure) { fail failure("ranked text needs a measure of the model") }
+        for name in [value.key.clone(), value.column.clone() ?? value.key.clone()] {
+            let identity = (value.entity.clone(), name.clone())
+            if !lookup.qualified_fields.contains(identity) || lookup.expressions.contains(identity) {
+                fail failure("ranked text needs plain columns of the model")
+            }
+        }
+        let expression = resolve_expression(lookup, ranked_expression(value), mut draft.read, mut budget)?
+        project(mut draft.projections, alias, move expression)
+    }
+    draft.roles = shared_roles(draft.roles, ranked)
 }
 
 priv fn sort_date_parts(mut draft: Draft) {
@@ -395,7 +431,7 @@ priv fn other_source(lookup: ModelLookup, model: std.json.Value, draft: Draft, f
     }
     let used = std.BTreeMap.new<str, ()>()
     for entry in draft.projections.entries {
-        if text(entry.expression, "kind") != "measure_ref" { continue }
+        if text(entry.expression, "kind") != "measure_ref" && !is_ranked(draft, entry.alias) { continue }
         dependencies(lookup, entry.expression, std.BTreeMap.new<(str, str, str), ()>(), mut used, mut budget, 0, "")?
     }
     let lookups = member_copy(model, "lookups")
@@ -420,7 +456,7 @@ priv fn other_source(lookup: ModelLookup, model: std.json.Value, draft: Draft, f
 priv fn finish_query(lookup: ModelLookup, model: std.json.Value, properties: std.json.Value, mut draft: Draft, mut budget: Budget) -> std.json.Value fails { Failure } {
     refuse_blended_aggregates(draft)?
     let flags: Vec<bool> = []
-    for entry in draft.projections.entries { flags.push(is_aggregated(lookup, entry.expression, mut budget)?) }
+    for entry in draft.projections.entries { flags.push(is_ranked(draft, entry.alias) || is_aggregated(lookup, entry.expression, mut budget)?) }
     let sort_by = sort_json(lookup, mut draft, mut flags, mut budget)?
     let entities = array(model, "entities")
     union(mut draft.sources, draft.read)
@@ -457,6 +493,7 @@ priv fn finish_query(lookup: ModelLookup, model: std.json.Value, properties: std
     put(mut out, "limit", move limit)
     put(mut out, "parameters", finish(members()))
     put(mut out, "selections", empty_list())
+    if !origin.facts.is_empty() && !draft.ranked.is_empty() { fail failure(RANKED_FACTS) }
     if !origin.facts.is_empty() { put(mut out, "facts", list_json([text_json(fact) for fact in origin.facts])) }
     let query = finish(move out)
     if !is_hidden_ranking_exact(query) { fail failure(HIDDEN_RANKING) }
@@ -469,11 +506,13 @@ priv fn build_query(lookup: ModelLookup, scopes: SemanticScopes, request: std.js
     if properties.get_view("query_unavailable_reason").is_some() { fail failure("source query has no exact translation") }
     check_hidden_sorts(properties)?
     let draft = Draft {
+        ranked: ranked_values(properties.to_owned())?,
         roles: empty_roles(),
         projections: Projections { entries: [], positions: std.BTreeMap.new<str, u64>() },
         sort_by: [], parts: [], combo: ComboRoles.empty(), read: std.BTreeMap.new<str, ()>(), sources: std.BTreeMap.new<str, ()>(), blended: std.BTreeMap.new<str, ()>(), filters: [],
     }
     for binding in array(visual, "bindings") { read_binding(lookup, properties, binding, mut draft, mut budget)? }
+    read_ranked(lookup, mut draft, mut budget)?
     if draft.projections.entries.is_empty() { return Resolved { roles: draft.roles, query: .Null } }
     if draft.read.is_empty() && draft.projections.entries.len() == 1 && text(draft.projections.entries[0].expression, "kind") == "measure_ref" {
         let metric = find_metric(lookup, text(draft.projections.entries[0].expression, "name"))?
@@ -487,6 +526,7 @@ priv fn build_query(lookup: ModelLookup, scopes: SemanticScopes, request: std.js
     let is_grid = text(visual, "intent") == "heatmap" || text(visual, "intent") == "pivot_matrix"
     if is_grid && draft.sort_by.is_empty() && text(properties, "pbir_visual_type").is_empty() { sort_date_parts(mut draft) }
     for entry in draft.projections.entries { blended_sources(lookup, entry.expression, mut draft.blended, mut budget, 0)? }
+    if !draft.ranked.is_empty() && !draft.blended.is_empty() { fail failure("ranked text over blended sources has no exact translation") }
     union(mut draft.sources, draft.read)
     let visual_id = text(visual, "visual_id").to_owned()
     for filter in array(model, "filters") {

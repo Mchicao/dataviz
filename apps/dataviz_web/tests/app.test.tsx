@@ -597,6 +597,82 @@ describe('production DataVIZ app shell', () => {
       { data_roles: { value: 'measure:Sales:USD' }, kind: 'card', name: 'amount' },
       [{ Sales: 17, 'Sales:USD': 0 }, { 'Sales:USD': 42 }],
     )).toEqual({ 'measure:Sales:USD': 0 });
+    expect(resultsFromDataset(
+      { data_roles: { value: 'field:__inline_1', value_2: 'field:__inline_2' }, kind: 'text_box', name: 'winner' },
+      [{ __inline_1: '007', __inline_2: '0.692' }],
+    )).toEqual({ 'field:__inline_1': '007', 'field:__inline_2': '0.692' });
+    expect(resultsFromDataset(
+      { data_roles: { value: 'field:__inline_1', value_2: 'field:__inline_2' }, kind: 'text_box', name: 'winner' },
+      [{ __inline_1: '007' }],
+    )).toEqual({ 'field:__inline_1': '007' });
+    expect(resultsFromDataset(
+      { data_roles: { value: 'field:__inline_1' }, kind: 'text_box', name: 'winner' },
+      [{ __inline_1: 'A' }, { __inline_1: 'B' }],
+    )).toEqual({ 'field:__inline_1': ['A', 'B'] });
+  });
+
+  it('requeries a ranked text box on user filter change without exposing internal aliases', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ results: [{ status: 200, dataset: { rows: [{ __inline_1: '007', __inline_2: '0.745' }] } }] }),
+    });
+    const region = { kind: 'field_ref', entity: 'Sales', name: 'Region' };
+    const { container } = render(<App versionId="v-1" fetchImpl={fetchImpl} initialPayload={{
+      plan: {
+        metadata: { origin: 'power_bi' },
+        schema_version: RENDER_PLAN_SCHEMA_VERSION,
+        interactions: [{ name: 'region-winner', source: 'region', target: 'winner', kind: 'filter' }],
+        visuals: [
+          {
+            name: 'region',
+            kind: 'slicer',
+            data_roles: { value: 'field:Region' },
+            query: { from_datasource: 'Sales', select: [{ alias: 'Region', expression: region }] },
+          },
+          {
+            name: 'winner',
+            kind: 'text_box',
+            data_roles: { value: 'field:__inline_1', value_2: 'field:__inline_2' },
+            look: {
+              paragraphs: [{
+                runs: [
+                  { bold: true, text: '…', value_ref: 'field:__inline_1' },
+                  { text: ' led Close % at ' },
+                  { text: '…', value_ref: 'field:__inline_2' },
+                ],
+              }],
+            },
+            query: {
+              from_datasource: 'Sales',
+              group_by: [],
+              select: [
+                { alias: '__inline_1', expression: { kind: 'modify', name: 'add_filter', children: [] } },
+                { alias: '__inline_2', expression: { kind: 'modify', name: 'add_filter', children: [] } },
+              ],
+            },
+            role_formats: { 'field:__inline_2': '0.0%' },
+            title: '… led Close % at …',
+          },
+        ],
+      },
+      results: {
+        schema_version: '2.0.0',
+        visuals: {
+          region: { 'field:Region': ['East', 'West'] },
+          winner: { 'field:__inline_1': 'Peyton Davis', 'field:__inline_2': '0.692' },
+        },
+      },
+    }} />);
+    expect(container.textContent).toContain('Peyton Davis led Close % at 69.2%');
+    expect(container.innerHTML).not.toContain('__inline_');
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'West' } });
+    await screen.findByText('007');
+    expect(container.textContent).toContain('007 led Close % at 74.5%');
+    expect(container.innerHTML).not.toContain('__inline_');
+    const { queries } = JSON.parse(fetchImpl.mock.calls[0][1].body);
+    expect(queries).toHaveLength(1);
+    expect(queries[0].filters).toEqual([{ expression: region, op: 'eq', values: ['West'] }]);
   });
 
   it('derives page interactions from RenderPlan visuals', () => {

@@ -43,3 +43,108 @@ test "cell formats require the exact aggregation and a single binding" {
         assert at(mismatch, ["display_style", "cell_formats"]).is_null()
     }
 }
+
+priv fn total_field(name: str) -> str { r#"{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"NAME"}}"#.replace("NAME", name) }
+
+priv fn share_limit(name: str, percent: str) -> str {
+    let edge = r#"{"ScopedEval":{"Expression":{"Aggregation":{"Expression":{"ScopedEval":{"Expression":FIELD,"Scope":[{"AllRolesRef":{}}]}},"Function":CODE}},"Scope":[]}}"#.replace("FIELD", total_field(name))
+    let low = edge.replace("CODE", "3")
+    let high = edge.replace("CODE", "4")
+    "{\"RangePercent\":{\"Min\":$low,\"Max\":$high,\"Percent\":$percent}}"
+}
+
+priv fn number_limit(token: str) -> str { "{\"Literal\":{\"Value\":\"$token\"}}" }
+
+priv fn compared(kind: str, right: str) -> str {
+    let left = total_field("Total")
+    "{\"Comparison\":{\"ComparisonKind\":$kind,\"Left\":$left,\"Right\":$right}}"
+}
+
+priv fn both_of(left: str, right: str) -> str { "{\"And\":{\"Left\":$left,\"Right\":$right}}" }
+
+priv fn icon_case(condition: str, icon: str) -> str { "{\"Condition\":$condition,\"Value\":{\"Literal\":{\"Value\":\"'$icon'\"}}}" }
+
+priv fn icon_body(cases: str) -> str { "\"kind\":\"Icon\",\"value\":{\"expr\":{\"Conditional\":{\"Cases\":[$cases]}}}" }
+
+priv fn icon_values(entries: str) -> std.json.Value fails { Fail } {
+    let field = total_field("Total")
+    let output = sorted_answer_with("tableEx", "Values=Total", "", ",\"pbix_format\":{\"fields\":{\"q\":$field},\"objects\":{\"values\":[$entries]}}")?
+    let page = items_of(at(output, ["presentation", "pages"]))[0].clone()
+    at(items_of(at(page, ["visuals"]))[0], ["properties", "display_style", "cell_formats", "measure:Total", "icons"])
+}
+
+priv fn icon_entry(body: str, option: str) -> str { "{\"selector\":{\"metadata\":\"q\",\"data\":[{\"dataViewWildcard\":{\"matchingOption\":$option}}]},\"properties\":{\"icon\":{$body}}}" }
+
+test "icon rules keep order bounds and layout" {
+    let cases = [
+        icon_case(compared("2", share_limit("Total", "0.75")), "SignalBarFull"),
+        icon_case(both_of(compared("2", share_limit("Total", "0.6")), compared("3", share_limit("Total", "0.8"))), "Circle25"),
+        icon_case(both_of(compared("4", number_limit("100D")), compared("1", number_limit("-2.5M"))), "Open"),
+        icon_case(compared("3", number_limit("5L")), "Low"),
+    ]
+    let body = icon_body("${cases[0]},${cases[1]},${cases[2]},${cases[3]}")
+    let rules = r#"[{"icon":"SignalBarFull","gte":{"percent":0.75}},{"icon":"Circle25","gte":{"percent":0.6},"lt":{"percent":0.8}},{"icon":"Open","gt":{"value":-2.5},"lte":{"value":100.0}},{"icon":"Low","lt":{"value":5.0}}]"#
+    assert equal(icon_values(icon_entry(body, "1"))?, read("{\"layout\":\"before\",\"rules\":$rules}")?)
+    for (native, layout) in [("Before", "before"), ("After", "after"), ("IconOnly", "only")] {
+        let placed = pbir_text_literal(native).encode()
+        let middle = pbir_text_literal("Middle").encode()
+        let shown = icon_values(icon_entry("$body,\"layout\":$placed,\"verticalAlignment\":$middle", "1"))?
+        assert equal(shown, read("{\"layout\":\"$layout\",\"rules\":$rules}")?)
+    }
+    let selected = body.replace("\"Left\":${total_field("Total")}", r#""Left":{"SelectRef":{"ExpressionName":"q"}}"#)
+    assert equal(icon_values(icon_entry(selected, "1"))?, read("{\"layout\":\"before\",\"rules\":$rules}")?)
+}
+
+test "icons follow the detail selector and drop duplicates" {
+    let body = icon_body(icon_case(compared("1", number_limit("1D")), "Up"))
+    let rows = icon_entry(body, "1")
+    let totals = icon_entry(body, "2")
+    assert icon_values(totals)?.is_null()
+    assert icon_values("$totals,$rows")?.len() == 2
+    assert icon_values("$rows,$rows")?.is_null()
+}
+
+test "an unsupported icon part drops the whole rule set" {
+    let good = icon_case(compared("2", number_limit("1D")), "Up")
+    let share = share_limit("Total", "0.5")
+    let above = compared("1", number_limit("1D"))
+    let below = compared("3", number_limit("2D"))
+    let left = total_field("Total")
+    for bad in [
+        "{}", "null", good.replace("Total", "Other"),
+        icon_case("{\"Not\":{\"Expression\":$above}}", "Up"),
+        icon_case(compared("0", number_limit("1D")), "Up"),
+        icon_case(compared("5", number_limit("1D")), "Up"),
+        icon_case(compared("2", share_limit("Other", "0.5")), "Up"),
+        icon_case(compared("2", share.replace("\"Function\":4", "\"Function\":3")), "Up"),
+        icon_case(compared("2", share.replace("\"Scope\":[]", "\"Scope\":[{\"AllRolesRef\":{}}]")), "Up"),
+        icon_case(compared("2", share_limit("Total", "1.5")), "Up"),
+        icon_case(compared("2", number_limit("1")), "Up"),
+        icon_case(compared("2", number_limit("'1'")), "Up"),
+        icon_case(compared("2", number_limit("infD")), "Up"),
+        icon_case(compared("2", number_limit("null")), "Up"),
+        icon_case(both_of(above, above), "Up"),
+        icon_case(both_of(above, compared("2", number_limit("2D"))), "Up"),
+        icon_case(both_of(above, both_of(below, below)), "Up"),
+        icon_case(above, "bad name"),
+        icon_case(above, "https://example.com/a.svg"),
+        icon_case(above, ""),
+        "{\"Condition\":$above,\"Value\":$left}",
+        "{\"Condition\":$above,\"Value\":{\"Literal\":{\"Value\":\"'Up'\"}},\"Color\":1}",
+    ] {
+        assert icon_values(icon_entry(icon_body("$good,$bad"), "1"))?.is_null()
+    }
+    let many = good.clone()
+    for _ in 0..15 { many.push(",$good") }
+    assert items_of(at(icon_values(icon_entry(icon_body(many), "1"))?, ["rules"])).len() == 16
+    many.push(",$good")
+    assert icon_values(icon_entry(icon_body(many), "1"))?.is_null()
+    let body = icon_body(good)
+    let inside = pbir_text_literal("Inside").encode()
+    for wrong in [
+        body.replace("\"Icon\"", "\"Image\""), "$body,\"layout\":$inside", "$body,\"layout\":\"Before\"", "$body,\"verticalAlignment\":$inside", "$body,\"size\":$inside",
+        body.replace("\"Cases\":", "\"DefaultValue\":1,\"Cases\":"), "\"kind\":\"Icon\",\"value\":{\"expr\":$left}",
+    ] {
+        assert icon_values(icon_entry(wrong, "1"))?.is_null()
+    }
+}

@@ -89,6 +89,18 @@ def test_transport_checked_before_connecting_without_forwarding_credentials(
     assert "hidden" not in json.dumps(report) and "sensitive" not in json.dumps(report)
 
 
+def test_encryption_is_never_negotiated_through_gss(monkeypatch):
+    monkeypatch.setattr(drill, "_dataviz_tools_binary", lambda: Path("dataviz-tools"))
+    monkeypatch.setattr(
+        subprocess, "run", lambda command, **_kw: subprocess.CompletedProcess(command, 0, stderr="")
+    )
+    dsn = "host=/run/postgresql user=admin dbname=source"
+    environment = drill._environment(drill._parameters(dsn))
+    assert environment["PGGSSENCMODE"] == "disable"
+    with pytest.raises(ValueError, match="explicit PostgreSQL endpoint"):
+        drill._parameters(f"{dsn} gssencmode=prefer")
+
+
 @pytest.mark.parametrize("state", [("wrong", True), ("restore", False), None])
 def test_refuses_unverified_or_occupied_target(state):
     cursor = Mock()

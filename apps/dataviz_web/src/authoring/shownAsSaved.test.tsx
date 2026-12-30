@@ -143,6 +143,25 @@ describe('field wells of an imported chart', () => {
     const section = within(view.getByRole('heading', { name: 'Campos del visual' }).parentElement!);
     expect(section.getAllByRole('combobox').map((select) => (select as HTMLSelectElement).selectedOptions[0].textContent)).toEqual(shown);
   });
+
+  it('hides field wells and internal inline names when inspecting a ranked text box', () => {
+    const selected = {
+      ...createVisual('text_box', 0, {
+        data_roles: { value: 'field:__inline_1', value_2: 'field:__inline_2' },
+        title: '… had the highest Close % at …',
+      }),
+      look: { paragraphs: [{ runs: [{ text: '…', value_ref: 'field:__inline_1' }, { text: ' at ' }, { text: '…', value_ref: 'field:__inline_2' }] }] },
+    };
+    const { view } = panel(selected, {
+      data_roles: selected.data_roles,
+      kind: 'text_box',
+      name: selected.id,
+      role_formats: { 'field:__inline_2': '0.0%' },
+    });
+    expect(view.queryByRole('heading', { name: 'Campos del visual' })).toBeNull();
+    expect(view.container.textContent).not.toContain('__inline_');
+    expect(view.container.innerHTML).not.toContain('__inline_');
+  });
 });
 
 describe('look chosen by the author', () => {

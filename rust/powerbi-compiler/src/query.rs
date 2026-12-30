@@ -1,5 +1,6 @@
 use crate::py::{Res, Tables, Work, reject, value_error};
 use crate::request::Model;
+use dataviz_render_plan::RankedValue;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -32,6 +33,7 @@ pub struct VisualView<'a> {
     pub reduction: Option<&'a Value>,
     pub limit: Value,
     pub keeps_blank_rows: bool,
+    pub ranked: &'a [RankedValue<'a>],
 }
 
 pub struct Interaction<'a> {
@@ -45,6 +47,7 @@ pub enum Resolved {
     Param(String),
     Field { entity: String, name: String },
     Aggregate(&'static str, Box<Resolved>),
+    Ranked(Value),
 }
 
 impl Resolved {
@@ -57,6 +60,7 @@ impl Resolved {
                 return json!({"kind":"agg","value":null,"data_type":"unknown","name":op,
                     "entity":"","op":"","distinct":false,"children":[field.to_json()]});
             }
+            Resolved::Ranked(expression) => return expression.clone(),
         };
         json!({"kind":kind,"value":null,"data_type":"unknown","name":name,"entity":entity,"op":"","distinct":false,"children":[]})
     }
@@ -320,9 +324,26 @@ impl<'a> Lookup<'a> {
         })
     }
 
+    fn ranked(
+        &self,
+        value: &RankedValue<'_>,
+        sources: &mut BTreeSet<String>,
+        work: &mut Work,
+    ) -> Res<Resolved> {
+        self.dependencies(Item::Measure(value.measure.to_owned()), sources, work)?;
+        for name in [Some(value.key), value.column].into_iter().flatten() {
+            let item = Item::Field {
+                entity: value.entity.to_owned(),
+                name: name.to_owned(),
+            };
+            self.dependencies(item, sources, work)?;
+        }
+        Ok(Resolved::Ranked(value.expression()))
+    }
+
     fn is_aggregated(&self, resolved: &Resolved, work: &mut Work) -> Res<bool> {
         match resolved {
-            Resolved::Aggregate(..) => Ok(true),
+            Resolved::Aggregate(..) | Resolved::Ranked(_) => Ok(true),
             Resolved::Measure(name) => self.aggregated(Item::Measure(name.clone()), work),
             Resolved::Param(_) => Ok(false),
             Resolved::Field { entity, name } => self.aggregated(
@@ -463,6 +484,13 @@ pub fn snapshot(
             Some(at) => projections[at].1 = expression,
             None => projections.push((alias, expression)),
         }
+    }
+    for value in visual.ranked {
+        if projections.iter().any(|(alias, _)| *alias == value.alias()) {
+            return Err(value_error("binding aliases collide"));
+        }
+        let expression = lookup.ranked(value, &mut read, work)?;
+        projections.push((value.alias(), expression));
     }
     if projections.is_empty() {
         return Ok(Value::Null);
@@ -648,6 +676,9 @@ pub fn snapshot(
                     lookup.dependencies(Item::Measure(name.clone()), &mut used, work)?;
                 }
             }
+            for value in visual.ranked {
+                lookup.ranked(value, &mut used, work)?;
+            }
             let apart =
                 dataviz_render_plan::disconnected(&groups, &used, &lookup.model.filter_reach);
             let reason = if flags.contains(&true) {
@@ -747,6 +778,9 @@ pub fn snapshot(
         "selections": []
     });
     if !facts.is_empty() {
+        if !visual.ranked.is_empty() {
+            return Err(value_error(dataviz_render_plan::RANKED_FACTS));
+        }
         query["facts"] = json!(facts);
     }
     if !dataviz_render_plan::is_hidden_ranking_exact(&query) {

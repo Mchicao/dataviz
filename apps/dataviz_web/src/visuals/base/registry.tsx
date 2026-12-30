@@ -218,7 +218,10 @@ export function renderPlan(
       : load && first && (v.kind === 'table' || v.kind === 'matrix') && spec.query?.offset === 0
       && typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0
       ? { first, hasMore: windows?.get(first), limit, load, spec } : undefined;
-    if (plan.metadata?.origin === 'power_bi') {v.clustered_measures = true;}
+    const source = plan.metadata?.source;
+    const isPowerBi = plan.metadata?.origin === 'power_bi'
+      || (source !== null && typeof source === 'object' && 'origin' in source && source.origin === 'power_bi');
+    if (isPowerBi) {v.clustered_measures = true;}
     const [named, select] = withMonthNames(v, onDataSelect && (!dataSelectEnabledFor || dataSelectEnabledFor(v)) ? onDataSelect : undefined);
     const element = renderVisual(
       first?.slicer_mode === 'range' ? { ...named, selection_mode: 'range' } : named,

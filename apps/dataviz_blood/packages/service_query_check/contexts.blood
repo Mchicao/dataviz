@@ -158,6 +158,34 @@ priv fn tied_ranks(root: str) needs { Report, dv.service_query.ObjectBackend, dv
     expect_rows("ties share a rank", try context(root, [("Month", month())], "[]", measures), "[{'Month':'01','first':11,'second':35,'large':31,'place':1},{'Month':'02','first':11,'second':35,'large':31,'place':2},{'Month':'03','first':11,'second':35,'large':31,'place':2}]")
 }
 
+priv fn first_group(key: str, column: str, measure: str, falling: bool) -> str {
+    let competing = modify("filter_values", "", "", [modify("table_values", "", "", [key.clone()]), bin("ne", measure, lit("null"))])
+    let order = if falling { modify("descending", "", "", [measure.clone()]) } else { measure.clone() }
+    let kept = among(key, modify("top_values", "", "", [competing, lit("1"), order]))
+    if column.is_empty() { return modify("add_filter", "", "", [measure.clone(), kept]) }
+    modify("add_filter", "", "", [over("min_values", modify("row_value", "", "", [column.clone()]), modify("table_values", "", "", [column.clone()])), kept])
+}
+
+priv fn first_groups(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let item = field("Product", "Item")
+    let count = "{'kind':'agg','name':'sum','entity':'Sales','children':[${lit("1")},${lit("true")}]}"
+    let amount = field("Sales", "Amount")
+    for (filters, falling, expected) in [
+        ("[]", true, "[{'name':'red','value':30,'tied':'blue','rows':4,'day':'2023-01-01'}]"),
+        ("[]", false, "[{'name':'blue','value':5,'tied':'blue','rows':4,'day':'2023-01-02'}]"),
+        ("[{'op':'gte','expression':$amount,'values':[5]}]", false, "[{'name':'red','value':30,'tied':'red','rows':2,'day':'2023-01-01'}]"),
+        ("[{'op':'eq','expression':${month()},'values':['03']}]", true, "[{'name':'blue','value':4,'tied':'blue','rows':1,'day':'2023-01-02'}]"),
+        ("[{'op':'eq','expression':${month()},'values':['04']}]", true, "[{'name':null,'value':null,'tied':null,'rows':null,'day':null}]"),
+    ] {
+        let measures: Vec<str> = [
+            picked("name", first_group(color(), color(), total(), falling)), picked("value", first_group(color(), "", total(), falling)),
+            picked("tied", first_group(item, color(), count, falling)), picked("rows", first_group(item, "", count, falling)),
+            picked("day", first_group(item, field("Product", "Launched"), total(), falling)),
+        ]
+        expect_rows("the first group shows its name and the measure of every tied key", try context(root, [], filters, measures), expected)
+    }
+}
+
 priv fn cased(name: str) -> str {
     let wanted = "{'kind':'binary','op':'eq','data_type':'string','children':[${color()},${lit("'$name'")}]}"
     modify("total", "", "", [modify("replace_filter", "", "", [total(), wanted]), lit("null")])
@@ -220,6 +248,7 @@ pub fn context_checks(root: str) needs { Report, dv.service_query.ObjectBackend,
     cleared_contexts(root)
     joined_and_ranked(root)
     tied_ranks(root)
+    first_groups(root)
     iterated_rows(root)
     rounded_values(root)
     listed_values(root)

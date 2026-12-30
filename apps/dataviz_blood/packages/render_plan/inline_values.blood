@@ -1,0 +1,120 @@
+namespace dv.render_plan
+
+pub const MAX_INLINE_VALUES: u64 = 8
+priv const MAX_INLINE_FORMAT: u64 = 256
+
+pub struct RankedValue {
+    pub position: u64
+    pub entity: str
+    pub key: str
+    pub column: Option<str>
+    pub measure: str
+    pub is_descending: bool
+    pub format: Option<str>
+}
+
+priv fn inline_alias(position: u64) -> str { "__inline_$position" }
+
+pub fn inline_reference(position: u64) -> str { "field:${inline_alias(position)}" }
+
+priv fn filled(entry: std.json.Value, key: str) -> Option<str> {
+    let found = entry.get_view(key)?.as_str()?
+    if found.trim().is_empty() { .None } else { .Some(found) }
+}
+
+priv fn ranked_value(entry: std.json.Value) -> Option<RankedValue> {
+    let .Object { keys, .. } = entry else { return .None }
+    for i in 0..keys.len() {
+        match keys.get(i) {
+            "value_ref" | "entity" | "key" | "measure" | "direction" => {}
+            "column" | "format_string" => if filled(entry, keys.get(i)).is_none() { return .None },
+            _ => return .None,
+        }
+    }
+    let reference = filled(entry, "value_ref")?
+    let position: u64 = 0
+    for at in 1..MAX_INLINE_VALUES + 1 { if inline_reference(at) == reference { position = at } }
+    let direction = filled(entry, "direction")?
+    let column = filled(entry, "column")
+    let format = filled(entry, "format_string")
+    if position == 0 || (direction != "asc" && direction != "desc") || (column.is_some() && format.is_some()) { return .None }
+    if (format ?? "").len() > MAX_INLINE_FORMAT { return .None }
+    .Some(RankedValue {
+        position, entity: filled(entry, "entity")?, key: filled(entry, "key")?, column,
+        measure: filled(entry, "measure")?, is_descending: direction == "desc", format,
+    })
+}
+
+pub fn ranked_values(properties: std.json.Value) -> Vec<RankedValue> fails { Failure } {
+    let out: Vec<RankedValue> = []
+    let .Some(entries) = properties.get_view("inline_values") else { return out }
+    if !entries.is_array() || entries.len() == 0 || entries.len() > MAX_INLINE_VALUES { fail failure("inline values") }
+    let last: u64 = 0
+    for entry in array(properties, "inline_values") {
+        let .Some(value) = ranked_value(entry) else { fail failure("inline values") }
+        if value.position <= last { fail failure("inline values") }
+        last = value.position
+        out.push(value)
+    }
+    out
+}
+
+priv fn check_inline_values(visual: std.json.Value) fails { Failure } {
+    let ranked = ranked_values(member_copy(visual, "properties"))?
+    if ranked.is_empty() { return }
+    let bindings = array(visual, "bindings")
+    let total = bindings.len() + ranked.len()
+    for binding in bindings {
+        if text(binding, "role") != "value" || !is_absent(binding, "aggregation") || !is_absent(binding, "sort_order") { fail failure("inline values") }
+    }
+    if text(visual, "intent") != "text_box" || total > MAX_INLINE_VALUES || ranked[ranked.len() - 1].position > total { fail failure("inline values") }
+}
+
+pub fn ranked_json(value: RankedValue) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "value_ref", inline_reference(value.position))
+    put_text(mut out, "entity", value.entity)
+    put_text(mut out, "key", value.key)
+    if value.column is .Some(column) { put_text(mut out, "column", column) }
+    put_text(mut out, "measure", value.measure)
+    put_text(mut out, "direction", if value.is_descending { "desc" } else { "asc" })
+    if value.format is .Some(format) { put_text(mut out, "format_string", format) }
+    finish(move out)
+}
+
+pub fn ranked_expression(value: RankedValue) -> std.json.Value {
+    let key = expression_node("field_ref", value.key, value.entity, [])
+    let measure = expression_node("measure_ref", value.measure, "", [])
+    let known = expression_node("binary", "", "", [measure.clone(), expression_node("literal", "", "", [])])
+    set_member(mut known, "op", text_json("ne"))
+    let one = expression_node("literal", "", "", [])
+    set_member(mut one, "value", std.json.Value.from_u64(1))
+    let groups = expression_node("modify", "table_values", "", [key.clone()])
+    let competing = expression_node("modify", "filter_values", "", [groups, known])
+    let order = if value.is_descending { expression_node("modify", "descending", "", [measure.clone()]) } else { measure.clone() }
+    let top = expression_node("modify", "top_values", "", [competing, one, order])
+    let kept = expression_node("modify", "among_values", "", [key, top])
+    let shown = measure
+    if value.column is .Some(name) {
+        let column = expression_node("field_ref", name, value.entity, [])
+        let row = expression_node("modify", "row_value", "", [column.clone()])
+        shown = expression_node("modify", "min_values", "", [row, expression_node("modify", "table_values", "", [column])])
+    }
+    expression_node("modify", "add_filter", "", [shown, kept])
+}
+
+pub fn inline_roles(plain: Vec<str>, ranked: Vec<RankedValue>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let next: u64 = 0
+    for position in 1..plain.len() + ranked.len() + 1 {
+        let target = ""
+        for value in ranked { if value.position == position { target = inline_reference(position) } }
+        if target.is_empty() {
+            if next >= plain.len() { continue }
+            target = plain[next].clone()
+            next += 1
+        }
+        out.push((if position == 1 { "value" } else { "value_$position" }, target))
+    }
+    out
+}

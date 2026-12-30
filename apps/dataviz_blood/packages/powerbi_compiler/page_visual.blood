@@ -1,6 +1,7 @@
 namespace dv.powerbi_compiler
 
 priv const CALCULATED_TEXT: str = "part of its text is calculated from the data and shows “…” instead; add cards to the page to show those values"
+priv const OMITTED_TEXT: str = "part of its narrative was not imported because its wording changes with the data"
 priv const SORT_UNTRANSLATED: str = "Its data is not shown because its original order could not be reproduced."
 priv const PBIX_UNAVAILABLE: str = "Its data is not shown because it uses fields or calculations that could not be converted."
 
@@ -20,50 +21,14 @@ priv fn has_broken_group(request: Request, index: Index, raw: std.json.Value, mu
     false
 }
 
-priv fn inline_measures(style: std.json.Value) -> Vec<std.json.Value> {
-    if has(style, "inline_measure") {
-        if has(style, "inline_measures") { return [] }
-        return [at(style, ["inline_measure"])]
-    }
-    let .Some(items) = style.get_view("inline_measures") else { return [] }
-    if items.len() < 2 || items.len() > 8 { return [] }
-    items_of(items)
-}
-
-priv fn inline_roles(request: Request, index: Index, style: std.json.Value, mut state: State) -> Vec<RoleRef> fails { Fail } {
-    let items = inline_measures(style)
-    if items.is_empty() { return [] }
-    let roles: Vec<RoleRef> = []
-    for paragraph in items_of(at(style, ["paragraphs"])) {
-        for run in items_of(at(paragraph, ["runs"])) {
-            if !has(run, "measure_ref") { continue }
-            if roles.len() >= items.len() { return [] }
-            let entity = text_at(items[roles.len()], ["entity"]) ?? ""
-            let name = text_at(items[roles.len()], ["property"]) ?? ""
-            if entity.is_empty() || name.is_empty() || index.measures.get_cloned(name) != .Some(entity.clone()) { return [] }
-            let reference = "measure:$name"
-            if text_at(run, ["measure_ref"]) != .Some(reference.clone()) || text_at(run, ["text"]) != .Some("…") { return [] }
-            for known in roles { if known.reference == reference { return [] } }
-            let found = false
-            for metric in request.model.metrics {
-                if metric.name != name { continue }
-                if found || metric.entity != entity { return [] }
-                found = true
-            }
-            if !found || !sortable_measure(request, name, mut state.work)? { return [] }
-            add_role(mut roles, "value", reference, .None, .None)
-        }
-    }
-    if roles.len() != items.len() { return [] }
-    roles
-}
-
-priv fn read_roles(request: Request, index: Index, node: Node, name: str, kind: str, mut state: State) -> Vec<RoleRef> fails { Fail } {
+priv fn read_roles(request: Request, index: Index, node: Node, name: str, kind: str, mut ranked: Vec<dv.render_plan.RankedValue>, mut state: State) -> Vec<RoleRef> fails { Fail } {
     let roles: Vec<RoleRef> = []
     let pbix = at(node.raw, ["pbix_bindings"])
     if kind == "text_box" {
-        roles = inline_roles(request, index, at(node.raw, ["pbix_style"]), mut state)?
-        if roles.is_empty() { return [] }
+        let inline = inline_text(request, index, at(node.raw, ["pbix_style"]), mut state)?
+        if inline.roles.is_empty() && inline.ranked.is_empty() { return [] }
+        roles = inline.roles.clone()
+        ranked = inline.ranked.clone()
     } else if pbix.is_array() {
         roles = pbix_roles(items_of(pbix), kind, index, node.raw)
         if roles.is_empty() { block(mut state, name, PBIX_UNAVAILABLE) }
@@ -72,6 +37,7 @@ priv fn read_roles(request: Request, index: Index, node: Node, name: str, kind: 
     }
     if has_broken_group(request, index, node.raw, mut state)? {
         note(mut state, "$name: its groups could not be converted")
+        ranked = []
         return []
     }
     roles
@@ -149,7 +115,7 @@ priv fn enrich(mut visual: PresVisual, spec: Spec, pbir_type: str, raw: std.json
     let lines = line_type(spec.kind, raw)
     if !lines.shape.is_empty() { set_member(mut visual.properties, "line_type", text_json(lines.shape)) }
     if lines.has_others { note(mut state, "${spec.name}: part of its line types is not kept") }
-    if (spec.kind != "text_box" || spec.roles.is_empty()) && (at(raw, ["pbix_style", "calculated_text"]).as_bool() ?? false) { note(mut state, "${spec.name}: $CALCULATED_TEXT") }
+    if (spec.kind != "text_box" || !has_text_values(spec, visual)) && (at(raw, ["pbix_style", "calculated_text"]).as_bool() ?? false) { note(mut state, "${spec.name}: $CALCULATED_TEXT") }
     let paragraphs = text_paragraphs(raw, theme)
     if paragraphs.len() > 0 { set_member(mut visual.properties, "paragraphs", paragraphs) }
     if !formatting.entries.is_empty() { set_member(mut visual.properties, "native_formatting", list_json(formatting.entries.clone())) }
@@ -162,7 +128,7 @@ priv fn enrich(mut visual: PresVisual, spec: Spec, pbir_type: str, raw: std.json
         if spec.kind == "qna" || !has_role(spec.roles, "value") || !has_role(spec.roles, "x_axis") {
             block(mut state, spec.name, "Its data is not shown because the results of Power BI AI visuals cannot be calculated here.")
         }
-    } else if !spec.roles.is_empty() {
+    } else if !spec.roles.is_empty() || has_text_values(spec, visual) {
         extend_properties(mut visual, reduction_properties(pbir_type, spec.roles, raw, ordered))
     }
     if at(raw, ["pbix_query_shape_unsupported"]).as_bool() ?? false {
@@ -230,7 +196,8 @@ priv fn page_visual(request: Request, index: Index, node_index: u64, page_id: st
         note(mut state, "$name: visuals of type ${repr(request.tables, pbir_type)} are not supported")
     }
     let roles: Vec<RoleRef> = []
-    if (kind != "shape" && kind != "text_box") || pbir_type == "textbox" || pbir_type == "text" { roles = read_roles(request, index, node, name, kind, mut state)? }
+    let ranked: Vec<dv.render_plan.RankedValue> = []
+    if (kind != "shape" && kind != "text_box") || pbir_type == "textbox" || pbir_type == "text" { roles = read_roles(request, index, node, name, kind, mut ranked, mut state)? }
     if pbir_type == "cardVisual" && has_role(roles, "value_2") { kind = "multi_row_card" }
     let legend = has_legend(roles)
     if pbir_type == "barChart" && (legend || stacks_measures(roles, "x_axis")) { kind = "stacked_bar" }
@@ -245,17 +212,17 @@ priv fn page_visual(request: Request, index: Index, node_index: u64, page_id: st
     let sort_keys = read_sort_keys(request, index, node.raw, roles, name, kind, mut state)?
     if kind == "slicer" { roles = without_unconverted_labels(request, roles, mut sort_keys, pbir_type, node.raw, name, mut state)? }
     roles = without_unconverted_tooltips(request, roles, sort_keys, name, mut state)?
-    if !roles.is_empty() && request.model.name.is_empty() { fail value_error("from_datasource es obligatorio") }
+    if (!roles.is_empty() || !ranked.is_empty()) && request.model.name.is_empty() { fail value_error("from_datasource es obligatorio") }
     let spec = Spec { name, kind, page: page_id.clone(), title, roles, geometry: page_geometry(node.raw, groups)?, revealed: toggles.revealed.contains(name), format_string: .None }
     let presentation = presentation_visual(spec, pbir_type, sort_keys, index)?
-    if spec.kind == "text_box" && !presentation.bindings.is_empty() && (at(node.raw, ["pbix_style", "calculated_text"]).as_bool() ?? false) {
-        let items = inline_measures(at(node.raw, ["pbix_style"]))
+    if spec.kind == "text_box" && (!spec.roles.is_empty() || !ranked.is_empty()) && (at(node.raw, ["pbix_style", "calculated_text"]).as_bool() ?? false) {
+        let items = [item.clone() for item in inline_items(at(node.raw, ["pbix_style"])) if !has(item, "key")]
         for i in 0..presentation.bindings.len() {
             let slot = presentation.bindings[i].slot
-            if slot < items.len() && text_at(items[slot], ["format_string"]) is .Some(format) && !format.is_empty() && format.len() <= 256 {
-                presentation.bindings[i].format_string = .Some(format.clone())
-            }
+            if slot < items.len() && inline_format(items[slot]) is .Some(format) { presentation.bindings[i].format_string = .Some(format.clone()) }
         }
+        if at(node.raw, ["pbix_style", "omitted_text"]).as_bool() ?? false { note(mut state, "${spec.name}: $OMITTED_TEXT") }
+        if !ranked.is_empty() { set_member(mut presentation.properties, "inline_values", list_json([dv.render_plan.ranked_json(value) for value in ranked])) }
     }
     if spec.kind == "shape" { set_member(mut presentation.properties, "shape", shape_spec(node.raw)) }
     if custom is .Some(found) { set_member(mut presentation.properties, "custom_visual_spec", found.clone()) }

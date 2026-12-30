@@ -1,0 +1,59 @@
+namespace dv.powerbi_compiler
+
+priv const RANKED_STYLE: str = r#","pbix_style":{"calculated_text":true,"omitted_text":true,"inline_values":[{"entity":"Region","key":"Rank","column":"Name","measure_entity":"Sales","measure":"Other","direction":"desc"},{"entity":"Sales","property":"Total","format_string":"$0"},{"entity":"Region","key":"Rank","measure_entity":"Sales","measure":"Other","direction":"desc","format_string":"0.0%"},{"entity":"Region","key":"Kind","measure_entity":"Sales","measure":"Total","direction":"asc"}],"paragraphs":[{"runs":[{"text":"…","value_ref":"field:__inline_1"},{"text":" of "},{"text":"…","measure_ref":"measure:Total"}]},{"runs":[{"text":"…","value_ref":"field:__inline_3"},{"text":"…","value_ref":"field:__inline_4"}]}]}"#
+
+priv fn ranked_request() -> str {
+    SORTED_REQUEST.replace("NATIVE", "textbox").replace("BINDINGS", "").replace("ORDER", RANKED_STYLE)
+        .replace("\"parameters\":[]", "\"unique_keys\":{\"Region\":[\"Rank\"]},\"parameters\":[]")
+}
+
+priv fn ranked_answer(source: str) -> std.json.Value fails { Fail } { read(run(source).to_str() catch { std.Malformed { .. } => "null" })? }
+
+test "a text box queries the first group next to plain measures" {
+    let output = ranked_answer(ranked_request())?
+    let visual = items_of(at(output, ["body", "visuals"]))[0].clone()
+    assert dv.json.same(at(visual, ["data_roles"]), read(r#"{"value":"field:__inline_1","value_2":"measure:Total","value_3":"field:__inline_3","value_4":"field:__inline_4"}"#)?)
+    assert dv.json.same(at(visual, ["role_formats"]), read(r#"{"measure:Total":"$0","field:__inline_3":"0.0%","field:__inline_4":"0"}"#)?)
+    assert text_at(visual, ["query", "from_datasource"]) == .Some("Sales")
+    assert at(visual, ["query", "group_by"]).len() == 0
+    let select = items_of(at(visual, ["query", "select"]))
+    let aliases: Vec<str> = []
+    for item in select { aliases.push(text_at(item, ["alias"]) ?? "") }
+    assert aliases == ["Total", "__inline_1", "__inline_3", "__inline_4"]
+    let shown = items_of(at(items_of(at(output, ["presentation", "pages"]))[0], ["visuals"]))[0].clone()
+    assert dv.json.same(at(shown, ["properties", "inline_values"]), read(r#"[{"value_ref":"field:__inline_1","entity":"Region","key":"Rank","column":"Name","measure":"Other","direction":"desc"},{"value_ref":"field:__inline_3","entity":"Region","key":"Rank","measure":"Other","direction":"desc","format_string":"0.0%"},{"value_ref":"field:__inline_4","entity":"Region","key":"Kind","measure":"Total","direction":"asc","format_string":"0"}]"#)?)
+    let stored = dv.render_plan.ranked_values(at(shown, ["properties"])) catch { dv.render_plan.Failure { .. } => [] }
+    assert stored.len() == 3
+    for i in 0..stored.len() { assert dv.json.same(at(select[i + 1], ["expression"]), dv.render_plan.ranked_expression(stored[i])) }
+    let bindings = items_of(at(shown, ["bindings"]))
+    assert bindings.len() == 1 && text_at(bindings[0], ["binding_id"]) == .Some("p::v::value_2_0")
+    assert "$output".contains("part of its narrative was not imported") && !"$output".contains("shows “…” instead")
+}
+
+test "ranked text is left out unless the model proves it" {
+    let whole = ranked_request()
+    for (from, to) in [
+        (r#""unique_keys":{"Region":["Rank"]}"#, r#""unique_keys":{"Region":["Name"]}"#),
+        (r#""unique_keys":{"Region":["Rank"]},"#, ""),
+        (r#"{"name":"Rank","expr":null}"#, r#"{"name":"Rank","expr":1}"#),
+        (r#"{"name":"Name","expr":null}"#, r#"{"name":"Name","expr":1}"#),
+        (r#""measure":"Other""#, r#""measure":"Mixed""#),
+        (r#""measure":"Other""#, r#""measure":"Absent""#),
+        (r#""measure_entity":"Sales""#, r#""measure_entity":"Region""#),
+        (r#""key":"Kind""#, r#""key":"Absent""#),
+        (r#""key":"Kind""#, r#""key":" ""#),
+        (r#""direction":"asc""#, r#""direction":"up""#),
+        (r#""column":"Name""#, r#""column":"Name","format_string":"0""#),
+        ("field:__inline_3", "field:__inline_2"),
+        (r#","value_ref":"field:__inline_4""#, ""),
+        (r#""value_ref":"field:__inline_4""#, r#""value_ref":"field:__inline_4","measure_ref":"measure:Total""#),
+        (r#""pbix_style":{"#, r#""pbix_style":{"inline_measures":[],"#),
+        (r#""pbix_bindings":[]"#, r#""pbix_query_shape_unsupported":true"#),
+    ] {
+        let changed = whole.replace(from, to)
+        assert changed != whole
+        let output = ranked_answer(changed)?
+        assert at(items_of(at(output, ["body", "visuals"]))[0], ["query"]).is_null()
+        assert "$output".contains("shows “…” instead")
+    }
+}

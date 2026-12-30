@@ -681,6 +681,44 @@ fn binding_expression(
     Ok(result)
 }
 
+fn ranked_expression(
+    lookup: &ModelLookup<'_>,
+    value: &crate::RankedValue<'_>,
+    read: &mut BTreeSet<String>,
+    budget: &mut CompileBudget,
+) -> Result<Value> {
+    if !lookup.metrics.contains_key(value.measure) {
+        return Err("ranked text needs a measure of the model".into());
+    }
+    for name in [Some(value.key), value.column].into_iter().flatten() {
+        let is_plain = lookup
+            .expressions
+            .get(&(value.entity, name))
+            .is_some_and(|expression| expression.is_null());
+        if !is_plain {
+            return Err("ranked text needs plain columns of the model".into());
+        }
+    }
+    let expression = value.expression();
+    dependencies(lookup, &expression, &BTreeSet::new(), read, budget, 0, "")?;
+    Ok(expression)
+}
+
+fn shared_roles(
+    plain: Map<String, Value>,
+    ranked: &[crate::RankedValue<'_>],
+) -> Map<String, Value> {
+    let plain: Vec<String> = plain
+        .values()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    crate::inline_roles(&plain, ranked)
+        .into_iter()
+        .map(|(role, reference)| (role, json!(reference)))
+        .collect()
+}
+
 fn query(
     model: &Value,
     lookup: &ModelLookup<'_>,
@@ -763,6 +801,17 @@ fn query(
         projections.insert(alias, expression);
         add_role(&mut roles, role, &reference);
     }
+    let ranked = crate::ranked_values(&visual["properties"])?;
+    for value in &ranked {
+        if projections.contains_key(&value.alias()) {
+            return Err("binding aliases collide".into());
+        }
+        let expression = ranked_expression(lookup, value, &mut read, budget)?;
+        projections.insert(value.alias(), expression);
+    }
+    if !ranked.is_empty() {
+        roles = shared_roles(roles, &ranked);
+    }
     if projections.is_empty() {
         return Ok((roles, Value::Null));
     }
@@ -796,6 +845,9 @@ fn query(
     let mut blended = BTreeSet::new();
     for expression in &shown {
         blended_sources(lookup, expression, &mut blended, budget, 0)?;
+    }
+    if !ranked.is_empty() && !blended.is_empty() {
+        return Err("ranked text over blended sources has no exact translation".into());
     }
     let mut sources = read.clone();
     let mut filters = Vec::new();
@@ -990,9 +1042,12 @@ fn query(
     {
         return Err("aggregate filters over blended sources have no exact translation".into());
     }
+    let is_ranked = |alias: &str| ranked.iter().any(|value| value.alias() == alias);
     let mut aggregate_flags: Vec<_> = projections
-        .values()
-        .map(|v| aggregated(lookup, v, &BTreeSet::new(), budget, 0))
+        .iter()
+        .map(|(alias, value)| {
+            Ok(is_ranked(alias) || aggregated(lookup, value, &BTreeSet::new(), budget, 0)?)
+        })
         .collect::<Result<_>>()?;
     let mut sort_keys = Vec::new();
     for (target, direction) in sort_by {
@@ -1058,8 +1113,11 @@ fn query(
             }
             let mut used = BTreeSet::new();
             for expression in projections
-                .values()
-                .filter(|expression| s(expression, "kind") == "measure_ref")
+                .iter()
+                .filter(|(alias, expression)| {
+                    is_ranked(alias) || s(expression, "kind") == "measure_ref"
+                })
+                .map(|(_, expression)| expression)
             {
                 dependencies(
                     lookup,
@@ -1146,6 +1204,9 @@ fn query(
         .collect();
     let mut query = json!({"from_datasource":source,"select":select,"group_by":group_by,"filters":filters,"sort_by":sort_keys,"limit":limit,"parameters":{},"selections":[]});
     if !facts.is_empty() {
+        if !ranked.is_empty() {
+            return Err(crate::RANKED_FACTS.into());
+        }
         query["facts"] = json!(facts);
     }
     if !crate::is_hidden_ranking_exact(&query) {
@@ -1465,8 +1526,15 @@ pub fn role_formats<'a>(
             json!(format),
         );
     }
-    if quantities.len() < 2 {
+    let ranked = crate::ranked_values(&visual["properties"]).unwrap_or_default();
+    if quantities.len() + ranked.len() < 2 {
         formats.clear();
+    }
+    for value in ranked.iter().filter(|value| value.column.is_none()) {
+        let format = value.format.or_else(|| metric_format(value.measure));
+        if let Some(format) = format.filter(|format| !format.is_empty()) {
+            formats.insert(crate::inline_reference(value.position), json!(format));
+        }
     }
     formats
 }
@@ -1536,6 +1604,10 @@ pub fn compile(
                             &reference(&lookup, s(b, "field_name")),
                         );
                     }
+                }
+                let ranked = crate::ranked_values(&v["properties"])?;
+                if !ranked.is_empty() {
+                    fallback = shared_roles(fallback, &ranked);
                 }
                 let (roles, mut query) = match query(
                     model,

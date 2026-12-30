@@ -464,3 +464,157 @@ fn totals_of_power_bi_are_written_again() {
     let objects = exported("tableau", "tableEx", json!({"rows": [0], "columns": []}));
     assert_eq!(objects["total"], json!([off("totals")]));
 }
+
+fn narrative(properties: Value, bindings: Value) -> Exported {
+    const PEOPLE: &str = r#"{"schema_version":"2.0.0","name":"m","entities":[{"name":"Sales","fields":[{"name":"Person","data_type":"integer"},{"name":"Amount","data_type":"integer"}]},{"name":"People","fields":[{"name":"Id","data_type":"integer"},{"name":"Name","data_type":"string"}]}],"metrics":[{"name":"Total","entity":"Sales","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Amount","entity":"Sales"}]}},{"name":"Staff","entity":"People","expression":{"kind":"agg","name":"count","children":[{"kind":"field_ref","name":"Id","entity":"People"}]}}]}"#;
+    const ROWS: &str = r#"{"Sales":{"name":"Sales","columns":["Person","Amount"],"rows":[[1,5],[2,7]]},"People":{"name":"People","columns":["Id","Name"],"rows":[[1,"Ann"],[2,"Bob"]]}}"#;
+    let report = json!({"schema_version": "1.0.0", "pages": [{"page_id": "home", "name": "Home",
+        "visuals": [{"visual_id": "text", "intent": "text_box", "title": "",
+            "properties": properties, "bindings": bindings}]}]});
+    let actions = json!({"schema_version": "1.1.0", "pages": []});
+    Exported::of([PEOPLE, ROWS, &report.to_string(), &actions.to_string()])
+}
+
+fn ranked_properties() -> Value {
+    json!({
+        "pbir_visual_type": "textbox",
+        "inline_values": [
+            {"value_ref": "field:__inline_1", "entity": "People", "key": "Id", "column": "Name",
+                "measure": "Total", "direction": "desc"},
+            {"value_ref": "field:__inline_3", "entity": "People", "key": "Id",
+                "measure": "Staff", "direction": "asc", "format_string": "0.0%"},
+        ],
+        "paragraphs": [
+            {"runs": [{"text": "…", "value_ref": "field:__inline_1"}, {"text": " sold "},
+                {"text": "…", "measure_ref": "measure:Total"}]},
+            {"runs": [{"text": "…", "value_ref": "field:__inline_3"}]},
+        ],
+    })
+}
+
+#[test]
+fn a_text_box_writes_the_query_of_its_first_group_again() {
+    let total = json!([{"binding_id": "text::value_2_0", "field_name": "Total", "role": "value"}]);
+    let exported = narrative(ranked_properties(), total.clone());
+    assert!(exported.told("inline_text").is_empty());
+    let visual = exported.visual("text").unwrap();
+    assert_eq!(visual["visualType"], "textbox");
+    let entries = visual["objects"]["values"].as_array().unwrap();
+    let ids: Vec<_> = entries
+        .iter()
+        .map(|entry| &entry["selector"]["id"])
+        .collect();
+    assert_eq!(ids, ["Value", "Value2", "Value3"]);
+    let shown = |index: usize| {
+        let aggregation = &entries[index]["properties"]["expr"]["expr"]["Aggregation"];
+        assert_eq!(aggregation["Function"], 3);
+        let column = &aggregation["Expression"]["Column"];
+        (
+            column["Property"].clone(),
+            column["Expression"]["Subquery"]["Query"].clone(),
+        )
+    };
+    let item = |kind: &str, source: &str, name: &str| json!({kind: {"Expression": {"SourceRef": {"Source": source}}, "Property": name}});
+    let named = |mut item: Value, name: &str| {
+        item["Name"] = json!(name);
+        item
+    };
+    let (people, sales) = (
+        json!({"Name": "k", "Entity": "People", "Type": 0}),
+        json!({"Name": "m", "Entity": "Sales", "Type": 0}),
+    );
+    let key = item("Column", "k", "Id");
+    let kept = json!([{"Condition": {"In": {"Expressions": [key],
+        "Table": {"SourceRef": {"Source": "subquery"}}}}}]);
+    let order = json!([{"Direction": 2, "Expression": item("Measure", "m", "Total")}]);
+    let inner = json!({"Version": 2, "From": [people, sales], "Select": [named(key.clone(), "People.Id")],
+        "OrderBy": order, "Top": 1});
+    let nested = |query: &Value| json!({"Name": "subquery", "Expression": {"Subquery": {"Query": query}}, "Type": 2});
+    assert_eq!(
+        shown(0),
+        (
+            json!("People.Name"),
+            json!({"Version": 2, "From": [people, sales, nested(&inner)],
+                "Select": [named(item("Column", "k", "Name"), "People.Name")],
+                "Where": kept, "OrderBy": order})
+        )
+    );
+    assert_eq!(shown(1).1["Select"][0]["Measure"]["Property"], "Total");
+    let order = json!([{"Direction": 1, "Expression": item("Measure", "k", "Staff")}]);
+    let inner = json!({"Version": 2, "From": [people], "Select": [named(key.clone(), "People.Id")],
+        "OrderBy": order, "Top": 1});
+    assert_eq!(
+        shown(2),
+        (
+            json!("People.Staff"),
+            json!({"Version": 2, "From": [people, nested(&inner)],
+                "Select": [named(item("Measure", "k", "Staff"), "People.Staff")], "Where": kept})
+        )
+    );
+    assert_eq!(entries[2]["properties"]["formatString"], literal("'0.0%'"));
+    assert!(entries[0]["properties"].get("formatString").is_none());
+    let paragraphs = &visual["objects"]["general"][0]["properties"]["paragraphs"];
+    for (paragraph, run, id) in [(0, 0, "Value"), (0, 2, "Value2"), (1, 0, "Value3")] {
+        let run = &paragraphs[paragraph]["textRuns"][run]["value"];
+        assert_eq!(run["selector"]["id"], id);
+    }
+}
+
+#[test]
+fn an_exported_text_box_is_read_again_with_the_same_groups() {
+    let total = json!([{"binding_id": "text::value_2_0", "field_name": "Total", "role": "value"}]);
+    let visual = narrative(ranked_properties(), total)
+        .visual("text")
+        .unwrap();
+    let style = dataviz_core_pbi_analyzers::theme::text_style(&visual);
+    assert_eq!(
+        style["inline_values"],
+        json!([
+            {"entity": "People", "key": "Id", "column": "Name", "measure_entity": "Sales",
+                "measure": "Total", "direction": "desc"},
+            {"entity": "Sales", "property": "Total"},
+            {"entity": "People", "key": "Id", "measure_entity": "People", "measure": "Staff",
+                "direction": "asc", "format_string": "0.0%"},
+        ])
+    );
+    assert!(!style.contains_key("omitted_text"));
+    let source = ranked_properties();
+    for (paragraph, run) in [(0, 0), (0, 1), (0, 2), (1, 0)] {
+        let path = format!("/{paragraph}/runs/{run}");
+        let read = style["paragraphs"].pointer(&path).unwrap();
+        let given = source["paragraphs"].pointer(&path).unwrap();
+        for name in ["text", "value_ref", "measure_ref"] {
+            assert_eq!(read[name], given[name], "{path} {name}");
+        }
+    }
+}
+
+#[test]
+fn text_of_a_missing_group_is_told_and_keeps_its_box() {
+    let mut alone = ranked_properties();
+    alone["inline_values"].as_array_mut().unwrap().truncate(1);
+    alone["paragraphs"] = json!([{"runs": [{"text": "…", "value_ref": "field:__inline_1"}]}]);
+    let exported = narrative(alone.clone(), json!([]));
+    assert!(exported.told("inline_text").is_empty());
+    let visual = exported.visual("text").unwrap();
+    assert_eq!(visual["visualType"], "textbox");
+    assert_eq!(visual["objects"]["values"].as_array().unwrap().len(), 1);
+    for (path, value) in [
+        ("/inline_values/0/measure", json!("Gone")),
+        ("/inline_values/0/key", json!("Gone")),
+        ("/inline_values/0/column", json!("Gone")),
+        ("/inline_values/0/direction", json!("up")),
+        ("/paragraphs/0/runs/0/value_ref", json!("field:__inline_2")),
+        ("/paragraphs/0/runs/0/text", json!("Bob")),
+    ] {
+        let mut changed = alone.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        let exported = narrative(changed, json!([]));
+        let visual = exported.visual("text").unwrap();
+        assert_eq!(exported.told("inline_text"), ["text"], "{path}");
+        assert_eq!(visual["visualType"], "textbox");
+        assert!(visual["objects"].get("values").is_none());
+        let runs = &visual["objects"]["general"][0]["properties"]["paragraphs"][0]["textRuns"];
+        assert!(runs[0]["value"].is_string());
+    }
+}

@@ -8,7 +8,7 @@ use crate::py::{
 };
 use crate::query::{Binding, Cond, Interaction, Lookup, VisualView, snapshot};
 use crate::request::{Node, Request};
-use dataviz_render_plan::{Layer, stacking};
+use dataviz_render_plan::{Layer, RankedValue, stacking};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 mod background;
@@ -199,6 +199,8 @@ const AI_VISUAL_TYPES: [&str; 3] = ["keyDriversVisual", "decompositionTreeVisual
 const AI_VISUAL_REASON: &str =
     "Its data is not shown because the results of Power BI AI visuals cannot be calculated here.";
 const CALCULATED_TEXT: &str = "part of its text is calculated from the data and shows “…” instead; add cards to the page to show those values";
+const OMITTED_TEXT: &str =
+    "part of its narrative was not imported because its wording changes with the data";
 const SORT_REASON: &str =
     "Its data is not shown because its original order could not be reproduced.";
 const FIELDS_REASON: &str =
@@ -731,12 +733,56 @@ fn combo_line_values_and_native_kinds_keep_their_fidelity() {
     }
 }
 
-fn inline_measures(style: &Value) -> &[Value] {
-    match (style.get("inline_measure"), style.get("inline_measures")) {
-        (Some(single), None) => std::slice::from_ref(single),
-        (None, Some(Value::Array(items))) if (2..=8).contains(&items.len()) => items,
+fn inline_items(style: &Value) -> &[Value] {
+    let list = |key: &str| style.get(key);
+    match (
+        list("inline_measure"),
+        list("inline_measures"),
+        list("inline_values"),
+    ) {
+        (Some(single), None, None) => std::slice::from_ref(single),
+        (None, Some(Value::Array(items)), None) if (2..=8).contains(&items.len()) => items,
+        (None, None, Some(Value::Array(items)))
+            if (1..=dataviz_render_plan::MAX_INLINE_VALUES).contains(&items.len()) =>
+        {
+            items
+        }
         _ => &[],
     }
+}
+
+fn is_ranked(item: &Value) -> bool {
+    item.get("key").is_some()
+}
+
+fn inline_format(item: &Value) -> Option<&str> {
+    item["format_string"]
+        .as_str()
+        .filter(|format| !format.is_empty() && format.len() <= 256)
+}
+
+fn ranked_value(item: &Value, position: usize) -> Option<RankedValue<'_>> {
+    let filled = |key: &str| item[key].as_str().filter(|text| !text.trim().is_empty());
+    let format = inline_format(item).filter(|format| !format.trim().is_empty());
+    if format.is_some() && item.get("column").is_some() {
+        return None;
+    }
+    Some(RankedValue {
+        position,
+        entity: filled("entity")?,
+        key: filled("key")?,
+        column: match item.get("column") {
+            None => None,
+            Some(_) => Some(filled("column")?),
+        },
+        measure: filled("measure")?,
+        is_descending: match filled("direction")? {
+            "desc" => true,
+            "asc" => false,
+            _ => return None,
+        },
+        format,
+    })
 }
 
 fn add_role(roles: &mut Vec<(String, String)>, role: &str, value: &str) {
@@ -1025,6 +1071,7 @@ struct VisualBindings {
     aggregates: Vec<Option<&'static str>>,
     labels: Vec<Option<String>>,
     levels_without_total: BTreeSet<String>,
+    ranked: Vec<Value>,
 }
 
 impl VisualBindings {
@@ -1431,7 +1478,9 @@ impl<'a> Compiler<'a> {
 
     fn inline_bindings(&mut self, style: &Value) -> Res<VisualBindings> {
         let mut bound = VisualBindings::default();
-        let items = inline_measures(style);
+        let mut plain = Vec::new();
+        let mut ranked = Vec::new();
+        let items = inline_items(style);
         if items.is_empty() {
             return Ok(bound);
         }
@@ -1441,8 +1490,23 @@ impl<'a> Compiler<'a> {
             .flatten()
             .filter_map(|p| p["runs"].as_array())
             .flatten()
-            .filter(|run| run.get("measure_ref").is_some());
-        for item in items {
+            .filter(|run| run.get("measure_ref").is_some() || run.get("value_ref").is_some());
+        for (position, item) in (1..).zip(items) {
+            if is_ranked(item) {
+                let is_shown = runs.next().is_some_and(|run| {
+                    run["value_ref"] == dataviz_render_plan::inline_reference(position)
+                        && run.get("measure_ref").is_none()
+                        && run["text"] == "…"
+                });
+                let Some(value) = ranked_value(item, position).filter(|_| is_shown) else {
+                    return Ok(VisualBindings::default());
+                };
+                if !self.is_exact_rank(&value, item["measure_entity"].as_str())? {
+                    return Ok(VisualBindings::default());
+                }
+                ranked.push(value);
+                continue;
+            }
             let (Some(entity), Some(name), Some(run)) = (
                 item["entity"].as_str(),
                 item["property"].as_str(),
@@ -1451,27 +1515,62 @@ impl<'a> Compiler<'a> {
                 return Ok(VisualBindings::default());
             };
             let reference = format!("measure:{name}");
-            let mut metrics = self.request.model.metrics.iter().filter(|m| m.name == name);
-            if entity.is_empty()
-                || name.is_empty()
-                || run["measure_ref"] != reference
+            if run["measure_ref"] != reference
+                || run.get("value_ref").is_some()
                 || run["text"] != "…"
-                || bound.roles.iter().any(|(_, known)| *known == reference)
-                || self.measures.get(name) != Some(&entity)
-                || metrics.next().is_none_or(|m| m.entity != entity)
-                || metrics.next().is_some()
-                || !self.sortable_measure(name)?
+                || plain.contains(&reference)
+                || !self.is_exact_measure(entity, name)?
             {
                 return Ok(VisualBindings::default());
             }
-            add_role(&mut bound.roles, "value", &reference);
+            plain.push(reference);
             bound.aggregates.push(None);
             bound.labels.push(None);
         }
         if runs.next().is_some() {
             return Ok(VisualBindings::default());
         }
+        bound.roles = dataviz_render_plan::inline_roles(&plain, &ranked)
+            .into_iter()
+            .filter(|(_, reference)| plain.contains(reference))
+            .collect();
+        for mut value in ranked {
+            if value.column.is_none() && value.format.is_none() {
+                value.format = self
+                    .metric_formats
+                    .get(&format!("measure:{}", value.measure))
+                    .map(String::as_str)
+                    .filter(|format| !format.trim().is_empty() && format.len() <= 256);
+            }
+            bound.ranked.push(value.to_value());
+        }
         Ok(bound)
+    }
+
+    fn is_exact_measure(&mut self, entity: &str, name: &str) -> Res<bool> {
+        let mut metrics = self.request.model.metrics.iter().filter(|m| m.name == name);
+        let is_owned = !entity.is_empty()
+            && !name.is_empty()
+            && self.measures.get(name) == Some(&entity)
+            && metrics.next().is_some_and(|m| m.entity == entity)
+            && metrics.next().is_none();
+        Ok(is_owned && self.sortable_measure(name)?)
+    }
+
+    fn is_exact_rank(&mut self, value: &RankedValue<'_>, owner: Option<&str>) -> Res<bool> {
+        let is_plain = |name: &str| {
+            self.field_expressions
+                .get(&(value.entity, name))
+                .is_some_and(Option::is_none)
+        };
+        let is_unique = self.request.model.unique_keys[value.entity]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|key| key == value.key));
+        let names_its_rows = is_plain(value.key)
+            && value
+                .column
+                .is_none_or(|column| column == value.key || (is_unique && is_plain(column)));
+        Ok(names_its_rows && self.is_exact_measure(owner.unwrap_or_default(), value.measure)?)
     }
 
     fn sortable_measure(&mut self, name: &str) -> Res<bool> {
@@ -2671,6 +2770,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 bound.roles.clear();
                 bound.aggregates.clear();
                 bound.labels.clear();
+                bound.ranked.clear();
             }
             if pbir_type == "cardVisual"
                 && bound
@@ -2749,8 +2849,9 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 aggregates,
                 labels,
                 levels_without_total,
+                ranked,
             } = bound;
-            let has_query = !roles.is_empty();
+            let has_query = !roles.is_empty() || !ranked.is_empty();
             if has_query && model.name.is_empty() {
                 return Err(value_error("from_datasource es obligatorio"));
             }
@@ -2786,16 +2887,26 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             )?;
             presentation.tab_index = tabs[place];
             if spec.inline_calculation {
-                let items = inline_measures(&payload["pbix_style"]);
+                let items: Vec<&Value> = inline_items(&payload["pbix_style"])
+                    .iter()
+                    .filter(|item| !is_ranked(item))
+                    .collect();
                 for binding in &mut presentation.bindings {
-                    if let Some(format) = items
-                        .get(binding.slot)
-                        .and_then(|item| item["format_string"].as_str())
-                        .filter(|format| !format.is_empty() && format.len() <= 256)
-                    {
+                    let item = items.get(binding.slot);
+                    if let Some(format) = item.and_then(|item| inline_format(item)) {
                         binding.format_string = Some(format.to_owned());
                     }
                 }
+                if payload["pbix_style"]["omitted_text"] == true {
+                    compiler
+                        .notes
+                        .push(format!("{visual_name}: {OMITTED_TEXT}"));
+                }
+            }
+            if !ranked.is_empty() {
+                presentation
+                    .properties
+                    .insert("inline_values".into(), ranked.into());
             }
             if kind == "shape" {
                 presentation
@@ -3429,7 +3540,11 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                     .map(str::to_owned),
             })
             .collect();
+        let properties = Value::Object(source.properties.clone());
+        let ranked = dataviz_render_plan::ranked_values(&properties)
+            .map_err(|error| value_error(error.to_string()))?;
         let visual_view = VisualView {
+            ranked: &ranked,
             native_type: source
                 .properties
                 .get("pbir_visual_type")
@@ -3464,21 +3579,33 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 .notes
                 .push(format!("{}: {CALCULATED_TEXT}", spec.name));
         }
+        let roles = if ranked.is_empty() {
+            spec.roles.clone()
+        } else {
+            let plain: Vec<String> = spec.roles.iter().map(|(_, name)| name.clone()).collect();
+            dataviz_render_plan::inline_roles(&plain, &ranked)
+        };
         let mut entry = json!({
             "name": spec.name,
             "kind": spec.kind,
-            "data_roles": spec.roles.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect::<Map<String, Value>>(),
+            "data_roles": roles.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect::<Map<String, Value>>(),
             "page": spec.page,
             "title": spec.title,
             "geometry": spec.geometry.to_spec_json(),
             "query": query,
             "forecast": null
         });
-        if spec.kind == "text_box" && source.bindings.len() > 1 {
+        if spec.kind == "text_box" && (source.bindings.len() > 1 || !ranked.is_empty()) {
             let mut formats = Map::new();
             for binding in &source.bindings {
                 if let Some(format) = &binding.format_string {
                     formats.insert(format!("measure:{}", binding.field_name), json!(format));
+                }
+            }
+            for value in &ranked {
+                if let Some(format) = value.format {
+                    let reference = dataviz_render_plan::inline_reference(value.position);
+                    formats.insert(reference, json!(format));
                 }
             }
             if !formats.is_empty() {
@@ -3489,7 +3616,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
         {
             map.insert("format_string".to_owned(), Value::String(format.clone()));
         }
-        dataviz_render_plan::apply_display(&mut entry, &Value::Object(source.properties.clone()));
+        dataviz_render_plan::apply_display(&mut entry, &properties);
         if dataviz_render_plan::loses_totals(&entry) {
             compiler.notes.push(format!(
                 "{}: its totals are not shown because the visual filters by a calculated value and they could not be calculated exactly",

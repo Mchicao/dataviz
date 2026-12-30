@@ -20,6 +20,7 @@ priv struct PageFilters {
 priv struct Projection {
     alias: str
     expression: Resolved
+    ranked: Option<dv.render_plan.RankedValue>
 }
 
 priv struct SortTarget {
@@ -94,10 +95,24 @@ priv fn project(
         if projection_at(projections, alias) is .Some(index) {
             projections[index].expression = expression
         } else {
-            projections.push(Projection { alias, expression })
+            projections.push(Projection { alias, expression, ranked: .None })
         }
     }
+    let ranked = dv.render_plan.ranked_values(visual.properties) catch { dv.render_plan.Failure { message } => fail value_error(message) }
+    for value in ranked {
+        let alias = after_colon(dv.render_plan.inline_reference(value.position))
+        if projection_at(projections, alias).is_some() { fail value_error("binding aliases collide") }
+        ranked_dependencies(request, lookup, value, mut sources, mut work)?
+        projections.push(Projection { alias, expression: measure_reference(value.measure), ranked: .Some(value.clone()) })
+    }
     projections
+}
+
+priv fn ranked_dependencies(request: Request, lookup: Lookup, value: dv.render_plan.RankedValue, mut sources: std.BTreeMap<str, ()>, mut work: Work) fails { Fail } {
+    dependencies(request, lookup, Item { kind: "measure_ref", name: value.measure.clone(), entity: "", arena: .None }, mut sources, mut work)?
+    for name in [value.key.clone(), value.column.clone() ?? value.key.clone()] {
+        dependencies(request, lookup, Item { kind: "field_ref", name: name.clone(), entity: value.entity.clone(), arena: .None }, mut sources, mut work)?
+    }
 }
 
 priv fn ranking_filter(
@@ -208,7 +223,7 @@ priv fn snapshot(
         }
     }
     let flags: Vec<bool> = []
-    for projection in projections { flags.push(is_aggregated(request, lookup, projection.expression, mut work)?) }
+    for projection in projections { flags.push(projection.ranked.is_some() || is_aggregated(request, lookup, projection.expression, mut work)?) }
     let sorts: Vec<std.json.Value> = []
     for sort in sort_by {
         let expression = sort.expression.clone()
@@ -221,7 +236,7 @@ priv fn snapshot(
             if !is_plain_field(expression) { fail value_error("sort_by_columns target must be a field") }
             let alias = "__sort_${sorts.len()}"
             if projection_at(projections, alias).is_some() { fail value_error("binding aliases collide") }
-            projections.push(Projection { alias, expression: expression.clone() })
+            projections.push(Projection { alias, expression: expression.clone(), ranked: .None })
             flags.push(false)
         }
         sorts.push(object_json([("expression", resolved_json(expression)), ("direction", text_json(sort.direction))]))
@@ -265,6 +280,7 @@ priv fn other_source(
     }
     let used = std.BTreeMap.new<str, ()>()
     for projection in projections {
+        if projection.ranked is .Some(value) { ranked_dependencies(request, lookup, value, mut used, mut work)? }
         let e = projection.expression.clone()
         if e.kind == "measure_ref" { dependencies(request, lookup, Item { kind: e.kind, name: e.name, entity: e.entity, arena: .None }, mut used, mut work)? }
     }
@@ -304,7 +320,7 @@ priv fn query_json(
     let select: Vec<std.json.Value> = []
     let group_by: Vec<std.json.Value> = []
     for i in 0..projections.len() {
-        let expression = resolved_json(projections[i].expression)
+        let expression = if projections[i].ranked is .Some(value) { dv.render_plan.ranked_expression(value) } else { resolved_json(projections[i].expression) }
         if !flags[i] && !origin.constant { group_by.push(expression.clone()) }
         let shown = if origin.constant { dv.render_plan.constant_value(expression) } else { expression }
         select.push(object_json([("expression", shown), ("alias", text_json(projections[i].alias))]))
@@ -320,6 +336,9 @@ priv fn query_json(
         ("parameters", object_json([])),
         ("selections", list_json([])),
     ]
+    let ranks = false
+    for projection in projections { if projection.ranked.is_some() { ranks = true } }
+    if ranks && !origin.facts.is_empty() { fail value_error(dv.render_plan.RANKED_FACTS) }
     if !origin.facts.is_empty() { entries.push(("facts", list_json([text_json(fact) for fact in origin.facts]))) }
     let query = object_json(entries)
     if !dv.render_plan.is_hidden_ranking_exact(query) { fail value_error(dv.render_plan.HIDDEN_RANKING) }

@@ -1,0 +1,179 @@
+namespace dv.pbip_exporter
+
+priv const RANKED_TABLES: str = "ranked_tables"
+priv const LOST_TEXT: str = "a calculated value of this text could not be written as a Power BI query; exported as “…”"
+
+priv struct InlineText {
+    ranked: Vec<dv.render_plan.RankedValue>
+    tables: Vec<str>
+}
+
+priv fn ranked_text(visual: Visual) -> Option<Vec<dv.render_plan.RankedValue>> {
+    let found = dv.render_plan.ranked_values(visual.properties) catch { dv.render_plan.Failure { .. } => return .None }
+    .Some(found)
+}
+
+priv fn Export.is_written_field(x: Export, entity: str, name: str) -> bool {
+    x.has_field(entity, name) && !x.surrogates.contains(pair_key(entity, name))
+}
+
+pub fn Export.place_ranked_text(mut x: Export, mut view: Presentation) {
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            let visual = view.pages[p].visuals[v].clone()
+            let tables: Vec<(str, std.json.Value)> = []
+            for value in ranked_text(visual) ?? [] {
+                if !x.is_written_field(value.entity, value.key) || !x.is_written_field(value.entity, value.column.clone() ?? value.key.clone()) { continue }
+                let .Some(metric) = x.metric_named(value.measure) else { continue }
+                tables.push((dv.render_plan.inline_reference(value.position), string_value(x.metric_home(metric))))
+            }
+            if !tables.is_empty() { view.pages[p].visuals[v].properties = with_entry(visual.properties, RANKED_TABLES, object_value(tables)) }
+        }
+    }
+}
+
+priv fn loses_ranked_text(visual: Visual, bindings: Vec<ResolvedBinding>) -> bool {
+    visual.properties.get_view("inline_values").is_some() && inline_text(visual, bindings).is_none()
+}
+
+priv fn inline_binding(run: std.json.Value, bindings: Vec<ResolvedBinding>) -> Option<u64> {
+    let .Some(reference) = any_value(run, "measure_ref").as_str() else { return .None }
+    for i in 0..bindings.len() {
+        if bindings[i].kind == "measure" && reference == "measure:${bindings[i].name}" { return .Some(i) }
+    }
+    .None
+}
+
+priv fn has_value_roles(bindings: Vec<ResolvedBinding>, ranked: Vec<dv.render_plan.RankedValue>) -> bool {
+    if !bindings.any(|binding| binding.role != "value") { return true }
+    let names: Vec<str> = []
+    for i in 0..bindings.len() { names.push("$i") }
+    for entry in dv.render_plan.inline_roles(names, ranked) {
+        if has_text(names, entry.1) && !bindings.any(|binding| binding.role == entry.0) { return false }
+    }
+    true
+}
+
+priv fn inline_text(visual: Visual, bindings: Vec<ResolvedBinding>) -> Option<InlineText> {
+    let ranked = ranked_text(visual)?
+    let count = bindings.len() + ranked.len()
+    if count == 0 || count > dv.render_plan.MAX_INLINE_VALUES || (!visual.bindings.is_empty() && visual.bindings.len() != bindings.len()) { return .None }
+    if !has_value_roles(bindings, ranked) { return .None }
+    for binding in bindings {
+        if binding.name.is_empty() || binding.table.is_empty() || (count > 1 && !(binding.aggregation ?? "").is_empty()) { return .None }
+    }
+    let tables: Vec<str> = []
+    let placed = any_value(visual.properties, RANKED_TABLES)
+    for value in ranked { tables.push(any_value(placed, dv.render_plan.inline_reference(value.position)).as_str()?) }
+    if !shows_every_value(visual, bindings, ranked) { return .None }
+    .Some(InlineText { ranked, tables })
+}
+
+priv fn shows_every_value(visual: Visual, bindings: Vec<ResolvedBinding>, ranked: Vec<dv.render_plan.RankedValue>) -> bool {
+    let count = bindings.len() + ranked.len()
+    let shown: Vec<str> = []
+    let position: u64 = 0
+    for paragraph in values(visual.properties, "paragraphs") {
+        if paragraph.get_view("textRuns").is_some() { return false }
+        for run in values(paragraph, "runs") {
+            let has_value = run.get_view("value").is_some()
+            if count > 1 && (run.get_view("cases").is_some() || (has_value && any_value(run, "value").as_str().is_none())) { return false }
+            let is_plain = run.get_view("measure_ref").is_some()
+            let is_ranked = run.get_view("value_ref").is_some()
+            if !is_plain && !is_ranked { continue }
+            position += 1
+            if (is_plain && is_ranked) || has_value || text(run, "text", "") != "…" { return false }
+            if is_plain {
+                let .Some(i) = inline_binding(run, bindings) else { return false }
+                if has_text(shown, bindings[i].name) { return false }
+                shown.push(bindings[i].name.clone())
+            } else if ranked_slot(ranked, run) is .Some(slot) {
+                if ranked[slot].position != position { return false }
+            } else {
+                return false
+            }
+        }
+    }
+    shown.len() == bindings.len() && position == count
+}
+
+priv fn ranked_slot(ranked: Vec<dv.render_plan.RankedValue>, run: std.json.Value) -> Option<u64> {
+    let reference = any_value(run, "value_ref").as_str()?
+    for i in 0..ranked.len() { if dv.render_plan.inline_reference(ranked[i].position) == reference { return .Some(i) } }
+    .None
+}
+
+priv fn inline_entry(inline: InlineText, bindings: Vec<ResolvedBinding>, run: std.json.Value, id: str) -> Option<std.json.Value> {
+    if inline_binding(run, bindings) is .Some(i) { return .Some(measure_entry(bindings[i], id)) }
+    let slot = ranked_slot(inline.ranked, run)?
+    .Some(ranked_entry(inline.ranked[slot], inline.tables[slot], id))
+}
+
+priv fn textbox_selector(id: str) -> std.json.Value { object_value([("id", string_value(id))]) }
+
+priv fn text_entry(id: str, query: std.json.Value, shown: str, utterance: str, format: str) -> std.json.Value {
+    let subquery = object_value([("Subquery", object_value([("Query", query.clone())]))])
+    let column = object_value([("Column", object_value([("Expression", subquery), ("Property", string_value(shown))]))])
+    let language = object_value([
+        ("version", int_value(1)), ("kind", string_value("NaturalLanguage")),
+        ("annotation", object_value([("name", string_value(id)), ("utterance", string_value(utterance))])),
+    ])
+    let expression = object_value([
+        ("Aggregation", object_value([("Expression", column), ("Function", int_value(3))])),
+        ("Annotations", object_value([("NaturalLanguage", language)])),
+    ])
+    let props: Vec<(str, std.json.Value)> = [("expr", object_value([("expr", expression)]))]
+    if !format.is_empty() { props.push(("formatString", dv.powerbi_compiler.pbir_text_literal(power_bi_format(format)))) }
+    object_value([("properties", object_value(props)), ("selector", textbox_selector(id))])
+}
+
+priv fn source_ref(source: str) -> std.json.Value { object_value([("SourceRef", object_value([("Source", string_value(source))]))]) }
+
+priv fn source_item(kind: str, source: str, name: str, shown: str) -> std.json.Value {
+    let property = object_value([("Expression", source_ref(source)), ("Property", string_value(name))])
+    if shown.is_empty() { return object_value([(kind.clone(), property)]) }
+    object_value([(kind.clone(), property), ("Name", string_value(shown))])
+}
+
+priv fn table_source(alias: str, entity: str) -> std.json.Value {
+    object_value([("Name", string_value(alias)), ("Entity", string_value(entity)), ("Type", int_value(0))])
+}
+
+priv fn measure_entry(binding: ResolvedBinding, id: str) -> std.json.Value {
+    let name = "${binding.table}.${binding.name}"
+    let query = object_value([
+        ("Version", int_value(2)),
+        ("From", list_value([table_source("o", binding.table)])),
+        ("Select", list_value([source_item("Measure", "o", binding.name, name)])),
+    ])
+    text_entry(id, query, name, binding.name, binding.format_string)
+}
+
+priv fn ranked_entry(value: dv.render_plan.RankedValue, table: str, id: str) -> std.json.Value {
+    let owner = if table == value.entity { "k" } else { "m" }
+    let tables: Vec<std.json.Value> = [table_source("k", value.entity)]
+    if owner == "m" { tables.push(table_source("m", table)) }
+    let order = list_value([object_value([
+        ("Direction", int_value(if value.is_descending { 2 } else { 1 })), ("Expression", source_item("Measure", owner, value.measure, "")),
+    ])])
+    let inner = object_value([
+        ("Version", int_value(2)), ("From", list_value(tables.clone())),
+        ("Select", list_value([source_item("Column", "k", value.key, "${value.entity}.${value.key}")])), ("OrderBy", order.clone()), ("Top", int_value(1)),
+    ])
+    tables.push(object_value([
+        ("Name", string_value("subquery")), ("Expression", object_value([("Subquery", object_value([("Query", inner)]))])), ("Type", int_value(2)),
+    ]))
+    let kept = object_value([("In", object_value([
+        ("Expressions", list_value([source_item("Column", "k", value.key, "")])), ("Table", source_ref("subquery")),
+    ]))])
+    let shown = value.column.clone() ?? value.measure.clone()
+    let name = if value.column.is_some() { "${value.entity}.$shown" } else { "$table.$shown" }
+    let selected = if value.column.is_some() { source_item("Column", "k", shown, name) } else { source_item("Measure", owner, shown, name) }
+    let query: Vec<(str, std.json.Value)> = [
+        ("Version", int_value(2)), ("From", list_value(tables)), ("Select", list_value([selected])),
+        ("Where", list_value([object_value([("Condition", kept)])])),
+    ]
+    if value.column.is_some() { query.push(("OrderBy", order)) }
+    let end = if value.is_descending { "highest" } else { "lowest" }
+    text_entry(id, object_value(query), name, "$shown of the ${value.key} with the $end ${value.measure}", value.format ?? "")
+}

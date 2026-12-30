@@ -2,7 +2,8 @@ import React from 'react';
 import { matrixTotals } from '../../runtime/matrixTotals';
 import type { InterpretedRole, InterpretedVisual, Scalar } from '../../runtime/types';
 import { axisOrder } from '../base/axisOrder';
-import { cellFormat } from '../base/cellFormat';
+import { cellFormat, cellIcon } from '../base/cellFormat';
+import { renderCellValue } from '../base/cellIcons';
 import { roleColumn, roleLabel, selectAttrs, useChartMarks, visualSid } from '../base/chartPrimitives';
 import { datePartText, dateText, formatScalar } from '../base/data';
 import { MUTED_OPACITY, activeSelectedFields, familyRoles, isBlank, textOf } from '../base/markPrimitives';
@@ -146,7 +147,16 @@ export const PivotTable: React.FC<VisualProps> = (props) => {
   const valueRoles = familyRoles(visual, ['value']);
   const values = valueRoles.map(roleColumn);
   const incomplete = footer || (visual.row_limited && visual === first);
-  const paints = React.useMemo(() => incomplete || !visual.cell_formats ? [] : familyRoles(visual, ['value']).map((role) => cellFormat(visual.cell_formats?.[role.ref], roleColumn(role))), [visual, incomplete]);
+  const formatsByMeasure = React.useMemo(() => incomplete || !visual.cell_formats ? [] : familyRoles(visual, ['value']).map((role) => {
+    const format = visual.cell_formats?.[role.ref];
+    const column = roleColumn(role);
+    return { icon: cellIcon(format, column), paint: cellFormat(format, column) };
+  }), [visual, incomplete]);
+  const pbiMatrix = Boolean(visual.clustered_measures);
+  const explicitBg = visual.properties?.background_color;
+  const customBackground = typeof explicitBg === 'string' && explicitBg !== 'transparent' && !/^#fff(?:fff)?(?:ff)?$/i.test(explicitBg);
+  const bandRows = pbiMatrix && !customBackground;
+  const boldTotals = pbiMatrix && visual.properties?.bold !== false;
   const select = matrixSelection({ ...props, visual });
   const { cells, columns, rows } = React.useMemo(() => {
     const count = Math.max(0, ...[...rowRoles, ...columnRoles, ...valueRoles].map((role) => roleColumn(role).length));
@@ -224,7 +234,7 @@ export const PivotTable: React.FC<VisualProps> = (props) => {
             key={column.key}
             role="columnheader"
             scope="colgroup"
-            style={{ ...head, textAlign: width > 1 || level < columnRoles.length - 1 ? 'left' : 'right', ...state.style }}
+            style={{ ...head, ...(boldTotals && column.total !== undefined && pbiTotalWeight), textAlign: width > 1 || level < columnRoles.length - 1 ? 'left' : 'right', ...state.style }}
             {...state.attrs}
           >
             {memberText(visual, role.ref, column, level)}
@@ -237,8 +247,13 @@ export const PivotTable: React.FC<VisualProps> = (props) => {
     const rowFields = fieldsOf(rowRoles, row);
     const rowTexts = rowRoles.map(({ ref }, level) => memberText(visual, ref, row, level));
     const y = headerRows + from + index;
+    const isGrandTotalRow = row.total === 0;
+    const isTotalRow = row.total !== undefined;
+    const banded = bandRows && !isGrandTotalRow && (from + index) % 2 === 1;
+    const grandBorder = pbiMatrix && isGrandTotalRow ? grandTotalBorder : undefined;
+    const headerWeight = pbiMatrix ? (isTotalRow && boldTotals ? 700 : 400) : (isTotalRow ? 600 : 500);
     return (
-      <tr key={row.key} style={{ height: ROW_HEIGHT }}>
+      <tr key={row.key} style={{ height: ROW_HEIGHT, ...(banded && rowBandStyle) }}>
         {row.values.map((_, level) => {
           const text = rowTexts[level];
           const repeated = level < row.values.length - 1 && sameUpTo(shown[index - 1], row, level);
@@ -251,7 +266,7 @@ export const PivotTable: React.FC<VisualProps> = (props) => {
               key={rowRoles[level].ref}
               role="rowheader"
               scope="row"
-              style={{ ...cell, fontWeight: 500, ...(row.total !== undefined && totalWeight), textAlign: 'left', ...state.style }}
+              style={{ ...cell, ...grandBorder, fontWeight: headerWeight, textAlign: 'left', ...state.style }}
               {...state.attrs}
             >
               {repeated ? '' : text}
@@ -264,8 +279,10 @@ export const PivotTable: React.FC<VisualProps> = (props) => {
           const isTotal = row.total !== undefined || column.total !== undefined;
           const source = isTotal ? undefined : cells.get(row.key)?.get(column.key);
           const amounts = isTotal ? totals.values?.get(row.key + column.key) : undefined;
+          const cellWeight = isTotal ? (pbiMatrix ? (boldTotals ? pbiTotalWeight : undefined) : totalWeight) : undefined;
           return valueRoles.map((role, measure) => {
-            const value = (source === undefined ? amounts?.[role.ref] : values[measure][source]) ?? null;
+            const rawValue = source === undefined ? undefined : values[measure][source];
+            const value = (source === undefined ? amounts?.[role.ref] : rawValue) ?? null;
             const formatted = value === null ? '' : formatScalar(value, undefined, formats[measure]);
             const state = select(
               [...rowFields, ...colFields],
@@ -279,10 +296,10 @@ export const PivotTable: React.FC<VisualProps> = (props) => {
               <td
                 className={state.exact ? 'dv-table-row--selected' : undefined}
                 key={`${column.key}${role.ref}`}
-                style={{ ...cell, ...(isTotal && totalWeight), ...(source !== undefined && !state.exact && paints[measure]?.(values[measure][source])), textAlign: 'right', ...state.style }}
+                style={{ ...cell, ...grandBorder, ...cellWeight, ...(source !== undefined && !state.exact && formatsByMeasure[measure]?.paint(rawValue)), textAlign: 'right', ...state.style }}
                 {...state.attrs}
               >
-                {formatted}
+                {renderCellValue(formatted, source === undefined ? null : formatsByMeasure[measure]?.icon(rawValue))}
               </td>
             );
           });
@@ -311,7 +328,7 @@ export const PivotTable: React.FC<VisualProps> = (props) => {
           {namesMeasures && (
             <tr>
               {corner(headerRows - 1)}
-              {columns.flatMap((column) => valueRoles.map((role) => <th key={`${column.key}${role.ref}`} scope="col" style={{ ...head, textAlign: 'right' }}>{roleLabel(visual, role.ref)}</th>))}
+              {columns.flatMap((column) => valueRoles.map((role) => <th key={`${column.key}${role.ref}`} scope="col" style={{ ...head, ...(boldTotals && column.total !== undefined && pbiTotalWeight), textAlign: 'right' }}>{roleLabel(visual, role.ref)}</th>))}
             </tr>
           )}
         </thead>
@@ -329,5 +346,8 @@ export const PivotTable: React.FC<VisualProps> = (props) => {
 };
 
 const totalWeight: React.CSSProperties = { fontWeight: 600 };
+const pbiTotalWeight: React.CSSProperties = { fontWeight: 700 };
+const rowBandStyle: React.CSSProperties = { backgroundColor: 'var(--dv-row-band, #f3f2f1)' };
+const grandTotalBorder: React.CSSProperties = { borderTop: '1px solid var(--dv-card-border, #d8e0e7)' };
 const head: React.CSSProperties = { borderBottom: '1px solid var(--dv-card-border, #d8e0e7)', fontWeight: 600, padding: '5px 8px', textAlign: 'left', verticalAlign: 'bottom', whiteSpace: 'nowrap' };
 const cell: React.CSSProperties = { borderBottom: '1px solid var(--dv-grid, #eef2f6)', padding: '4px 8px', whiteSpace: 'nowrap' };

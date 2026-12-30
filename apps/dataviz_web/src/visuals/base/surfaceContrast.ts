@@ -120,6 +120,7 @@ export const DARK_SURFACE_TOKENS: Record<string, string> = {
   '--dv-card-title': '#cbd5e1',
   '--dv-grid': 'rgb(255 255 255 / 16%)',
   '--dv-ink': '#f1f5f9',
+  '--dv-row-band': 'rgb(255 255 255 / 6%)',
   '--dv-text': '#f1f5f9',
   color: '#f1f5f9',
 };

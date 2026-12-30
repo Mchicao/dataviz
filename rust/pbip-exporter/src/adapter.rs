@@ -4,6 +4,7 @@ use crate::bookmarks::{SavedPage, bookmark_documents};
 use crate::colors::{LOST_SCALE, has_measure_colors, write_measure_colors};
 use crate::dax::{Fidelity, expression_to_dax};
 use crate::formatting::{Fields, write_formatting};
+use crate::inline_text::{LOST_TEXT, has_ranked_text, loses_ranked_text, place_ranked_text};
 use crate::kept_rows::{has_visual_filters, write_kept_rows};
 use crate::model::{
     DataBinding, Dataset, Entity, ExportError, ExportRequest, Expression, Field, FilterCondition,
@@ -794,6 +795,11 @@ pub fn build_project(
             &dest_datasets,
         );
     }
+    if let Some(view) = &mut view
+        && has_ranked_text(view)
+    {
+        place_ranked_text(&dest_model, view.to_mut(), &case_surrogates);
+    }
     let presentation = view.as_deref();
 
     approximations.extend(omitted);
@@ -1524,7 +1530,7 @@ fn prepare_case_sensitive_surrogates(
     (updated_model, datasets, surrogate_map, notes)
 }
 
-fn measure_home(model: &SemanticModel) -> (String, bool) {
+pub(crate) fn measure_home(model: &SemanticModel) -> (String, bool) {
     if let Some(first) = model.entities.first() {
         let default = first.name.as_str();
         let collision = model.metrics.iter().any(|metric| {
@@ -3277,6 +3283,9 @@ fn build_report(
                 })
             {
                 approximations.push(make_approx("measure_color", &visual.visual_id, reason));
+            }
+            if !unavailable && loses_ranked_text(visual, &resolved) {
+                approximations.push(make_approx("inline_text", &visual.visual_id, LOST_TEXT));
             }
             if is_shaded {
                 approximations.push(make_approx("cell_text", &visual.visual_id, CELL_TEXT));

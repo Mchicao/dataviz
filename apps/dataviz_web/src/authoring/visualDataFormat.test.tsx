@@ -62,6 +62,8 @@ describe('number format of a visual', () => {
     const visual = visualFromIR({ ...base, properties: { paragraphs }, title: 'Profit … on sales of …' });
     expect(visual.data_roles).toEqual(roles);
     await expect(drawn(visual)).resolves.toBe('Profit 208,000 on sales of 1,430,000');
+    const mixed = { ...named('text_box', { value: 'field:__inline_1', value_2: 'measure:Sales' }), title: 'Winner … on …' };
+    expect(sampleResultsFor([mixed], createSeedModel()).visuals[mixed.name]).toEqual({ 'field:__inline_1': null, 'measure:Sales': 1_430_000 });
   });
 
   it.each([...FORMAT_KINDS])('draws the chosen format on a %s', async (kind) => {

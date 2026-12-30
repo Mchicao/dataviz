@@ -22,7 +22,7 @@ async function readCsv(file: File, signal: AbortSignal, invalid: string) {
   const bytes = await file.arrayBuffer();
   signal.throwIfAborted();
   try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-  catch { throw new Error(`${file.name}: ${invalid}`); }
+  catch (error) { throw new Error(`${file.name}: ${invalid}`, { cause: error }); }
 }
 
 function description(step: Step, es: boolean) {
@@ -126,7 +126,7 @@ export function DataPreparation({ api, state, locale, onImported, onBaseReloaded
       if (signal.aborted) { return; }
       setSaved(true);
       try { await onImported(result.version); }
-      catch { throw new Error(copy.reloadFailed); }
+      catch (error_) { throw new Error(copy.reloadFailed, { cause: error_ }); }
     });
   }
 

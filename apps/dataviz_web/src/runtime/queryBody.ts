@@ -8,11 +8,13 @@ export function queryEndpointForRuntime(runtimeEndpoint: string): string {
 
 export function resultsFromDataset(visual: VisualSpec, rows: readonly Row[]): QueryResults {
   const resolved: QueryResults = {};
-  const scalar = visual.kind === 'card' || visual.kind === 'kpi' || visual.kind === 'text_box';
+  const isText = visual.kind === 'text_box';
+  const scalar = visual.kind === 'card' || visual.kind === 'kpi' || (isText && rows.length <= 1);
   for (const reference of Object.values(visual.data_roles ?? {})) {
     const separator = reference.indexOf(':');
     if (separator === -1 || separator === reference.length - 1 || Object.hasOwn(resolved, reference)) {continue;}
     const name = reference.slice(separator + 1);
+    if (isText && rows.length === 1 && !Object.hasOwn(rows[0], name)) {continue;}
     resolved[reference] = scalar ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null);
   }
   return resolved;
