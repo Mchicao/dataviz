@@ -14,6 +14,7 @@ import { loadGeographyAtlas } from '../src/visuals/advanced/geography';
 import { NumberRange } from '../src/visuals/base/SlicerStyles';
 import AnalysisVisual from '../src/visuals/advanced/AnalysisVisual';
 import { MatrixVisual } from '../src/visuals/advanced/MatrixVisual';
+import { CustomVisual } from '../src/visuals/custom/CustomVisual';
 import { formatAxisValue, formatScalar } from '../src/visuals/base/data';
 import { CircularVisual } from '../src/visuals/base/CircularVisual';
 import { FunnelVisual } from '../src/visuals/base/FunnelVisual';
@@ -65,6 +66,15 @@ describe('visual review fixes', () => {
     const visual = make('matrix', { row: ['field:Order Date (day)', ['']], column: ['field:Date (month)', [' ']], value: ['measure:A', [4]] });
     render(<MatrixVisual visual={visual} />);
     expect(screen.getAllByText('(En blanco)')).toHaveLength(2);
+  });
+
+  it('keeps both custom axis endpoints when zero is close to an extreme', () => {
+    const visual = make('custom_visual', { x_axis: ['field:Category', ['A', 'B']], y_axis: ['measure:A', [-100, 1]] }, {
+      custom_spec: { schema_version: '1.0.0', max_data_points: 100, layers: [{ mark: 'bar', x_role: 'x_axis', y_role: 'y_axis' }] },
+    });
+    const { container } = render(<CustomVisual visual={visual} />);
+    const ticks = [...container.querySelectorAll('[data-axis="left"] text')].map((tick) => tick.textContent);
+    expect([ticks[0], ticks.at(-1)]).toEqual(['-100', '1']);
   });
 
   it('distinguishes an unfinished native number from clearing a range bound', () => {

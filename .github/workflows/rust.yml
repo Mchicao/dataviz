@@ -1,0 +1,244 @@
+name: Rust contracts
+
+on:
+  pull_request:
+    paths:
+      - 'rust/**'
+      - 'Demos/**'
+      - '.github/workflows/rust.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'rust/**'
+      - 'Demos/**'
+      - '.github/workflows/rust.yml'
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Changes since the last Windows success
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      windows: ${{ steps.compare.outputs.windows }}
+    steps:
+      - name: Compare tracked folders
+        id: compare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rust.yml/runs?branch=main&event=$1&status=success&per_page=1" \
+              --jq '.workflow_runs[] | [.created_at, .head_sha] | @tsv'
+          }
+          tracked() {
+            gh api "repos/$GITHUB_REPOSITORY/git/trees/$1" \
+              --jq '[.tree[] | select(.path == "rust" or .path == "Demos" or .path == ".github") | .sha] | join(" ")'
+          }
+          nightly=$(latest schedule)
+          manual=$(latest workflow_dispatch)
+          last=$(printf '%s\n%s\n' "$nightly" "$manual" | sort | tail -n 1 | cut -f 2)
+          windows=true
+          if [ -n "$last" ]; then
+            before=$(tracked "$last")
+            after=$(tracked "$GITHUB_SHA")
+            if [ "$before" = "$after" ]; then
+              windows=false
+            fi
+          fi
+          echo "windows=$windows" >> "$GITHUB_OUTPUT"
+
+  contracts:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'schedule' || needs.changes.outputs.windows == 'true') }}
+    name: Rust 1.100 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["windows-latest"]' || github.event_name == 'workflow_dispatch' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]') }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target
+      CARGO_BUILD_JOBS: '4'
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      PYTHONUTF8: '1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Free disk space on Ubuntu
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt --no-self-update
+
+      - name: Rust workspace format
+        working-directory: rust
+        run: cargo fmt --all --check
+
+      - name: Install pinned protoc
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            asset=protoc-37.0-win64.zip
+            sha=52c6d9c7e3172f1b4fdd4fe4701f6f743acd95a0cb8cbc8d780cf540ce98ec54
+            bin=protoc.exe
+          else
+            asset=protoc-37.0-linux-x86_64.zip
+            sha=afa8f4004b4c8f446c03359258f6819d57bf061e6a92d5d52b42949a28c6ba88
+            bin=protoc
+          fi
+          dest="$RUNNER_TEMP/protoc"
+          mkdir -p "$dest"
+          curl -fsSL --max-time 60 --retry 2 \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v37.0/$asset" \
+            -o "$RUNNER_TEMP/$asset"
+          echo "$sha  $RUNNER_TEMP/$asset" | sha256sum -c -
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z x -y -o"$dest" "$RUNNER_TEMP/$asset" >/dev/null
+          else
+            unzip -q "$RUNNER_TEMP/$asset" -d "$dest"
+            chmod +x "$dest/bin/$bin"
+          fi
+          echo "PROTOC=$dest/bin/$bin" >> "$GITHUB_ENV"
+
+      - name: Restore Rust build cache
+        id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Fetch locked dependencies
+        working-directory: rust
+        run: cargo fetch --locked
+
+      - name: Rust workspace lints
+        id: lints
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+
+      - name: Finish third-party builds for the cache after a lint failure
+        if: failure() && steps.lints.outcome == 'failure' && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo build --workspace --tests --features bundled-duckdb --locked --offline --keep-going || true
+          library=$(find target/debug/build -path '*libduckdb-sys*' \( -name libduckdb.a -o -name duckdb.lib \) -print -quit)
+          if [ -n "$library" ]; then
+            echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Rust workspace tests
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo test --workspace --features bundled-duckdb --locked --offline --no-run \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/test-artifacts.json"
+          test -x target/debug/dataviz-server
+
+      - name: Keep the build cache if a later step fails
+        if: github.ref == 'refs/heads/main'
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
+
+      - name: Rust workspace contracts
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo test --workspace --features bundled-duckdb --locked --offline
+          PATH="$PWD/target/debug:$PATH" cargo test -p dataviz-tools --lib --test native_migration --locked --offline -- --ignored
+          cargo test -p hyper-boundary --features embedded --locked --offline
+
+      - name: Download Microsoft PBIX samples
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          samples=.cache/test_runs/pbix-linux
+          mkdir -p "$samples"
+          base=https://raw.githubusercontent.com/microsoft/powerbi-desktop-samples/5b70f4219e748558394ecec59ba08c8fdd05e964/Sample%20Reports
+          for sample in 'Revenue Opportunities' 'Supply Chain Sample'; do
+            curl -fsSL --max-time 90 --retry 2 "$base/${sample// /%20}.pbix" -o "$samples/$sample.pbix"
+          done
+
+      - name: Rust services against PostgreSQL, Hyper and PBIX samples
+        if: runner.os == 'Linux'
+        timeout-minutes: 30
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          password=$(openssl rand -hex 16)
+          docker run -d --name rust-live-pg -e "POSTGRES_PASSWORD=$password" -p 127.0.0.1:55432:5432 postgres:17.5-alpine
+          trap 'docker rm -f rust-live-pg >/dev/null' EXIT
+          psql() { docker exec -i rust-live-pg psql -v ON_ERROR_STOP=1 -q -h 127.0.0.1 -U postgres "$@"; }
+          for _ in $(seq 60); do psql -c 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
+          psql <<SQL
+          CREATE ROLE dataviz_admin LOGIN PASSWORD '$password';
+          CREATE ROLE dataviz_runtime LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '$password';
+          CREATE DATABASE dataviz_live OWNER dataviz_admin;
+          SQL
+          dsn() { echo "postgresql://$1:$password@127.0.0.1:55432/dataviz_live"; }
+          live() {
+            local package=$1 target=$2 binary
+            shift 2
+            binary=$(jq -r --arg manifest "/rust/$package/Cargo.toml" --arg target "$target" \
+              'select(.reason == "compiler-artifact" and .profile.test and .executable and .target.name == $target and (.manifest_path | endswith($manifest))) | .executable' \
+              "$RUNNER_TEMP/test-artifacts.json")
+            test -x "$binary"
+            (cd "$package" && "$binary" --ignored "$@")
+          }
+          export DATAVIZ_TEST_ADMIN_DATABASE_URL="$(dsn postgres)"
+          DATAVIZ_TEST_DATABASE_URL="$(dsn dataviz_admin)" live service-store live_postgres
+          psql -d dataviz_live <<'SQL'
+          GRANT USAGE ON SCHEMA public TO dataviz_runtime;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO dataviz_runtime;
+          GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO dataviz_runtime;
+          SQL
+          export DATAVIZ_TEST_DATABASE_URL="$(dsn dataviz_runtime)"
+          for crate in catalog insight migration sources; do
+            live "service-$crate" live_postgres
+          done
+          live dataviz-server integration runtime_postgres managed_sources_postgres
+          wheel=tableauhyperapi-0.0.26963-py3-none-manylinux2014_x86_64.whl
+          curl -fsSL --max-time 600 --retry 2 \
+            "https://files.pythonhosted.org/packages/13/0f/a60fdcfbf8f9745333d611c5eacf483ba513d5dccb51bfc1a50420820dfe/$wheel" \
+            -o "$RUNNER_TEMP/$wheel"
+          echo "35376f598c6fdfa52fe25769778f756e2daec1c124ff8f471b5e098cb9cf7863  $RUNNER_TEMP/$wheel" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/$wheel" tableauhyperapi/bin/hyper/hyperd -d "$RUNNER_TEMP/hyper"
+          hyperd="$RUNNER_TEMP/hyper/tableauhyperapi/bin/hyper/hyperd"
+          chmod +x "$hyperd"
+          export DATAVIZ_TEST_HYPERD_PATH="$hyperd" DATAVIZ_HYPERD_PATH="$hyperd"
+          live service-hydration live_hyper
+          live dataviz-server integration migration_demos
+          export DATAVIZ_TEST_PBIX_DIR="$GITHUB_WORKSPACE/.cache/test_runs/pbix-linux"
+          live service-pbix live_pbix_samples --skip private_files
+
+      - name: Verify locked dependency state
+        run: git diff --exit-code -- rust/Cargo.lock
