@@ -2984,6 +2984,24 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 roles: &spec.roles,
                 aggregates: &aggregates,
             };
+            if !formatting.ambiguous_fields
+                && !formatting.is_partial
+                && let Some(scale) = cell_formats::chart_scale(
+                    &formatting.entries,
+                    &compiler.tokens,
+                    &compiler.measures,
+                    &shown,
+                )
+                && (scale["supplemental"] != true
+                    || compiler.sortable_measure(
+                        scale["input"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .trim_start_matches("measure:"),
+                    )?)
+            {
+                presentation.properties.insert("color_scale".into(), scale);
+            }
             let (lines, has_lost_line) =
                 reference_lines::reference_lines(&formatting.entries, &shown);
             if !lines.is_empty() {
@@ -3557,6 +3575,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
         let ranked = dataviz_render_plan::ranked_values(&properties)
             .map_err(|error| value_error(error.to_string()))?;
         let visual_view = VisualView {
+            properties: &properties,
             ranked: &ranked,
             native_type: source
                 .properties

@@ -71,6 +71,22 @@ fn in_memory(q: &QuerySpec) -> Dataset {
     executor::execute(q, &model, &fact(), &access, 50, end).unwrap()
 }
 
+#[test]
+fn a_formatting_measure_cannot_keep_blank_groups_alive() {
+    let q = grouped(
+        vec![
+            ("value", sum("amount")),
+            (
+                "__format_color",
+                json!({"kind":"measure_ref","name":"Other"}),
+            ),
+        ],
+        json!([]),
+        json!({"omit_blank_rows":true}),
+    );
+    assert_eq!(q.omitted_when_blank(), vec![1]);
+}
+
 #[tokio::test]
 async fn blank_rows_and_blank_order_follow_the_flags_of_each_query() {
     let zero = json!({"blanks_as_zero":true});

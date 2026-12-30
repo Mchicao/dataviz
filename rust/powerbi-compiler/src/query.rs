@@ -26,6 +26,7 @@ pub struct Binding {
 }
 
 pub struct VisualView<'a> {
+    pub properties: &'a Value,
     pub visual_id: &'a str,
     pub unavailable: bool,
     pub native_type: &'a str,
@@ -786,10 +787,21 @@ pub fn snapshot(
     if !dataviz_render_plan::is_hidden_ranking_exact(&query) {
         return Err(value_error(dataviz_render_plan::HIDDEN_RANKING));
     }
-    let query = dataviz_render_plan::blank_rules(
+    let mut query = dataviz_render_plan::blank_rules(
         combo.restore_lines(query, visual.native_type),
         visual.native_type,
         visual.keeps_blank_rows,
     );
+    if let Some(name) = dataviz_render_plan::supplemental_measure(visual.properties, &query) {
+        let mut inputs = BTreeSet::new();
+        let expression = lookup.resolve(name, &mut inputs, work)?;
+        if matches!(expression, Resolved::Measure(_))
+            && inputs.is_subset(&read)
+            && lookup.is_aggregated(&expression, work)?
+            && let Some(select) = query["select"].as_array_mut()
+        {
+            select.push(json!({"alias":"__format_color","expression":expression.to_json()}));
+        }
+    }
     Ok(dataviz_render_plan::initial_window(query, visual.reduction))
 }

@@ -910,7 +910,8 @@ fn check_native_formatting(value: &Value) -> Result<()> {
     Ok(())
 }
 
-pub const VISUAL_PROPERTIES: [&str; 14] = [
+pub const VISUAL_PROPERTIES: [&str; 15] = [
+    "color_scale",
     "shape",
     "map_style",
     "image",
@@ -1009,7 +1010,37 @@ const STYLED_PARTS: [&str; 4] = [
     "color",
 ];
 
+pub fn supplemental_measure<'a>(properties: &'a Value, query: &Value) -> Option<&'a str> {
+    let scale = &properties["color_scale"];
+    let name = scale["input"].as_str()?.strip_prefix("measure:")?;
+    (scale["supplemental"] == true
+        && !name.is_empty()
+        && name != "__format_color"
+        && query.get("facts").is_none()
+        && !query["group_by"].as_array()?.is_empty()
+        && !query["select"]
+            .as_array()?
+            .iter()
+            .any(|item| item["alias"] == name || item["alias"] == "__format_color"))
+    .then_some(name)
+}
+
 pub fn apply_display(visual: &mut Value, properties: &Value) {
+    if properties["color_scale"]["supplemental"] == true
+        && let Some(item) = visual["query"]["select"]
+            .as_array()
+            .and_then(|select| select.last())
+        && item["alias"] == "__format_color"
+        && item["expression"]["kind"] == "measure_ref"
+        && properties["color_scale"]["input"]
+            == format!(
+                "measure:{}",
+                item["expression"]["name"].as_str().unwrap_or_default()
+            )
+        && visual["data_roles"].get("color").is_none()
+    {
+        visual["data_roles"]["color"] = json!("measure:__format_color");
+    }
     if properties["pbir_visual_type"] == "lineStackedColumnComboChart" {
         visual["stacked"] = Value::Bool(true);
     }

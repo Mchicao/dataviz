@@ -30,6 +30,57 @@ const columns = (container: HTMLElement) => new Set([...container.querySelectorA
 const tips = (container: HTMLElement, selector: string) => [...container.querySelectorAll(selector)].map((mark) => mark.querySelector('title')?.textContent);
 const texts = (container: HTMLElement) => [...container.querySelectorAll('svg text')].map((text) => text.textContent);
 
+describe('Power BI point gradients', () => {
+  const names: Column = ['field:Name', ['A', 'B', 'C']];
+  const values: Column = ['measure:Sales', [10, 20, 30]];
+  const scale = { input: 'measure:Sales', max_color: '#000000', mid_color: '#808080', min_color: '#ffffff', null_as_zero: true };
+
+  it('shades bars without appending a legend or repeating their values', () => {
+    const roles = { x_axis: values, y_axis: names };
+    const base = draw('power_bi', 'bar', roles);
+    const bars = draw('power_bi', 'bar', roles, { look: { color_scale: scale } });
+    expect([...bars.querySelectorAll('.dv-bar')].map((bar) => bar.getAttribute('fill'))).toEqual(expect.arrayContaining(['rgb(255, 255, 255)', 'rgb(128, 128, 128)', 'rgb(0, 0, 0)']));
+    expect(tips(bars, '.dv-bar')).toEqual(tips(base, '.dv-bar'));
+    expect(bars.querySelector('[data-measure-color]')).toBeNull();
+  });
+
+  it('uses an aggregate or a separate measure and treats blanks as zero only for shading', () => {
+    const roles = { x_axis: names, y_axis: values, tooltip: ['field:Amount', [1, null, 2]] as Column };
+    const bars = draw('power_bi', 'column', roles, { look: { color_scale: { ...scale, input: 'field:Amount' } } });
+    expect([...bars.querySelectorAll('.dv-bar')].map((bar) => bar.getAttribute('fill'))).toEqual(['rgb(128, 128, 128)', 'rgb(255, 255, 255)', 'rgb(0, 0, 0)']);
+  });
+
+  it('shades a line by a measure kept out of the legend and yields to a colour chosen later', () => {
+    const roles = { x_axis: names, y_axis: values, color: ['measure:__format_color', [3, 1, 2]] as Column };
+    const look = { color_scale: { ...scale, input: 'measure:Goal', supplemental: true } };
+    const line = draw('power_bi', 'line', roles, { look });
+    expect([...line.querySelectorAll('stop')].map((stop) => stop.getAttribute('stop-color'))).toEqual(['rgb(0, 0, 0)', 'rgb(255, 255, 255)', 'rgb(128, 128, 128)']);
+    expect(line.innerHTML).not.toContain('__format_color');
+    const chosen = draw('power_bi', 'column', { ...roles, color: ['measure:Other', [1, 2, 3]] }, { look });
+    expect(chosen.querySelector('[data-measure-color]')).not.toBeNull();
+  });
+
+  it('shades a blank place of a map as zero only when the report asks for it', () => {
+    const roles = { latitude: ['field:Lat', [10, 40, 20]] as Column, longitude: ['field:Lon', [-60, 20, 80]] as Column, tooltip: ['measure:Sales', [-10, null, 10]] as Column };
+    const marks = (blank: boolean) => {
+      const found = [...draw('power_bi', 'map', roles, { look: { color_scale: { ...scale, null_as_zero: blank } } }).querySelectorAll('circle')].map((mark) => mark.getAttribute('fill'));
+      cleanup();
+      return found;
+    };
+    expect(marks(true)).toContain('rgb(128, 128, 128)');
+    expect(marks(false)).not.toContain('rgb(128, 128, 128)');
+  });
+
+  it('keeps the side and contrast of a label inside a shaded bar', () => {
+    const roles = { x_axis: values, y_axis: names, label: ['field:Tag', ['x', 'y', 'z']] as Column };
+    const labels = (container: HTMLElement) => [...container.querySelectorAll('svg text')].filter((text) => /^[xyz]$/.test(text.textContent ?? ''));
+    const plain = labels(draw('power_bi', 'bar', roles));
+    const shaded = labels(draw('power_bi', 'bar', roles, { look: { color_scale: scale } }));
+    expect(shaded.map((text) => text.getAttribute('text-anchor'))).toEqual(plain.map((text) => text.getAttribute('text-anchor')));
+    expect(new Set(shaded.map((text) => text.getAttribute('fill')))).toContain('#ffffff');
+  });
+});
+
 describe('stacked bars and columns of a Power BI report', () => {
   const months: Column = ['field:Month', ['Jan', 'Feb']];
 

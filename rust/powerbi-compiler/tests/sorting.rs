@@ -1002,6 +1002,118 @@ fn analytics_lines_are_drawn_or_told() {
 }
 
 #[test]
+fn chart_gradients_keep_native_fields_and_only_project_missing_inputs() {
+    let read = |native: &str, bindings: &str, input: Value, fixed: bool| {
+        let mut gradient = json!({"min":{"color":{"Literal":{"Value":"'minColor'"}}},
+            "mid":{"color":{"Literal":{"Value":"'#abcdef'"}}},"max":{"color":{"Literal":{"Value":"'#094780'"}}},
+            "nullColoringStrategy":{"strategy":{"Literal":{"Value":"'asZero'"}}}});
+        if fixed {
+            gradient["min"]["value"] = json!({"Literal":{"Value":"30D"}});
+        }
+        let rule = json!({"Input":input,"FillRule":{"linearGradient3":gradient}});
+        let format = json!({"objects":{"dataPoint":[{"selector":{"data":[{"dataViewWildcard":{"matchingOption":1}}]},
+            "properties":{"fill":{"solid":{"color":{"expr":{"FillRule":rule}}}}}}]}});
+        answer_with(
+            native,
+            bindings,
+            "1 desc",
+            &format!(
+                r##","pbix_theme":{{"colors":{{"minimum":"#a0d1ff"}}}},"pbix_format":{format}"##
+            ),
+        )
+    };
+    let measure = |name: &str| json!({"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":name}});
+    let column = json!({"Aggregation":{"Function":0,"Expression":{"Column":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Day"}}}});
+    for (native, bindings, input, reference, added) in [
+        (
+            "barChart",
+            "Category=Name Y=Total",
+            measure("Total"),
+            "measure:Total",
+            false,
+        ),
+        (
+            "columnChart",
+            "Category=Name Y=sum:Day",
+            column.clone(),
+            "field:Day",
+            false,
+        ),
+        (
+            "treemap",
+            "Group=Name Values=Total",
+            measure("Total"),
+            "measure:Total",
+            false,
+        ),
+        (
+            "scatterChart",
+            "X=Total Y=Other Size=sum:Day",
+            column.clone(),
+            "field:Day",
+            false,
+        ),
+        (
+            "barChart",
+            "Category=Name Y=Total Tooltips=Other",
+            measure("Other"),
+            "measure:Other",
+            false,
+        ),
+        (
+            "lineChart",
+            "Category=Name Y=Total",
+            measure("Other"),
+            "measure:Other",
+            true,
+        ),
+    ] {
+        let output = read(native, bindings, input, false);
+        let visual = &output["body"]["visuals"][0];
+        let presentation = &output["presentation"]["pages"][0]["visuals"][0];
+        let original = answer(native, bindings, "1 desc");
+        let base = &original["body"]["visuals"][0];
+        let mut expected = json!({"input":reference,"min_color":"#A0D1FF","mid_color":"#abcdef","max_color":"#094780","null_as_zero":true});
+        if added {
+            expected["supplemental"] = json!(true);
+        }
+        assert_eq!(
+            presentation["properties"]["color_scale"], expected,
+            "{native}"
+        );
+        assert_eq!(
+            presentation["properties"]["native_formatting"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            presentation["bindings"],
+            original["presentation"]["pages"][0]["visuals"][0]["bindings"]
+        );
+        let mut query = visual["query"].clone();
+        if added {
+            let extra = query["select"].as_array_mut().unwrap().pop().unwrap();
+            assert_eq!(extra["expression"]["name"], "Other");
+            assert_eq!(visual["data_roles"]["color"], "measure:__format_color");
+        }
+        assert_eq!(query, base["query"]);
+    }
+    for (bindings, input, fixed) in [
+        ("Category=Name Y=Total", measure("Total"), true),
+        ("Category=Name Y=Total Series=Kind", measure("Total"), false),
+        ("Category=Name Y=Total", measure("Mixed"), false),
+        ("Category=Name Y=avg:Day", column, false),
+    ] {
+        let output = read("barChart", bindings, input, fixed);
+        let properties = &output["presentation"]["pages"][0]["visuals"][0]["properties"];
+        assert!(properties["color_scale"].is_null());
+        assert_eq!(properties["native_formatting"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn formatting_rules_name_fields_instead_of_query_columns() {
     let total =
         json!({"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Total"}});

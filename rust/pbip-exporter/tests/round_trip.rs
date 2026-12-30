@@ -446,9 +446,13 @@ fn measure(table: &str, name: &str) -> Value {
 }
 
 fn formatted(intent: &str, native: &str, entries: Value) -> Exported {
+    formatted_with(intent, native, entries, Value::Null)
+}
+
+fn formatted_with(intent: &str, native: &str, entries: Value, scale: Value) -> Exported {
     let report = json!({"schema_version": "1.0.0", "pages": [{"page_id": "home", "name": "Home", "visuals": [{
         "visual_id": "v", "intent": intent, "title": "V",
-        "properties": {"pbir_visual_type": native, "native_formatting": entries},
+        "properties": {"pbir_visual_type": native, "native_formatting": entries, "color_scale": scale},
         "bindings": [
             {"binding_id": "a", "field_name": "T.Side", "role": if intent == "bar" { "y_axis" } else { "row" }},
             {"binding_id": "b", "field_name": "Total", "role": if intent == "bar" { "x_axis" } else { "value" }},
@@ -487,6 +491,13 @@ fn rules_and_lines_of_power_bi_are_written_again() {
         {"card": "dataPoint", "properties": {"fill": rule(&total)}, "selector": {"data": wildcard}},
     ]);
     let exported = formatted("bar", "barChart", lines.clone());
+    for input in ["Total", "Other"] {
+        let scale = json!({"input": format!("measure:{input}"), "supplemental": input == "Other",
+            "min_color": "#A0D1FF", "mid_color": "#4070A0", "max_color": "#094780"});
+        let shaded = formatted_with("bar", "barChart", lines.clone(), scale);
+        assert_eq!(shaded.visual("v"), exported.visual("v"));
+        assert_eq!(shaded.told("formatting"), exported.told("formatting"));
+    }
     let objects = &exported.visual("v").unwrap()["objects"];
     assert_eq!(
         objects["referenceLine"],

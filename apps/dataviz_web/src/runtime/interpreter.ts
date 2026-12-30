@@ -88,8 +88,10 @@ export class RenderPlanInterpreter {
 }
 
 function qualifiedLabels(spec: VisualSpec): Record<string, string> {
+  const { input } = spec.look?.color_scale ?? {};
+  const helper = 'measure:__format_color';
   return Object.fromEntries(Object.values(spec.data_roles ?? {})
-    .map((ref) => [ref, fieldLabel(ref)]).filter(([ref, label]) => !ref.endsWith(`:${label}`)));
+    .map((ref) => [ref, fieldLabel(ref === helper && input ? input : ref)]).filter(([ref, label]) => !ref.endsWith(`:${label}`)));
 }
 
 const DECIMAL = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;

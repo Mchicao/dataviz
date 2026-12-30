@@ -1213,11 +1213,23 @@ fn query(
         return Err(crate::HIDDEN_RANKING.into());
     }
     let native_type = s(&visual["properties"], "pbir_visual_type");
-    let query = crate::blank_rules(
+    let mut query = crate::blank_rules(
         combo.restore_lines(query, native_type),
         native_type,
         visual["properties"]["keep_blank_rows"] == true,
     );
+    if let Some(name) = crate::supplemental_measure(&visual["properties"], &query)
+        && lookup.metrics.contains_key(name)
+    {
+        let mut inputs = BTreeSet::new();
+        let expression = resolve(lookup, name, &mut inputs, budget, 0)?;
+        if inputs.is_subset(&read)
+            && aggregated(lookup, &expression, &BTreeSet::new(), budget, 0)?
+            && let Some(select) = query["select"].as_array_mut()
+        {
+            select.push(json!({"alias":"__format_color","expression":expression}));
+        }
+    }
     Ok((
         roles,
         crate::initial_window(query, visual["properties"].get("data_reduction")),

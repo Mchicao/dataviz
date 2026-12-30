@@ -6,7 +6,7 @@ import { planAxisDensity, truncateLabel } from './axisDensity';
 import type { AxisDensityPlan } from './axisDensity';
 import { ForecastLayer, ForecastLegend, forecastExtent, isEstimate, isForecastRole } from './ForecastLayer';
 import type { ForecastBounds } from './ForecastLayer';
-import { MeasureColorLegend, measureColor, measureColorText } from './measureColor';
+import { MeasureColorLegend, measureColor, measureColorText, pointColorRole, pointFill } from './measureColor';
 import type { MeasureColor } from './measureColor';
 import { MEASURE_NAMES_REF, clusterMeasures, fieldPanels, highlightedMeasures, measurePanels, measuresOn, scatterMeasures } from './measurePanels';
 import type { HighlightedMeasure } from './measurePanels';
@@ -212,7 +212,7 @@ const renderYTicks = (
 });
 
 const WITHOUT_LINES = new Set<CartesianVariant>(['percent_stacked_area', 'percent_stacked_bar', 'percent_stacked_column', 'ribbon', 'waterfall']);
-type LinedAxes = NonNullable<VisualLook['axes']> & { readonly lines?: readonly DrawnLine[] };
+type LinedAxes = NonNullable<VisualLook['axes']> & { readonly lines?: readonly DrawnLine[]; readonly fillAt?: ReturnType<typeof pointFill> };
 
 const GROUPS_TWO_NAMES = new Set<CartesianVariant>(['bar', 'column']);
 
@@ -431,7 +431,7 @@ const CartesianPlot: React.FC<CartesianChartProps> = ({ visual, formats, namesLi
     ? { confidence: visual.forecast?.confidence_level, lower: roleColumn(exactRole(['lower_bound'])), upper: roleColumn(exactRole(['upper_bound'])) }
     : undefined;
   const valueFormat = roleFormat(visual, valRole?.ref);
-  const tint = measureColor(exactRole(['color']), visual);
+  const tint = pointColorRole(visual) ? undefined : measureColor(exactRole(['color']), visual);
   const adds = !valRole || addition(visual, valRole.ref) !== 'no';
   const orientation = horizontal ? 'horizontal' : 'vertical';
   const catFieldRole = catRole?.ref.startsWith('field:') ? catRole : undefined;
@@ -461,7 +461,7 @@ const CartesianPlot: React.FC<CartesianChartProps> = ({ visual, formats, namesLi
 
   if (steps && !adds) {return <NotAddable visual={visual} />;}
 
-  const axisLook: LinedAxes = { ...look?.axes, lines };
+  const axisLook: LinedAxes = { ...look?.axes, fillAt: pointFill(visual), lines };
   const [sideTitle, bottomTitle] = (horizontal ? [axisLook.category, axisLook.value] : [axisLook.value, axisLook.category])
     .map(axisTitle);
   const titleFont = Math.max(8, 10 * typeScale);
@@ -694,6 +694,7 @@ function renderHorizontalBars(
         const valueLabel = valueLabels[index] ?? '';
         const label = point.label === null ? '' : formatPointLabel(point.label, labelRef, labelFormat);
         const labelInside = barHeight > Math.max(8, 10 * typeScale) && barWidth > label.length * 6 * typeScale + 12;
+        const fill = axisLook.fillAt?.(point.i);
         const categoryLabel = repeats || point.series === null || String(point.series).trim() === ''
           ? barCategoryText(point.x)
           : `${barCategoryText(point.x)} / ${String(point.series)}`;
@@ -711,11 +712,11 @@ function renderHorizontalBars(
                 {truncateLabel(nested ? String(point.series ?? '') : grouped ? barCategoryText(point.x) : categoryLabel, nested ? Math.max(3, Math.floor((left - outerWidth - 10) / charWidth)) : 18)}
               </text>
             )}
-            <rect className="dv-bar" x={Math.min(zero, edge)} y={y} width={barWidth} height={barHeight} fill={tint?.fillAt(point.i) ?? paint(colorOf(point), point.series, point.x)} opacity={point.muted ? MUTED_OPACITY : undefined} rx="2">
+            <rect className="dv-bar" x={Math.min(zero, edge)} y={y} width={barWidth} height={barHeight} fill={fill ?? tint?.fillAt(point.i) ?? paint(colorOf(point), point.series, point.x)} opacity={point.muted ? MUTED_OPACITY : undefined} rx="2">
               <title>{`${categoryLabel}: ${valueText(point, formatDetail(value, valueRef, formatOf(point, fmt)))}${label ? ` (${label})` : ''}${measureColorText(tint, point.i)}`}</title>
             </rect>
             {showDataLabels && showRowLabels && withinAxis(value, axisRange) && (label ? (
-              <text x={edge + (labelInside ? -dir : dir) * 5} y={y + barHeight / 2 + 3} textAnchor={labelInside ? near : far} fill={labelInside ? tint?.inkAt(point.i) ?? inkOver(paint, colorOf(point), point.series, point.x) : AXIS_TEXT} fontSize={Math.max(8, 10 * typeScale)} fontWeight="600">
+              <text x={edge + (labelInside ? -dir : dir) * 5} y={y + barHeight / 2 + 3} textAnchor={labelInside ? near : far} fill={labelInside ? (fill ? inkOn(fill) : tint?.inkAt(point.i) ?? inkOver(paint, colorOf(point), point.series, point.x)) : AXIS_TEXT} fontSize={Math.max(8, 10 * typeScale)} fontWeight="600">
                 {labelRef ? label : ''}
               </text>
             ) : (
@@ -894,6 +895,18 @@ function bubblesOf(visual: CartesianVisualProps['visual'], labelled: boolean): B
 
 const BUBBLE_RADIUS = 14;
 
+function GradientLine({ points, path, fill, color, x }: { points: Point[]; path: string; fill: (row: number) => string | undefined; color: string; x: (point: Point) => number }) {
+  const id = React.useId();
+  const start = x(points[0]);
+  const end = x(points[points.length - 1]);
+  return <>
+    <linearGradient gradientUnits="userSpaceOnUse" id={id} x1={start} x2={end} y1={0} y2={0}>
+      {points.map((point) => <stop key={point.i} offset={(x(point) - start) / (end - start || 1)} stopColor={fill(point.i) ?? color} />)}
+    </linearGradient>
+    <polyline points={path} fill="none" stroke={`url(#${id})`} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+  </>;
+}
+
 function renderVerticalChart(
   points: Point[],
   categoryRef: string,
@@ -1054,7 +1067,7 @@ function renderVerticalChart(
                 cx={scatterX(numericX(point))}
                 cy={scatterY(numericY(point))}
                 r={radiusOf(point)}
-                fill={tint?.fillAt(point.i) ?? paint(seriesIndex, point.series, point.x)}
+                fill={axisLook.fillAt?.(point.i) ?? tint?.fillAt(point.i) ?? paint(seriesIndex, point.series, point.x)}
                 fillOpacity={point.muted ? MUTED_OPACITY : largest > 0 ? 0.75 : undefined}
                 {...selectAttrs(onPointSelect?.(point), selectionValueForPoint(point), { selected: point.selected })}
               >
@@ -1121,12 +1134,14 @@ function renderVerticalChart(
                   return (
                     <React.Fragment key={run[0]?.i}>
                       {variant === 'area' && run.length > 0 && <polygon points={`${pointX(run[0])},${baseline} ${path} ${pointX(run[run.length - 1])},${baseline}`} fill={line.color} fillOpacity="0.22" />}
-                      <polyline points={path} fill="none" stroke={line.color} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+                      {axisLook.fillAt && run.length > 1
+                        ? <GradientLine color={line.color} fill={axisLook.fillAt} path={path} points={run} x={pointX} />
+                        : <polyline points={path} fill="none" stroke={line.color} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />}
                     </React.Fragment>
                   );
                 })}
                 {isolated.map((point) => (
-                  <circle key={`dot-${point.i}`} cx={pointX(point)} cy={yAt(numericY(point))} r="3.5" fill={line.color} opacity={point.muted ? MUTED_OPACITY : undefined}>
+                  <circle key={`dot-${point.i}`} cx={pointX(point)} cy={yAt(numericY(point))} r="3.5" fill={axisLook.fillAt?.(point.i) ?? line.color} opacity={point.muted ? MUTED_OPACITY : undefined}>
                     <title>{`${categoryText(point.x)}${overlaid ? ` / ${seriesKey(point)}` : ''}: ${valueText(point, formatDetail(numericY(point), valueRef, formatOf(point, fmt)))}`}</title>
                   </circle>
                 ))}
@@ -1161,7 +1176,7 @@ function renderVerticalChart(
               cx={pointX(point)}
               cy={yAt(numericY(point))}
               r="4"
-              fill={overlaid ? paint(seriesIndexOf(seriesKey(point)), point.series) : lineColor}
+              fill={axisLook.fillAt?.(point.i) ?? (overlaid ? paint(seriesIndexOf(seriesKey(point)), point.series) : lineColor)}
               opacity={point.muted ? MUTED_OPACITY : undefined}
               {...selectAttrs(onPointSelect?.(point), `${categoryText(point.x)}${overlaid && seriesKey(point) ? ` / ${seriesKey(point)}` : ''}`, {
                 selected: point.selected,
@@ -1251,19 +1266,20 @@ function renderVerticalChart(
         const below = y > baseline;
         const barHeight = Math.abs(baseline - y);
         const seriesIndex = seriesIndexOf(seriesKey(point));
+        const fill = axisLook.fillAt?.(point.i);
         return (
           <g key={point.i} {...selectAttrs(onPointSelect?.(point), categoryText(point.x), { selected: point.selected })}>
             <path
               className="dv-bar"
               d={topRoundedBar(x - barWidth / 2, below ? baseline : y, barWidth, barHeight, 3)}
-              fill={tint?.fillAt(point.i) ?? paint(seriesIndex, point.series, point.x)}
+              fill={fill ?? tint?.fillAt(point.i) ?? paint(seriesIndex, point.series, point.x)}
               opacity={point.muted ? MUTED_OPACITY : undefined}
               transform={below ? `matrix(1 0 0 -1 0 ${baseline + y})` : undefined}
             >
               <title>{`${categoryText(point.x)}${point.series === null ? '' : ` / ${String(point.series)}`}: ${valueText(point, formatOf(point, fmt) ? formatScalar(value, undefined, formatOf(point, fmt)) : `${formatScalar(value)}${isRatioRef(valueRef) ? ` (${formatAxis(value, valueRef)})` : ''}`)}${measureColorText(tint, point.i)}`}</title>
             </path>
             {withinAxis(value, axisRange) && valueTexts[index] && valueStride <= 6 && index % valueStride === 0 && (barHeight > 12 || value < 0) && (
-              <text x={x} y={below ? y + 12 : Math.max(top + 8, y - 4)} textAnchor="middle" fill={AXIS_TEXT} fontSize={valueFont} fontWeight="500">
+              <text x={x} y={below ? y + 12 : Math.max(top + 8, y - 4)} textAnchor="middle" fill={fill && !below && y < top + 8 ? inkOn(fill) : AXIS_TEXT} fontSize={valueFont} fontWeight="500">
                 {valueTexts[index]}
               </text>
             )}

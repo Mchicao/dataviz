@@ -3,6 +3,7 @@ import type { InterpretedRole, InterpretedVisual, Scalar } from '../../runtime/t
 import type { VisualProps } from './types';
 import { columnForRef, formatScalar, getRole, roleFormat } from './data';
 import { paintOf } from './visualLook';
+import { pointFill } from './measureColor';
 import { displayTitle } from './title';
 import { ACCENT_COLOR, useChartMarks, useMeasuredSize, visualSid, tr } from './chartPrimitives';
 import { MUTED_OPACITY, familyRole, inkOn, isBlank, isField, markSelection, textOf } from './markPrimitives';
@@ -149,6 +150,7 @@ const TreemapPlot: React.FC<VisualProps> = (props) => {
   const bounds = tileBounds(displayItems.map((item) => item.value), frame.width, frame.height);
   const selection = markSelection(props);
   const { look } = visual;
+  const fill = pointFill(visual);
   const valueText = (value: number) => formatScalar(value, undefined, roleFormat(visual, sizeRole?.ref));
   const paint = paintOf(look, (index) => (look?.color || (index === 0 && look?.color_palette) ? ACCENT_COLOR : COLORS[index % COLORS.length]));
 
@@ -166,7 +168,7 @@ const TreemapPlot: React.FC<VisualProps> = (props) => {
           const muted = item.row === undefined
             ? hiddenItems.length > 0 && hiddenItems.every((hidden) => selection.muted(hidden.row))
             : selection.muted(item.row);
-          const background = paint(index, item.label);
+          const background = (item.row === undefined ? undefined : fill?.(item.row)) ?? paint(index, item.label);
           if (nested && item.details) {
             return (
               <div className="dv-treemap__tile" key={`${String(item.label)}-${index}`} style={{ ...placed(bounds[index]), background, color: look ? inkOn(background) : undefined, display: 'block' }}>

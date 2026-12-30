@@ -15,7 +15,7 @@ import { displayTitle } from '../base/title';
 import { formatAxis, roleLabel, selectAttrs, useChartMarks, visualSid } from '../base/chartPrimitives';
 import { addition, sumNote } from '../base/RowTotals';
 import { columnForRef, formatScalar, roleFormat } from '../base/data';
-import { measureShade } from '../base/measureColor';
+import { measureShade, pointColorRole } from '../base/measureColor';
 import { memberColor } from '../base/visualLook';
 import { isOpaqueHex } from '../base/surfaceContrast';
 import { TableVisual } from '../base/TableVisual';
@@ -98,6 +98,8 @@ function mapValueRole(visual: InterpretedVisual): InterpretedRole | undefined {
 
 function mapColorRole(visual: InterpretedVisual): InterpretedRole | undefined {
   const { color } = visual.roles;
+  const shaded = pointColorRole(visual);
+  if (shaded) {return shaded;}
   return color?.ref.startsWith('measure:') && color !== mapValueRole(visual) ? color : undefined;
 }
 
@@ -213,6 +215,7 @@ function pointsFromColumns(
   locationRole: InterpretedRole | undefined,
   valueRole: InterpretedRole | undefined,
   colorRole: InterpretedRole | undefined,
+  blankShade: number | null,
 ): MapDataPoint[] {
   const colors = colorRole ? columnForRef(colorRole.ref, colorRole.data) : [];
   const latitudes = latitudeRole ? columnForRef(latitudeRole.ref, latitudeRole.data) : [];
@@ -232,7 +235,7 @@ function pointsFromColumns(
       inferredScope,
       values[index] ?? null,
     );
-    const color = colors[index];
+    const color = colors[index] ?? blankShade;
     return typeof color === 'number' && Number.isFinite(color) ? { ...point, colorValue: color } : { ...point, ...(typeof color === 'string' && { colorName: color }) };
   });
 }
@@ -255,7 +258,7 @@ export function detectMapCapability(
 
   const points = rowRole
     ? pointsFromRows(rowRole[1].data as Row[])
-    : pointsFromColumns(latitudeRole?.[1], longitudeRole?.[1], locationRole?.[1], valueRole, mapColorRole(visual) ?? (visual.look && visual.roles.color));
+    : pointsFromColumns(latitudeRole?.[1], longitudeRole?.[1], locationRole?.[1], valueRole, mapColorRole(visual) ?? (visual.look && visual.roles.color), pointColorRole(visual) && visual.look?.color_scale?.null_as_zero ? 0 : null);
   const validCoordCount = points.filter((point) => point.latitude !== null && point.longitude !== null).length;
   const resolvedPolygonCount = points.filter((point) => Boolean(point.regionId)).length;
   const unresolvedRegions: UnresolvedMapRegion[] = points

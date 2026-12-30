@@ -17,13 +17,11 @@ fn only<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     map.get(key)
 }
 
-fn reference(
+fn input_reference(
     field: &Value,
     tokens: &Tokens,
     measures: &HashMap<&str, &str>,
-    roles: &[(String, String)],
-    aggregates: &[Option<&str>],
-) -> Option<String> {
+) -> Option<(String, Option<&'static str>)> {
     let aggregate = pbir_aggregate(field).ok()?;
     let body = if aggregate.is_some() {
         let agg = only(field, "Aggregation")?;
@@ -47,13 +45,23 @@ fn reference(
         }
         format!("measure:{name}")
     };
+    (!key.contains(['\r', '\n'])).then_some((key, aggregate))
+}
+
+fn reference(
+    field: &Value,
+    tokens: &Tokens,
+    measures: &HashMap<&str, &str>,
+    roles: &[(String, String)],
+    aggregates: &[Option<&str>],
+) -> Option<String> {
+    let (key, aggregate) = input_reference(field, tokens, measures)?;
     let mut matches = roles
         .iter()
         .enumerate()
         .filter(|(_, (_, candidate))| candidate == &key);
     let (index, (role, _)) = matches.next()?;
     (matches.next().is_none()
-        && !key.contains(['\r', '\n'])
         && (role == "value" || role.starts_with("value_"))
         && *aggregates.get(index)? == aggregate)
         .then_some(key)
@@ -102,17 +110,81 @@ fn scale(value: &Value, field: &Value) -> Option<Value> {
         return None;
     }
     let gradient = only(&rule["FillRule"], "linearGradient2")?;
-    let min = color(only(&gradient["min"], "color")?)?;
-    let max = color(only(&gradient["max"], "color")?)?;
-    let mut out = json!({"min":min,"max":max});
-    match gradient.as_object()?.len() {
-        2 => {}
-        3 if gradient["nullColoringStrategy"]
-            == json!({"strategy":{"Literal":{"Value":"'asZero'"}}}) =>
-        {
-            out["null_as_zero"] = json!(true)
+    gradient_colors(gradient, false, "")
+}
+
+fn gradient_colors(gradient: &Value, middle: bool, suffix: &str) -> Option<Value> {
+    let mut out = json!({});
+    for key in ["min", "max"].into_iter().chain(middle.then_some("mid")) {
+        out[format!("{key}{suffix}")] = json!(color(only(&gradient[key], "color")?)?);
+    }
+    if let Some(strategy) = gradient.get("nullColoringStrategy") {
+        if *strategy != json!({"strategy":{"Literal":{"Value":"'asZero'"}}}) {
+            return None;
         }
-        _ => return None,
+        out["null_as_zero"] = json!(true);
+    }
+    (gradient.as_object()?.len() == out.as_object()?.len()).then_some(out)
+}
+
+pub(super) fn chart_scale(
+    entries: &[Value],
+    tokens: &Tokens,
+    measures: &HashMap<&str, &str>,
+    shown: &super::reference_lines::Shown<'_>,
+) -> Option<Value> {
+    let mut points = entries.iter().filter(|entry| entry["card"] == "dataPoint");
+    let entry = points.next()?;
+    let selector = &entry["selector"];
+    if points.next().is_some()
+        || !(selector.is_null()
+            || *selector == json!({"data":[{"dataViewWildcard":{"matchingOption":1}}]})
+            || *selector == json!({"data":[{"roles":["Category"]}]}))
+        || !matches!(
+            shown.kind,
+            "bar" | "column" | "line" | "treemap" | "scatter" | "map"
+        )
+        || shown.roles.is_empty()
+        || shown.roles.iter().any(|(role, _)| {
+            matches!(
+                super::role_base(role),
+                "series" | "color" | "small_multiple"
+            ) || (role == "detail" && shown.kind == "treemap")
+        })
+    {
+        return None;
+    }
+    let rule = only(solid_expr(&entry["properties"]["fill"])?, "FillRule")?;
+    if rule.as_object()?.len() != 2 {
+        return None;
+    }
+    let (key, aggregate) = input_reference(&rule["Input"], tokens, measures)?;
+    let mut bound = false;
+    for ((_, reference), op) in shown.roles.iter().zip(shown.aggregates) {
+        if reference == &key {
+            if *op != aggregate {
+                return None;
+            }
+            bound = true;
+        }
+    }
+    if !bound && aggregate.is_some() {
+        return None;
+    }
+    let fill = &rule["FillRule"];
+    let middle = fill.get("linearGradient3").is_some();
+    let gradient = only(
+        fill,
+        if middle {
+            "linearGradient3"
+        } else {
+            "linearGradient2"
+        },
+    )?;
+    let mut out = gradient_colors(gradient, middle, "_color")?;
+    out["input"] = json!(key);
+    if !bound {
+        out["supplemental"] = json!(true);
     }
     Some(out)
 }

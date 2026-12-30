@@ -5,7 +5,7 @@ priv fn cell_only(value: std.json.Value, key: str) -> Option<std.json.Value> {
     .Some(at(value, [key.clone()]))
 }
 
-priv fn cell_reference(field: std.json.Value, index: Index, roles: Vec<RoleRef>) -> Option<str> {
+priv fn input_reference(field: std.json.Value, index: Index) -> Option<(str, Option<str>)> {
     let aggregate: Option<str> = .None
     let body = if has(field, "Aggregation") {
         let agg = cell_only(field, "Aggregation")?
@@ -27,6 +27,11 @@ priv fn cell_reference(field: std.json.Value, index: Index, roles: Vec<RoleRef>)
         "measure:$name"
     }
     if key.contains("\r") || key.contains("\n") { return .None }
+    .Some((key, aggregate))
+}
+
+priv fn cell_reference(field: std.json.Value, index: Index, roles: Vec<RoleRef>) -> Option<str> {
+    let (key, aggregate) = input_reference(field, index)?
     let found = false
     for entry in roles {
         if entry.reference != key { continue }
@@ -84,17 +89,54 @@ priv fn cell_scale(value: std.json.Value, field: std.json.Value) -> Option<std.j
     let rule = cell_only(cell_solid(value)?, "FillRule")?
     if !object_of_size(rule, 2) || !cell_is_own(at(rule, ["Input"]), field) { return .None }
     let gradient = cell_only(at(rule, ["FillRule"]), "linearGradient2")?
+    gradient_colors(gradient, false, "")
+}
+
+priv fn gradient_colors(gradient: std.json.Value, middle: bool, suffix: str) -> Option<std.json.Value> {
     let out = members()
-    for key in ["min", "max"] {
+    let stops: Vec<str> = ["min", "max"]
+    if middle { stops.push("mid") }
+    for key in stops {
         let expr = cell_only(at(gradient, [key.clone()]), "color")?
-        put_text(mut out, key, cell_color(expr)?)
+        put_text(mut out, "$key$suffix", cell_color(expr)?)
     }
-    if gradient.len() == 3 {
+    if gradient.len() == stops.len() + 1 {
         let strategy = one_member("strategy", at(pbir_text_literal("asZero"), ["expr"]))
         if !equal(at(gradient, ["nullColoringStrategy"]), strategy) { return .None }
         put(mut out, "null_as_zero", bool_json(true))
-    } else if gradient.len() != 2 { return .None }
+    } else if gradient.len() != stops.len() { return .None }
     .Some(finish(move out))
+}
+
+priv fn chart_scale(entries: Vec<std.json.Value>, index: Index, spec: Spec) -> Option<std.json.Value> {
+    let kinds: Vec<str> = ["bar", "column", "line", "treemap", "scatter", "map"]
+    if !kinds.contains(spec.kind) || spec.roles.is_empty() { return .None }
+    let points = [entry.clone() for entry in entries if text_at(entry, ["card"]) == .Some("dataPoint")]
+    if points.len() != 1 { return .None }
+    let selector = at(points[0], ["selector"])
+    let wildcard = one_member("data", list_json([one_member("dataViewWildcard", one_member("matchingOption", count_json(1)))]))
+    let category = one_member("data", list_json([one_member("roles", list_json([text_json("Category")]))]))
+    if !selector.is_null() && !equal(selector, wildcard) && !equal(selector, category) { return .None }
+    let rule = cell_only(cell_solid(at(points[0], ["properties", "fill"]))?, "FillRule")?
+    if !object_of_size(rule, 2) { return .None }
+    let (key, aggregate) = input_reference(at(rule, ["Input"]), index)?
+    let bound = false
+    let splits: Vec<str> = ["color", "series", "small_multiple"]
+    for entry in spec.roles {
+        if splits.contains(role_base(entry.role)) || (entry.role == "detail" && spec.kind == "treemap") { return .None }
+        if entry.reference == key {
+            if entry.aggregate != aggregate { return .None }
+            bound = true
+        }
+    }
+    if !bound && aggregate.is_some() { return .None }
+    let fill = at(rule, ["FillRule"])
+    let middle = has(fill, "linearGradient3")
+    let gradient = cell_only(fill, if middle { "linearGradient3" } else { "linearGradient2" })?
+    let out = gradient_colors(gradient, middle, "_color")?
+    set_member(mut out, "input", text_json(key))
+    if !bound { set_member(mut out, "supplemental", bool_json(true)) }
+    .Some(out)
 }
 
 priv fn is_column_edge(value: std.json.Value, field: std.json.Value, function: u64) -> bool {

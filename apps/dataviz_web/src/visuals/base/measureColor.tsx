@@ -43,7 +43,7 @@ interface Shading {
 function scaleShade(min: number, max: number, scale: NonNullable<VisualLook['color_scale']>): Shading {
   const { max_color: high, mid_color: middle, min_color: low } = scale;
   const reach = Math.max(Math.abs(min), Math.abs(max)) || 1;
-  const shareOf = (value: number) => (middle && min < 0 && max > 0 ? 0.5 + value / (2 * reach) : (value - min) / (max - min || 1));
+  const shareOf = (value: number) => (middle && !scale.input && min < 0 && max > 0 ? 0.5 + value / (2 * reach) : (value - min) / (max - min || 1));
   const shade = (value: number) => {
     const share = shareOf(value);
     if (!isOpaqueHex(middle)) {return interpolateColor(share, low, high);}
@@ -84,6 +84,28 @@ function memberTint(role: InterpretedRole, visual: InterpretedVisual, column: Sc
     shade: () => NEUTRAL,
     valueAt: () => null,
   };
+}
+
+export const FORMAT_COLOR_REF = 'measure:__format_color';
+
+export function pointColorRole(visual: InterpretedVisual): InterpretedRole | undefined {
+  const scale = visual.look?.color_scale;
+  if (!scale?.input) {return undefined;}
+  const ref = scale.supplemental ? FORMAT_COLOR_REF : scale.input;
+  if ((visual.roles.color?.ref ?? ref) !== ref) {return undefined;}
+  return Object.values(visual.roles).find((role) => role.ref === ref);
+}
+
+export function pointFill(visual: InterpretedVisual): ((row: number) => string | undefined) | undefined {
+  const role = pointColorRole(visual);
+  const scale = visual.look?.color_scale;
+  if (!role || !isOpaqueHex(scale?.min_color) || !isOpaqueHex(scale?.max_color)) {return undefined;}
+  const column = roleColumn(role).map((value) => value === null && scale?.null_as_zero ? 0 : value);
+  const values = column.filter(isNumber);
+  if (!values.length) {return undefined;}
+  const { shade } = measureShade(minOf(values), maxOf(values), scale);
+  const fills = column.map((value) => (isNumber(value) ? shade(value) : null));
+  return (row: number) => fills[row] ?? undefined;
 }
 
 export function measureColor(role: InterpretedRole | undefined, visual: InterpretedVisual): MeasureColor | undefined {

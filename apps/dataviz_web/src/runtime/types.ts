@@ -188,7 +188,7 @@ export interface VisualLook {
   readonly category_colors?: Readonly<Record<string, string>>;
   readonly color?: string;
   readonly color_palette?: readonly string[];
-  readonly color_scale?: { readonly max_color: string; readonly mid_color?: string; readonly min_color: string };
+  readonly color_scale?: { readonly input?: string; readonly max_color: string; readonly mid_color?: string; readonly min_color: string; readonly null_as_zero?: boolean; readonly supplemental?: boolean };
   readonly font_family?: string;
   readonly label_color?: string;
   readonly line_type?: string;

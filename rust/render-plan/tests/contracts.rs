@@ -1091,6 +1091,38 @@ fn only_power_bi_measures_follow_its_blank_rules() {
 }
 
 #[test]
+fn recompilation_adds_the_color_measure_without_changing_the_view() {
+    let mut input = formatted_request(
+        "line",
+        json!([
+            binding("region", "x_axis", Value::Null, ""),
+            binding("revenue", "y_axis", Value::Null, "")
+        ]),
+    );
+    input["presentation"]["pages"][0]["visuals"][0]["properties"] =
+        json!({"pbir_visual_type":"lineChart"});
+    let original = compile(&input).unwrap();
+    input["presentation"]["pages"][0]["visuals"][0]["properties"]["color_scale"] = json!({"input":"measure:cost","supplemental":true,"min_color":"#123456","max_color":"#FFFFFF"});
+    let mut output = compile(&input).unwrap();
+    let visual = &mut output["visuals"][0];
+    assert_eq!(
+        visual["data_roles"]
+            .as_object_mut()
+            .unwrap()
+            .remove("color"),
+        Some(json!("measure:__format_color"))
+    );
+    let item = visual["query"]["select"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(item["alias"], "__format_color");
+    assert_eq!(item["expression"]["name"], "cost");
+    assert_eq!(output, original);
+}
+
+#[test]
 fn every_visual_property_has_an_example_for_the_web_editor() {
     let examples: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/visual_properties.json")).expect("examples");

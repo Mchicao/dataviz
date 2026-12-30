@@ -292,6 +292,14 @@ impl QuerySpec {
             return Vec::new();
         }
         self.measures()
+            .into_iter()
+            .filter(|&index| {
+                let item = &self.select[index];
+                !(item.alias == "__format_color"
+                    && item.expression.kind == "measure_ref"
+                    && item.expression.name != item.alias)
+            })
+            .collect()
     }
     pub(crate) fn measures(&self) -> Vec<usize> {
         let source = &self.from_datasource;
