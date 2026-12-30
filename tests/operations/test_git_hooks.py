@@ -9,6 +9,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PRE_COMMIT = REPO_ROOT / "scripts/hooks/pre-commit"
 POST_COMMIT = REPO_ROOT / "scripts/hooks/post-commit"
+PRE_PUSH = REPO_ROOT / "scripts/hooks/pre-push"
 
 
 def find_bash() -> str:
@@ -231,3 +232,52 @@ def test_post_commit_handles_pgrep_states_safely(
     assert cargo_log.exists() is expect_clean
     if expect_clean:
         assert "clean --locked --offline --profile dev" in cargo_log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "unrelated", "error"),
+    [
+        ("notes.md", "public", False, None),
+        ("Ejemplos/report.json", "{}", False, "private reports"),
+        ("Demos/client.pbix", "x", False, "private reports"),
+        ("notes.md", "made for Hidden Client", False, "private terms"),
+        ("notes.md", "AKIA" + "A" * 16, False, "private terms"),
+        ("notes.md", "public", True, "does not continue"),
+    ],
+)
+def test_pre_push_keeps_private_material_local(
+    tmp_path: Path, path: str, text: str, unrelated: bool, error: str | None
+) -> None:
+    def git(*args: str) -> str:
+        result = run_cmd(["git", *args], work)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    remote = tmp_path / "remote.git"
+    work = tmp_path / "work"
+    work.mkdir()
+    assert run_cmd(["git", "init", "-q", "--bare", str(remote)], tmp_path).returncode == 0
+    init_repo(work)
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    write_executable(hooks / "pre-push", PRE_PUSH.read_text(encoding="utf-8"))
+    git("remote", "add", "origin", str(remote))
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    git("push", "-q", "origin", "HEAD:refs/heads/main")
+    git("config", "core.hooksPath", str(hooks))
+    git("config", "dataviz.privateterm", "hidden client")
+    if unrelated:
+        git("checkout", "-q", "--orphan", "other")
+    target = work / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    git("add", "-f", ".")
+    git("commit", "-q", "-m", "change")
+    if error and "private" in error:
+        target.unlink()
+        git("add", "-A")
+        git("commit", "-q", "--allow-empty", "-m", "remove it again")
+    result = run_cmd(["git", "push", "origin", "HEAD:refs/heads/topic"], work)
+    assert (result.returncode == 0) == (error is None), result.stderr
+    if error:
+        assert error in result.stderr

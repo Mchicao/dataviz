@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+zero='^0+$'
+base=refs/remotes/origin/main
+paths='(^|/)(Ejemplos|external_local)/|\.(pbix|pbit)$'
+fixture='^rust/pbir-importer/tests/fixtures/pbi_import/synthetic_layout\.pbix$'
+private='C:[\\/]+Users[\\/]+[[:alnum:]]|gh[pousr]_[A-Za-z0-9]{30}|github_pat[_]|sk-ant[-]|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY'
+while IFS= read -r term; do
+  [[ -z $term ]] || private+="|$term"
+done < <(git config --get-all dataviz.privateterm || true)
+
+while read -r local_ref local_oid _ _; do
+  [[ ! $local_oid =~ $zero ]] || continue
+  if ! git merge-base "$base" "$local_oid" >/dev/null 2>&1; then
+    echo "pre-push: $local_ref does not continue the history of origin/main" >&2
+    exit 1
+  fi
+  outgoing=("$local_oid" --not --remotes=origin)
+  names=$(git log -m --format= --name-only --diff-filter=d "${outgoing[@]}")
+  if found=$(grep -E "$paths" <<<"$names" | grep -vE "$fixture"); then
+    echo "pre-push: $local_ref contains private reports:" >&2
+    sort -u <<<"$found" | head -n 10 >&2
+    exit 1
+  fi
+  changes=$(git log -m --format='+%B' -p --text -U0 --no-renames --no-ext-diff "${outgoing[@]}" | tr -d '\000')
+  count=$(grep -a -E '^\+' <<<"$changes" | grep -a -i -E -c "$private" || true)
+  if (( count > 0 )); then
+    echo "pre-push: $local_ref has $count added lines with private terms or credentials" >&2
+    exit 1
+  fi
+done
