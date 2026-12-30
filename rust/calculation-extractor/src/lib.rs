@@ -248,10 +248,9 @@ fn execute(input: &[u8]) -> Result<Value, &'static str> {
         }
         "generate_calculation_report" => {
             require_keys(obj, &["protocol", "op", "analysis"])?;
-            let Some(raw_analysis) = obj.get("analysis") else {
-                return Err("bad_analysis_payload");
-            };
-            let report = generate_calculation_report(&parse_report_analysis(raw_analysis)?);
+            let report = generate_calculation_report(&parse_report_analysis(
+                obj.get("analysis").unwrap_or(&Value::Null),
+            )?);
             Ok(envelope("ok", json!({"report": report})))
         }
         _ => Err("unsupported_op"),

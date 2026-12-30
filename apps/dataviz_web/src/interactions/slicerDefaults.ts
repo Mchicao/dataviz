@@ -1,5 +1,5 @@
 import { validateInteractionValues } from './types';
-import type { FilterCondition, FilterOperator } from './types';
+import type { FilterOperator } from './types';
 import type { RenderPlan, Scalar, VisualSpec } from '../runtime/types';
 
 export interface SlicerDefault {
@@ -20,7 +20,7 @@ interface QueryExpression {
   readonly value?: unknown;
 }
 
-const SELECTION_OPERATORS = {
+export const SELECTION_OPERATORS = {
   between: 'between',
   eq: 'equals',
   gt: 'greater_than',
@@ -41,15 +41,14 @@ interface QueryFilter {
   readonly values: readonly Scalar[];
 }
 
-const QUERY_OPERATORS = new Map<FilterOperator, string>(Object.entries(SELECTION_OPERATORS).map(([op, operator]) => [operator, op]));
 const VALUE_COUNTS: Partial<Record<SelectionOp, number>> = { between: 2, relative_date: 4 };
 const LIST_OPERATORS = new Set<SelectionOp>(['in', 'not_in']);
 
-const isObject = (value: unknown): value is object => typeof value === 'object' && value !== null;
+export const isObject = (value: unknown): value is object => typeof value === 'object' && value !== null;
 
 const isScalar = (value: unknown): value is Scalar => value === null || ['boolean', 'number', 'string'].includes(typeof value);
 
-function queryFilters(visual: VisualSpec): readonly unknown[] {
+export function queryFilters(visual: VisualSpec): readonly unknown[] {
   const filters = visual.query?.filters;
   return Array.isArray(filters) ? filters : [];
 }
@@ -68,7 +67,7 @@ function isSelectionFilter(filter: unknown): filter is QueryFilter {
   }
 }
 
-const signature = (filter: QueryFilter): string => JSON.stringify([filter.op, filter.values]);
+export const signature = (filter: QueryFilter): string => JSON.stringify([filter.op, filter.values]);
 
 const children = (expression: QueryExpression): QueryExpression[] => (
   Array.isArray(expression.children) ? expression.children.filter(isObject) : []
@@ -90,7 +89,7 @@ function filtersField(filter: QueryFilter, field: string, source: QueryExpressio
     || (source !== undefined && sameExpression(filter.expression, source));
 }
 
-function fieldFilters(visual: VisualSpec, field: string, source: QueryExpression | undefined): QueryFilter[] {
+export function fieldFilters(visual: VisualSpec, field: string, source: QueryExpression | undefined): QueryFilter[] {
   return queryFilters(visual).filter((filter): filter is QueryFilter => isSelectionFilter(filter) && filtersField(filter, field, source));
 }
 
@@ -117,7 +116,7 @@ function slicerField(visual: VisualSpec): string | undefined {
   return ref?.startsWith('field:') ? ref.slice('field:'.length) : undefined;
 }
 
-function slicerExpression(visual: VisualSpec, field: string): QueryExpression | undefined {
+export function slicerExpression(visual: VisualSpec, field: string): QueryExpression | undefined {
   const select = visual.query?.select;
   const item: unknown = Array.isArray(select) ? select.find((entry) => isObject(entry) && 'alias' in entry && entry.alias === field) : undefined;
   return isObject(item) && 'expression' in item && isObject(item.expression) ? item.expression : undefined;
@@ -155,10 +154,29 @@ function savedSelection(shared: readonly QueryFilter[], declared: readonly strin
   return matching.length === 1 ? matching[0] : undefined;
 }
 
+export function interactionPages(metadata: Record<string, unknown> | undefined): Record<string, unknown>[] {
+  const pages = (metadata?.interaction_ir as { pages?: unknown } | null | undefined)?.pages;
+  return Array.isArray(pages) ? pages.filter((page) => page && typeof page === 'object') : [];
+}
+
+export function hasInteractionsOff(plan: RenderPlan, visual: VisualSpec): boolean {
+  const page = visual.page || 'Overview';
+  const planned = (plan.interactions ?? []).flatMap(({ kind, source }) => (
+    source === visual.name && (kind === 'filter' || kind === 'highlight') ? [kind] : []
+  ));
+  const declared = interactionPages(plan.metadata).filter(({ page_id: id }) => id === page).flatMap(({ cross_filters: rules }) => (
+    (Array.isArray(rules) ? rules : []).filter(isObject).flatMap((rule: { behavior?: unknown; source_visual_id?: unknown }) => (
+      rule.source_visual_id === visual.name || JSON.stringify([page, rule.source_visual_id]) === visual.name ? [rule.behavior ?? 'filter'] : []
+    ))
+  ));
+  const behaviors = [...planned, ...declared];
+  return behaviors.length > 0 && !behaviors.includes('filter');
+}
+
 export function slicerDefaults(plan: RenderPlan): SlicerDefault[] {
   return plan.visuals.flatMap((slicer): SlicerDefault[] => {
     const field = slicerField(slicer);
-    if (!field || slicer.data_roles?.value?.startsWith('parameter:')) {return [];}
+    if (!field || slicer.data_roles?.value?.startsWith('parameter:') || hasInteractionsOff(plan, slicer)) {return [];}
     const source = slicerExpression(slicer, field);
     const rules = (plan.interactions ?? []).filter((rule) => rule.kind === 'filter' && rule.source === slicer.name);
     const linked = new Set(rules.map((rule) => rule.target));
@@ -191,30 +209,4 @@ export function slicerDefaults(plan: RenderPlan): SlicerDefault[] {
       values: selectionValues(selection),
     }];
   });
-}
-
-export function applySlicers(
-  visual: VisualSpec,
-  plan: RenderPlan,
-  defaults: readonly SlicerDefault[],
-  activeFilter: (slicer: string, page: string) => FilterCondition | null | undefined,
-): { readonly query: VisualSpec['query']; readonly handled: ReadonlySet<string> } {
-  const handled = new Set<string>();
-  const replacements = new Map<unknown, unknown[]>();
-  for (const entry of defaults) {
-    if (!entry.targets.includes(visual.name)) {continue;}
-    const slicer = plan.visuals.find(({ name }) => name === entry.slicer);
-    const source = slicer && slicerExpression(slicer, entry.field);
-    const active = activeFilter(entry.slicer, slicer?.page || 'Overview');
-    if (active === undefined) {continue;}
-    const owned = fieldFilters(visual, entry.field, source).filter((filter) => entry.saved.includes(signature(filter)));
-    const op = active && QUERY_OPERATORS.get(active.operator);
-    if (owned.length === 0 || (active && !op)) {continue;}
-    handled.add(entry.slicer);
-    if (active?.operator === entry.operator && JSON.stringify(active.values) === JSON.stringify(entry.values)) {continue;}
-    for (const filter of owned) {replacements.set(filter, replacements.get(filter) ?? []);}
-    if (active && op) {replacements.get(owned[0])?.push({ ...owned[0], op, values: [...active.values ?? []] });}
-  }
-  const filters = queryFilters(visual).flatMap((filter) => replacements.get(filter) ?? [filter]);
-  return { handled, query: handled.size ? { ...visual.query, filters } : visual.query };
 }

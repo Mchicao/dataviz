@@ -36,21 +36,30 @@ priv fn check_operands(predicates: [Predicate]) fails { dv.service_core.ServiceE
     }
 }
 
+priv fn check_distinct(e: Expression) fails { dv.service_core.ServiceError } {
+    if e.distinct && e.kind == "agg" && e.name != "count" && e.name != "count_distinct" {
+        fail refused("Only 'count' accepts 'distinct'; '${e.name}' cannot skip repeated values.")
+    }
+}
+
 priv fn check_tree(e: Expression, depth: u64, mut visited: u64) fails { dv.service_core.ServiceError } {
     visited += 1
     if visited > MAX_AST_NODES || depth > MAX_AST_DEPTH { fail too_large("Expression AST exceeds query budget.") }
     if e.kind is "field_ref" | "measure_ref" | "parameter_ref" | "literal" | "principal" && !e.children.is_empty() {
         fail unsupported()
     }
+    check_distinct(e)?
     for i in 0..e.children.len() { check_tree(e.children[e.children.len() - i - 1], depth + 1, mut visited)? }
 }
+
+priv const MAX_FACTS: u64 = 8
 
 priv fn check_facts(q: QuerySpec) fails { dv.service_core.ServiceError } {
     if q.facts.is_empty() { return }
     let names = std.BTreeSet.new<str>()
     for fact in q.facts { let _ = names.insert(fact.clone()) }
     let count = q.facts.len()
-    if count < 2 || count > 8 || names.len() != count || q.facts[0] != q.from_datasource || q.select.is_empty() {
+    if count < 2 || count > MAX_FACTS || names.len() != count || q.facts[0] != q.from_datasource || q.select.is_empty() {
         fail refused("query.facts must list 2 to 8 different tables, starting with from_datasource.")
     }
 }
@@ -99,7 +108,15 @@ pub fn QuerySpec.sort_by_outputs(mut q: QuerySpec) {
     }
 }
 
-priv fn check_sort_names(q: QuerySpec) fails { dv.service_core.ServiceError } {
+priv fn reads_key(e: Expression, key: Expression, owner: str) -> bool {
+    if same_column(e, key, owner) || (e.kind == "measure_ref" && key.kind == "measure_ref" && e.name == key.name) { return true }
+    for child in e.children {
+        if reads_key(child, key, owner) { return true }
+    }
+    false
+}
+
+priv fn check_sort_names(model: SemanticModel, q: QuerySpec) fails { dv.service_core.ServiceError } {
     for key in q.sort_by {
         if !is_name(key.expression) { continue }
         let name = key.expression.name
@@ -114,17 +131,23 @@ priv fn check_sort_names(q: QuerySpec) fails { dv.service_core.ServiceError } {
                 first = .Some(i)
             }
         }
+        let .Some(shown) = first else { continue }
+        let entity = key.expression.entity
+        if key.expression.kind == "field_ref" && find_field(model, entity, name).is_some() && !reads_key(q.select[shown].expression, key.expression, q.from_datasource) {
+            fail refused("The query sorts by '$entity.$name', but its value '$name' comes from something else; select '$entity.$name' with its own alias to sort by it.")
+        }
     }
 }
 
-priv fn names_nothing(select: [SelectItem], name: str) -> bool {
+priv fn is_unselected(model: SemanticModel, select: [SelectItem], key: Expression) -> bool {
+    let metric = find_metric(model, key.name).is_some()
     for item in select {
-        if item_name(item) == name { return false }
+        if item_name(item) == key.name && (!metric || reads_key(item.expression, key, "")) { return false }
     }
     true
 }
 
-priv fn project_sort_keys(mut q: QuerySpec) -> u64 {
+priv fn project_sort_keys(model: SemanticModel, mut q: QuerySpec) -> u64 {
     q.sort_by_outputs()
     let visible = q.select.len()
     if q.group_by.is_empty() || visible == 0 { return 0 }
@@ -132,7 +155,7 @@ priv fn project_sort_keys(mut q: QuerySpec) -> u64 {
         let e = q.sort_by[i].expression.clone()
         let hidden = match e.kind {
             "lod" | "agg" => true,
-            "measure_ref" => names_nothing(q.select, e.name),
+            "measure_ref" => is_unselected(model, q.select, e),
             _ => false,
         }
         if hidden {
@@ -163,12 +186,17 @@ priv fn pending_windows(predicates: [Predicate], mut pending: Vec<dv.relative_da
         let .Some(direction) = p.values[0].as_str() else { fail bad_window() }
         let .Some(count) = whole_signed(p.values[1]) else { fail bad_window() }
         let .Some(unit) = p.values[2].as_str() else { fail bad_window() }
-        let .Some(include_today) = p.values[3].as_bool() else { fail bad_window() }
+        let end: dv.relative_date.End = if p.values[3].as_bool() is .Some(today) {
+            dv.relative_date.End.IncludeToday(today)
+        } else {
+            let .Some(last) = whole_signed(p.values[3]) else { fail bad_window() }
+            dv.relative_date.End.LastPeriod(last)
+        }
         let target: Option<dv.relative_date.Target> = .None
         if p.expression.kind == "field_ref" {
             target = .Some(dv.relative_date.Target { entity: p.expression.entity.clone(), name: p.expression.name.clone() })
         }
-        pending.push(dv.relative_date.Pending { target, direction, count, unit, include_today })
+        pending.push(dv.relative_date.Pending { target, direction, count, unit, end })
     }
 }
 

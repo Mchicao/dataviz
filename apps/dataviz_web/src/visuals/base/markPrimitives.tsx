@@ -1,12 +1,16 @@
 import type { InterpretedRole, InterpretedVisual, Scalar } from '../../runtime/types';
-import type { VisualProps } from './types';
+import type { SelectedFieldValue, VisualProps } from './types';
 import { planAxisDensity, truncateLabel } from './axisDensity';
 import type { AxisDensityPlan } from './axisDensity';
-import { AXIS_TEXT, GRID_COLOR, compactCategoryLabels, maxOf, niceStep, roleColumn, selectAttrs, seriesColor, tr, withoutMidnight } from './chartPrimitives';
+import { AXIS_TEXT, GRID_COLOR, compactCategoryLabels, maxOf, niceStep, roleColumn, selectAttrs, tr, withoutMidnight } from './chartPrimitives';
 import { measureColor } from './measureColor';
 import type { MeasureColor } from './measureColor';
 import { planLegend } from './seriesLegend';
 import type { LegendPlan } from './seriesLegend';
+import { paintOf } from './visualLook';
+import type { Paint } from './visualLook';
+
+export { inkOn } from './measureColor';
 
 export const MUTED_OPACITY = 0.3;
 
@@ -35,20 +39,30 @@ export const familyRole = (...args: Parameters<typeof familyRoles>): Interpreted
 export const textOf = (value: Scalar | undefined): string => (isBlank(value) ? tr('(En blanco)', '(Blank)') : withoutMidnight(String(value)));
 
 export interface MarkSelection {
-  attrs: (role: InterpretedRole | undefined, row: number, label: string) => Record<string, unknown>;
+  attrs: (role: InterpretedRole | undefined, row: number, label: string, passRow?: boolean, coords?: { readonly x?: number; readonly y?: number }) => Record<string, unknown>;
   muted: (row: number) => boolean;
 }
 
-export function markSelection({ visual, onDataSelect, selectedFieldRef, selectedValue }: VisualProps): MarkSelection {
-  const marked = selectedFieldRef && selectedValue !== undefined
-    ? roleColumn(Object.values(visual.roles).find((role) => role.ref === selectedFieldRef)) : [];
+export function activeSelectedFields({ selectedFieldRef, selectedFields, selectedValue }: Pick<VisualProps, 'selectedFieldRef' | 'selectedFields' | 'selectedValue'>): readonly SelectedFieldValue[] {
+  return [
+    ...(selectedFieldRef && selectedValue !== undefined ? [{ fieldRef: selectedFieldRef, value: selectedValue }] : []),
+    ...(selectedFields ?? []),
+  ];
+}
+
+export function markSelection(props: VisualProps): MarkSelection {
+  const { visual, onDataSelect } = props;
+  const active = activeSelectedFields(props)
+    .map(({ fieldRef, value }) => ({ column: roleColumn(Object.values(visual.roles).find((role) => role.ref === fieldRef)), value }))
+    .filter(({ column }) => column.length > 0);
   return {
-    attrs: (role, row, label) => {
+    attrs: (role, row, label, passRow, coords) => {
       const value = roleColumn(role)[row];
+      const selected = active.length > 0 && active.every(({ column, value: chosen }) => String(column[row]) === String(chosen));
       return selectAttrs(role?.ref.startsWith('field:') && onDataSelect && (typeof value === 'string' || typeof value === 'number')
-        ? () => onDataSelect(visual, role.ref, value, row) : undefined, label);
+        ? () => onDataSelect(visual, role.ref, value, passRow === false ? undefined : row) : undefined, label, { ...coords, selected });
     },
-    muted: (row) => marked.length > 0 && String(marked[row]) !== String(selectedValue),
+    muted: (row) => active.some(({ column, value }) => String(column[row]) !== String(value)),
   };
 }
 
@@ -57,21 +71,24 @@ export interface MarkColors {
   legend: LegendPlan | null;
   legendHeight: number;
   names: string[];
+  paint: Paint;
   textAt: (row: number) => string;
   tint?: MeasureColor;
 }
 
 export function markColors(visual: InterpretedVisual, role: InterpretedRole | undefined, width: number, height: number, fontSize: number): MarkColors {
   const tint = measureColor(role, visual);
+  const paint = paintOf(visual.look);
   const column = role && isField(role) ? roleColumn(role).map(textOf) : [];
   const names = [...new Set(column)].sort();
   const indexes = new Map(names.map((name, index) => [name, index]));
   const legend = visual.properties?.show_category_labels === false ? null : planLegend(names, width, height, fontSize);
   return {
-    fillAt: (row) => tint?.fillAt(row) ?? seriesColor(indexes.get(column[row]) ?? 0),
+    fillAt: (row) => tint?.fillAt(row) ?? paint(indexes.get(column[row]) ?? 0, column[row]),
     legend,
     legendHeight: legend?.height ?? (tint ? Math.ceil(fontSize * 1.4) + 4 : 0),
     names,
+    paint,
     textAt: (row) => column[row] ?? '',
     tint,
   };
@@ -85,17 +102,6 @@ export function rangeScale(low: number, high: number, count: number): NumericSca
   const min = Math.floor((high > low ? low : low - reach / 2) / step + 1e-6) * step;
   const max = Math.ceil((high > low ? high : high + reach / 2) / step - 1e-6) * step;
   return { max, min, ticks: Array.from({ length: Math.round((max - min) / step) + 1 }, (_, index) => Number((min + index * step).toPrecision(12))) };
-}
-
-export function inkOn(fill: string): string {
-  const hex = /^#([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i.exec(fill);
-  const channels = hex ? hex.slice(1).map((part) => Number.parseInt(part, 16)) : /^rgb\((\d+), (\d+), (\d+)\)$/.exec(fill)?.slice(1).map(Number);
-  if (!channels) {return '#ffffff';}
-  const [red, green, blue] = channels.map((channel) => {
-    const share = channel / 255;
-    return share <= 0.03928 ? share / 12.92 : ((share + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * red + 0.7152 * green + 0.0722 * blue > 0.22 ? '#172536' : '#ffffff';
 }
 
 export function PlotAxes({ bottom, fontSize, left, right, top, x, y }: {

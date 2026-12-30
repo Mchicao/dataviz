@@ -156,8 +156,32 @@ priv fn whole_numbers(root: str) needs { Report, dv.service_query.ObjectBackend,
     let select: Vec<str> = [picked(name, col(name)) for name in names]
     let q = spec("{'from_datasource':'fact','group_by':[${listed(keys)}],'select':[${listed(select)}],'sort_by':[{'expression':${col("n")}}]}")?
     expect_rows("text and numbers become integers", try ask(root, 10, 1, c, q), "[{'n':1,'rounded':3,'cut':2,'floor':2,'value':42},{'n':2,'rounded':-3,'cut':-4,'floor':-5,'value':7},{'n':3,'rounded':null,'cut':0,'floor':0,'value':null}]")
+    let halves = canned("{'entities':[{'name':'fact','fields':[${listed(declared)}]}]}", [stored(root, "fact", "{'columns':['n','decimals','whole','amount'],'rows':[{'n':1,'decimals':'2.5','whole':'9007199254740993','amount':1},{'n':2,'decimals':'-2.5','whole':'9223372036854775808','amount':1}]}")?])
+    expect_rows("text halves and long integers are exact", try ask(root, 10, 1, halves, q), "[{'n':1,'rounded':3,'cut':1,'floor':1,'value':9007199254740993},{'n':2,'rounded':-3,'cut':1,'floor':1,'value':null}]")
     let refused = spec("{'from_datasource':'fact','group_by':[${col("refused")}],'select':[${picked("refused", col("refused"))}]}")?
     expect_error("text with decimals is not cut", try ask(root, 10, 100, c, refused), 422, "UNSUPPORTED_QUERY", "")
+}
+
+priv fn rounded_numbers(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let data = stored(root, "fact", "{'columns':['n','amount'],'rows':[{'n':1,'amount':2.675},{'n':2,'amount':-2.675},{'n':3,'amount':1.15},{'n':4,'amount':-1.15},{'n':5,'amount':-25.5},{'n':6,'amount':1234.5678}]}")?
+    let declared: Vec<str> = ["{'name':'n'}", "{'name':'amount'}"]
+    for (name, digits) in [("cents", "2"), ("tenths", "1"), ("tens", "-1")] { declared.push("{'name':'$name','expression':${func("round", [col("amount"), lit(digits)])}}") }
+    let c = canned("{'entities':[{'name':'fact','fields':[${listed(declared)}]}]}", [data])
+    let names = ["n", "cents", "tenths", "tens"]
+    let keys: Vec<str> = [col(name) for name in names]
+    let select: Vec<str> = [picked(name, col(name)) for name in names]
+    let q = spec("{'from_datasource':'fact','group_by':[${listed(keys)}],'select':[${listed(select)}],'sort_by':[{'expression':${col("n")}}]}")?
+    let wanted = "[{'n':1,'cents':2.68,'tenths':2.7,'tens':0.0},{'n':2,'cents':-2.68,'tenths':-2.7,'tens':-0.0},{'n':3,'cents':1.15,'tenths':1.2,'tens':0.0},{'n':4,'cents':-1.15,'tenths':-1.2,'tens':-0.0},{'n':5,'cents':-25.5,'tenths':-25.5,'tens':-30.0},{'n':6,'cents':1234.57,'tenths':1234.6,'tens':1230.0}]"
+    expect_rows("numbers round in memory", try ask(root, 10, 100, c, q), wanted)
+    expect_rows("numbers round in DuckDB", try ask(root, 10, 1, c, q), wanted)
+}
+
+priv fn hidden_text(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let c = canned(SECURITY, [stored(root, "fact", "{'columns':['k','amount','owner'],'rows':[{'k':'2','amount':1,'owner':'u'},{'k':'3','amount':1,'owner':'u'},{'k':'2.5','amount':1,'owner':'v'}]}")?])
+    let whole = exact_integer("k")
+    for _ in 0..12 { whole = bin("add", whole, lit("1")) }
+    let q = spec("{'from_datasource':'fact','select':[${picked("total", agg("sum", whole))}]}")?
+    expect_rows("hidden text does not break a visible conversion", try ask(root, 10, 10, c, q), "[{'total':29}]")
 }
 
 pub fn calculated_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
@@ -167,4 +191,6 @@ pub fn calculated_checks(root: str) needs { Report, dv.service_query.ObjectBacke
     guard("calculated_columns", try calculated_columns(root))
     guard("long_labels", try long_labels(root))
     guard("whole_numbers", try whole_numbers(root))
+    guard("rounded_numbers", try rounded_numbers(root))
+    guard("hidden_text", try hidden_text(root))
 }

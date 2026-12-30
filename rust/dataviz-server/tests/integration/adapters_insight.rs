@@ -104,10 +104,25 @@ impl KnowledgeReadRepository for StubKnowledgeRepo {
         Ok((page, has_more))
     }
 
-    async fn describe_metric(
+    async fn list_assets_for_scope(
+        &self,
+        tenant_id: &str,
+        _project_id: &str,
+        _version_id: Option<&str>,
+        asset_kind: Option<AssetKind>,
+        limit: usize,
+        offset: usize,
+    ) -> ServiceResult<(Vec<KnowledgeAsset>, bool)> {
+        self.list_assets(tenant_id, asset_kind, limit, offset).await
+    }
+
+    async fn describe_metric_for_scope(
         &self,
         _tenant_id: &str,
         _metric_id: &str,
+        _project_id: Option<&str>,
+        _version_id: Option<&str>,
+        _lineage_limit: usize,
     ) -> ServiceResult<Map<String, Value>> {
         Ok(self.metric.clone())
     }

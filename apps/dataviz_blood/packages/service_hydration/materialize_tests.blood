@@ -74,6 +74,17 @@ test "a full outer federation keeps unmatched rows inside the row limit" {
     assert (try federate_tables(frames, .Some(spec), .Some(4))) is .Err(PackagedDataError { message, .. }) && message.contains("row limit")
 }
 
+test "whole and real join keys match only when they are exactly equal" {
+    let near = whole([.Some(9007199254740992), .Some(9007199254740993)])
+    let real = ColumnData.Float64 { values: [.Some(9007199254740992.0)] }
+    assert estimate_join_rows(near, real, "inner") == 1 && estimate_join_rows(real, near, "inner") == 1
+    assert join_indices(near, real, 2, 1, "inner").left.len() == 1 && join_indices(real, near, 1, 2, "inner").left.len() == 1
+    let limits = whole([.Some(std.i64.MAX), .Some(std.i64.MIN), .Some(0), .Some(2)])
+    let reals = ColumnData.Float64 { values: [.Some(9223372036854775808.0), .Some(-9223372036854775808.0), .Some(-0.0), .Some(2.0), .Some(2.5), .Some(std.f64.NAN)] }
+    assert estimate_join_rows(limits, reals, "inner") == 3 && estimate_join_rows(reals, limits, "inner") == 3
+    assert estimate_join_rows(reals, reals, "inner") == 5
+}
+
 priv const TYPED_CSV: str = "\u{feff}OrderID,Region,Sales,Active,Raw\n1,West,120.5,true,\n2,  ,80.0,Yes,keep\n3.0,East, ,0,x\n"
 
 priv fn typed_fields() -> Vec<SourceNode> {
@@ -147,6 +158,13 @@ test "referenced sheets are matched without case or dollars" {
     assert (try referenced_excel_sheets([], .None)).is_err()
 }
 
+test "CSV flags do not turn unknown values into false" {
+    let flags = coerce_column([.Some("Y"), .Some("t"), .Some("N"), .Some("unknown"), .Some("")], "boolean")
+    assert flags is .Bool { values: found } && found == [Option<bool>.Some(true), .Some(true), .Some(false), .None, .None]
+    let raw = coerce_column([.Some("unknown"), .Some("")], "boolean")
+    assert raw is .Utf8 { values: texts } && texts == [Option<str>.Some("unknown"), .None]
+}
+
 test "datasets are written once, inside their limits" {
     provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, HyperUnavailable } {
         std.sys.Fs.make_dir_all("/data")?
@@ -203,6 +221,15 @@ test "rows outside a data source filter are not kept" {
         assert orders.row_count == 2 && meta.num_rows == 2
         let sum = parquet.sum_column_slice(file, meta, 0)?
         assert sum.count == 2 && sum.nulls == 0
+        std.sys.Fs.write(orders.parquet_path, bytes_of("prior"))?
+        options.max_cells = .Some(3)
+        assert (try materialize_tableau_datasets(tree, package_at("/data"), options)).is_err()
+        assert std.sys.Fs.read_text(orders.parquet_path)? == "prior"
+        let plain = MaterializeOptions.new("/out")
+        plain.max_cells = .Some(3)
+        plain.skip_oversized = true
+        assert materialize_tableau_datasets(tree, package_at("/data"), plain)?.is_empty()
+        assert std.sys.Fs.read_text(orders.parquet_path)? == "prior"
     }
 }
 
@@ -250,12 +277,14 @@ test "a Hyper extract needs a configured engine" {
 }
 
 test "a failed write leaves no partial file" {
-    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live } {
-        std.sys.Fs.make_dir_all("/out/a.parquet/taken")?
-        let table = TypedTable.new(["n"], [whole([.Some(1)])], 1)
-        assert (try write_parquet_batches("/out/a.parquet", table.schema(), table.data, [table.clone()])).is_err()
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, HyperUnavailable } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/a.csv", bytes_of("n\n1\n"))?
+        std.sys.Fs.make_dir_all("/out/${dataset_parquet_filename("S", 0)}/taken")?
+        let tree = ast([source("S", r#"{"packaged_files":["a.csv"]}"#, [])?])
+        assert (try materialize_tableau_datasets(tree, package_at("/data"), MaterializeOptions.new("/out"))).is_err()
         assert std.sys.Fs.list("/out")?.len() == 1
-        assert write_parquet_batches("/new/dir/b.parquet", table.schema(), table.data, [table.clone(), table.clone()])? == 2
+        assert materialize_tableau_datasets(tree, package_at("/data"), MaterializeOptions.new("/new/dir"))?.len() == 1
         assert std.sys.Fs.list("/new/dir")?.len() == 1
     }
 }

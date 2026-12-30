@@ -1,0 +1,395 @@
+namespace dv.pbip_exporter
+
+priv const AMOUNT_JSON: str = "{\"kind\":\"measure_ref\",\"name\":\"Amount\"}"
+priv const QUARTER_JSON: str = "{\"kind\":\"field_ref\",\"name\":\"Quarter\"}"
+
+priv struct MovedCase {
+    kind: str = "decimal"
+    regions: str = "East,West"
+    visuals: Vec<str>
+    filters: str = ""
+    origin: str = ""
+}
+
+priv fn window_json(op: str, children: Vec<str>) -> str {
+    "{\"kind\":\"window\",\"name\":\"lookup\",\"op\":\"$op\",\"children\":[${std.text.join(children, ",")}]}"
+}
+
+priv fn along_json(body: str, dimensions: Vec<str>) -> str {
+    let children: Vec<str> = [body.clone()]
+    for name in dimensions { children.push("{\"kind\":\"field_ref\",\"name\":\"$name\"}") }
+    window_json("along:1", children)
+}
+
+priv fn sheet_json(id: str, columns: Vec<str>, properties: str) -> str {
+    let bindings = ["{\"binding_id\":\"$name\",\"field_name\":\"$name\",\"role\":\"row\"}" for name in columns]
+    bindings.push(r#"{"binding_id":"y","field_name":"Moved","role":"value"}"#)
+    "{\"visual_id\":\"$id\",\"intent\":\"table\",\"bindings\":[${std.text.join(bindings, ",")}],\"properties\":{$properties}}"
+}
+
+priv fn moved_project(moved: str, given: MovedCase) -> std.json.Value {
+    let pages = "{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[${std.text.join(given.visuals, ",")}]}"
+    paged_project(moved, given, pages, "{\"page_id\":\"p\",\"filters\":[${given.filters}]}")
+}
+
+priv fn paged_project(moved: str, given: MovedCase, pages: str, interactions: str) -> std.json.Value {
+    let sum = r#"{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"n"}]}"#
+    let fields = r#"{"name":"Year","data_type":"integer"},{"name":"Quarter","data_type":"integer"},{"name":"Region","data_type":"string"},{"name":"n","data_type":"decimal"}"#
+    let metrics = "${metric_json("Amount", "decimal", sum)},${metric_json("Moved", given.kind, moved)}"
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[$fields]}],\"metrics\":[$metrics]}"
+    let regions = given.regions.split(",")
+    let rows = "[2017,1,\"${regions[0]}\",1.5],[2017,2,\"${regions[1]}\",2.5]"
+    let datasets = "{\"T\":{\"name\":\"T\",\"columns\":[\"Year\",\"Quarter\",\"Region\",\"n\"],\"rows\":[$rows]}}"
+    let view = "{\"schema_version\":\"1.0.0\",\"metadata\":{\"origin\":\"${given.origin}\"},\"pages\":[$pages]}"
+    let interaction = "{\"schema_version\":\"1.1.0\",\"pages\":[$interactions]}"
+    any_value(project_output(model, datasets, ",\"presentation\":$view,\"interaction\":$interaction"), "project")
+}
+
+priv fn moved_table(project: std.json.Value) -> str {
+    for file in values(project, "files") {
+        if text(file, "relative_path", "").ends_with("/tables/T.tmdl") { return text(file, "content", "") }
+    }
+    ""
+}
+
+priv fn shown_project(moved: str, properties: str) -> std.json.Value {
+    moved_project(moved, MovedCase { visuals: [sheet_json("v", ["Year", "Quarter"], properties)] })
+}
+
+priv fn running_json(dimension: str) -> str { along_json(window_json("sum:*:0", [AMOUNT_JSON.clone()]), [dimension.clone()]) }
+
+priv fn visual_contents(project: std.json.Value) -> Vec<str> {
+    [text(file, "content", "") for file in values(project, "files") if text(file, "relative_path", "").ends_with("/visual.json")]
+}
+
+test "shared measures are visited once" {
+    let chain: Vec<Metric> = [build_metric(parsed(r#"{"name":"M0","expression":{"kind":"literal","value":1}}"#))]
+    for i in 1..31 {
+        let child = Expression { kind: "measure_ref", name: "M${i - 1}" }
+        let expression = Expression { kind: "binary", op: "add", children: [child.clone(), child] }
+        chain.push(Metric { name: "M$i", expression, entity: "", data_type: "integer", hidden: false, format_string: "" })
+    }
+    let visited = std.BTreeMap.new<str, u64>()
+    assert !visit_along(chain[30].expression, chain, 0, mut visited)
+    assert visited.len() == 30
+}
+
+test "median windows skip blank cells" {
+    for op in ["median:*:*", "median:-2:0"] {
+        let project = shown_project(along_json(window_json(op, [AMOUNT_JSON.clone()]), ["Quarter"]), "")
+        assert moved_table(project).contains("NOT ISBLANK([@v0])")
+    }
+}
+
+test "integer ranks keep all digits" {
+    let count = r#"{"kind":"agg","name":"count","children":[{"kind":"field_ref","name":"n"}]}"#
+    let rank = window_json("rank:competition:desc", [count])
+    let table = moved_table(shown_project(along_json(rank, ["Quarter"]), ""))
+    assert table.contains("VAR __ranked")
+    assert !table.contains("ROUND(")
+}
+
+test "a running total restarts in each partition" {
+    let project = shown_project(running_json("Quarter"), "")
+    let lines: Vec<str> = [
+        "IF(ISINSCOPE('T'[Year]) && ISINSCOPE('T'[Quarter]),",
+        "VAR __c1 = SELECTEDVALUE('T'[Quarter])",
+        "VAR __rows = CALCULATETABLE(ADDCOLUMNS(SUMMARIZE('T', 'T'[Year], 'T'[Quarter]), \"@v0\", [Amount]), ALLSELECTED(), VALUES('T'[Year]))",
+        "VAR __placed = ADDCOLUMNS(__rows, \"@n\", ROWNUMBER(__rows, ORDERBY('T'[Quarter], ASC BLANKS FIRST)))",
+        "VAR __own_row = FILTER(__placed, 'T'[Quarter] == __c1)",
+        "VAR __shown = ADDCOLUMNS(__own_row, \"@w0\", (VAR __at = [@n] RETURN SUMX(FILTER(__placed, [@n] <= __at), [@v0])))",
+        "RETURN MAXX(__shown, [@w0])",
+        ")",
+    ]
+    assert moved_table(project).contains(std.text.join(["\t\t$line\n" for line in lines], ""))
+    assert told_by(project, "formula_blank").is_empty()
+}
+
+test "a running product stops at the first missing value" {
+    let placed = "{\"kind\":\"binary\",\"op\":\"eq\",\"children\":[${window_json("count:*:0", [AMOUNT_JSON.clone()])},${window_json("index", [])}]}"
+    let one = "{\"kind\":\"literal\",\"value\":1,\"data_type\":\"decimal\"}"
+    let total = "{\"kind\":\"binary\",\"op\":\"mul\",\"children\":[$one,${window_json("product:*:0", [AMOUNT_JSON.clone()])}]}"
+    let body = "{\"kind\":\"conditional\",\"children\":[$placed,$total,{\"kind\":\"literal\",\"value\":null}]}"
+    let project = shown_project(along_json(body, ["Quarter"]), "")
+    assert told_by(project, "formula_blank").is_empty()
+    assert moved_table(project).contains("PRODUCTX(FILTER(__placed, [@n] <= __at), [@v0])")
+    assert moved_table(project).contains("COALESCE(COUNTX(FILTER(__placed, [@n] <= __at), [@v0]), 0)")
+}
+
+test "table calculations follow the order of the sheet" {
+    let previous = along_json(window_json("lookup:-1", [AMOUNT_JSON.clone()]), ["Quarter"])
+    let descending = "\"query_sort\":[{\"expression\":{\"kind\":\"field_ref\",\"name\":\"Year\"},\"direction\":\"asc\"},{\"expression\":$QUARTER_JSON,\"direction\":\"desc\"}]"
+    let table = moved_table(shown_project(previous, descending))
+    assert table.contains("ORDERBY('T'[Quarter], DESC BLANKS LAST)")
+    assert table.contains("MAXX(FILTER(__placed, [@n] = __at - 1), [@v0])")
+    let measured = "\"query_sort\":[{\"expression\":$AMOUNT_JSON,\"direction\":\"desc\"},{\"expression\":$QUARTER_JSON,\"direction\":\"asc\"}]"
+    assert moved_table(shown_project(previous, measured)).contains("ORDERBY([@o0], DESC BLANKS LAST, 'T'[Quarter], ASC BLANKS FIRST)")
+}
+
+test "shares and ranks do not need an order" {
+    let share = "{\"kind\":\"binary\",\"op\":\"div\",\"children\":[$AMOUNT_JSON,${window_json("total", [AMOUNT_JSON.clone()])}]}"
+    let rank = window_json("rank:competition:desc", [AMOUNT_JSON.clone()])
+    for (body, expected) in [
+        (share, "VAR __t0 = CALCULATE([Amount], ALLSELECTED(), VALUES('T'[Year]))"),
+        (rank, "COUNTROWS(FILTER(__ranked, [@r] > __of)) + 1"),
+    ] {
+        let project = shown_project(along_json(body, ["Quarter"]), "")
+        let table = moved_table(project)
+        assert table.contains(expected)
+        if body.contains("rank:") { assert table.contains("ROUND(") }
+        assert !table.contains("ROWNUMBER")
+        assert told_by(project, "formula_blank").is_empty()
+    }
+}
+
+test "last uses the existing marks of the partition" {
+    let table = moved_table(shown_project(along_json(window_json("last", []), ["Quarter"]), ""))
+    assert table.contains("COUNTROWS(__placed) - [@n]")
+    assert table.contains("ALLSELECTED(), VALUES('T'[Year])")
+    assert !table.contains("ERROR(")
+}
+
+test "a missing cell stops the calculation" {
+    let table = moved_table(shown_project(along_json(window_json("index", []), ["Quarter", "Year"]), ""))
+    assert table.contains("IF(__at_row <> __at_cell, ERROR(\"This table calculation needs a value in every cell that it crosses\"), MAXX(__shown, [@w0]))")
+    assert table.contains("VAR __cells = CALCULATETABLE(SUMMARIZE('T', 'T'[Quarter]), ALLSELECTED())")
+}
+
+test "each layout reads its own measure" {
+    let visuals: Vec<str> = [sheet_json("a", ["Year", "Quarter"], ""), sheet_json("b", ["Quarter"], ""), sheet_json("c", ["Year", "Quarter"], "")]
+    let project = moved_project(running_json("Quarter"), MovedCase { visuals })
+    assert moved_table(project).split("\tmeasure 'Moved").len() == 3
+    let cloned: u64 = 0
+    for content in visual_contents(project) {
+        if content.contains("T.Moved 2") {
+            cloned += 1
+            assert content.contains("\"displayName\": \"Moved\"")
+        }
+    }
+    assert cloned == 1
+}
+
+test "a calculation that could differ stays blank" {
+    let by_region = running_json("Region")
+    let sheet = sheet_json("v", ["Region"], "")
+    let ordered = moved_project(by_region, MovedCase { visuals: [sheet.clone()] })
+    assert told_by(ordered, "formula_blank").is_empty()
+    let filters = r#"{"filter_id":"f","name":"f","target_field":"measure:T.Amount","operator":"gt","values":[2],"scope":"visual","target_visual_ids":["v"]}"#
+    let cases: Vec<(MovedCase, str)> = [
+        (MovedCase { regions: "a-b,ab", visuals: [sheet.clone()] }, "Power BI can order the text of 'Region' in another way"),
+        (MovedCase { visuals: [sheet.clone()], filters }, "a value filter of the visual changes the rows of a table calculation"),
+        (MovedCase { visuals: [sheet_json("v", ["Year"], "")] }, "a table calculation runs along a field that the visual does not show"),
+        (MovedCase { visuals: [] }, "a table calculation needs a visual that shows it"),
+    ]
+    for (given, reason) in cases {
+        let project = moved_project(by_region, given)
+        assert told_by(project, "formula_blank") == ["Moved"]
+        assert moved_table(project).contains(reason)
+        assert !moved_table(project).contains("__placed")
+    }
+}
+
+priv fn filtered_bar(measure: str, properties: str, operator: str, values: str) -> std.json.Value {
+    let bindings = "{\"binding_id\":\"x\",\"field_name\":\"Region\",\"role\":\"y_axis\"},{\"binding_id\":\"y\",\"field_name\":\"$measure\",\"role\":\"x_axis\"}"
+    let bar = "{\"visual_id\":\"v\",\"intent\":\"bar\",\"bindings\":[$bindings],\"properties\":{$properties}}"
+    let filters = "{\"filter_id\":\"v::filter_0\",\"name\":\"Moved\",\"target_field\":\"measure:T.Moved\",\"operator\":\"$operator\",\"values\":[$values],\"scope\":\"visual\",\"target_visual_ids\":[\"v\"]}"
+    moved_project(running_json("Region"), MovedCase { visuals: [bar], filters })
+}
+
+test "a filter on a table calculation blanks the marks that it hides" {
+    for (operator, limits, check) in [
+        ("lte", "2", "NOT ISBLANK([Moved]) && [Moved] <= 2"), ("between", "1,2.5", "NOT ISBLANK([Moved]) && [Moved] >= 1 && [Moved] <= 2.5"),
+        ("in", "\"a~b\",\"c\"", "(EXACT([Moved], \"a~b\") || EXACT([Moved], \"c\"))"), ("is_not_null", "", "NOT ISBLANK([Moved])"),
+    ] {
+        let project = filtered_bar("Moved", "", operator, limits)
+        assert told_by(project, "filter").is_empty() && told_by(project, "formula_blank").is_empty()
+        assert moved_table(project).contains("measure 'Moved 2' = IF($check, [Moved])")
+        let shown = visual_contents(project)[0].clone()
+        assert shown.contains("T.Moved 2") && !shown.contains("filterConfig")
+    }
+    let hidden = filtered_bar("Amount", "", "gt", "2")
+    assert told_by(hidden, "filter").is_empty()
+    assert moved_table(hidden).contains("IF(NOT ISBLANK([Moved 2]) && [Moved 2] > 2, [Amount])")
+    for (properties, operator) in [("\"keep_blank_rows\":true", "lte"), ("", "ne")] {
+        let project = filtered_bar("Moved", properties, operator, "2")
+        assert told_by(project, "filter") == ["v"]
+        assert !moved_table(project).contains("Moved 2")
+    }
+}
+
+priv fn same_filter(field: str, operator: str, value: str) -> str {
+    "{\"filter_id\":\"same\",\"name\":\"$field\",\"target_field\":\"$field\",\"operator\":\"$operator\",\"values\":[$value],\"scope\":\"visual\",\"target_visual_ids\":[\"v\"]}"
+}
+
+test "a filter on a table calculation stays on its page and leaves the others" {
+    let bar = r#"{"visual_id":"v","intent":"bar","bindings":[{"binding_id":"x","field_name":"Region","role":"y_axis"},{"binding_id":"y","field_name":"Amount","role":"x_axis"}]}"#
+    let pages = "{\"page_id\":\"p\",\"name\":\"One\",\"visuals\":[$bar]},{\"page_id\":\"q\",\"name\":\"Two\",\"visuals\":[$bar]}"
+    let first = "${same_filter("measure:T.Moved", "lte", "2")},${same_filter("T.Region", "in", "\"East\"")}"
+    let second = same_filter("measure:T.Moved", "gt", "2")
+    let interactions = "{\"page_id\":\"p\",\"filters\":[$first]},{\"page_id\":\"q\",\"filters\":[$second]}"
+    let project = paged_project(running_json("Region"), MovedCase { visuals: [] }, pages, interactions)
+    let table = moved_table(project)
+    for check in ["<= 2", "> 2"] {
+        assert table.contains("IF(NOT ISBLANK([Moved]) && [Moved] $check, [Amount])") || table.contains("IF(NOT ISBLANK([Moved 2]) && [Moved 2] $check, [Amount])")
+        assert !table.contains("$check && ")
+    }
+    let filtered = [content.clone() for content in visual_contents(project) if content.contains("filterConfig")]
+    assert filtered.len() == 1
+    assert told_by(project, "filter").is_empty()
+}
+
+test "a value filter of another page leaves a calculation alone" {
+    let pages = "{\"page_id\":\"p\",\"name\":\"One\",\"visuals\":[${sheet_json("v", ["Region"], "")}]},{\"page_id\":\"q\",\"name\":\"Two\",\"visuals\":[]}"
+    for (page, is_blank) in [("q", false), ("p", true)] {
+        let interactions = "{\"page_id\":\"$page\",\"filters\":[${same_filter("measure:T.Amount", "gt", "2")}]}"
+        let project = paged_project(running_json("Region"), MovedCase { visuals: [] }, pages, interactions)
+        assert told_by(project, "formula_blank").is_empty() != is_blank
+    }
+}
+
+test "a filter on a table calculation reaches every panel of a split chart" {
+    let visual = r#"{"visual_id":"v","intent":"line","geometry":{"x":0.0,"y":0.0,"width":400.0,"height":300.0},"bindings":[{"binding_id":"v::x_axis_0","field_name":"Region","role":"x_axis"},{"binding_id":"v::y_axis_0","field_name":"Amount","role":"y_axis"},{"binding_id":"v::y_axis_2_0","field_name":"Moved","role":"y_axis_2"}]}"#
+    let filters = r#"{"filter_id":"v::filter_0","name":"Moved","target_field":"measure:T.Moved","operator":"lte","values":[2],"scope":"visual","target_visual_ids":["v"]}"#
+    let project = moved_project(running_json("Region"), MovedCase { visuals: [visual], filters, origin: "tableau" })
+    assert told_by(project, "filter").is_empty()
+    let table = moved_table(project)
+    for name in ["Amount", "Moved"] { assert table.contains("IF(NOT ISBLANK([Moved]) && [Moved] <= 2, [$name])") }
+    let contents = visual_contents(project)
+    assert contents.len() == 2
+    for shown in contents { assert shown.contains(" 2\"") && !shown.contains("showAll") && !shown.contains("filterConfig") }
+}
+
+test "a filter on a table calculation is told and keeps the calculation" {
+    let filters = r#"{"filter_id":"v::filter_0","name":"Moved","target_field":"measure:T.Moved","operator":"lte","values":[2],"scope":"visual","target_visual_ids":["v"]}"#
+    let project = moved_project(running_json("Region"), MovedCase { visuals: [sheet_json("v", ["Region"], "")], filters })
+    assert told_by(project, "formula_blank").is_empty()
+    assert told_by(project, "filter") == ["v"]
+    assert !visual_contents(project)[0].contains("filterConfig")
+}
+
+test "a text measure colors the marks with its own palette" {
+    let status = "{\"kind\":\"conditional\",\"children\":[{\"kind\":\"binary\",\"op\":\"lt\",\"children\":[$AMOUNT_JSON,{\"kind\":\"literal\",\"value\":0}]},{\"kind\":\"literal\",\"value\":\"Negative\"},{\"kind\":\"literal\",\"value\":\"Positive\"}]}"
+    let bindings = r#"{"binding_id":"x","field_name":"Region","role":"y_axis"},{"binding_id":"y","field_name":"Amount","role":"x_axis"},{"binding_id":"c","field_name":"Moved","role":"color"}"#
+    let colors = r##"{"series_colors":{"Negative":"#f28e2b","Positive":"#4e79a7"}}"##
+    let bars = ["{\"visual_id\":\"$id\",\"intent\":\"bar\",\"bindings\":[$bindings],\"properties\":$colors}" for id in ["a", "b"]]
+    let numeric = moved_project(status, MovedCase { visuals: bars.clone() })
+    assert !moved_table(numeric).contains("__shown")
+    let project = moved_project(status, MovedCase { kind: "string", visuals: bars })
+    let table = moved_table(project)
+    assert table.split("measure 'Moved color'").len() == 2
+    assert table.contains("VAR __shown = [Moved]\n")
+    assert table.contains("SWITCH(TRUE(), __shown == \"Negative\", \"#F28E2B\", __shown == \"Positive\", \"#4E79A7\")")
+    assert told_by(project, "measure_color").is_empty()
+    for content in visual_contents(project) { assert content.contains("\"Property\": \"Moved color\"") }
+}
+
+priv fn scaled_bar(id: str, axis: str, middle: str) -> str {
+    let bindings = "{\"binding_id\":\"x\",\"field_name\":\"$axis\",\"role\":\"y_axis\"},{\"binding_id\":\"y\",\"field_name\":\"Amount\",\"role\":\"x_axis\"},{\"binding_id\":\"c\",\"field_name\":\"Moved\",\"role\":\"color\"}"
+    let scale = "{\"min_color\":\"#AE123A\",\"mid_color\":$middle,\"max_color\":\"#49525E\"}"
+    "{\"visual_id\":\"$id\",\"intent\":\"bar\",\"bindings\":[$bindings],\"properties\":{\"color_scale\":$scale}}"
+}
+
+test "a middle color keeps the point where the viewer puts it" {
+    let less = "{\"kind\":\"binary\",\"op\":\"sub\",\"children\":[$AMOUNT_JSON,{\"kind\":\"literal\",\"value\":2}]}"
+    let white = "\"#FFFFFF\""
+    let project = moved_project(less, MovedCase { visuals: [scaled_bar("a", "Region", white), scaled_bar("b", "Region", white), scaled_bar("c", "Year", white)] })
+    let table = moved_table(project)
+    assert table.split("measure 'Moved shade").len() == 3
+    let lines: Vec<str> = [
+        "VAR __rows = CALCULATETABLE(ADDCOLUMNS(SUMMARIZE('T', 'T'[Region]), \"@v\", [Moved]), ALLSELECTED())",
+        "SUMMARIZE('T', 'T'[Year])",
+        "IF(__min < 0 && __max > 0, 0.5 + DIVIDE(__own, 2 * MAX(-__min, __max)), DIVIDE(__own - __min, __max - __min))",
+        "RETURN IF(ISBLANK(__own) || __max <= __min, BLANK(), __share)",
+    ]
+    for line in lines { assert table.contains(line) }
+    assert told_by(project, "measure_color").is_empty()
+    for content in visual_contents(project) {
+        assert content.contains("\"Property\": \"Moved shade")
+        for share in ["0D", "0.5D", "1D"] { assert content.contains("\"Value\": \"$share\"") }
+    }
+    let plain = moved_project(less, MovedCase { visuals: [scaled_bar("a", "Region", "null")] })
+    assert !moved_table(plain).contains("Moved shade")
+    assert told_by(plain, "measure_color").is_empty()
+    let total = along_json(window_json("total", [AMOUNT_JSON.clone()]), ["Region"])
+    let neighbours = moved_project(total, MovedCase { visuals: [scaled_bar("a", "Region", white)] })
+    assert !moved_table(neighbours).contains("Moved shade")
+    assert told_by(neighbours, "measure_color") == ["a"]
+}
+
+test "a difference with a table calculation is blank without its measure" {
+    let total = along_json(window_json("total", [AMOUNT_JSON.clone()]), ["Quarter"])
+    let project = shown_project("{\"kind\":\"binary\",\"op\":\"sub\",\"children\":[$AMOUNT_JSON,$total]}", "")
+    let table = moved_table(project)
+    assert table.contains("(VAR __left0 = [Amount] VAR __right0 = ")
+    assert table.contains("IF(ISBLANK(__left0) || ISBLANK(__right0), BLANK(), __left0 - __right0)")
+    assert told_by(project, "formula_blank").is_empty()
+}
+
+test "a distinct count of a field leaves missing values out" {
+    let visuals: Vec<str> = []
+    for (id, field) in [("a", "Region"), ("b", "T.Region"), ("c", "Amount")] {
+        let bindings = "{\"binding_id\":\"x\",\"field_name\":\"Year\",\"role\":\"y_axis\"},{\"binding_id\":\"y\",\"field_name\":\"$field\",\"role\":\"x_axis\",\"aggregation\":\"count_distinct\"}"
+        visuals.push("{\"visual_id\":\"$id\",\"intent\":\"bar\",\"bindings\":[$bindings]}")
+    }
+    let project = moved_project(running_json("Quarter"), MovedCase { visuals })
+    let table = moved_table(project)
+    assert table.split("measure 'Region (count_distinct)' = DISTINCTCOUNTNOBLANK('T'[Region])").len() == 2
+    assert table.contains("measure 'Amount (count_distinct)' = DISTINCTCOUNTNOBLANK('T'[n])")
+    let regions: u64 = 0
+    for content in visual_contents(project) {
+        assert content.contains("(count_distinct)\"")
+        if content.contains("\"nativeQueryRef\": \"Region\"") { regions += 1 }
+    }
+    assert regions == 2
+}
+
+test "an aggregate over a measure reads the rows of that measure" {
+    let average = aggregate_json("avg", AMOUNT_JSON.clone())
+    let less = "{\"kind\":\"binary\",\"op\":\"sub\",\"children\":[$AMOUNT_JSON,{\"kind\":\"field_ref\",\"name\":\"Year\"}]}"
+    let cases: Vec<(str, str)> = [
+        (average.clone(), "AVERAGE('T'[n])"),
+        (aggregate_json("sum", AMOUNT_JSON.clone()), "[Amount]"),
+        (aggregate_json("sum", less), "SUMX('T', IF(ISBLANK('T'[n]) || ISBLANK('T'[Year]), BLANK(), 'T'[n] - 'T'[Year]))"),
+        (along_json(window_json("total", [average]), ["Quarter"]), "CALCULATE(CALCULATE(AVERAGE('T'[n])), ALLSELECTED(), VALUES('T'[Year]))"),
+    ]
+    for (moved, expected) in cases { assert moved_table(shown_project(moved, "")).contains(expected) }
+}
+
+priv fn tinted_bar(id: str, color: str, properties: str) -> str {
+    let bindings = "{\"binding_id\":\"x\",\"field_name\":\"Region\",\"role\":\"y_axis\"},{\"binding_id\":\"y\",\"field_name\":\"Amount\",\"role\":\"x_axis\"},{\"binding_id\":\"c\",\"field_name\":\"$color\",\"role\":\"color\"}"
+    "{\"visual_id\":\"$id\",\"intent\":\"bar\",\"bindings\":[$bindings]$properties}"
+}
+
+test "colors without a chosen scale show negative values like the viewer" {
+    let less = "{\"kind\":\"binary\",\"op\":\"sub\",\"children\":[$AMOUNT_JSON,{\"kind\":\"literal\",\"value\":2}]}"
+    let half = r##","properties":{"color_scale":{"min_color":"#AE123A"}}"##
+    let project = moved_project(less, MovedCase { visuals: [tinted_bar("a", "Moved", ""), tinted_bar("b", "Moved", half)] })
+    let table = moved_table(project)
+    assert table.split("measure 'Moved color").len() == 2
+    let lines: Vec<str> = [
+        "VAR __share = IF(__min < 0, DIVIDE(ABS(__own), MAX(-__min, ABS(__max))), DIVIDE(__own - __min, __max - __min))",
+        "VAR __red = ROUND(SWITCH(TRUE(), __min >= 0, 185 - 147 * __share, __own < 0, 217 - 33 * __share, 217 - 179 * __share), 0)",
+        "VAR __green = ROUND(SWITCH(TRUE(), __min >= 0, 221 - 133 * __share, __own < 0, 217 - 127 * __share, 217 - 129 * __share), 0)",
+        "VAR __blue = ROUND(SWITCH(TRUE(), __min >= 0, 241 - 98 * __share, __own < 0, 217 - 204 * __share, 217 - 74 * __share), 0)",
+        "RETURN IF(ISBLANK(__own) || __max <= __min, BLANK(), \"rgb(\" & __red & \", \" & __green & \", \" & __blue & \")\")",
+    ]
+    for line in lines { assert table.contains(line) }
+    assert told_by(project, "measure_color").is_empty()
+    for content in visual_contents(project) { assert content.contains("\"Property\": \"Moved color\"") }
+    let positive = moved_project(less, MovedCase { visuals: [tinted_bar("a", "Amount", "")] })
+    assert !moved_table(positive).contains(" color'")
+    assert told_by(positive, "measure_color").is_empty()
+    assert visual_contents(positive)[0].contains("#b9ddf1")
+    let total = along_json(window_json("total", [AMOUNT_JSON.clone()]), ["Region"])
+    let lost = moved_project(total, MovedCase { visuals: [tinted_bar("a", "Moved", "")] })
+    assert !moved_table(lost).contains("Moved color")
+    assert told_by(lost, "measure_color") == ["a"]
+}
+
+test "shaded cells tell that their text keeps one color" {
+    let visuals: Vec<str> = []
+    for (id, intent, dimension, measure) in [("cells", "heatmap", "row", "value"), ("bars", "bar", "y_axis", "x_axis")] {
+        visuals.push(placed_json(id, intent, [("Region", dimension.clone()), ("Amount", measure.clone()), ("Moved", "color")]))
+    }
+    assert told_by(moved_project(AMOUNT_JSON, MovedCase { visuals }), "cell_text") == ["cells"]
+}

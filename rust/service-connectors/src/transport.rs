@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -395,19 +394,11 @@ pub fn build_pinned_client(
         .map_err(|_| TransportError::Unavailable("failed to build HTTP client".to_owned()))
 }
 
-pub struct ReqwestTransport {
-    resolver: Arc<dyn DnsResolver>,
-}
+pub struct ReqwestTransport;
 
 impl ReqwestTransport {
     pub fn new() -> Self {
-        Self {
-            resolver: Arc::new(SystemDnsResolver),
-        }
-    }
-
-    pub fn with_resolver(resolver: Arc<dyn DnsResolver>) -> Self {
-        Self { resolver }
+        Self
     }
 }
 
@@ -446,8 +437,7 @@ impl HttpTransport for ReqwestTransport {
         timeout_seconds: f64,
     ) -> Result<HttpResponse, TransportError> {
         let (parsed, host, addrs, remaining) =
-            validate_and_resolve_pinned(&request.url, self.resolver.as_ref(), timeout_seconds)
-                .await?;
+            validate_and_resolve_pinned(&request.url, &SystemDnsResolver, timeout_seconds).await?;
         let headers = filter_request_headers(&request.headers)?;
         let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| TransportError::InvalidOrigin("invalid HTTP method".to_owned()))?;

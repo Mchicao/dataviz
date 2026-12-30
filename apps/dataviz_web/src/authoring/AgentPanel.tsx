@@ -185,7 +185,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ knowledge, narrow, title
             <div className="dv-prompt-row">
               {referencedVisual && (
                 <div className="dv-agent-reference-chip">
-                  <span className="dv-agent-reference-label">
+                  <span
+                    className="dv-agent-reference-label"
+                    title={`${tr('Visual referenciada:', 'Referenced visual:')} ${referencedVisual.title || referencedVisual.name}${referencedVisual.intent ? ` (${referencedVisual.intent})` : ''}`}
+                  >
                     🎯 <strong>{tr('Visual referenciada:', 'Referenced visual:')}</strong> {referencedVisual.title || referencedVisual.name}
                     {referencedVisual.intent ? ` (${referencedVisual.intent})` : ''}
                   </span>

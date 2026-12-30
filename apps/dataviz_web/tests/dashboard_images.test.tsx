@@ -1,7 +1,7 @@
 import React from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
-import { fetchDashboardImage } from '../src/runtime/client';
+import { fetchDashboardImage } from '../src/runtime/dashboardImage';
 import { App } from '../src/app';
 import { renderPlan } from '../src/visuals/base/registry';
 

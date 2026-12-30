@@ -1,0 +1,211 @@
+namespace dv.dataviz_server
+
+priv bundle ExportHost = { QuerySession, dv.store_platform.ImageObjects, dv.service_migration.PbipProjectBuilder }
+
+priv struct ExportSource {
+    name: str
+    manifest: dv.service_query.DatasetManifest
+    digest: str
+}
+
+priv fn export_sources(t: str, v: str, semantic_model: std.json.Value) -> Vec<ExportSource> needs { sql.Db, dv.store_platform.SnapshotStorage, VersionCache } fails { dv.service_core.ServiceError } {
+    let names = [text(entity, "name") for entity in items(semantic_model, "entities")]
+    let out: Vec<ExportSource> = []
+    let bindings = snapshot_bindings(t, v, names)?
+    for i in 0..names.len() {
+        let bound = match bindings[i] {
+            .Ok(found) => found.clone(),
+            .Err(problem) => fail problem.clone(),
+        }
+        let .Some(binding) = bound else { continue }
+        let .Some(snapshot) = binding.snapshot else { continue }
+        let manifest = dv.service_query.DatasetManifest.from_value(snapshot.manifest)?
+        out.push(ExportSource { name: names[i].clone(), manifest, digest: snapshot.manifest_sha256.clone() })
+    }
+    out
+}
+
+priv fn source_sizes(sources: Vec<ExportSource>) -> std.BTreeMap<str, dv.service_migration.StoredTable> {
+    let out = std.BTreeMap.new<str, dv.service_migration.StoredTable>()
+    for source in sources {
+        let bytes: u64 = 0
+        for file in source.manifest.files { bytes = std.u64.saturating_add(bytes, file.bytes) }
+        out.insert(source.name.clone(), dv.service_migration.StoredTable { rows: source.manifest.total_rows, columns: source.manifest.schema.len(), bytes })
+    }
+    out
+}
+
+priv fn close_sources(move files: Vec<dv.service_query.Files>) needs { std.sys.Fs } {
+    files.drain_with { move staged => dv.service_query.close_files(move staged) }
+}
+
+priv fn stage_sources(runtime: Runtime, t: str, sources: Vec<ExportSource>) -> Vec<dv.service_query.Files> needs { SnapshotHost } fails { dv.service_core.ServiceError } {
+    let files = Vec.new_linear<dv.service_query.Files>()
+    for source in sources {
+        let end = std.perf.now_ns().saturating_add(runtime.limits.deadline_ns)
+        let staging = try dv.service_query.stage_files(runtime.options, t, source.manifest, source.digest, true, end)
+        match move staging {
+            .Ok(staged) => files.push_linear(move staged),
+            .Err(problem) => {
+                close_sources(move files)
+                fail problem
+            }
+        }
+    }
+    files
+}
+
+priv fn export_table(source: ExportSource, path: str) -> dv.service_migration.MaterializedDataset {
+    let schema: Vec<dv.service_migration.DatasetColumn> = []
+    for column in source.manifest.schema {
+        schema.push(dv.service_migration.DatasetColumn { name: column.name.clone(), data_type: column.physical_type.text(), nullable: column.nullable })
+    }
+    dv.service_migration.MaterializedDataset {
+        name: source.name.clone(), parquet_path: path.clone(), schema, row_count: source.manifest.total_rows, aliases: std.BTreeMap.new<str, str>(),
+    }
+}
+
+priv struct ExportParts {
+    project: dv.service_migration.ExportedProject
+    pictures: std.BTreeMap<str, Vec<u8>>
+}
+
+priv fn export_parts(runtime: Runtime, t: str, v: str, version: dv.service_migration.ExportedVersion, sources: Vec<ExportSource>, diagnostics: Vec<std.json.Value>) -> ExportParts needs { ExportHost } fails { dv.service_core.ServiceError } {
+    let files = stage_sources(runtime, t, sources)?
+    defer close_sources(move files)
+    let datasets = std.BTreeMap.new<str, dv.service_migration.MaterializedDataset>()
+    for i in 0..sources.len() {
+        if files[i].paths.len() != 1 { fail dv.service_core.ServiceError.internal("Unexpected snapshot files") }
+        datasets.insert(sources[i].name.clone(), export_table(sources[i], files[i].paths[0]))
+    }
+    let pictures = std.BTreeMap.new<str, Vec<u8>>()
+    for digest in dv.service_migration.used_images(version.presentation) { pictures.insert(digest.clone(), dv.store_platform.version_image(t, v, digest)?) }
+    let filled = version.clone()
+    filled.datasets = datasets
+    ExportParts { project: dv.service_migration.export_version(filled, diagnostics, true)?, pictures }
+}
+
+priv const LOCAL_ENTRY: u32 = 0x04034b50
+priv const DIRECTORY_ENTRY: u32 = 0x02014b50
+
+priv fn put_moment(mut content: Vec<u8>, at: u64, written: std.time.DateTime) {
+    let year = if written.date.year > 1980 { written.date.year.to_u64() - 1980 } else { 0 }
+    let date = (year << 9) | (written.date.month.to_u64() << 5) | written.date.day.to_u64()
+    let time = (written.time.hour.to_u64() << 11) | (written.time.minute.to_u64() << 5) | (written.time.second.to_u64() / 2)
+    content[at] = (time & 0xff).to_u8()
+    content[at + 1] = (time >> 8).to_u8()
+    content[at + 2] = (date & 0xff).to_u8()
+    content[at + 3] = (date >> 8).to_u8()
+}
+
+priv fn date_entries(mut content: Vec<u8>, written: std.time.DateTime) {
+    let at: u64 = 0
+    while at + 46 <= content.len() {
+        let kind = std.bytes.load_u32_le(content, at)
+        if kind == LOCAL_ENTRY {
+            put_moment(mut content, at + 10, written)
+            let names = std.bytes.load_u16_le(content, at + 26).to_u64() + std.bytes.load_u16_le(content, at + 28).to_u64()
+            at += 30 + names + std.bytes.load_u32_le(content, at + 18).to_u64()
+        } else if kind == DIRECTORY_ENTRY {
+            put_moment(mut content, at + 12, written)
+            at += 46 + std.bytes.load_u16_le(content, at + 28).to_u64() + std.bytes.load_u16_le(content, at + 30).to_u64() + std.bytes.load_u16_le(content, at + 32).to_u64()
+        } else {
+            return
+        }
+    }
+}
+
+priv fn packed_project(files: Vec<dv.service_migration.PbipFile>, pictures: std.BTreeMap<str, Vec<u8>>, written: std.time.DateTime) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    for file in files { archive.put(file.relative_path, file.content, .Deflated)? }
+    for picture in dv.service_migration.exported_images(files, pictures) { archive.put(picture.path, picture.content, .Deflated)? }
+    let content = archive.to_bytes()
+    date_entries(mut content, written)
+    content
+}
+
+priv fn project_file_name(files: Vec<dv.service_migration.PbipFile>) -> str fails { dv.service_core.ServiceError } {
+    for file in files {
+        let path = file.relative_path.clone()
+        if path.ends_with(".pbip") { return "${path[0..path.len() - 5]}.zip" }
+    }
+    fail dv.service_core.ServiceError.internal("The Power BI project has no entry file")
+}
+
+priv fn build_power_bi(runtime: Runtime, t: str, v: str, display_name: str, include_data: bool) -> dv.service_http.PowerBiProject needs { ExportHost } fails { dv.service_core.ServiceError } {
+    let (content, row) = dv.store_authoring.runtime_row(t, v)?
+    let empty = dv.service_migration.nothing_to_export()
+    let version = dv.service_migration.ExportedVersion {
+        semantic_model: content.version.semantic_model.clone() ?? fail empty,
+        presentation: content.version.presentation_ir.clone() ?? fail empty,
+        interaction: content.version.interaction_ir.clone() ?? fail empty,
+        render_plan: content.render_plan.clone() ?? fail empty,
+        datasets: std.BTreeMap.new<str, dv.service_migration.MaterializedDataset>(),
+        display_name: display_name.clone(),
+    }
+    let sources = export_sources(t, v, version.semantic_model)?
+    dv.service_migration.check_export(version.semantic_model, source_sizes(sources))?
+    let diagnostics = items(row.runtime_results ?? .Null, "diagnostics")
+    if !include_data {
+        for source in sources { version.datasets.insert(source.name.clone(), export_table(source, "")) }
+        let summary = dv.service_migration.export_version(version, diagnostics, false)?
+        return dv.service_http.PowerBiProject { file_name: project_file_name(summary.files)?, content: std.bytes.Bytes.new(), notices: summary.notices.clone() }
+    }
+    let lease = dv.store_platform.lifecycle_lease(runtime.lifecycle, t)?
+    let built = try export_parts(runtime, t, v, version, sources, diagnostics)
+    if built is .Err(problem) {
+        dv.store_platform.LifecycleLease.release(move lease)
+        fail problem.clone()
+    }
+    dv.store_platform.finish_lease(runtime.lifecycle, move lease, false)?
+    let parts = built?
+    let content = packed_project(parts.project.files, parts.pictures, std.time.utc(std.sys.Clock.wall())) catch { _ => fail dv.service_core.ServiceError.internal("The Power BI project could not be packed") }
+    dv.service_http.PowerBiProject { file_name: project_file_name(parts.project.files)?, content: std.bytes.Bytes.from_vec(move content), notices: parts.project.notices.clone() }
+}
+
+priv fn power_bi_project(runtime: Runtime, p: dv.service_core.Principal, project: str, v: str, include_data: bool) -> dv.service_http.PowerBiProject needs { ExportHost } fails { dv.service_core.ServiceError } {
+    let t = p.tenant_id.clone()
+    let current = ensure_access(t, v, p)?
+    if dv.store.get_version(t, v)?.project_id != project { fail dv.service_core.ServiceError.not_found("Version", v) }
+    let name = dv.store.get_project(t, project)?.name
+    let (revision, model) = current_model(p, v, current)?
+    defer std.sync.Shared.release(move model)
+    let built: Result<dv.service_http.PowerBiProject, dv.service_core.ServiceError> = model.with { held => try delivered_power_bi(runtime, p, v, name, revision, held, include_data) }
+    built?
+}
+
+priv fn delivered_power_bi(runtime: Runtime, p: dv.service_core.Principal, v: str, name: str, revision: str, model: VersionModel, include_data: bool) -> dv.service_http.PowerBiProject needs { ExportHost } fails { dv.service_core.ServiceError } {
+    let held = delivery(p, v, revision, model)?
+    let built = build_power_bi(runtime, p.tenant_id, v, name, include_data)?
+    validate_delivery(held, model)?
+    built
+}
+
+test "the download holds the project and its pictures" {
+    let report = r#"{"resourcePackages":[{"items":[{"path":"aa.png"}]}]}"#
+    let files: Vec<dv.service_migration.PbipFile> = [
+        dv.service_migration.PbipFile { relative_path: "Sales.SemanticModel/definition/model.tmdl", content: "model Model" },
+        dv.service_migration.PbipFile { relative_path: "Sales.Report/definition/report.json", content: report.clone() },
+        dv.service_migration.PbipFile { relative_path: "Sales.pbip", content: "{}" },
+    ]
+    let pictures = std.BTreeMap.new<str, Vec<u8>>()
+    pictures.insert("aa", std.slice.to_vec(std.bytes.of_str("logo")))
+    assert project_file_name(files)? == "Sales.zip"
+    let packed = packed_project(files, pictures, std.time.utc(std.time.Timestamp { ns: 1749990640000000000 }))?
+    let directory = std.bytes.load_u32_le(packed, packed.len() - 6).to_u64()
+    for at in [10u64, directory + 12] {
+        assert std.bytes.load_u16_le(packed, at) == 25556
+        assert std.bytes.load_u16_le(packed, at + 2) == 23247
+    }
+    let archive = zip.Archive.from_bytes(packed)?
+    assert archive.entries().len() == 4
+    for (path, content) in [
+        ("Sales.SemanticModel/definition/model.tmdl", "model Model"),
+        ("Sales.Report/definition/report.json", report),
+        ("Sales.pbip", "{}"),
+        ("Sales.Report/StaticResources/RegisteredResources/aa.png", "logo"),
+    ] {
+        assert std.enc.hex_32(std.crypto.sha256(archive.bytes(path, zip.Options.default())?)) == std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(content)))
+    }
+    assert (try project_file_name([])) is .Err(_)
+}

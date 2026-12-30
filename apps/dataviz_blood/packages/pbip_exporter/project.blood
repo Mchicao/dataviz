@@ -124,21 +124,205 @@ priv fn Export.entry_file(mut x: Export, stem: str) fails { ExportError } {
     ]), "pbip_entry")?
 }
 
-pub fn build_project(move request: ExportRequest) -> Project fails { ExportError } {
+priv fn Export.year_binding(mut x: Export, binding: Binding) -> Binding {
+    let out = binding.clone()
+    let name = binding.field_name.clone()
+    let owners = x.owners(name)
+    if x.qualified_field(name) is .Some(found) {
+        owners = [found.0.clone()]
+        name = found.1.clone()
+    }
+    if owners.len() != 1 { return out }
+    let table = owners[0].clone()
+    for i in 0..x.model.entities.len() {
+        if x.model.entities[i].name != table { continue }
+        let fields = x.model.entities[i].fields.clone()
+        let dates = [f.clone() for f in fields if f.name == name && has_text(["date", "datetime", "timestamp"], f.data_type)]
+        if dates.is_empty() { return out }
+        let year = ""
+        for field in fields {
+            if field.data_type != "integer" || field.expression.is_empty() { continue }
+            let expr = field.expression[0].clone()
+            if expr.kind != "func" || expr.name != "year" || expr.children.len() != 1 { continue }
+            let child = expr.children[0].clone()
+            if child.kind == "field_ref" && child.name == name && (child.entity.is_empty() || child.entity == table) {
+                year = field.name.clone()
+                break
+            }
+        }
+        if year.is_empty() {
+            year = "$name (year)"
+            while fields.any(|f| dv.pycompat.casefold(f.name) == dv.pycompat.casefold(year))
+                || x.model.metrics.any(|m| dv.pycompat.casefold(m.name) == dv.pycompat.casefold(year)) {
+                year = "${year}_"
+            }
+            let child = Expression { kind: "field_ref", name: name.clone(), data_type: dates[0].data_type.clone() }
+            let expr = Expression { kind: "func", name: "year", children: [child] }
+            x.model.entities[i].fields.push(Field { name: year.clone(), data_type: "integer", expression: [expr] })
+            x.fields.insert(pair_key(table, year), ())
+        }
+        out.field_name = "$table.$year"
+        out.aggregation = .None
+        out.format_string = "0"
+        if out.sort_order.is_empty() { out.sort_order = "asc" }
+        break
+    }
+    out
+}
+
+pub fn reach_metric(name: str, model: SemanticModel, mut reached: Names) {
+    if !reached.claim(name) { return }
+    for metric in model.metrics {
+        if metric.name == name { reach_measures(metric.expression, model, mut reached) }
+    }
+}
+
+priv fn reach_measures(expr: Expression, model: SemanticModel, mut reached: Names) {
+    if expr.kind == "measure_ref" { reach_metric(expr.name, model, mut reached) }
+    for child in expr.children { reach_measures(child, model, mut reached) }
+}
+
+priv fn Export.bind_years(mut x: Export, mut view: Presentation) {
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            for b in 0..view.pages[p].visuals[v].bindings.len() {
+                let binding = view.pages[p].visuals[v].bindings[b].clone()
+                if (binding.aggregation ?? "") == "year" {
+                    view.pages[p].visuals[v].bindings[b] = x.year_binding(binding)
+                }
+            }
+        }
+    }
+}
+
+priv fn Export.window_columns(x: Export, visual: Visual) -> (str, str) {
+    let columns: Vec<str> = []
+    let table = ""
+    let rows = false
+    let cols = false
+    for binding in visual.bindings {
+        let name = binding.field_name.clone()
+        let op = binding.aggregation ?? ""
+        if !op.is_empty() {
+            if aggregate_function(op).is_none() { return ("", "") }
+            continue
+        }
+        if x.metric_named(name).is_some() { continue }
+        let owners = x.owners(name)
+        if x.qualified_field(name) is .Some(found) {
+            owners = [found.0.clone()]
+            name = found.1.clone()
+        }
+        if owners.len() != 1 || (!table.is_empty() && table != owners[0]) { return ("", "") }
+        table = owners[0].clone()
+        if binding.role == "row" || binding.role == "y_axis" { rows = true }
+        if binding.role == "column" || binding.role == "x_axis" { cols = true }
+        if rows && cols { return ("", "") }
+        let field = x.surrogates.get_cloned(pair_key(table, name)) ?? name.clone()
+        let column = "${quote_table(table)}${bracket_column(field)}"
+        if !has_text(columns, column) { columns.push(column.clone()) }
+    }
+    (table, std.text.join(columns, ", "))
+}
+
+pub fn contains_window(expr: Expression) -> bool {
+    if expr.kind == "window" { return true }
+    for child in expr.children {
+        if contains_window(child) { return true }
+    }
+    false
+}
+
+priv fn Export.bind_window_axes(mut x: Export, presentation: Presentation) {
+    let windows = Names.new()
+    for metric in x.model.metrics {
+        if contains_window(metric.expression) { let _ = windows.claim(metric.name) }
+    }
+    let axes = std.BTreeMap.new<str, str>()
+    for page in presentation.pages {
+        for visual in page.visuals {
+            if !text(visual.properties, "query_unavailable_reason", "").is_empty() { continue }
+            let reached = Names.new()
+            for binding in visual.bindings { reach_metric(binding.field_name, x.model, mut reached) }
+            let names = [name.clone() for name in reached.seen.keys_cloned() if windows.seen.contains(name)]
+            if names.is_empty() { continue }
+            let (table, columns) = x.window_columns(visual)
+            for name in names {
+                let .Some(metric) = x.metric_named(name) else { continue }
+                if metric.entity != table {
+                    axes.insert(name.clone(), "")
+                } else if axes.get_cloned(name) is .Some(previous) {
+                    if previous != columns { axes.insert(name.clone(), "") }
+                } else {
+                    axes.insert(name.clone(), columns.clone())
+                }
+            }
+        }
+    }
+    for i in 0..x.model.metrics.len() {
+        let axis = axes.get_cloned(x.model.metrics[i].name) ?? ""
+        x.model.metrics[i].window_axis = axis
+    }
+}
+
+pub fn build_project(move request: ExportRequest) -> Project needs { TableRows } fails { ExportError } {
     validate_inputs(request)?
     let model = request.model[0].clone()
+    read_measure_rows(mut model)?
+    anchor_measure_tables(mut model, mut request.datasets)
+    let invalid = invalid_measures(model)
+    let metrics = Names.new()
+    for metric in model.metrics { let _ = metrics.claim(metric.name) }
     let omitted = drop_blended_metrics(mut model)
+    let unwritten = blank_unwritten_formulas(mut model)
+    let missing = drop_missing_columns(mut model, request.datasets)
+    let broken = drop_broken_references(mut model)
     let prepared = prepare_surrogates(model, std.mem.take(mut request.datasets), request.presentation)
     let x = new_export(prepared.model, std.mem.take(mut prepared.datasets), prepared.surrogates)
+    let lost: Vec<Approximation> = []
+    let splits: Vec<PanelSplit> = []
+    if !request.presentation.is_empty() {
+        if request.presentation[0].origin == "tableau" { place_lines(mut request.presentation[0]) }
+        x.bind_years(mut request.presentation[0])
+        x.bind_distinct_counts(mut request.presentation[0])
+        bind_aggregates(mut x.model, mut request.presentation[0])
+        lost = x.bind_sort_columns(mut request.presentation[0])
+        explain_lost_values(mut request.presentation[0], invalid, metrics)
+        for note in drop_empty_visuals(mut request.presentation[0], mut request.interaction) { lost.push(note.clone()) }
+    }
+    mark_never_blank(mut x.model)
+    if !request.presentation.is_empty() && request.presentation[0].origin == "tableau" {
+        x.name_months(mut request.presentation[0])
+        move_row_values(mut request.presentation[0])
+    }
+    x.write_table_calculations(mut request.presentation, request.interaction)
+    if !request.presentation.is_empty() {
+        if !request.interaction.is_empty() { x.write_kept_rows(mut request.presentation[0], mut request.interaction[0]) }
+        if request.presentation[0].origin == "tableau" {
+            splits = x.split_panels(mut request.presentation[0])
+            follow_panels(mut request.interaction, splits)
+            x.write_small_rows(mut request.presentation[0])
+            x.write_axis_starts(mut request.presentation[0])
+            x.write_scaled_formats(mut request.presentation[0])
+        }
+        x.write_hidden_sorts(mut request.presentation[0])
+        x.bind_window_axes(request.presentation[0])
+        x.write_measure_colors(mut request.presentation[0])
+    }
     for note in prepared.notes { x.approximations.push(note.clone()) }
+    for note in lost { x.approximations.push(note.clone()) }
     for note in omitted { x.approximations.push(note.clone()) }
+    for note in unwritten { x.approximations.push(note.clone()) }
+    for note in missing { x.approximations.push(note.clone()) }
+    for note in broken { x.approximations.push(note.clone()) }
     let display_name = if request.display_name.is_empty() { model.name.clone() } else { request.display_name.clone() }
     let stem = safe_stem(display_name)
     x.semantic_model("$stem.SemanticModel", display_name, request.relationship_strategy)?
     x.report(request, "$stem.Report", display_name)?
     x.entry_file(stem)?
+    name_panel_sources(mut x.approximations, splits)
     let project = Project {
-        display_name, origin: request.origin.clone(), source_model: model.name.clone(), files: x.files.clone(),
+        display_name, origin: request.origin.clone(), source_model: model.name.clone(), files: std.mem.take(mut x.files),
         approximations: x.approximations.clone(),
     }
     check_project(project)?

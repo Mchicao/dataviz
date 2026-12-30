@@ -142,7 +142,9 @@ fn start_backend(responses: Vec<(String, String)>) -> String {
             let target = request.split_whitespace().nth(1).unwrap_or_default();
             let (status, body) = responses
                 .iter()
-                .find(|(project, _)| target == format!("/api/projects/{project}/authoring"))
+                .find(|(project, _)| {
+                    target == format!("/api/projects/{project}/authoring?part=semantic")
+                })
                 .map_or(("404 Not Found", "{}"), |(_, body)| {
                     ("200 OK", body.as_str())
                 });

@@ -1,9 +1,10 @@
 import React from 'react';
-import type { InterpretedRole, InterpretedVisual, Scalar } from '../../runtime/types';
+import type { AxisRangeLook, InterpretedRole, InterpretedVisual, Scalar } from '../../runtime/types';
 import type { VisualProps } from './types';
+import { axisRangeFor, hasFixedRange, mirrored, paintOf, stepped } from './visualLook';
 import { roleFormat } from './data';
 import {
-  AXIS_TEXT, ChartFrame, EmptyVisual, GRID_COLOR, dateOrder, formatAxis, formatDetail, maxOf, minOf, numericOf, roleColumn, roleLabel, seriesColor, tr, useVisualMeta,
+  AXIS_TEXT, ChartFrame, axisScale, EmptyVisual, GRID_COLOR, dateOrder, formatAxis, formatDetail, maxOf, minOf, numericOf, roleColumn, roleLabel, tr, useVisualMeta,
 } from './chartPrimitives';
 import {
   CategoryTicks, MUTED_OPACITY, familyRole, familyRoles, isField, isMeasure, isNumber, labelGutter, markSelection, planCategories, textOf,
@@ -11,6 +12,7 @@ import {
 import { MeasureColorLegend, measureColor, measureColorText } from './measureColor';
 import { axisLevels } from './axisLevels';
 import { NotAddable, addition, sumNote, withRowTotals } from './RowTotals';
+import { ReferenceLines, linesOn, settledLines } from './referenceLines';
 import { planLegend, renderSeriesLegend } from './seriesLegend';
 
 interface Column {
@@ -43,7 +45,7 @@ function sharedGrid(extents: Extent[], intervals: number): { down: number; steps
   return options.reduce((best, option) => (option.waste < best.waste ? option : best));
 }
 
-interface Grid { count: number; first: number; step: number }
+interface Grid { count: number; first: number; reversed?: boolean; step: number }
 
 function ownGrid({ high, low }: Extent, count: number): Grid {
   let step = roundStep((high - low) / count) || 1 / count;
@@ -51,11 +53,11 @@ function ownGrid({ high, low }: Extent, count: number): Grid {
   return { count, first: Math.floor(low / step + 1e-9), step };
 }
 
-function fixedGrid({ count, first, step }: Grid, start: number | null | undefined, end: number | null | undefined): Grid | undefined {
-  if (!isNumber(start) && !isNumber(end)) {return undefined;}
-  const low = start ?? first * step;
-  const size = ((end ?? (first + count) * step) - low) / count;
-  return size > 0 ? { count, first: low / size, step: size } : undefined;
+function fixedGrid(ends: number[], count: number, range?: AxisRangeLook): Grid | undefined {
+  if (!ends.length || (!hasFixedRange(range) && range?.include_zero !== false)) {return undefined;}
+  const { min, max } = axisScale(maxOf(ends), minOf(ends), count + 1, undefined, range);
+  const step = (max - min) / count;
+  return { count, first: min / step, step };
 }
 
 function planGrids(extents: Extent[], intervals: number, sameUnit: boolean): Grid[] {
@@ -86,8 +88,10 @@ const ComboChart = withRowTotals((props: VisualProps) => <ComboPlot {...props} /
   return { keys: [categoryRole, seriesRole], values: !categoryRole || nested ? [] : [...measures, ...comparisons] };
 });
 
-export const ComboVisual: React.FC<VisualProps> = (props) => {
-  const { visual, onDataSelect } = props;
+export const ComboVisual: React.FC<VisualProps> = (received) => {
+  const { onDataSelect } = received;
+  const visual = React.useMemo(() => settledLines(received.visual, !received.visual.roles.row), [received.visual]);
+  const props = { ...received, visual };
   const levels = axisLevels(visual, false);
   const selectPeriod: VisualProps['onDataSelect'] = onDataSelect && levels?.select && ((_periods, ref, value, row = 0) => {
     const selection = levels.select?.(ref, value, row);
@@ -123,6 +127,8 @@ const ComboPlot: React.FC<VisualProps> = (props) => {
     ? [...new Set(series)].sort().map((name) => ({ ...toColumn(bars[0]), name, series: name }))
     : bars.map(toColumn);
   const all = [...barColumns, ...lineColumns];
+  const paint = paintOf(visual.look);
+  const colorOf = (index: number) => paint(index, all[index]?.series ?? all[index]?.name);
   const count = maxOf([categories.length, ...all.map((column) => column.values.length)], 0);
   if (count === 0 || !all.some((column) => column.values.some(isNumber))) {
     return <EmptyVisual className="dv-combo" ref={frame.ref} sid={sid} title={title} typeScale={typeScale} />;
@@ -167,18 +173,26 @@ const ComboPlot: React.FC<VisualProps> = (props) => {
   const fontSize = Math.max(7, 10 * typeScale);
   const smallSize = Math.max(7, 9.5 * typeScale);
   const roughFloor = height - 40 - fontSize;
-  const extents = [[...barEnds, ...(visual.value_range ?? [])], [...lineEnds, ...(visual.line_range ?? [])]].map((ends) => ({ high: maxOf(ends, 0), low: minOf(ends, 0) }));
+  const [barLines, secondLines] = (['value', 'second'] as const).map((axis) => linesOn(visual, axis));
+  const ends = [[...barEnds, ...(visual.value_range ?? []), ...barLines.map(({ value }) => value)], [...lineEnds, ...(visual.line_range ?? []), ...secondLines.map(({ value }) => value)]];
+  const extents = ends.map((values) => ({ high: maxOf(values, 0), low: minOf(values, 0) }));
   const reaches = extents.map(({ high, low }) => high - low);
   const unit = unitOf(formatAxis(1, barRef, format));
   const intervals = Math.max(1, Math.min(5, Math.floor(roughFloor / 38)));
   const { end, show, start } = visual.second_axis ?? {};
-  const fixed = show === false || lineEnds.length === 0 ? undefined : fixedGrid(ownGrid(extents[1], intervals), start, end);
-  const sameUnit = !fixed && (show === false || lineEnds.length === 0 || barEnds.length === 0 || (show !== true && (totalled
-    || (unit !== '' && unit === unitOf(formatAxis(1, lineRef, lineFormat))
-      && Math.max(...reaches) < (visual.clustered_measures ? POWER_BI_LINE_SHARE : FLAT_LINE_SHARE) * Math.min(...reaches)))));
-  const [barGrid, lineGrid] = fixed ? [ownGrid(extents[0], intervals), fixed] : planGrids(extents, intervals, sameUnit);
+  const barRange = axisRangeFor(visual, bars[0]);
+  const lineRange = axisRangeFor(visual, lines[0]);
+  const { category: names, second, value: main } = visual.look?.axes ?? {};
+  const turns = [main?.reversed ?? false, second?.reversed ?? main?.reversed ?? false];
+  const fixedBar = fixedGrid(ends[0], intervals, barRange);
+  const fixed = show === false ? fixedBar : lineEnds.length === 0 ? undefined : fixedGrid(ends[1], intervals, { ...lineRange, start: start ?? lineRange?.start, end: end ?? lineRange?.end });
+  const similar = unit !== '' && unit === unitOf(formatAxis(1, lineRef, lineFormat))
+    && Math.max(...reaches) < (visual.clustered_measures ? POWER_BI_LINE_SHARE : FLAT_LINE_SHARE) * Math.min(...reaches);
+  const automatic = !fixed && !fixedBar && (lineEnds.length === 0 || barEnds.length === 0 || (show !== true && (totalled || similar)));
+  const sameUnit = turns[0] === turns[1] && (show === false || automatic);
+  const [barGrid, lineGrid] = (fixed || fixedBar ? [fixedBar ?? ownGrid(extents[0], intervals), fixed ?? ownGrid(extents[1], intervals)] : planGrids(extents, intervals, sameUnit)).map((grid, index): Grid => ({ ...grid, reversed: turns[index] }));
   const ticks = Array.from({ length: barGrid.count + 1 }, (_, index) => index);
-  const tickValue = (grid: Grid, tick: number) => Number(((grid.first + tick) * grid.step).toPrecision(12));
+  const tickValue = (grid: Grid, tick: number) => Number(((grid.first + (grid.reversed ? grid.count - tick : tick)) * grid.step).toPrecision(12));
   const barText = (tick: number) => formatAxis(tickValue(barGrid, tick), barRef || lineRef, barRef ? format : lineFormat);
   const lineText = (tick: number) => formatAxis(tickValue(lineGrid, tick), lineRef, lineFormat);
   const ownLineAxis = lineEnds.length > 0 && !sameUnit;
@@ -192,16 +206,17 @@ const ComboPlot: React.FC<VisualProps> = (props) => {
   const axis = planCategories(slots.map(([row]) => categories[row] ?? null), innerWidth, height, fontSize);
   const floor = height - (categoryRole ? axis.height : 8) - (legend?.height ?? 0) - tintHeight;
   const innerHeight = Math.max(20, floor - top);
-  const yAt = (grid: Grid, value: number) => floor - ((value / grid.step - grid.first) / grid.count) * innerHeight;
-  const baseline = yAt(barGrid, 0);
+  const plotTop = floor - innerHeight;
+  const yAt = (grid: Grid, value: number) => mirrored((share) => floor - (share / grid.count) * innerHeight, plotTop + floor, grid.reversed)(value / grid.step - grid.first);
+  const barAt = (value: number) => Math.max(plotTop, Math.min(floor, yAt(barGrid, value)));
+  const baseline = barAt(0);
   const band = innerWidth / slots.length;
   const lanes = stacked ? 1 : Math.max(1, barColumns.length);
   const barWidth = Math.max(1, Math.min(52, (band * (lanes > 1 ? 0.8 : 0.62)) / lanes));
-  const xAt = (index: number) => left + (index + 0.5) * band;
+  const xAt = mirrored((index) => left + (index + 0.5) * band, left + width - right, names?.reversed);
   const selection = markSelection(props);
   const { onDataSelect } = props;
   const barSelection = totalled ? markSelection({ ...props, onDataSelect: onDataSelect && ((source, ref, value) => onDataSelect(source, ref, value)) }) : selection;
-  const plotTop = yAt(lineGrid, tickValue(lineGrid, lineGrid.count));
   const inPlot = (value: number) => !fixed || (yAt(lineGrid, value) >= plotTop - 0.01 && yAt(lineGrid, value) <= floor + 0.01);
 
   return (
@@ -221,10 +236,10 @@ const ComboPlot: React.FC<VisualProps> = (props) => {
         const y = floor - (tick / barGrid.count) * innerHeight;
         return (
           <g key={tick}>
-            <line stroke={GRID_COLOR} strokeDasharray={barGrid.first + tick === 0 ? undefined : '3 3'} x1={left} x2={width - right} y1={y} y2={y} />
+            <line stroke={GRID_COLOR} strokeDasharray={tickValue(barGrid, tick) === 0 ? undefined : '3 3'} x1={left} x2={width - right} y1={y} y2={y} />
             {(bars.length > 0 || !ownLineAxis) && <text fill={AXIS_TEXT} fontSize={fontSize} textAnchor="end" x={left - 6} y={y + 3.5}>{barText(tick)}</text>}
             {ownLineAxis && (
-              <text fill={lines.length === 1 ? seriesColor(barColumns.length) : AXIS_TEXT} fontSize={smallSize} x={width - right + 6} y={y + 3.5}>{lineText(tick)}</text>
+              <text fill={lines.length === 1 ? colorOf(barColumns.length) : AXIS_TEXT} fontSize={smallSize} x={width - right + 6} y={y + 3.5}>{lineText(tick)}</text>
             )}
           </g>
         );
@@ -232,13 +247,14 @@ const ComboPlot: React.FC<VisualProps> = (props) => {
       {segments.map((slot, index) => slot.map((segment, lane) => {
         if (segment.row === undefined || segment.value === null) {return null;}
         const column = barColumns[lane];
-        const from = yAt(barGrid, segment.from);
-        const to = yAt(barGrid, segment.to);
+        const from = barAt(segment.from);
+        const to = barAt(segment.to);
+        if (fixedBar && from === to) {return null;}
         const name = [axis.names[index], column.series].filter(Boolean).join(' / ');
         return (
           <rect
             className="dv-bar"
-            fill={tint?.fillAt(segment.row) ?? seriesColor(lane)}
+            fill={tint?.fillAt(segment.row) ?? colorOf(lane)}
             fillOpacity={selection.muted(segment.row) ? MUTED_OPACITY : undefined}
             height={Math.max(1, Math.abs(to - from))}
             key={`${index}-${lane}`}
@@ -246,23 +262,27 @@ const ComboPlot: React.FC<VisualProps> = (props) => {
             width={barWidth}
             x={xAt(index) - (barWidth * lanes) / 2 + (stacked ? 0 : lane * barWidth)}
             y={Math.min(from, to)}
-            {...barSelection.attrs(categoryRole, segment.row, name)}
+            {...barSelection.attrs(categoryRole, segment.row, name, true, { x: xAt(index), y: lane })}
           >
             <title>{`${name} · ${roleLabel(visual, column.role.ref)}: ${formatDetail(segment.value, column.role.ref, roleFormat(visual, column.role.ref))}${measureColorText(tint, segment.row)}`}</title>
           </rect>
         );
       }))}
-      {fixed && <clipPath id={`${sid}-lines`}><rect height={innerHeight + 2} width={innerWidth} x={left} y={plotTop - 1} /></clipPath>}
+      {fixed && <clipPath id={`${sid}-lines`}><rect height={innerHeight} width={innerWidth} x={left} y={plotTop} /></clipPath>}
       {points.map((line, index) => {
         const column = lineColumns[index];
-        const color = seriesColor(barColumns.length + index);
-        const path = line.map((point, slot) => (point ? `${slot > 0 && line[slot - 1] ? 'L' : 'M'}${xAt(slot)},${yAt(lineGrid, point.value)}` : '')).join('');
+        const color = colorOf(barColumns.length + index);
+        const runs: [number, number][][] = [[]];
+        line.forEach((point, slot) => {
+          if (point) {runs.at(-1)?.push([xAt(slot), yAt(lineGrid, point.value)]);} else {runs.push([]);}
+        });
+        const path = runs.map((run) => (run.length > 0 ? `M${stepped(run, visual.look?.line_type).join('L')}` : '')).join('');
         return (
           <g data-combo-line="true" key={`${column.role.ref}${column.name}`}>
             <path clipPath={fixed && `url(#${sid}-lines)`} d={path} fill="none" stroke={color} strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" />
             {line.map((point, slot) => point && inPlot(point.value) && (
-              <circle cx={xAt(slot)} cy={yAt(lineGrid, point.value)} fill={color} fillOpacity={selection.muted(point.row) ? MUTED_OPACITY : undefined} key={slot}
-                r={band < 8 ? 1.5 : 3} stroke="transparent" strokeWidth="8" {...selection.attrs(categoryRole, point.row, axis.names[slot])}>
+              <circle clipPath={fixed && `url(#${sid}-lines)`} cx={xAt(slot)} cy={yAt(lineGrid, point.value)} fill={color} fillOpacity={selection.muted(point.row) ? MUTED_OPACITY : undefined} key={slot}
+                r={band < 8 ? 1.5 : 3} stroke="transparent" strokeWidth="8" {...selection.attrs(categoryRole, point.row, axis.names[slot], true, { x: xAt(slot), y: barColumns.length + index })}>
                 <title>{`${axis.names[slot]} · ${column.name}: ${formatDetail(point.value, column.role.ref, visual.role_formats?.[column.role.ref])}`}</title>
               </circle>
             ))}
@@ -271,8 +291,10 @@ const ComboPlot: React.FC<VisualProps> = (props) => {
       })}
       <line stroke="var(--dv-axis-line, #b9c2cb)" x1={left} x2={width - right} y1={baseline} y2={baseline} />
       {categoryRole && <CategoryTicks categories={axis} fontSize={fontSize} xAt={xAt} y={floor} />}
+      <ReferenceLines at={(value) => yAt(barGrid, value)} end={width - right} fontSize={smallSize} lines={barLines.filter(({ value }) => Math.abs(barAt(value) - yAt(barGrid, value)) < 0.01)} start={left} />
+      <ReferenceLines at={(value) => yAt(lineGrid, value)} end={width - right} fontSize={smallSize} lines={secondLines.filter(({ value }) => inPlot(value))} start={left} />
       {tint && <MeasureColorLegend color={tint} fontSize={smallSize} left={left} y={height - (legend?.height ?? 0) - 4} />}
-      {renderSeriesLegend(legend, height, smallSize)}
+      {renderSeriesLegend(legend, height, smallSize, colorOf)}
     </ChartFrame>
   );
 };

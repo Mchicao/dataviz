@@ -30,8 +30,7 @@ pub use authoring_read::{
     HistorySummaries, IrDocuments, MAX_HISTORY_LIMIT, VersionDetail, VersionMetadata,
 };
 pub use canonical::{
-    advisory_key, canonical_json, canonical_sha256, is_sha256, job_input_sha256,
-    runtime_materialization_token, sha256_hex,
+    advisory_key, canonical_json, canonical_sha256, is_sha256, job_input_sha256, sha256_hex,
 };
 pub use data_roles::DATA_ROLE_PREFIX;
 pub use errors::{
@@ -59,8 +58,9 @@ pub use publication_models::{
 };
 pub use runtime_plan::{broken_visuals, compile_render_plan};
 pub use runtime_rows::{
-    BoundManifest, DatasetStatus, DeliveredRevision, LegacyDatasetRow, QueryVersion, RuntimeRow,
-    SnapshotQueryMetadata, assert_rls_identity, load_semantic_model_for_analytics, viewer_plan,
+    BoundManifest, DatasetStatus, DeliveredRevision, LegacyDatasetRow, QueryVersion,
+    RecomputedResults, ResultsKey, RuntimeDocuments, RuntimePage, SnapshotQueryMetadata,
+    VersionContent, assert_rls_identity, load_semantic_model_for_analytics, viewer_plan,
 };
 pub use snapshots::{
     BeforeDelete, DatasetFileReference, DatasetManifest, DatasetPhysicalField,
@@ -70,3 +70,4 @@ pub use snapshots::{
 pub use store::{
     DEFAULT_MAX_QUERY_ROWS, LifecycleSettings, PostgresStore, StoreOptions, StoreTransaction,
 };
+pub use version_cache::weight as document_weight;

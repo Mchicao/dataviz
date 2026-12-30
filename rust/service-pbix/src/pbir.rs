@@ -354,6 +354,8 @@ fn add_navigators<R: Read + Seek>(
     }
 }
 
+const DEFINITION_FOLDER: &str = "report/definition/";
+
 pub(crate) fn read_embedded_report<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     report_name: &str,
@@ -373,12 +375,13 @@ pub(crate) fn read_embedded_report<R: Read + Seek>(
             .name()
             .map_err(|_| PbixModelError::invalid("BadZipFile"))?
             .replace('\\', "/");
-        if raw_path.len() <= "report/definition/".len()
-            || !raw_path[.."report/definition/".len()].eq_ignore_ascii_case("report/definition/")
-        {
+        let Some((folder, key)) = raw_path.split_at_checked(DEFINITION_FOLDER.len()) else {
+            continue;
+        };
+        if key.is_empty() || !folder.eq_ignore_ascii_case(DEFINITION_FOLDER) {
             continue;
         }
-        let key = raw_path["Report/definition/".len()..].to_owned();
+        let key = key.to_owned();
         let parts: Vec<&str> = key.split('/').collect();
         match parts.as_slice() {
             ["report.json"] | ["pages", "pages.json"] => {}
@@ -466,15 +469,26 @@ pub(crate) fn read_embedded_report<R: Read + Seek>(
                     .get("visual")
                     .and_then(|v| v.get("visualType"))
                     .and_then(Value::as_str)
+                    .or_else(|| data.get("visualGroup").map(|_| "visualGroup"))
                     .unwrap_or("")
                     .to_owned();
-                let visual_name = if !visual_type.is_empty() {
+                let style = dataviz_core_pbi_analyzers::theme::text_style(&data["visual"]);
+                let visual_name = if let Some(caption) =
+                    dataviz_core_pbi_analyzers::visual_title(&data["visual"], &visual_type)
+                        .filter(|s| !s.is_empty())
+                {
+                    caption
+                } else if !visual_type.is_empty() {
                     visual_type.clone()
                 } else if data.get("visualGroup").is_some() {
                     "visualGroup".to_owned()
                 } else {
                     vid.clone()
                 };
+                let mut data = data;
+                if !style.is_empty() {
+                    data["pbix_style"] = Value::Object(style);
+                }
                 page_children.push(SourceNode {
                     node_id: stable_node_id(
                         POWER_BI_ORIGIN,
@@ -860,48 +874,6 @@ pub(crate) fn project_legacy_layout(name: &str, layout_json: &str) -> PbixResult
         .map_err(|_| PbixModelError::invalid("Missing projected report layout"))
 }
 
-pub(crate) fn build_partial_ast(
-    stem: &str,
-    name: &str,
-    sanitized_layout: Option<Value>,
-    layout_meta: Map<String, Value>,
-    unsupported: Vec<Value>,
-    data_model_member_present: bool,
-) -> PbixResult<(SourceNode, Map<String, Value>)> {
-    let node_ids = if name == stem {
-        json!({})
-    } else {
-        json!({
-            "report_layout": stable_node_id(POWER_BI_ORIGIN, &["pbix", stem, "report_layout"]),
-            "data_model": stable_node_id(POWER_BI_ORIGIN, &["pbix", stem, "data_model"]),
-        })
-    };
-    let result = call_pbi_analyzer(
-        "pbix_partial_build_ast",
-        json!({
-            "name": name,
-            "node_ids": node_ids,
-            "sanitized_layout": sanitized_layout.unwrap_or(Value::Null),
-            "layout_meta": Value::Object(layout_meta),
-            "unsupported": unsupported,
-            "data_model_member_present": data_model_member_present,
-        }),
-    )?;
-    let root: SourceNode = serde_json::from_value(
-        result
-            .get("root")
-            .cloned()
-            .ok_or_else(|| PbixModelError::invalid("ValueError"))?,
-    )
-    .map_err(|_| PbixModelError::invalid("ValueError"))?;
-    let metadata = result
-        .get("metadata")
-        .and_then(Value::as_object)
-        .cloned()
-        .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
-    Ok((root, metadata))
-}
-
 pub(crate) fn build_tom_model_node(stem: &str, model: Value) -> PbixResult<SourceNode> {
     let node = dataviz_service_migration::pbit::tom_model_node(model, "pbix", stem)
         .map_err(|_| PbixModelError::invalid("ValueError"))?;
@@ -945,6 +917,10 @@ mod tests {
             ("pages/pages.json", r#"{"pageOrder":["p1"]}"#),
             ("pages/p1/page.json", r#"{"name":"p1"}"#),
             (
+                "pages/p1/visuals/note/visual.json",
+                r##"{"name":"note","position":{},"visual":{"visualType":"textbox","objects":{"general":[{"properties":{"paragraphs":[{"textRuns":[{"value":"Label","textStyle":{"color":"#112233"}}]}]}}]}}}"##,
+            ),
+            (
                 "bookmarks/bookmarks.json",
                 r#"{"items":[{"name":"g","displayName":"G","children":["a","gone"]},{"name":"b"}]}"#,
             ),
@@ -965,14 +941,25 @@ mod tests {
                 .unwrap();
             std::io::Write::write_all(&mut writer, content.as_bytes()).unwrap();
         }
+        for ignored in ["Report/definition\u{e9}/a.json", "Report/definition/"] {
+            writer
+                .start_file(ignored, zip::write::SimpleFileOptions::default())
+                .unwrap();
+        }
         let mut archive = ZipArchive::new(writer.finish().unwrap()).unwrap();
         let (root, _) = read_embedded_report(&mut archive, "sample").unwrap();
+        let note = &root.children[0].children[2].children[1];
+        assert_eq!(note.name, "Label");
+        assert_eq!(
+            note.raw_payload.as_ref().unwrap()["pbix_style"]["text_color"],
+            "#112233"
+        );
         let raw = root.children[0].children[2].children[0]
             .raw_payload
             .as_ref()
             .unwrap();
         let expected: Value = serde_json::from_str(
-            r#"[{"kind":"bookmark","target_page":"p1","fields":[],"reason":null,"visibility":{"shown":[],"hidden":["card"]},"label":"Hide card"},{"kind":"bookmark","target_page":null,"fields":[],"reason":"bookmark state is not supported","label":"gone"}]"#,
+            r#"[{"kind":"bookmark","target_page":"p1","fields":[],"reason":null,"visibility":{"shown":[],"hidden":["card"]},"resets_data":true,"reset_visuals":["card"],"label":"Hide card"},{"kind":"bookmark","target_page":null,"fields":[],"reason":"bookmark state is not supported","label":"gone"}]"#,
         )
         .unwrap();
         assert_eq!(raw["pbix_navigator"], expected);

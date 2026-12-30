@@ -18,7 +18,7 @@ priv fn legacy_projections(node: Node) -> Vec<PbirBinding> {
                 if is_blank(text) { continue }
                 let declared = text_at(item, ["aggregation"]) ?? ""
                 let aggregate: Option<str> = if known_aggregate(declared) { .Some(declared) } else { .None }
-                pairs.push(PbirBinding { role: roles[i].clone(), reference: text.clone(), aggregate })
+                pairs.push(PbirBinding { role: roles[i].clone(), reference: text.clone(), aggregate, label: .None })
             }
         }
     }
@@ -69,6 +69,7 @@ priv fn pbix_role(item: std.json.Value, kind: str, index: Index, raw: std.json.V
     let .Some(name) = text_at(item, ["property"]) else { return .None }
     let .Some(source_role) = text_at(item, ["role"]) else { return .None }
     let .Some(role) = mapped_role(std.text.ascii_lower_str(source_role), kind, raw) else { return .None }
+    let label = shown_name(at(item, ["display_name"]))
     let operation = at(item, ["aggregation"])
     let aggregate = operation.as_str()
     if !operation.is_null() && !known_aggregate(aggregate ?? "") { return .None }
@@ -76,7 +77,7 @@ priv fn pbix_role(item: std.json.Value, kind: str, index: Index, raw: std.json.V
     if source_kind == "Measure" {
         let owner = index.measures.get_cloned(name)
         if aggregate.is_some() || !(owner is .Some(table) && table == entity) { return .None }
-        return .Some(RoleRef { role, reference: "measure:$name", aggregate })
+        return .Some(RoleRef { role, reference: "measure:$name", aggregate, label })
     }
     let column = Column { entity, name }
     if source_kind == "HierarchyLevel" {
@@ -86,14 +87,15 @@ priv fn pbix_role(item: std.json.Value, kind: str, index: Index, raw: std.json.V
         return .None
     }
     let .Some(token) = field_token(index.tokens, column.entity, column.name, true) else { return .None }
-    .Some(RoleRef { role, reference: "field:$token", aggregate })
+    .Some(RoleRef { role, reference: "field:$token", aggregate, label, hides_total: at(item, ["hides_total"]).as_bool() ?? false })
 }
 
 priv fn pbix_roles(items: Vec<std.json.Value>, kind: str, index: Index, raw: std.json.Value) -> Vec<RoleRef> {
     let roles: Vec<RoleRef> = []
     for item in items {
         let .Some(found) = pbix_role(item, kind, index, raw) else { return [] }
-        add_role(mut roles, found.role, found.reference, found.aggregate)
+        add_role(mut roles, found.role, found.reference, found.aggregate, found.label)
+        roles[roles.len() - 1].hides_total = found.hides_total
     }
     roles
 }
@@ -105,7 +107,7 @@ priv fn visual_roles(node: Node, label: str, kind: str, index: Index, tables: Ta
     let roles: Vec<RoleRef> = []
     for pair in pairs {
         let .Some(neutral) = mapped_role(lowered(tables, pair.role)?, kind, node.raw) else {
-            note(mut state, "$label: projection role ${repr(tables, pair.role)} has no neutral mapping; skipped")
+            note(mut state, "$label: the fields in ${repr(tables, pair.role)} are not supported there and are left out")
             continue
         }
         let found: Option<str> = .Some(pair.reference.clone())
@@ -120,12 +122,14 @@ priv fn visual_roles(node: Node, label: str, kind: str, index: Index, tables: Ta
             }
         }
         let .Some(resolved) = found else {
-            note(mut state, "$label: projection ${repr(tables, pair.role)} -> ${repr(tables, pair.reference)} not resolvable against model; skipped")
+            note(mut state, "$label: the field ${repr(tables, pair.reference)} in ${repr(tables, pair.role)} is not in the data model and is left out")
             continue
         }
         let repeated = resolved.is_empty()
         for entry in roles { if (entry.role == neutral || entry.role.starts_with("${neutral}_")) && entry.reference == resolved && entry.aggregate == aggregate { repeated = true } }
-        if !repeated { add_role(mut roles, neutral, resolved, aggregate) }
+        if repeated { continue }
+        add_role(mut roles, neutral, resolved, aggregate, pair.label)
+        roles[roles.len() - 1].hides_total = pair.hides_total
     }
     roles
 }
@@ -182,7 +186,7 @@ priv fn is_not_shown(field: std.json.Value, shown: Vec<std.json.Value>) -> bool 
 priv fn pbir_sort_keys(request: Request, raw: std.json.Value, roles: Vec<RoleRef>, kind: str, label: str, tokens: Tokens, mut state: State) -> Vec<SortKey> fails { Fail } {
     let definition = at(raw, ["visual", "query", "sortDefinition"])
     if !has_explicit_sort(definition) {
-        if is_bar(kind) { note(mut state, "$label: Power BI implicit sort is unavailable; input order preserved") }
+        if is_bar(kind) { note(mut state, "$label: the report does not save its order, so its items may be in another order than in Power BI") }
         return []
     }
     let fields = query_state_fields(raw)?
@@ -218,14 +222,12 @@ priv fn pbir_sort_keys(request: Request, raw: std.json.Value, roles: Vec<RoleRef
             }
         }
         if !accepted {
-            note(mut state, "$label: unsupported PBIR sort preserved in SourceAST; no partial order applied")
             block(mut state, label, SORT_UNTRANSLATED)
             return []
         }
     }
     for key in keys { identities.insert(key.reference.clone(), ()) }
     if identities.len() != keys.len() {
-        note(mut state, "$label: repeated PBIR sort key preserved in SourceAST; no partial order applied")
         block(mut state, label, SORT_UNTRANSLATED)
         return []
     }

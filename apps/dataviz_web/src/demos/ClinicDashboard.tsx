@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { RENDER_PLAN_SCHEMA_VERSION } from '../runtime/types';
 import type { RuntimePayload } from '../runtime/client';
 import App from '../app';
+import renderer from '../report/renderer';
 import { ZoomableViewport } from '../runtime/ZoomableViewport';
 import { createClinicDemo } from '../authoring/clinicDemo';
 import { previewResultsFor } from '../authoring/preview';
@@ -55,7 +56,7 @@ export default function ClinicDashboard() {
       </header>
       <main className="demo-dashboard-body">
         <ZoomableViewport {...demo.document.versions[0].presentation.canvas} locale={lang}>
-          <App initialPayload={payload} locale={lang} />
+          <App initialPayload={payload} locale={lang} renderer={renderer} />
         </ZoomableViewport>
       </main>
       <footer className="demo-dashboard-footer">

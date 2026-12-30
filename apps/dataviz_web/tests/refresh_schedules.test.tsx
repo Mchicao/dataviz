@@ -51,6 +51,37 @@ describe('scheduled dataset refresh', () => {
     expect(api.calls.every(({ path }) => !/publish|activate|authoring/.test(path))).toBe(true);
   });
 
+  it('explains why a refresh failed and what to do, without showing the code', async () => {
+    const failed = { ...schedule, last_failure_code: 'POSTGRES_SCHEMA_DRIFT' };
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => json({ items: String(input).includes('/runs')
+      ? [{ ...run, status: 'failed', draft_version_id: null, error_code: 'ACCESS_DENIED' }, { ...run, id: 'odd', status: 'failed', draft_version_id: null, error_code: 'SOMETHING_NEW' }] : [failed] }));
+    const api = new ConnectionsApi({ apiBaseUrl: 'https://synthetic.test', projectId: 'project', fetchImpl, getAccessToken: () => 'synthetic' });
+    const view = mount(api);
+    const reason = await screen.findByText(/The columns of the source changed\. Ask your administrator/);
+    expect(reason.querySelector('code')).toBeNull();
+    expect(reason.textContent).not.toContain('POSTGRES_SCHEMA_DRIFT');
+    fireEvent.click(screen.getByRole('button', { name: 'Run history: Sales extract' }));
+    await screen.findByText(/no longer has permission/);
+    expect(screen.getByText(/The service did not explain the cause\. If it happens again, ask your administrator\./)).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/ACCESS_DENIED|SOMETHING_NEW/);
+    view.rerender(<RefreshSchedules api={api} profiles={[profile]} canManage locale="es" />);
+    await expect(screen.findByText(/Las columnas de la fuente cambiaron/)).resolves.toBeTruthy();
+    expect(screen.getByText(/El servicio no explicó el motivo\./)).toBeTruthy();
+  });
+
+  it.each([
+    [401, 'OIDC_TOKEN_INVALID', 'Your session expired. Sign in again.'],
+    [429, 'QUOTA_EXCEEDED', 'Too many requests were made in a short time. Wait a minute and retry.'],
+    [503, 'REFRESH_UNAVAILABLE', 'Managed data storage is unavailable.'],
+  ] as const)('keeps the cause of an HTTP %s schedule request instead of a generic notice', async (status, code, text) => {
+    const fetchImpl = vi.fn(async () => json({ error: code, detail: 'private driver diagnostics' }, status));
+    const api = new ConnectionsApi({ apiBaseUrl: 'https://synthetic.test', projectId: 'project', fetchImpl, getAccessToken: () => 'synthetic' });
+    mount(api);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe(text);
+    expect(alert.textContent).not.toMatch(/HTTP|OIDC_TOKEN_INVALID|QUOTA_EXCEEDED|REFRESH_UNAVAILABLE|diagnostics|could not be confirmed/);
+  });
+
   it('rejects invalid intervals before network I/O and hides writes without management permission', async () => {
     const api = service(); const view = mount(api.api);
     await screen.findByText('No refresh schedules.');

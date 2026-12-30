@@ -1,5 +1,7 @@
 use chrono::{Datelike, NaiveDate};
 
+pub mod written;
+
 pub const MAX_COUNT: i64 = 1000;
 pub const MAX_BATCH: usize = 4096;
 pub const MAX_CLAUSES: usize = 4096;
@@ -11,6 +13,7 @@ pub enum Direction {
     Last,
     This,
     Next,
+    Periods(i64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +23,9 @@ pub enum Unit {
     Month,
     Year,
     CalendarWeek,
+    CalendarWeekMonday,
     CalendarMonth,
+    CalendarQuarter,
     CalendarYear,
 }
 
@@ -28,7 +33,11 @@ impl Unit {
     fn is_calendar(self) -> bool {
         matches!(
             self,
-            Self::CalendarWeek | Self::CalendarMonth | Self::CalendarYear
+            Self::CalendarWeek
+                | Self::CalendarWeekMonday
+                | Self::CalendarMonth
+                | Self::CalendarQuarter
+                | Self::CalendarYear
         )
     }
 }
@@ -47,10 +56,26 @@ pub fn parse(
     unit: &str,
     include_today: bool,
 ) -> Result<RelativeDate, &'static str> {
-    let direction = match direction {
-        "last" => Direction::Last,
-        "this" => Direction::This,
-        "next" => Direction::Next,
+    parse_range(direction, count, unit, End::IncludeToday(include_today))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    IncludeToday(bool),
+    LastPeriod(i64),
+}
+
+pub fn parse_range(
+    direction: &str,
+    count: i64,
+    unit: &str,
+    end: End,
+) -> Result<RelativeDate, &'static str> {
+    let (direction, include_today) = match (direction, end) {
+        ("last", End::IncludeToday(today)) => (Direction::Last, today),
+        ("this", End::IncludeToday(today)) => (Direction::This, today),
+        ("next", End::IncludeToday(today)) => (Direction::Next, today),
+        ("periods", End::LastPeriod(last)) => (Direction::Periods(last), false),
         _ => return Err(INVALID),
     };
     let unit = match unit {
@@ -59,17 +84,24 @@ pub fn parse(
         "month" => Unit::Month,
         "year" => Unit::Year,
         "calendar_week" => Unit::CalendarWeek,
+        "calendar_week_monday" => Unit::CalendarWeekMonday,
         "calendar_month" => Unit::CalendarMonth,
+        "calendar_quarter" => Unit::CalendarQuarter,
         "calendar_year" => Unit::CalendarYear,
         _ => return Err(INVALID),
     };
-    let valid = (1..=MAX_COUNT).contains(&count)
-        && match direction {
-            Direction::This => {
-                count == 1 && include_today && (unit == Unit::Day || unit.is_calendar())
-            }
-            Direction::Last | Direction::Next => !(unit.is_calendar() && include_today),
-        };
+    let valid = match direction {
+        Direction::Periods(last) => {
+            count >= -MAX_COUNT
+                && count <= last
+                && last <= MAX_COUNT
+                && (unit == Unit::Day || unit.is_calendar())
+        }
+        Direction::This => count == 1 && include_today && (unit == Unit::Day || unit.is_calendar()),
+        Direction::Last | Direction::Next => {
+            (1..=MAX_COUNT).contains(&count) && !(unit.is_calendar() && include_today)
+        }
+    };
     if !valid {
         return Err(INVALID);
     }
@@ -114,10 +146,11 @@ fn shift_months(date: NaiveDate, months: i64) -> Result<NaiveDate, &'static str>
 fn shift(date: NaiveDate, unit: Unit, amount: i64) -> Result<NaiveDate, &'static str> {
     match unit {
         Unit::Day => shift_days(date, amount),
-        Unit::Week | Unit::CalendarWeek => {
+        Unit::Week | Unit::CalendarWeek | Unit::CalendarWeekMonday => {
             shift_days(date, amount.checked_mul(7).ok_or(OUT_OF_RANGE)?)
         }
         Unit::Month | Unit::CalendarMonth => shift_months(date, amount),
+        Unit::CalendarQuarter => shift_months(date, amount.checked_mul(3).ok_or(OUT_OF_RANGE)?),
         Unit::Year | Unit::CalendarYear => {
             shift_months(date, amount.checked_mul(12).ok_or(OUT_OF_RANGE)?)
         }
@@ -127,7 +160,13 @@ fn shift(date: NaiveDate, unit: Unit, amount: i64) -> Result<NaiveDate, &'static
 fn period_start(date: NaiveDate, unit: Unit) -> Result<NaiveDate, &'static str> {
     match unit {
         Unit::CalendarWeek => shift_days(date, -i64::from(date.weekday().num_days_from_sunday())),
+        Unit::CalendarWeekMonday => {
+            shift_days(date, -i64::from(date.weekday().num_days_from_monday()))
+        }
         Unit::CalendarMonth => date.with_day(1).ok_or(OUT_OF_RANGE),
+        Unit::CalendarQuarter => {
+            NaiveDate::from_ymd_opt(date.year(), date.month0() / 3 * 3 + 1, 1).ok_or(OUT_OF_RANGE)
+        }
         Unit::CalendarYear => NaiveDate::from_ymd_opt(date.year(), 1, 1).ok_or(OUT_OF_RANGE),
         Unit::Day | Unit::Week | Unit::Month | Unit::Year => Ok(date),
     }
@@ -146,9 +185,13 @@ pub fn resolve(
         unit,
         include_today,
     } = *spec;
-    if direction == Direction::This || unit.is_calendar() {
+    if matches!(direction, Direction::This | Direction::Periods(_)) || unit.is_calendar() {
         let current = period_start(anchor, unit)?;
         return match direction {
+            Direction::Periods(last) => Ok((
+                shift(current, unit, count)?,
+                shift(current, unit, last + 1)?,
+            )),
             Direction::Last => Ok((shift(current, unit, -count)?, current)),
             Direction::This => Ok((current, shift(current, unit, 1)?)),
             Direction::Next => {
@@ -174,7 +217,7 @@ pub fn resolve(
             };
             Ok((start, shift(start, unit, count)?))
         }
-        Direction::This => Err(INVALID),
+        Direction::This | Direction::Periods(_) => Err(INVALID),
     }
 }
 
@@ -214,7 +257,7 @@ pub struct Pending<'a> {
     pub direction: &'a str,
     pub count: i64,
     pub unit: &'a str,
-    pub include_today: bool,
+    pub end: End,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,12 +286,7 @@ fn parse_all(queries: &[Query]) -> Result<Vec<Vec<RelativeDate>>, Rejection> {
     for query in queries {
         let mut specs = Vec::with_capacity(query.pending.len());
         for pending in &query.pending {
-            let spec = parse(
-                pending.direction,
-                pending.count,
-                pending.unit,
-                pending.include_today,
-            );
+            let spec = parse_range(pending.direction, pending.count, pending.unit, pending.end);
             specs.push(spec.map_err(|_| Rejection::Invalid)?);
         }
         parsed.push(specs);
@@ -320,6 +358,45 @@ mod tests {
         today: bool,
     ) -> Result<(NaiveDate, NaiveDate), &'static str> {
         resolve(&parse(direction, count, unit, today)?, day(anchor))
+    }
+
+    #[test]
+    fn calendar_offsets_move_with_the_anchor() {
+        let periods =
+            |first, unit, last| parse_range("periods", first, unit, End::LastPeriod(last));
+        let quarters = periods(-2, "calendar_quarter", 0).unwrap();
+        for (anchor, start, end) in [
+            ("2024-03-31", "2023-07-01", "2024-04-01"),
+            ("2024-04-01", "2023-10-01", "2024-07-01"),
+        ] {
+            assert_eq!(resolve(&quarters, day(anchor)), Ok((day(start), day(end))));
+        }
+        for (unit, first, last, start, end) in [
+            ("day", -3, 1, "2024-02-29", "2024-03-05"),
+            ("calendar_week", 0, 0, "2024-03-03", "2024-03-10"),
+            ("calendar_week_monday", 0, 0, "2024-02-26", "2024-03-04"),
+            ("calendar_month", -2, 0, "2024-01-01", "2024-04-01"),
+            ("calendar_year", -1, 1, "2023-01-01", "2026-01-01"),
+        ] {
+            assert_eq!(
+                resolve(&periods(first, unit, last).unwrap(), day("2024-03-03")),
+                Ok((day(start), day(end)))
+            );
+        }
+        for (first, unit, last) in [
+            (1, "day", 0),
+            (-1001, "day", 0),
+            (0, "calendar_month", 1001),
+            (0, "month", 1),
+        ] {
+            assert_eq!(periods(first, unit, last), Err(INVALID));
+        }
+        assert_eq!(parse("periods", 0, "day", true), Err(INVALID));
+        assert_eq!(
+            parse_range("last", 1, "day", End::LastPeriod(0)),
+            Err(INVALID)
+        );
+        assert_eq!(resolve(&quarters, day("9999-12-31")), Err(OUT_OF_RANGE));
     }
 
     #[test]
@@ -414,7 +491,7 @@ mod tests {
             direction: spec.0,
             count: spec.1,
             unit: spec.2,
-            include_today: spec.3,
+            end: End::IncludeToday(spec.3),
         }
     }
 

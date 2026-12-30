@@ -26,10 +26,10 @@ describe('bounded essential synchronous work (not browser latency)', () => {
     const engine = new InteractionEngine({ schema_version: INTERACTION_IR_SCHEMA_VERSION, pages: Array.from({ length: 8 }, (_, i) => ({ page_id: `page-${i}` })) });
     const action = () => {
       engine.applyFilter({ filter_id: 'region', target_field: 'Region', operator: 'equals', values: ['North'], scope: 'workbook' });
-      engine.select('source', 'Category', ['Category 3']);
+      engine.select('source', 'Category', 'Category 3');
       for (let i = 0; i < 48; i++) { engine.generateAllowlistedQueries(`visual-${i}`); }
-      engine.navigate({ action_id: 'next', kind: 'page_nav', target_page_id: 'page-1', trigger_source_id: 'tabs' });
-      engine.navigate({ action_id: 'back', kind: 'back', trigger_source_id: 'tabs' });
+      engine.goTo('page-1');
+      engine.goBack();
       const snapshot = engine.getState();
       expect(snapshot.currentPageId).toBe('page-0');
       expect(snapshot.activeFilters.region.values).toEqual(['North']);

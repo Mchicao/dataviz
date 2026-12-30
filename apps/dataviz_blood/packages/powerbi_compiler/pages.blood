@@ -3,8 +3,11 @@ namespace dv.powerbi_compiler
 priv struct Page {
     page_id: str
     name: str
+    is_hidden: bool
     width: f64
     height: f64
+    background_color: str
+    picture: Option<std.json.Value>
     visuals: Vec<PageVisual>
     conditions: Vec<Cond>
     rules: Vec<Rule>
@@ -82,7 +85,6 @@ priv fn page_rules(explicit: Vec<Rule>, page_id: str, visuals: Vec<PageVisual>, 
             interactions.push(InteractionSpec { name: "$name->$target", source: name.clone(), target: target.clone(), kind: "filter", data_role: data_role.clone() })
         }
         rules.push(Rule { rule_id: "$name::cross", source: name.clone(), targets, behavior: "filter" })
-        note(mut state, "page ${repr(tables, page_id)}: default slicer->visual cross-filtering applied for ${repr(tables, name)}; no explicit PBIR source rule exists")
     }
     for visual in visuals {
         if !cross_filters(visual.spec) || !has_field(visual.spec.roles) { continue }
@@ -102,9 +104,9 @@ priv fn page_actions(request: Request, index: Index, page_ids: std.BTreeMap<str,
         let name = page.visuals[i].spec.name.clone()
         let node_index = page.visuals[i].node_index
         for (slot, source) in visual_actions(request.nodes[node_index].raw) {
-            let action = lower_action(source, page_ids, index.tokens, toggles, (node_index, slot)) catch {
+            let action = lower_action(source, page_ids, index.tokens, toggles, page.page_id, (node_index, slot)) catch {
                 Refusal { reason } => {
-                    note(mut state, "$name: PBIX action not lowered: $reason")
+                    note(mut state, "$name: its action could not be converted ($reason)")
                     continue
                 }
             }
@@ -112,6 +114,7 @@ priv fn page_actions(request: Request, index: Index, page_ids: std.BTreeMap<str,
                 page.drills.push(drill_json(name, action))
                 continue
             }
+            if action.kind == "apply_filters" { note(mut state, "$name: $APPLIES_SLICERS") }
             if action.kind == "page_nav" {
                 interactions.push(InteractionSpec { name: "$name::action", source: name.clone(), target: (action.target ?? "").clone(), kind: "page_navigation", data_role: "" })
             }
@@ -120,14 +123,14 @@ priv fn page_actions(request: Request, index: Index, page_ids: std.BTreeMap<str,
     }
 }
 
-priv fn page_level_filters(request: Request, page_index: u64, mut page: Page, mut subtree: std.BTreeMap<u64, ()>, mut state: State) fails { Fail } {
+priv fn page_level_filters(request: Request, tokens: Tokens, page_index: u64, mut page: Page, mut subtree: std.BTreeMap<u64, ()>, mut state: State) fails { Fail } {
     let scope = FilterScopeArgs { scope: "page", targets: [], interactive: false, inert: false, filter_id: "" }
     for filter_index in children_of(request, page_index, "filter") {
         subtree.insert(filter_index, ())
-        if filter_conditions(request.nodes[filter_index], scope, request.tables, mut state)? is .Some(lowered) {
+        if filter_conditions(request.nodes[filter_index], scope, request.tables, tokens, mut state)? is .Some(lowered) {
             for condition in lowered { page.conditions.push(condition.clone()) }
         } else {
-            for visual in page.visuals { block(mut state, visual.spec.name, "page filter has no exact query translation") }
+            for visual in page.visuals { block(mut state, visual.spec.name, "Its data is not shown because a filter on its page could not be converted.") }
         }
         record_raw(request.nodes[filter_index], filter_index, page.page_id, .None, mut state)
     }
@@ -142,8 +145,8 @@ priv fn slicer_filter_targets(rules: Vec<Rule>, spec: Spec) -> Vec<str> {
     out
 }
 
-priv fn visual_level_filters(request: Request, mut page: Page, mut subtree: std.BTreeMap<u64, ()>, mut state: State) fails { Fail } {
-    let reason = "visual filter has no exact query translation"
+priv fn visual_level_filters(request: Request, tokens: Tokens, mut page: Page, mut subtree: std.BTreeMap<u64, ()>, mut state: State) fails { Fail } {
+    let reason = "Its data is not shown because one of its filters could not be converted."
     for i in 0..page.visuals.len() {
         let name = page.visuals[i].spec.name.clone()
         let targets = slicer_filter_targets(page.rules, page.visuals[i].spec)
@@ -156,7 +159,7 @@ priv fn visual_level_filters(request: Request, mut page: Page, mut subtree: std.
             } else {
                 FilterScopeArgs { scope: "visual", targets: [name.clone()], interactive: false, inert: false, filter_id: "" }
             }
-            if filter_conditions(request.nodes[filter_index], scope, request.tables, mut state)? is .Some(lowered) {
+            if filter_conditions(request.nodes[filter_index], scope, request.tables, tokens, mut state)? is .Some(lowered) {
                 for condition in lowered { page.conditions.push(condition.clone()) }
             } else {
                 for target in scope.targets { block(mut state, target, reason) }
@@ -167,7 +170,7 @@ priv fn visual_level_filters(request: Request, mut page: Page, mut subtree: std.
 }
 
 priv fn compile_page(
-    request: Request, index: Index, page_index: u64, page_ids: std.BTreeMap<str, ()>, toggles: Toggles, mut interactions: Vec<InteractionSpec>, mut subtree: std.BTreeMap<u64, ()>, mut state: State,
+    request: Request, index: Index, page_index: u64, page_ids: std.BTreeMap<str, ()>, toggles: Toggles, theme: ReportTheme, mut interactions: Vec<InteractionSpec>, mut subtree: std.BTreeMap<u64, ()>, mut state: State,
 ) -> Page fails { Fail } {
     tick(mut state.work)?
     let node = request.nodes[page_index].clone()
@@ -175,20 +178,32 @@ priv fn compile_page(
     let visuals: Vec<PageVisual> = []
     let natives = std.BTreeMap.new<str, str>()
     let groups = std.BTreeMap.new<str, std.json.Value>()
-    for visual_index in children_of(request, page_index, "visual") {
+    let siblings = children_of(request, page_index, "visual")
+    for visual_index in siblings {
         groups.insert(request.nodes[visual_index].visual_id.clone(), request.nodes[visual_index].raw.clone())
     }
-    for visual_index in children_of(request, page_index, "visual") {
-        let visual = page_visual(request, index, visual_index, page_id, groups, toggles, mut state)?
+    for visual_index in siblings {
+        let visual = page_visual(request, index, visual_index, page_id, groups, toggles, theme, mut state)?
         natives.insert(visual.native_id.clone(), visual.spec.name.clone())
         visuals.push(visual)
     }
+    page_orders(request, siblings, mut visuals)?
     let explicit = cross_filter_rules(node, page_id, natives, request.tables, mut state)?
     let rules = page_rules(explicit, page_id, visuals, request.tables, mut interactions, mut state)
-    let page = Page { page_id, name: node.name.clone(), width: node.width, height: node.height, visuals, conditions: [], rules, navigations: [], drills: [] }
+    let picture = page_picture(node.raw, theme)
+    let is_unreadable = picture is .Some(found) && text_at(found, ["sha256"]).is_none()
+    if is_unreadable {
+        note(mut state, "page ${repr(request.tables, node.name)}: its background picture is missing, too large or of an unsupported type; the page keeps its plain background")
+        picture = .None
+    }
+    let page = Page {
+        page_id, name: node.name.clone(), is_hidden: is_hidden_page(node.raw),
+        width: node.width, height: node.height, background_color: page_background(node.raw, theme), picture,
+        visuals, conditions: [], rules, navigations: [], drills: [],
+    }
     page_actions(request, index, page_ids, toggles, mut page, mut interactions, mut state)
-    page_level_filters(request, page_index, mut page, mut subtree, mut state)?
-    visual_level_filters(request, mut page, mut subtree, mut state)?
+    page_level_filters(request, index.tokens, page_index, mut page, mut subtree, mut state)?
+    visual_level_filters(request, index.tokens, mut page, mut subtree, mut state)?
     if page.page_id.is_empty() { fail value_error("page_id must be a non-empty string") }
     page
 }

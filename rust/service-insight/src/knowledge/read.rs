@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,7 +9,6 @@ use serde_json::{Map, Value};
 use crate::common::{AuthorizationPort, Clock, ProjectVersionAuthority, ResourceRef, SystemClock};
 use crate::knowledge::models::{AssetKind, KNOWLEDGE_SCHEMA_VERSION, KnowledgeAsset};
 
-pub const DEFAULT_LIST_LIMIT: usize = 50;
 pub const MAX_LIST_LIMIT: usize = 100;
 pub const MAX_LINEAGE_EDGES: usize = 100;
 pub const LINEAGE_DEPTH_LIMIT: usize = 1;
@@ -39,32 +37,22 @@ pub trait KnowledgeReadRepository: Send + Sync {
 
     async fn list_assets_for_scope(
         &self,
-        _tenant_id: &str,
-        _project_id: &str,
-        _version_id: Option<&str>,
-        _asset_kind: Option<AssetKind>,
-        _limit: usize,
-        _offset: usize,
-    ) -> ServiceResult<Option<(Vec<KnowledgeAsset>, bool)>> {
-        Ok(None)
-    }
-
-    async fn describe_metric(
-        &self,
         tenant_id: &str,
-        metric_id: &str,
-    ) -> ServiceResult<Map<String, Value>>;
+        project_id: &str,
+        version_id: Option<&str>,
+        asset_kind: Option<AssetKind>,
+        limit: usize,
+        offset: usize,
+    ) -> ServiceResult<(Vec<KnowledgeAsset>, bool)>;
 
     async fn describe_metric_for_scope(
         &self,
-        _tenant_id: &str,
-        _metric_id: &str,
-        _project_id: Option<&str>,
-        _version_id: Option<&str>,
-        _lineage_limit: usize,
-    ) -> ServiceResult<Option<Map<String, Value>>> {
-        Ok(None)
-    }
+        tenant_id: &str,
+        metric_id: &str,
+        project_id: Option<&str>,
+        version_id: Option<&str>,
+        lineage_limit: usize,
+    ) -> ServiceResult<Map<String, Value>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,67 +196,6 @@ impl KnowledgeReadService {
         }
     }
 
-    async fn scan_project_page(
-        &self,
-        tenant_id: &str,
-        project_id: &str,
-        asset_kind: Option<AssetKind>,
-        limit: usize,
-        offset: usize,
-        version_id: Option<&str>,
-    ) -> ServiceResult<(Vec<KnowledgeAsset>, bool)> {
-        let wanted = offset + limit + 1;
-        let mut matches = Vec::new();
-        let mut version_projects: BTreeMap<Option<String>, bool> = BTreeMap::new();
-        version_projects.insert(None, false);
-        version_projects.insert(Some(String::new()), false);
-        let mut scan_offset = 0usize;
-        while matches.len() < wanted {
-            let (items, has_more) = self
-                .repository
-                .list_assets(tenant_id, asset_kind, MAX_LIST_LIMIT, scan_offset)
-                .await?;
-            for asset in &items {
-                let asset_version = self
-                    .repository
-                    .get_asset_version_ref(tenant_id, &asset.asset_id)
-                    .await?;
-                let belongs = if let Some(&cached) = version_projects.get(&asset_version) {
-                    cached
-                } else {
-                    let ok = self
-                        .version_belongs_to_project(
-                            tenant_id,
-                            project_id,
-                            asset_version.as_deref(),
-                            version_id,
-                        )
-                        .await?;
-                    version_projects.insert(asset_version, ok);
-                    ok
-                };
-                if belongs {
-                    matches.push(asset.clone());
-                    if matches.len() >= wanted {
-                        break;
-                    }
-                }
-            }
-            if matches.len() >= wanted || !has_more {
-                break;
-            }
-            if items.is_empty() {
-                return Err(ServiceError::bad_request(
-                    "knowledge pagination did not make progress",
-                ));
-            }
-            scan_offset += items.len();
-        }
-        let has_more = matches.len() > offset + limit;
-        let page = matches.into_iter().skip(offset).take(limit).collect();
-        Ok((page, has_more))
-    }
-
     pub async fn list_assets(
         &self,
         principal: &Principal,
@@ -281,8 +208,7 @@ impl KnowledgeReadService {
         let effective_project = self.authorize_read(principal, resource, project_id).await?;
         let clamped_limit = limit.clamp(1, MAX_LIST_LIMIT);
         let (items, has_more) = if let Some(ref proj) = effective_project {
-            if let Some(scoped) = self
-                .repository
+            self.repository
                 .list_assets_for_scope(
                     &resource.tenant_id,
                     proj,
@@ -292,19 +218,6 @@ impl KnowledgeReadService {
                     offset,
                 )
                 .await?
-            {
-                scoped
-            } else {
-                self.scan_project_page(
-                    &resource.tenant_id,
-                    proj,
-                    asset_kind,
-                    clamped_limit,
-                    offset,
-                    resource.version_id.as_deref(),
-                )
-                .await?
-            }
         } else {
             self.repository
                 .list_assets(&resource.tenant_id, asset_kind, clamped_limit, offset)
@@ -376,7 +289,7 @@ impl KnowledgeReadService {
         if trimmed.is_empty() {
             return Err(ServiceError::bad_request("metric_id must not be empty"));
         }
-        let scoped_result = self
+        let detail = self
             .repository
             .describe_metric_for_scope(
                 &resource.tenant_id,
@@ -385,28 +298,14 @@ impl KnowledgeReadService {
                 resource.version_id.as_deref(),
                 MAX_LINEAGE_EDGES + 1,
             )
-            .await;
-        let (detail, scoped_lineage) = match scoped_result {
-            Ok(Some(detail)) => (detail, true),
-            Ok(None) => {
-                let detail = self
-                    .repository
-                    .describe_metric(&resource.tenant_id, trimmed)
-                    .await
-                    .map_err(|err| {
-                        if err.status == 400 {
-                            ServiceError::not_found("metric", trimmed)
-                        } else {
-                            err
-                        }
-                    })?;
-                (detail, false)
-            }
-            Err(err) if err.status == 400 => {
-                return Err(ServiceError::not_found("metric", trimmed));
-            }
-            Err(err) => return Err(err),
-        };
+            .await
+            .map_err(|err| {
+                if err.status == 400 {
+                    ServiceError::not_found("metric", trimmed)
+                } else {
+                    err
+                }
+            })?;
         let metric = detail.get("metric").cloned().unwrap_or(Value::Null);
         if let Some(ref proj) = effective_project {
             let version_id = metric.get("canonical_version_id").and_then(Value::as_str);
@@ -422,22 +321,11 @@ impl KnowledgeReadService {
                 return Err(ServiceError::not_found("metric", trimmed));
             }
         }
-        let raw_edges = detail
+        let used_by = detail
             .get("used_by")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let used_by = if scoped_lineage {
-            raw_edges
-        } else {
-            self.visible_metric_edges(
-                &resource.tenant_id,
-                effective_project.as_deref(),
-                &raw_edges,
-                resource.version_id.as_deref(),
-            )
-            .await?
-        };
         let lineage_truncated = used_by.len() > MAX_LINEAGE_EDGES;
         let business_rules = detail
             .get("business_rules")
@@ -460,73 +348,5 @@ impl KnowledgeReadService {
             lineage_depth: LINEAGE_DEPTH_LIMIT,
             lineage_truncated,
         })
-    }
-
-    async fn visible_metric_edges(
-        &self,
-        tenant_id: &str,
-        project_id: Option<&str>,
-        edges: &[Value],
-        version_id: Option<&str>,
-    ) -> ServiceResult<Vec<Value>> {
-        let mut matches = Vec::new();
-        let mut asset_visibility: BTreeMap<String, bool> = BTreeMap::new();
-        let mut asset_versions: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let mut version_projects: BTreeMap<Option<String>, bool> = BTreeMap::new();
-        version_projects.insert(None, false);
-        version_projects.insert(Some(String::new()), false);
-        for edge in edges {
-            let Some(asset_id) = edge.get("from_asset_id").and_then(Value::as_str) else {
-                continue;
-            };
-            let visible = if let Some(&cached) = asset_visibility.get(asset_id) {
-                cached
-            } else {
-                let exists = self
-                    .repository
-                    .get_asset(tenant_id, asset_id)
-                    .await?
-                    .is_some();
-                asset_visibility.insert(asset_id.to_owned(), exists);
-                exists
-            };
-            if !visible {
-                continue;
-            }
-            if let Some(proj) = project_id {
-                let asset_version = if let Some(cached) = asset_versions.get(asset_id) {
-                    cached.clone()
-                } else {
-                    let fetched = self
-                        .repository
-                        .get_asset_version_ref(tenant_id, asset_id)
-                        .await?;
-                    asset_versions.insert(asset_id.to_owned(), fetched.clone());
-                    fetched
-                };
-                let belongs = if let Some(&cached) = version_projects.get(&asset_version) {
-                    cached
-                } else {
-                    let ok = self
-                        .version_belongs_to_project(
-                            tenant_id,
-                            proj,
-                            asset_version.as_deref(),
-                            version_id,
-                        )
-                        .await?;
-                    version_projects.insert(asset_version, ok);
-                    ok
-                };
-                if !belongs {
-                    continue;
-                }
-            }
-            matches.push(edge.clone());
-            if matches.len() > MAX_LINEAGE_EDGES {
-                break;
-            }
-        }
-        Ok(matches)
     }
 }

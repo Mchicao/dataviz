@@ -165,13 +165,16 @@ impl insight::AuthorizationPort for Store {
 
 #[async_trait]
 impl insight::AuthoringStore for Store {
-    async fn get_authoring_state(
+    async fn get_authoring_head(
         &self,
-        tenant: &str,
+        p: &Principal,
         project: &str,
     ) -> ServiceResult<Map<String, Value>> {
-        self.check(tenant, project)?;
-        Ok(Map::from_iter([("head".to_owned(), self.head.clone())]))
+        self.check(&p.tenant_id, project)?;
+        self.head
+            .as_object()
+            .cloned()
+            .ok_or_else(|| ServiceError::bad_request("authoring head is missing"))
     }
     async fn get_version(&self, tenant: &str, id: &str) -> ServiceResult<insight::VersionRecord> {
         let version = self.version(tenant, id)?;

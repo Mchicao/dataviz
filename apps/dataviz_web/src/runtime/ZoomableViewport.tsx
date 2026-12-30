@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import './zoom.css';
 
 const clampZoom = (value: number) => Math.min(200, Math.max(30, value));
+interface ScaledStyle extends CSSProperties { '--dv-canvas-scale': number }
 const TALL_PAGE_RATIO = 0.6;
 const COPY = {
   en: { canvas: 'Dashboard canvas', zoom: 'Dashboard zoom', fit: 'Fit to available space', less: 'Zoom out', more: 'Zoom in', range: 'Canvas zoom' },
@@ -88,11 +89,12 @@ export function ZoomableViewport({ children, width, height, locale = 'es', foote
   }, [adjustZoom]);
 
   const scale = zoom / 100;
+  const contentStyle: ScaledStyle = { '--dv-canvas-scale': scale, minHeight: stackWidth ? undefined : height, transform: `scale(${scale})`, width: stackWidth || width };
   const naturalHeight = stackWidth ? contentHeight : Math.max(height, contentHeight);
   return <div className="dv-viewer-zoom" data-stacked={stackWidth > 0}>
     <div aria-label={copy.canvas} className="dv-viewer-zoom-viewport" ref={viewport} role="region" tabIndex={0}>
       <div className="dv-viewer-zoom-size" style={{ width: (stackWidth || width) * scale, height: (naturalHeight || height) * scale }}>
-        <div ref={content} className="dv-viewer-zoom-content" style={{ width: stackWidth || width, minHeight: stackWidth ? undefined : height, transform: `scale(${scale})` }}>
+        <div ref={content} className="dv-viewer-zoom-content" style={contentStyle}>
           {children}
         </div>
       </div>

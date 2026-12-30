@@ -20,38 +20,48 @@ fn literals(chars: &[char], mut index: usize) -> Option<(usize, usize)> {
     Some((index, percents))
 }
 
-fn section(text: &str, percent: bool) -> bool {
+fn section(text: &str, percent: bool) -> Option<String> {
     if ["e+", "e-", "E+", "E-"]
         .iter()
         .any(|token| text.contains(token))
     {
-        return false;
+        return None;
     }
     let chars: Vec<char> = text.chars().collect();
-    let Some((mut index, head)) = literals(&chars, 0) else {
-        return false;
+    let run = |start: usize, known: &[char]| {
+        let digits = chars[start..]
+            .iter()
+            .take_while(|item| known.contains(item));
+        digits.collect::<String>()
     };
-    if !matches!(chars.get(index), Some('#' | '0')) {
-        return false;
+    let (start, head) = literals(&chars, 0)?;
+    if !matches!(chars.get(start), Some('#' | '0')) {
+        return None;
     }
-    while matches!(chars.get(index), Some('#' | '0' | ',')) {
-        index += 1;
-    }
+    let mut number = run(start, &['#', '0', ',']);
+    let mut index = start + number.len();
     if chars.get(index) == Some(&'.') {
-        index += 1;
-        let start = index;
-        while matches!(chars.get(index), Some('#' | '0')) {
-            index += 1;
+        let fraction = run(index + 1, &['#', '0']);
+        if fraction.is_empty() {
+            return None;
         }
-        if index == start {
-            return false;
-        }
-        while chars.get(index) == Some(&',') {
-            index += 1;
-        }
+        index += 1 + fraction.len();
+        let commas = run(index, &[',']);
+        index += commas.len();
+        let scale = number.split_off(number.trim_end_matches(',').len());
+        number.extend([".", &fraction, &scale, &commas]);
     }
-    literals(&chars, index)
-        .is_some_and(|(end, tail)| end == chars.len() && (head + tail > 0) == percent)
+    if let Some(unit) = chars.get(index).filter(|item| "KMB".contains(**item)) {
+        number.extend(['"', *unit, '"']);
+        index += 1;
+    }
+    let (end, tail) = literals(&chars, index)?;
+    let is_valid = end == chars.len() && (head + tail > 0) == percent;
+    is_valid.then(|| {
+        let before: String = chars[..start].iter().collect();
+        let after: String = chars[index..].iter().collect();
+        format!("{before}{number}{after}")
+    })
 }
 
 pub fn tableau(raw: &str) -> Option<String> {
@@ -61,10 +71,12 @@ pub fn tableau(raw: &str) -> Option<String> {
         'p' => true,
         _ => return None,
     };
-    let body = chars.as_str();
-    let sections: Vec<&str> = body.split(';').collect();
-    (sections.len() <= 3 && sections.iter().all(|text| section(text, percent)))
-        .then(|| body.to_owned())
+    let sections: Vec<String> = chars
+        .as_str()
+        .split(';')
+        .map(|text| section(text, percent))
+        .collect::<Option<_>>()?;
+    (sections.len() <= 3).then(|| sections.join(";"))
 }
 
 #[cfg(test)]
@@ -91,6 +103,13 @@ mod tests {
             ("n0.###", "0.###"),
             ("n#,##0.0,,\"M\"", "#,##0.0,,\"M\""),
             ("n#,##0,\"K\"", "#,##0,\"K\""),
+            (
+                "c\"$\"#,##0,K;(\"$\"#,##0,K)",
+                "\"$\"#,##0,\"K\";(\"$\"#,##0,\"K\")",
+            ),
+            ("c\"$\"#,##0,,.00M", "\"$\"#,##0.00,,\"M\""),
+            ("n#,##0,,,B", "#,##0,,,\"B\""),
+            ("n#,##0,.0", "#,##0.0,"),
         ] {
             assert_eq!(tableau(raw).as_deref(), Some(expected), "{raw}");
         }
@@ -125,6 +144,8 @@ mod tests {
             "n\\$0",
             "n*0",
             "n0 kg",
+            "n0KM",
+            "nK0",
             "n0%",
             "c0%",
             "p0",

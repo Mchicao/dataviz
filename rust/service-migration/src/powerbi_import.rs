@@ -12,19 +12,20 @@ use crate::credentials::{
     AttributeScope, CredentialScanReport, sanitize_json_value, sanitize_source_ast, scan_artifact,
 };
 use crate::errors::{
-    invalid_migration_input, pbix_extraction_failed, pbix_extraction_unavailable,
+    migration_input_error, pbix_extraction_failed, pbix_extraction_unavailable,
     source_security_policy_unsupported,
 };
 use crate::pbip::pbip_model_cache;
 use crate::pbit::import_pbit;
 use crate::ports::{
-    PbixImportFailure, PowerBiImport, PowerBiProjectReader, PowerBiSourceDiagnosis,
+    PbixImportFailure, PbixImporter, PowerBiImport, PowerBiProjectReader, PowerBiSourceDiagnosis,
 };
 use crate::source_ast::{Provenance, SourceAst};
 
 #[derive(Clone)]
 pub struct PowerBiImporter {
     pub archives: Arc<dyn ArchiveReader>,
+    pub pbix: Arc<dyn PbixImporter>,
     pub projects: Arc<dyn PowerBiProjectReader>,
     pub diagnosis: Arc<dyn PowerBiSourceDiagnosis>,
     pub limits: ArchiveLimits,
@@ -43,6 +44,7 @@ impl PowerBiImporter {
             let (document, report) = self.import_with_security(source, |importer| {
                 import_pbit(
                     importer.archives.as_ref(),
+                    importer.pbix.as_ref(),
                     source,
                     workspace,
                     importer.limits,
@@ -74,12 +76,16 @@ impl PowerBiImporter {
     ) -> ServiceResult<(SourceAst, CredentialScanReport)> {
         let files = scan_artifact(self.archives.as_ref(), source)?;
         let (document, tree) = sanitize_source_ast(import(self)?, AttributeScope::All)?;
-        let mut report = files.with_findings_from(&tree);
-        report.redactions += tree.redactions;
-        Ok((self.with_data_sources(document)?, report))
+        let (document, sources) = self.with_data_sources(document)?;
+        let mut report = files.with_findings_from(&tree).with_findings_from(&sources);
+        report.redactions += tree.redactions + sources.redactions;
+        Ok((document, report))
     }
 
-    fn with_data_sources(&self, mut document: SourceAst) -> ServiceResult<SourceAst> {
+    fn with_data_sources(
+        &self,
+        mut document: SourceAst,
+    ) -> ServiceResult<(SourceAst, CredentialScanReport)> {
         let provenance = document
             .provenance
             .as_ref()
@@ -91,9 +97,10 @@ impl PowerBiImporter {
                 .ok_or_else(|| ServiceError::internal("source diagnosis must be an object"))?
                 .insert("provenance".into(), provenance.clone());
         }
-        let (sources, _) = sanitize_json_value(&Value::Array(sources), "metadata.data_sources")?;
+        let (sources, report) =
+            sanitize_json_value(&Value::Array(sources), "metadata.data_sources")?;
         document.metadata.insert("data_sources".into(), sources);
-        Ok(document)
+        Ok((document, report))
     }
 }
 
@@ -106,7 +113,7 @@ pub fn pbix_failure(failure: PbixImportFailure) -> ServiceError {
             _ => pbix_extraction_failed(),
         },
         PbixImportFailure::Invalid => {
-            invalid_migration_input("The PBIX archive is invalid or unsupported.")
+            migration_input_error("ARCHIVE", "The PBIX archive is invalid or unsupported.")
         }
         PbixImportFailure::Service(error) => error,
     }
@@ -121,7 +128,7 @@ mod tests {
     use super::*;
     use crate::archive::{ArchiveDirectory, ArchiveEntry, ArchiveError, ZIP_DEFLATED};
     use crate::ir_compiler::compile_powerbi_ast;
-    use crate::ports::{DaxBatch, DaxLowering};
+    use crate::ports::{DaxBatch, DaxLowering, HydrationLimits, TemplateReport};
     use crate::source_ast::SourceNode;
 
     struct Template(Vec<u8>);
@@ -156,6 +163,29 @@ mod tests {
 
     struct NoSources;
 
+    #[async_trait::async_trait]
+    impl PbixImporter for NoSources {
+        fn read_template_report(
+            &self,
+            _: &Path,
+            _: ArchiveLimits,
+            _: Option<&SourceNode>,
+        ) -> ServiceResult<Option<TemplateReport>> {
+            Ok(None)
+        }
+
+        async fn import_pbix_with_security(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: ArchiveLimits,
+            _: &HydrationLimits,
+            _: &Path,
+        ) -> Result<PowerBiImport, PbixImportFailure> {
+            Err(PbixImportFailure::Invalid)
+        }
+    }
+
     impl PowerBiProjectReader for NoSources {
         fn import_project(&self, _: &Path, _: &Path) -> ServiceResult<SourceAst> {
             Err(ServiceError::internal("not expected in this test"))
@@ -189,6 +219,7 @@ mod tests {
         fs::write(&source, b"template").unwrap();
         let importer = PowerBiImporter {
             archives: Arc::new(Template(schema)),
+            pbix: Arc::new(NoSources),
             projects: Arc::new(NoSources),
             diagnosis: Arc::new(NoSources),
             limits: ArchiveLimits {
@@ -281,6 +312,75 @@ mod tests {
     }
 
     #[test]
+    fn diagnosed_sources_keep_new_findings_and_do_not_corrupt_redacted_tokens() {
+        struct EchoDiagnosis;
+
+        impl PowerBiSourceDiagnosis for EchoDiagnosis {
+            fn diagnose_sources(&self, root: &SourceNode) -> ServiceResult<Vec<Value>> {
+                let expr = root.children[0].children[1].attributes["expression"].clone();
+                Ok(vec![
+                    json!({"url": expr, "password": "[REDACTED]"}),
+                    json!({"url": "https://example.invalid/?token=[REDACTED]leaked"}),
+                ])
+            }
+        }
+
+        let schema = json!({"model": {
+            "tables": [{"name": "Sales", "columns": [{"name": "Region", "dataType": "string"}]}],
+            "expressions": [
+                {"name": "Page", "kind": "m", "expression": "https://example.invalid/?token=fake-query-value"},
+            ],
+        }});
+        let workspace = tempfile::tempdir().unwrap();
+        let source = workspace.path().join("source.pbit");
+        fs::write(&source, b"template").unwrap();
+        let importer = PowerBiImporter {
+            archives: Arc::new(Template(little_endian(&schema.to_string()))),
+            pbix: Arc::new(NoSources),
+            projects: Arc::new(NoSources),
+            diagnosis: Arc::new(EchoDiagnosis),
+            limits: ArchiveLimits {
+                max_files: 10,
+                max_expanded_bytes: 4096,
+            },
+        };
+        let (import, _) = importer
+            .import_source(&source, ".pbit", workspace.path())
+            .unwrap();
+        let sources = import.source_ast.metadata["data_sources"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            sources[0]["url"],
+            "https://example.invalid/?token=[REDACTED]"
+        );
+        assert_eq!(sources[0]["password"], "[REDACTED]");
+        assert_eq!(
+            sources[1]["url"],
+            "https://example.invalid/?token=[REDACTED]"
+        );
+        let stored = import.source_ast.to_json().unwrap();
+        assert!(!stored.contains("[REDACTED]]"));
+        assert!(!stored.contains("leaked"));
+        assert!(
+            import
+                .credential_report
+                .findings
+                .iter()
+                .any(|finding| finding.source == "metadata.data_sources")
+        );
+        assert_eq!(
+            import
+                .credential_report
+                .findings
+                .iter()
+                .filter(|finding| finding.source == "metadata.data_sources")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn model_failures_keep_their_public_error_codes() {
         let code = |reason: &str| {
             pbix_failure(PbixImportFailure::Model {
@@ -299,7 +399,7 @@ mod tests {
         assert_eq!(code("pbix_model_invalid"), "PBIX_EXTRACTION_FAILED");
         assert_eq!(
             pbix_failure(PbixImportFailure::Invalid).code,
-            "INVALID_MIGRATION_INPUT"
+            "MIGRATION_INPUT_ARCHIVE"
         );
     }
 }

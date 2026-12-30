@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
@@ -179,7 +178,7 @@ impl ColumnData {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum JoinKey {
     Bool(bool),
     Int64(i64),
@@ -194,70 +193,11 @@ impl JoinKey {
         if value.is_nan() {
             return None;
         }
-        let normalized = if value == 0.0 { 0.0 } else { value };
-        Some(Self::Float64(normalized.to_bits()))
-    }
-}
-
-impl PartialEq for JoinKey {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Bool(a), Self::Bool(b)) => a == b,
-            (Self::Int64(a), Self::Int64(b)) => a == b,
-            (Self::Float64(a), Self::Float64(b)) => a == b,
-            (Self::Int64(a), Self::Float64(b)) => {
-                let bf = f64::from_bits(*b);
-                bf.is_finite() && bf.fract() == 0.0 && (*a as f64) == bf
-            }
-            (Self::Float64(a), Self::Int64(b)) => {
-                let af = f64::from_bits(*a);
-                af.is_finite() && af.fract() == 0.0 && af == (*b as f64)
-            }
-            (Self::Utf8(a), Self::Utf8(b)) => a == b,
-            (Self::Date32(a), Self::Date32(b)) => a == b,
-            (Self::TimestampMicros(a), Self::TimestampMicros(b)) => a == b,
-            _ => false,
+        let limit = -(i64::MIN as f64);
+        if value.fract() == 0.0 && value >= -limit && value < limit {
+            return Some(Self::Int64(value as i64));
         }
-    }
-}
-
-impl Eq for JoinKey {}
-
-impl Hash for JoinKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
-            Self::Bool(v) => {
-                0u8.hash(state);
-                v.hash(state);
-            }
-            Self::Int64(v) => {
-                1u8.hash(state);
-                (*v as f64).to_bits().hash(state);
-            }
-            Self::Float64(bits) => {
-                let f = f64::from_bits(*bits);
-                if f.is_finite() && f.fract() == 0.0 {
-                    1u8.hash(state);
-                    let normalized = if f == 0.0 { 0.0 } else { f };
-                    normalized.to_bits().hash(state);
-                } else {
-                    2u8.hash(state);
-                    bits.hash(state);
-                }
-            }
-            Self::Utf8(s) => {
-                3u8.hash(state);
-                s.hash(state);
-            }
-            Self::Date32(d) => {
-                4u8.hash(state);
-                d.hash(state);
-            }
-            Self::TimestampMicros(t) => {
-                5u8.hash(state);
-                t.hash(state);
-            }
-        }
+        Some(Self::Float64(value.to_bits()))
     }
 }
 
@@ -679,4 +619,52 @@ fn compute_join_indices(
     }
 
     (left_indices, right_indices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+
+    fn pairs(left: &ColumnData, right: &ColumnData) -> Vec<(Option<usize>, Option<usize>)> {
+        let (left_rows, right_rows) =
+            compute_join_indices(left, right, left.len(), right.len(), "inner");
+        assert_eq!(estimate_join_rows(left, right, "inner"), left_rows.len());
+        left_rows.into_iter().zip(right_rows).collect()
+    }
+
+    #[test]
+    fn neighbouring_integers_do_not_share_a_float_key() {
+        let integers = ColumnData::Int64(vec![
+            Some(9_007_199_254_740_992),
+            Some(9_007_199_254_740_993),
+        ]);
+        let floats = ColumnData::Float64(vec![Some(9_007_199_254_740_992.0)]);
+        assert_eq!(pairs(&integers, &floats), [(Some(0), Some(0))]);
+        assert_eq!(pairs(&floats, &integers), [(Some(0), Some(0))]);
+    }
+
+    #[test]
+    fn mixed_keys_are_exact_at_the_integer_limits() {
+        let integers = ColumnData::Int64(vec![Some(i64::MAX), Some(i64::MIN), Some(0), Some(2)]);
+        let floats = ColumnData::Float64(vec![
+            Some(LIMIT),
+            Some(-LIMIT),
+            Some(-0.0),
+            Some(2.0),
+            Some(2.5),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ]);
+        assert_eq!(
+            pairs(&integers, &floats),
+            [(Some(1), Some(1)), (Some(2), Some(2)), (Some(3), Some(3))]
+        );
+        assert_eq!(
+            pairs(&floats, &integers),
+            [(Some(1), Some(1)), (Some(2), Some(2)), (Some(3), Some(3))]
+        );
+        assert_eq!(pairs(&floats, &floats).len(), 6);
+    }
 }

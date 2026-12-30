@@ -156,8 +156,8 @@ fn load_tableau_xml_and_member(source: &Path) -> Outcome<(String, String, String
 }
 
 fn extract_origin_oracle(source: &Path, case_id: &str, workspace_root: &Path) -> Outcome<Value> {
+    let (xml, member, source_sha256) = load_tableau_xml_and_member(source)?;
     let resolved = fs::canonicalize(source).map_err(|error| Failure::io(source, &error))?;
-    let (xml, member, source_sha256) = load_tableau_xml_and_member(&resolved)?;
     let response = call_engine(
         "Visual origin oracle",
         json!({
@@ -278,6 +278,11 @@ pub fn run_rescore(args: &[String], streams: &mut Streams<'_>) -> Outcome {
             })?;
         let source = resolve_under(&root, source_raw);
         let payload_path = resolve_under(&root, payload_raw);
+        if is_symlink_or_junction(&source) {
+            return Err(Failure::new(
+                "Tableau source must not be a symlink or junction.",
+            ));
+        }
         if !source.is_file() || !payload_path.is_file() {
             return Err(Failure::raised(
                 "FileNotFoundError",

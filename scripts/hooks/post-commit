@@ -13,9 +13,38 @@ touch "$measured"
 (( used_gib > limit_gib )) || exit 0
 
 if command -v tasklist >/dev/null; then
-  running=$(tasklist //FO CSV //NH | grep -ciE '^"(cargo|rustc|cargo-nextest)\.exe"' || true)
+  if ! task_out=$(tasklist //FO CSV //NH 2>/dev/null); then
+    echo "post-commit: could not inspect running builds via tasklist; skipping automatic cleanup" >&2
+    exit 0
+  fi
+  if [[ -z $task_out ]] || ! grep -qE '^"[^"]+","[0-9]+"' <<< "$task_out"; then
+    echo "post-commit: unexpected tasklist output; skipping automatic cleanup" >&2
+    exit 0
+  fi
+  grep_rc=0
+  grep -qiE '^"(cargo|rustc|cargo-nextest)\.exe"' <<< "$task_out" || grep_rc=$?
+  if (( grep_rc == 0 )); then
+    running=1
+  elif (( grep_rc == 1 )); then
+    running=0
+  else
+    echo "post-commit: failed to inspect tasklist output (exit ${grep_rc}); skipping automatic cleanup" >&2
+    exit 0
+  fi
+elif command -v pgrep >/dev/null; then
+  pgrep_rc=0
+  pgrep_out=$(pgrep -cx 'cargo|rustc|cargo-nextest' 2>/dev/null) || pgrep_rc=$?
+  if (( pgrep_rc == 0 )); then
+    running=1
+  elif (( pgrep_rc == 1 )) && [[ -z $pgrep_out || $pgrep_out == 0 ]]; then
+    running=0
+  else
+    echo "post-commit: could not inspect running builds via pgrep (exit ${pgrep_rc}); skipping automatic cleanup" >&2
+    exit 0
+  fi
 else
-  running=$(pgrep -cx 'cargo|rustc|cargo-nextest' || true)
+  echo "post-commit: no process inspection tool available; skipping automatic cleanup" >&2
+  exit 0
 fi
 if (( running )); then
   echo "post-commit: rust/target/debug holds ${used_gib} GiB; run 'cargo clean --profile dev' when no build is running" >&2

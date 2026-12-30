@@ -44,10 +44,35 @@ priv fn py_equal(a: std.json.Value, b: std.json.Value) -> bool {
     py_key(a) == py_key(b)
 }
 
+priv fn exact_integer(v: std.json.Value) -> Option<std.bigint.BigInt> {
+    let .Number(n) = v else { return .None }
+    if !dv.pycompat.is_float_text(n.text) {
+        let .Ok(int_val) = try std.bigint.BigInt.parse(n.text) else { return .None }
+        return .Some(int_val)
+    }
+    let .Some(f) = v.as_f64() else { return .None }
+    if f == 0.0 { return .Some(std.bigint.BigInt.zero()) }
+    let .Some(q) = rational.Rational.from_f64(f) else { return .None }
+    let text = q.to_str()
+    if text.contains("/") { return .None }
+    let .Ok(int_val) = try std.bigint.BigInt.parse(text) else { return .None }
+    .Some(int_val)
+}
+
 priv fn same_value(req: Request, a: std.json.Value, b: std.json.Value) -> bool fails { dv.dax_result_comparator.Error } {
     if a.is_number() && b.is_number() {
         let .Some(x) = a.as_f64() else { fail .Rejected("float_overflow") }
         let .Some(y) = b.as_f64() else { fail .Rejected("float_overflow") }
+        if exact_integer(a) is .Some(ia) && exact_integer(b) is .Some(ib) {
+            let diff = ia.sub(ib).abs()
+            if diff.is_zero() { return true }
+            let rel_x = req.relative * x.abs()
+            let rel_y = req.relative * y.abs()
+            let rel = if rel_x > rel_y { rel_x } else { rel_y }
+            let bound = if rel > req.absolute { rel } else { req.absolute }
+            let .Some(q) = rational.Rational.from_f64(bound) else { return bound == std.f64.INFINITY }
+            return !(rational.Rational.from_bigint(diff).cmp(q) is .Greater)
+        }
         let diff = (x - y).abs()
         return x == y || diff <= req.relative * x.abs() || diff <= req.relative * y.abs() || diff <= req.absolute
     }

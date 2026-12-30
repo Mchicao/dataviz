@@ -252,94 +252,56 @@ priv fn write_book(path: str) needs { std.sys.Fs } fails { std.sys.IoError, zip.
     std.sys.Fs.write(path, modern_file([("People", people), ("Orders", orders_xml())], [])?)?
 }
 
-test "an Excel table exports to CSV with M types" {
+test "subsecond Excel timestamps are preserved in mixed columns" {
+    provide { std.sys.MemFs } {
+        let head = "<row r=\"1\">${inline("A1", "Pure")}${inline("B1", "Mixed")}</row>"
+        let r2 = "<row r=\"2\"><c r=\"A2\" s=\"1\" t=\"n\"><v>46082.000005787037</v></c><c r=\"B2\" s=\"1\" t=\"n\"><v>46082.524265046296</v></c></row>"
+        let r3 = "<row r=\"3\"><c r=\"A3\" s=\"1\" t=\"n\"><v>46082.524265046296</v></c><c r=\"B3\" s=\"1\" t=\"n\"><v>46082.25</v></c></row>"
+        let r4 = "<row r=\"4\"><c r=\"A4\" s=\"1\" t=\"n\"><v>46082.25</v></c>${inline("B4", "N/A")}</row>"
+        std.sys.Fs.write("/times.xlsx", modern_file([("Times", sheet_xml("$head$r2$r3$r4"))], [])?)?
+        let sheets = load_excel_sheets("Times", "/times.xlsx", ["Times"], 100)?
+        let .Some(table) = sheets.get_cloned("Times") else { fail packaged("missing sheet") }
+        let .TimestampMicros { values: pure } = table.data[0] else { fail packaged("expected timestamp column") }
+        assert pure == [Option<i64>.Some(1772323200500000), .Some(1772368496500000), .Some(1772344800000000)]
+        let .Utf8 { values: mixed } = table.data[1] else { fail packaged("expected utf8 column") }
+        assert mixed == [Option<str>.Some("2026-03-01 12:34:56.500"), .Some("2026-03-01 06:00:00"), .Some("N/A")]
+    }
+}
+
+test "sheets load with the type of each column" {
     provide { std.sys.MemFs } {
         write_book("/book.xlsx")?
-        let done = export_excel_table("/book.xlsx", "/out/Orders.csv", .Some("Orders$$"))?
-        assert std.sys.Fs.read_text("/out/Orders.csv")? == "Order ID,Sales,Active,Order Date,Note\n1,10.5,True,2026-03-01,alpha\n2,20.0,False,2026-03-02,\n"
-        let types: Vec<str> = []
-        for (name, m_type) in done.column_types.entries_cloned() { types.push("$name=$m_type") }
-        assert types == ["Active=type logical", "Note=type text", "Order Date=type datetime", "Order ID=Int64.Type", "Sales=type number"]
-        assert (try export_excel_table("/book.xlsx", "/out/x.csv", .Some("Gone"))) is .Err(problem) && problem.message == "No se pudo asociar la hoja 'Gone' con Excel. Disponibles: People, Orders"
+        let sheets = load_excel_sheets("Book", "/book.xlsx", ["Orders"], 2)?
+        let .Some(orders) = sheets.get_cloned("Orders") else { fail packaged("missing sheet") }
+        assert orders.columns == ["Order ID", "Sales", "Active", "Order Date", "Note"]
+        let .Int64 { values: ids } = orders.data[0] else { fail packaged("expected whole column") }
+        assert ids == [Option<i64>.Some(1), .Some(2)]
+        let .Float64 { values: amounts } = orders.data[1] else { fail packaged("expected float column") }
+        assert amounts == [Option<f64>.Some(10.5), .Some(20.0)]
+        let .Bool { values: active } = orders.data[2] else { fail packaged("expected bool column") }
+        assert active == [Option<bool>.Some(true), .Some(false)]
+        let .TimestampMicros { values: dates } = orders.data[3] else { fail packaged("expected timestamp column") }
+        assert dates == [Option<i64>.Some(1772323200000000), .Some(1772409600000000)]
+        let .Utf8 { values: notes } = orders.data[4] else { fail packaged("expected utf8 column") }
+        assert notes == [Option<str>.Some("alpha"), .None]
     }
 }
 
-priv const NEVER: str = "complete"
-
-test "the connector reads a sheet inside its limits" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
-        std.sys.Fs.make_dir_all("/data")?
-        write_book("/data/book.xlsx")?
-        let connector = LocalExcelConnector.new("/data", "book.xlsx", ConnectorOptions { sheet_name: .Some("Orders") })?
-        assert connector.sheet_info()? == ExcelSheetInfo { sheet_name: "Orders", columns: ["Order ID", "Sales", "Active", "Order Date", "Note"] }
-        let all = connector.materialize(.None, ConnectorLimits {}, || false)?
-        assert all.rows_emitted == 2 && all.stopped_reason == NEVER
-        let types: Vec<str> = []
-        for column in all.schema { types.push(column.data_type.clone()) }
-        assert types == ["int64", "float64", "boolean", "timestamp", "string"]
-        let .TimestampMicros { values } = all.batches[0].data[3] else { fail packaged("the date column has another type") }
-        assert moment_text(values[0] ?? 0) == "2026-03-01 00:00:00"
-        let limited = connector.materialize(.None, ConnectorLimits { max_rows: .Some(1), batch_size: 10 }, || false)?
-        assert limited.rows_emitted == 1 && limited.stopped_reason == "row_limit"
-        let cancelled = connector.materialize(.None, ConnectorLimits {}, || true)?
-        assert cancelled.rows_emitted == 0 && cancelled.stopped_reason == "cancelled" && cancelled.schema[0].data_type == "string"
-        let late = connector.materialize(.None, ConnectorLimits { max_seconds: .Some(0.0) }, || false)?
-        assert late.stopped_reason == "time_limit"
-        let picked = connector.materialize(.Some(["Note", "Sales"]), ConnectorLimits {}, || false)?
-        assert picked.batches[0].columns == ["Note", "Sales"]
-        let missing = try connector.materialize(.Some(["Nope", "Sales"]), ConnectorLimits {}, || false)
-        assert missing is .Err(problem) && problem.message == "requested columns not present in sheet: [\"Nope\"]"
-        assert (try connector.materialize(.None, ConnectorLimits { batch_size: 0 }, || false)).is_err()
-        assert (try connector.materialize(.None, ConnectorLimits { max_seconds: .Some(-1.0) }, || false)) is .Err(bad) && bad.message == "max_seconds must be >= 0, got -1"
-    }
-}
-
-test "formulas without a value are empty and errors stay text" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+test "formulas without a value and errors are empty" {
+    provide { std.sys.MemFs } {
         let rows = "<row r=\"1\">${inline("A1", "name")}${inline("B1", "computed")}</row><row r=\"2\">${inline("A2", "a")}<c r=\"B2\"><f>1+1</f></c></row><row r=\"3\">${inline("A3", "b")}<c r=\"B3\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c></row>"
         std.sys.Fs.write("/formula.xlsx", modern_file([("Data", sheet_xml(rows))], [])?)?
-        let found = LocalExcelConnector.new("/", "formula.xlsx", ConnectorOptions {})?.materialize(.None, ConnectorLimits {}, || false)?
-        let .Utf8 { values } = found.batches[0].data[1] else { fail packaged("the computed column has another type") }
-        assert values == [Option<str>.None, .Some("#DIV/0!")]
-    }
-}
-
-priv fn connector_refusal(path: str, options: ConnectorOptions) -> str needs { std.sys.Fs } {
-    if (try LocalExcelConnector.new("/data", path, options)) is .Err(ExcelConnectorError { message }) { message.clone() } else { "accepted" }
-}
-
-test "the connector refuses unsafe paths and files" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/data")?
-        write_book("/data/book.xlsx")?
-        for name in ["/data/legacy.xls", "/data/macro.xlsm", "/outside.xlsx"] { std.sys.Fs.write(name, std.slice.to_vec<u8>("fake"))? }
-        let refused = [
-            ("../outside.xlsx", "path escapes the connector sandbox: '../outside.xlsx'"),
-            ("/outside.xlsx", "absolute paths are forbidden: '/outside.xlsx'"),
-            ("C:\\x.xlsx", "drive letters are forbidden: 'C:\\x.xlsx'"),
-            ("\\\\host\\x.xlsx", "UNC paths are forbidden: '\\\\host\\x.xlsx'"),
-            (" ", "relative_path is empty"),
-            ("legacy.xls", "legacy .xls (BIFF) is not supported; save the workbook as .xlsx"),
-            ("macro.xlsm", "macro-enabled .xlsm workbooks are not ingested (no executable macros)"),
-            ("a.txt", "unsupported workbook extension '.txt'; expected .xlsx or .xltx"),
-            ("gone.xlsx", "workbook does not exist: gone.xlsx"),
-        ]
-        for (path, reason) in refused { assert connector_refusal(path, ConnectorOptions {}) == reason }
-        assert connector_refusal("book.xlsx", ConnectorOptions { max_file_bytes: .Some(10) }).ends_with("exceeds the configured maximum 10")
-        assert connector_refusal("book.xlsx", ConnectorOptions { batch_size: .Some(0) }) == "batch_size must be a positive int"
-        std.sys.Fs.symlink("/outside.xlsx", "/data/link.xlsx")?
-        assert connector_refusal("link.xlsx", ConnectorOptions {}) == "path escapes the connector sandbox: 'link.xlsx'"
+        let sheets = load_excel_sheets("Formula", "/formula.xlsx", ["Data"], 2)?
+        let .Some(table) = sheets.get_cloned("Data") else { fail packaged("missing sheet") }
+        let .Null { rows: empty } = table.data[1] else { fail packaged("expected empty column") }
+        assert empty == 2
     }
 }
 
 priv fn first_sheet(rows: str) -> Sheet fails { SheetFault, zip.Error } { XlsxBook.open(modern_file([("S", sheet_xml(rows))], [])?)?.sheet("S")? }
 
-test "headers must be present and unique for the connector" {
-    assert (try normalize_headers(first_sheet("")?)) is .Err(none) && none.message == "workbook sheet has no header row"
-    let twice = first_sheet("<row r=\"1\">${inline("A1", "a")}${inline("B1", " a ")}</row>")?
-    assert (try normalize_headers(twice)) is .Err(problem) && problem.message == "duplicated header 'a'; column names must be unique"
+test "repeated and missing headers get unique names" {
     let gap = first_sheet("<row r=\"1\">${inline("A1", "a")}${inline("C1", "c")}</row>")?
-    assert (try normalize_headers(gap)) is .Err(empty) && empty.message == "empty header at column 2; headers are required"
     assert pandas_headers(gap) == ["a", "Unnamed: 1", "c"]
     assert pandas_headers(first_sheet("<row r=\"1\">${inline("A1", "a")}${inline("B1", "a")}${inline("C1", "a")}</row>")?) == ["a", "a.1", "a.2"]
     assert pandas_headers(first_sheet("<row r=\"1\">${inline("A1", "a")}${inline("B1", "a")}${inline("C1", "a.1")}</row>")?) == ["a", "a.2", "a.1"]

@@ -1,0 +1,238 @@
+namespace dv.pbip_exporter
+
+priv const LAST_STOP: i64 = 9223372036854775807
+
+priv struct TabStop {
+    place: u64
+    rank: i64
+    y: f64
+    x: f64
+}
+
+priv fn comes_before(a: TabStop, b: TabStop) -> bool {
+    if a.rank != b.rank { return a.rank < b.rank }
+    if a.y != b.y { return a.y < b.y }
+    if a.x != b.x { return a.x < b.x }
+    a.place < b.place
+}
+
+pub fn with_entry(value: std.json.Value, name: str, entry: std.json.Value) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = []
+    if value is .Object { keys, values: items } {
+        for i in 0..keys.len() {
+            if keys.get(i) != name { members.push((keys.get(i).clone(), items.get(i).clone())) }
+        }
+    }
+    members.push((name.clone(), entry.clone()))
+    object_value(members)
+}
+
+pub fn tab_orders(visuals: Vec<Visual>) -> Vec<i64> {
+    let orders: Vec<i64> = []
+    let stops: Vec<TabStop> = []
+    let order: i64 = 0
+    for i in 0..visuals.len() {
+        orders.push(-1)
+        let index = whole(visuals[i].accessibility, "tab_index")
+        if index < 0 { continue }
+        let geometry = visuals[i].geometry
+        stops.push(TabStop { place: i, rank: if index == 0 { LAST_STOP } else { index }, y: geometry.y, x: geometry.x })
+        order += 1
+    }
+    stops.sort_by { a, b => if comes_before(a, b) { .Less } else if comes_before(b, a) { .Greater } else { .Equal } }
+    for stop in stops {
+        order -= 1
+        orders[stop.place] = order
+    }
+    orders
+}
+
+pub fn with_tab_order(document: std.json.Value, order: i64) -> std.json.Value {
+    with_entry(document, "position", with_entry(any_value(document, "position"), "tabOrder", int_value(order)))
+}
+
+priv fn link_properties(action: std.json.Value, pages: Vec<Page>) -> Option<std.json.Value> {
+    let kind = text(action, "kind", "page_nav")
+    let native = match kind {
+        "back" => "Back",
+        "clear_filters" => "ClearAllSlicers",
+        "apply_filters" => "ApplyAllSlicers",
+        _ => "",
+    }
+    if !native.is_empty() {
+        return .Some(property_list([("show", dv.powerbi_compiler.pbir_bool_literal(true)), ("type", dv.powerbi_compiler.pbir_text_literal(native))]))
+    }
+    if kind != "page_nav" && kind != "bookmark" { return .None }
+    let parameters = any_value(action, "parameters")
+    for key in ["show", "hide", "resets_data"] {
+        if !any_value(parameters, key).is_null() { return .None }
+    }
+    let target = text(action, "target_page_id", "")
+    for page in pages {
+        if page.page_id != target { continue }
+        return .Some(property_list([
+            ("show", dv.powerbi_compiler.pbir_bool_literal(true)), ("type", dv.powerbi_compiler.pbir_text_literal("PageNavigation")),
+            ("navigationSection", dv.powerbi_compiler.pbir_text_literal(page_hash(page.name))),
+        ]))
+    }
+    .None
+}
+
+priv fn is_group(visual: Visual) -> bool {
+    let native = text(visual.properties, "pbir_visual_type", "")
+    visual.intent == "custom_visual" && visual.bindings.is_empty() && !is_unreadable(visual)
+        && (native == "visualGroup" || (native.is_empty() && visual.title == "visualGroup"))
+}
+
+priv fn without_targets(targets: Vec<str>, omitted: Names) -> Vec<str> { [id.clone() for id in targets if !omitted.seen.contains(id)] }
+
+priv fn without_actions_of(page: PageInteraction, omitted: Names) -> PageInteraction {
+    let out = page.clone()
+    out.cross_filters = []
+    for rule in page.cross_filters {
+        if omitted.seen.contains(rule.source_visual_id) { continue }
+        let kept = rule.clone()
+        kept.target_visual_ids = without_targets(rule.target_visual_ids, omitted)
+        if rule.target_visual_ids.is_empty() || !kept.target_visual_ids.is_empty() { out.cross_filters.push(kept) }
+    }
+    out.filters = []
+    for condition in page.filters {
+        let kept = condition.clone()
+        kept.target_visual_ids = without_targets(condition.target_visual_ids, omitted)
+        if condition.is_interactive_slicer || condition.target_visual_ids.is_empty() || !kept.target_visual_ids.is_empty() { out.filters.push(kept) }
+    }
+    out
+}
+
+pub fn drop_empty_visuals(mut view: Presentation, mut interaction: Vec<Interaction>) -> Vec<Approximation> {
+    let notes: Vec<Approximation> = []
+    let sources = Names.new()
+    for source in interaction {
+        for page in source.pages {
+            for action in page.navigations { let _ = sources.claim(text(action, "trigger_source_id", "")) }
+        }
+    }
+    for p in 0..view.pages.len() {
+        let page = view.pages[p].clone()
+        let omitted = Names.new()
+        for visual in page.visuals {
+            if is_group(visual) {
+                let _ = omitted.claim(visual.visual_id)
+            } else if has_nothing_to_show(visual) && !sources.seen.contains(visual.visual_id) {
+                let _ = omitted.claim(visual.visual_id)
+                notes.push(approximation("visual", visual.visual_id, "this visual has nothing to show in Power BI; not emitted"))
+            }
+        }
+        if omitted.seen.len() == 0 { continue }
+        view.pages[p].visuals = [visual.clone() for visual in page.visuals if !omitted.seen.contains(visual.visual_id)]
+        for s in 0..interaction.len() {
+            for i in 0..interaction[s].pages.len() {
+                let earlier = interaction[s].pages[i].clone()
+                if earlier.page_id == page.page_id { interaction[s].pages[i] = without_actions_of(earlier, omitted) }
+            }
+        }
+    }
+    notes
+}
+
+priv fn button_objects(visual: Visual, goes_back: bool) -> std.json.Value {
+    let title = shown_title(visual)
+    let by_default = object_value([("id", string_value("default"))])
+    let icon = object_value([("shapeType", dv.powerbi_compiler.pbir_text_literal(if goes_back && title.is_empty() { "back" } else { "blank" }))])
+    let objects: Vec<(str, std.json.Value)> = [
+        ("icon", list_value([object_value([("properties", icon), ("selector", by_default.clone())])])),
+        ("outline", property_list([("show", dv.powerbi_compiler.pbir_bool_literal(false))])),
+    ]
+    if !title.is_empty() {
+        let label = font_properties(display_style_of(visual))
+        label.push(("text", dv.powerbi_compiler.pbir_text_literal(title)))
+        objects.push(("text", list_value([
+            object_value([("properties", object_value([("show", dv.powerbi_compiler.pbir_bool_literal(true))]))]),
+            object_value([("properties", object_value(label)), ("selector", by_default.clone())]),
+        ])))
+    }
+    object_value(objects)
+}
+
+pub struct LinkedVisual {
+    pub document: std.json.Value
+    pub slots: Vec<u64>
+    pub bookmarks: Vec<Bookmark>
+}
+
+priv fn linked_navigator(
+    document: std.json.Value, visual: Visual, actions: Vec<std.json.Value>, slots: Vec<u64>, page: Page, pages: Vec<Page>,
+) -> Option<LinkedVisual> {
+    let group = navigator_group(page, visual)
+    let linked: Vec<u64> = []
+    let bookmarks: Vec<Bookmark> = []
+    for i in 0..actions.len() {
+        let .Some(bookmark) = read_bookmark(actions[i], slots[i], visual, page, pages) else { continue }
+        let listed = bookmark.clone()
+        listed.navigator = group.clone()
+        bookmarks.push(listed)
+        linked.push(slots[i])
+    }
+    if bookmarks.is_empty() { return .None }
+    let body = with_entry(any_value(document, "visual"), "visualType", string_value("bookmarkNavigator"))
+    let drawn = with_entry(document, "visual", with_entry(body, "objects", navigator_objects(visual, group)))
+    .Some(LinkedVisual { document: drawn, slots: linked, bookmarks })
+}
+
+pub fn linked_document(
+    document: std.json.Value, visual: Visual, interaction: Vec<PageInteraction>, page: Page, pages: Vec<Page>,
+) -> Option<LinkedVisual> {
+    let actions: Vec<std.json.Value> = []
+    let slots: Vec<u64> = []
+    for source in interaction {
+        for slot in 0..source.navigations.len() {
+            if text(source.navigations[slot], "trigger_source_id", "") != visual.visual_id { continue }
+            actions.push(source.navigations[slot].clone())
+            slots.push(slot)
+        }
+    }
+    if text(visual.properties, "pbir_visual_type", "") == "bookmarkNavigator" && visual.bindings.is_empty() {
+        return linked_navigator(document, visual, actions, slots, page, pages)
+    }
+    if actions.len() != 1 { return .None }
+    let bookmarks: Vec<Bookmark> = []
+    let found = link_properties(actions[0], pages)
+    if found.is_none() && read_bookmark(actions[0], slots[0], visual, page, pages) is .Some(bookmark) {
+        found = .Some(bookmark_link(bookmark))
+        bookmarks.push(bookmark.clone())
+    }
+    let .Some(link) = found else { return .None }
+    let body = any_value(document, "visual")
+    let kind = text(body, "visualType", "")
+    if kind == "textbox" || kind == "actionButton" {
+        if !visual.bindings.is_empty() || (visual.intent != "custom_visual" && visual.intent != "text_box") { return .None }
+        body = with_entry(with_entry(body, "visualType", string_value("actionButton")), "objects", button_objects(visual, text(actions[0], "kind", "") == "back"))
+    } else if kind != "image" && kind != "shape" { return .None }
+    let containers = any_value(body, "visualContainerObjects")
+    if !any_value(containers, dv.powerbi_compiler.VC_VISUAL_LINK).is_null() { return .None }
+    let drawn = with_entry(document, "visual", with_entry(body, "visualContainerObjects", with_entry(containers, dv.powerbi_compiler.VC_VISUAL_LINK, link)))
+    .Some(LinkedVisual { document: drawn, slots, bookmarks })
+}
+
+priv fn first_properties(entries: Vec<std.json.Value>) -> std.json.Value {
+    if entries.is_empty() { .Null } else { any_value(entries[0], "properties") }
+}
+
+pub fn with_page_picture(document: std.json.Value, page: Page) -> std.json.Value {
+    let picture = any_value(page.properties, "image")
+    let .Some(name) = picture_resource(picture) else { return document.clone() }
+    let drawn = object_value(picture_objects(name, text(picture, "fit", "")))
+    let opacity = std.f64.max(0.0, std.f64.min(real(picture, "opacity", 1.0), 1.0))
+    let hidden_share = std.f64.round((1.0 - opacity) * 100.0).to_i64()
+    let shown = object_value([
+        ("name", dv.powerbi_compiler.pbir_text_literal(name)),
+        ("url", any_value(first_properties(values(drawn, "general")), "imageUrl")),
+        ("scaling", any_value(first_properties(values(drawn, "imageScaling")), "imageScalingType")),
+    ])
+    let transparency = dv.powerbi_compiler.pbir_literal_expr("${hidden_share}D")
+    let objects = any_value(document, "objects")
+    let earlier = first_properties(values(objects, dv.powerbi_compiler.PAGE_BACKGROUND))
+    let properties = with_entry(with_entry(earlier, "image", object_value([("image", shown)])), "transparency", transparency)
+    let background = list_value([object_value([("properties", properties)])])
+    with_entry(document, "objects", with_entry(objects, dv.powerbi_compiler.PAGE_BACKGROUND, background))
+}

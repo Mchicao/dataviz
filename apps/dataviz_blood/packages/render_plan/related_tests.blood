@@ -24,9 +24,34 @@ test "related tables need one path with one row at every step" {
     assert related("{\"Sales\":[\"Date\"]}", [linked("Sales", "Date", one, "single")])? == "none"
 }
 
+priv fn shared_link(from: str, to: str, cross_filter: str, rest: str) -> std.json.Value fails { Failure } {
+    json("{\"from_entity\":\"$from\",\"to_entity\":\"$to\",\"cross_filter\":\"$cross_filter\",$rest}")?
+}
+
+priv fn bridged(links: Vec<std.json.Value>) -> str { if bridged_lookups(links) is .Some(found) { found.encode() } else { "none" } }
+
+test "a two way table is bridged through one shared table" {
+    let keyed = "\"to_fields\":[\"k\"],\"from_fields\":[\"k\"],\"cardinality\":\"many_to_one\""
+    let plan = shared_link("Plan", "Month", "single", keyed)?
+    let date = shared_link("Date", "Month", "both", keyed)?
+    assert bridged([plan.clone(), date.clone()]) == "{\"Plan\":[\"Date\"]}"
+    assert bridged([plan.clone(), shared_link("Date", "Month", "single", keyed)?]) == "none"
+    assert bridged([plan.clone(), date.clone(), date.clone()]) == "none"
+    assert bridged([plan.clone(), date.clone(), shared_link("Plan", "Week", "single", keyed)?, shared_link("Date", "Week", "both", keyed)?]) == "none"
+    for rest in [
+        "\"to_fields\":[\"k\"],\"from_fields\":[\"k\"],\"cardinality\":\"many_to_many\"",
+        "$keyed,\"join_key_mode\":\"date_part\"",
+        "\"to_fields\":[\"k\"],\"from_fields\":[\"k\",\"l\"],\"cardinality\":\"many_to_one\"",
+    ] {
+        assert bridged([shared_link("Plan", "Month", "single", rest)?, date.clone()]) == "none"
+    }
+}
+
+priv fn table_reach() -> std.json.Value fails { Failure } { json("{\"Date\":[],\"Order\":[\"Sales\"],\"Other\":[],\"Pick\":[],\"Sales\":[\"Date\",\"Order\"]}")? }
+
 priv fn driving(sources: Vec<str>, groups: Vec<str>, lookups: str) -> str fails { Failure } {
     let pair = json("{\"Order\":[\"Sales\"],\"Sales\":[\"Order\"]}")?
-    related_source(names(sources), names(sources), names(groups), json(lookups)?, pair) ?? "none"
+    related_source(names(sources), names(sources), names(groups), disconnected(names(groups), names(["Date", "Pick", "Sales"]), table_reach()?), json(lookups)?, pair) ?? "none"
 }
 
 test "the measured table drives a query over related tables" {
@@ -36,8 +61,13 @@ test "the measured table drives a query over related tables" {
     assert driving(["Order", "Sales"], ["Order", "Sales"], "{}")? == "none"
     let pair = json("{\"Order\":[\"Sales\"],\"Sales\":[\"Order\"]}")?
     for read in [names(["Order"]), names([])] {
-        assert related_source(names(["Order", "Sales"]), read, names(["Order"]), json("{}")?, pair) == .Some("Order")
+        assert related_source(names(["Order", "Sales"]), read, names(["Order"]), names([]), json("{}")?, pair) == .Some("Order")
     }
+    assert driving(["Pick", "Sales"], ["Pick"], "{}")? == "Sales"
+    assert driving(["Pick", "Sales"], ["Pick", "Sales"], "{}")? == "none"
+    assert driving(["Pick", "Sales"], [], "{}")? == "none"
+    assert driving(["Other", "Sales"], ["Other"], "{}")? == "none"
+    assert driving(["Date", "Order"], ["Date"], "{}")? == "none"
     assert driving(["Date", "Order", "Sales"], ["Date", "Order"], "{}")? == "none"
     assert driving(["Date", "Order", "Sales"], ["Date", "Order"], "{\"Sales\":[\"Date\"]}")? == "Sales"
 }
@@ -60,7 +90,8 @@ priv fn related_query(native: str, bindings: Vec<str>, conditions: Vec<str>) -> 
         entity("Order", "${plain_field("Number")},${plain_field("Amount")}"), entity("Sales", "${plain_field("Amount")},${plain_field("Kind")}"),
     ]
     let label = node("literal", "", "", "", "").replace("\"value\":null", "\"value\":\"Last Full Month: 2013-Dec\"")
-    let metrics: Vec<str> = [owned_metric("Total", "Sales", summed("Sales")), owned_metric("Ordered", "Order", summed("Order")), owned_metric("Label", "Sales", label)]
+    let selected = node("modify", "selected_value", "", "", "${node("field_ref", "Text", "Notes", "", "")},$label")
+    let metrics: Vec<str> = [owned_metric("Total", "Sales", summed("Sales")), owned_metric("Ordered", "Order", summed("Order")), owned_metric("Label", "Sales", label), owned_metric("Picked", "Sales", selected)]
     let base = source_of(Synthetic {
         entities: std.text.join(tables, ","), metrics: std.text.join(metrics, ","),
         presentation: page("table", "{\"pbir_visual_type\":\"$native\"}", std.text.join(bindings, ",")),
@@ -83,6 +114,13 @@ test "related tables are read only when no other query exists" {
 
 priv fn condition_on(id: str, target: str, operator: str) -> str {
     "{\"filter_id\":\"$id\",\"scope\":\"visual\",\"target_visual_ids\":[\"regions\"],\"target_field\":\"$target\",\"operator\":\"$operator\",\"values\":[1]}"
+}
+
+test "a standalone selected value reads only the parameter table" {
+    let filters: Vec<str> = [condition_on("a", "Order.Number", "equals"), condition_on("b", "Notes.Text", "equals")]
+    let query = related_query("textbox", [bound_field("Picked", "value")], filters)?
+    assert shows(query, "from_datasource", "\"Notes\"")? && shows(query, "group_by", "[]")?
+    assert array(query, "filters").len() == 1 && shows(query, "filters/0/expression/name", "\"Text\"")?
 }
 
 test "a constant measure gives one row whatever the filters" {

@@ -79,13 +79,73 @@ pub fn related_lookups(lookups: std.json.Value, active_relationships: Vec<Relati
     if any { .Some(finish(move related)) } else { .None }
 }
 
-pub fn related_source(sources: std.BTreeMap<str, ()>, read: std.BTreeMap<str, ()>, groups: std.BTreeMap<str, ()>, lookups: std.json.Value, related: std.json.Value) -> Option<str> {
+priv struct BridgeEnd {
+    table: str
+    two_way: bool
+}
+
+pub fn bridged_lookups(active_relationships: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let links = std.BTreeMap.new<(str, str), u64>()
+    let linked = std.BTreeMap.new<str, Vec<BridgeEnd>>()
+    for link in active_relationships {
+        let from = text(link, "from_entity").to_owned()
+        let bridge = text(link, "to_entity").to_owned()
+        let ends = table_pair(from, bridge)
+        links.insert(ends.clone(), (links.get_cloned(ends) ?? 0) + 1)
+        let one_key = array(link, "from_fields").len() == 1 && array(link, "to_fields").len() == 1
+        if one_key && text(link, "cardinality") == "many_to_one" && text(link, "join_key_mode") != "date_part" {
+            let known = linked.remove(bridge) ?? []
+            known.push(BridgeEnd { table: from.clone(), two_way: text(link, "cross_filter") == "both" })
+            linked.insert(bridge.clone(), move known)
+        }
+    }
+    let found = std.BTreeMap.new<str, std.BTreeMap<str, u64>>()
+    for (bridge, tables) in linked.entries_cloned() {
+        let once = [end.clone() for end in tables if links.get_cloned(table_pair(end.table, bridge)) == .Some(1)]
+        for fact in once {
+            for other in once {
+                if !other.two_way || other.table == fact.table { continue }
+                let known = found.remove(fact.table) ?? std.BTreeMap.new<str, u64>()
+                known.insert(other.table.clone(), (known.get_cloned(other.table) ?? 0) + 1)
+                found.insert(fact.table.clone(), move known)
+            }
+        }
+    }
+    let bridged = members()
+    let any = false
+    for (fact, tables) in found.entries_cloned() {
+        let names: Vec<std.json.Value> = []
+        for (name, bridges) in tables.entries_cloned() {
+            if bridges == 1 { names.push(text_json(name)) }
+        }
+        if names.is_empty() { continue }
+        any = true
+        put(mut bridged, fact, list_json(move names))
+    }
+    if any { .Some(finish(move bridged)) } else { .None }
+}
+
+priv fn stands_alone(filter_reach: std.json.Value, table: str) -> bool {
+    let .Some(reach) = filter_reach.get_view(table) else { return false }
+    if !reach.is_array() || reach.len() != 0 { return false }
+    if filter_reach is .Object { keys, .. } {
+        for i in 0..keys.len() { if looks_up(filter_reach, keys.get(i), table) { return false } }
+    }
+    true
+}
+
+pub fn disconnected(groups: std.BTreeMap<str, ()>, used: std.BTreeMap<str, ()>, filter_reach: std.json.Value) -> std.BTreeMap<str, ()> {
+    name_set([name.clone() for name in groups.keys_cloned() if used.contains(name) && stands_alone(filter_reach, name)])
+}
+
+pub fn related_source(sources: std.BTreeMap<str, ()>, read: std.BTreeMap<str, ()>, groups: std.BTreeMap<str, ()>, apart: std.BTreeMap<str, ()>, lookups: std.json.Value, related: std.json.Value) -> Option<str> {
     let measured = [name.clone() for name in read.keys_cloned() if !groups.contains(name)]
+    let joined = [name.clone() for name in sources.keys_cloned() if measured.is_empty() || !apart.contains(name)]
     let found: Vec<str> = []
-    for fact in sources.keys_cloned() {
+    for fact in joined {
         if !measured.is_empty() && !measured.contains(fact) { continue }
         let covers = true
-        for other in sources.keys_cloned() {
+        for other in joined {
             if other != fact && !looks_up(lookups, fact, other) && !looks_up(related, fact, other) { covers = false }
         }
         if covers { found.push(fact.clone()) }
@@ -114,6 +174,28 @@ pub fn reads_rows_only(filters: Vec<std.json.Value>) -> bool {
         }
     }
     true
+}
+
+pub const HIDDEN_RANKING: str = "ranking by a field outside the visual has no exact query translation"
+
+pub fn is_hidden_ranking_exact(query: std.json.Value) -> bool {
+    let filters = array(query, "filters")
+    let hidden = false
+    let is_owned = true
+    let aggregates: u64 = 0
+    for filter in filters {
+        if reads_rows_only([filter.clone()]) { continue }
+        aggregates += 1
+        let rank = member_copy(filter, "expression")
+        if text(rank, "kind") != "modify" || text(rank, "name") != "rank_desc" { continue }
+        let children = array(rank, "children")
+        let is_shown = false
+        for group in array(query, "group_by") { if equal(group, children[0]) { is_shown = true } }
+        if is_shown { continue }
+        hidden = true
+        for field in array(children[1], "children") { if text(field, "entity") != text(query, "from_datasource") { is_owned = false } }
+    }
+    !hidden || (is_owned && aggregates == 1 && query.get_view("facts").is_none())
 }
 
 pub fn constant_value(value: std.json.Value) -> std.json.Value { expression_node("modify", "all_selected", "", [value.clone()]) }

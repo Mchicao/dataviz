@@ -96,6 +96,19 @@ describe('upload link', () => {
     await expect(screen.findByRole('heading', { name: 'File uploaded' })).resolves.toBeTruthy();
   });
 
+  it('shows the service message for unknown errors and clears a rejected package', async () => {
+    serve(details(), () => reply({ error: 'NEW_CODE', message: 'Check the source.' }, 422),
+      () => reply({ error: 'MIGRATION_INPUT_ARCHIVE', message: 'Invalid ZIP.' }, 422));
+    open();
+    await choose(workbook());
+    fireEvent.click(button('Upload'));
+    expect((await screen.findByRole('alert')).textContent).toBe('The upload did not complete. Check the source.');
+    fireEvent.click(button('Retry'));
+    await screen.findByText(/The package cannot be read/);
+    expect(button('Upload').disabled).toBe(true);
+    expect(screen.getByRole('alert').textContent).not.toContain('Invalid ZIP.');
+  });
+
   it('closes when the link expires during upload and clears a server-rejected file', async () => {
     serve(details(), () => reply({ error: 'UPLOAD_CONTENT_INVALID' }, 400), () => reply({ error: 'UPLOAD_LINK_INVALID' }, 403));
     open();

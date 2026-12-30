@@ -1,16 +1,11 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  VisualAuthoringEditor,
-  addVisual,
-  applyOps,
-  createAuthoringDocument,
-  createVisual,
-  getHeadVersion,
-  loadDraft,
-  materializeVisuals,
-  planAgentProposal,
-} from '../src/authoring';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { addVisual, materializeVisuals } from '../src/authoring/visualOperations';
+import { applyOps, getHeadVersion } from '../src/authoring/versioning';
+import { createAuthoringDocument, createVisual } from '../src/authoring/seed';
+import { loadDraft } from '../src/authoring/storage';
+import { planAgentProposal } from '../src/authoring/agent';
 
 afterEach(() => {
   cleanup();
@@ -18,6 +13,27 @@ afterEach(() => {
 });
 
 describe('Atajos y mensajes del editor', () => {
+  it('plans on the selected page and cannot apply the proposal to another page', async () => {
+    window.localStorage.setItem('dataviz-demo-lang', 'es');
+    render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} storageKey="pages" />);
+    const click = async (name: string) => fireEvent.click(await screen.findByRole('button', { name }));
+    await click('Agregar un KPI');
+    await click('Agregar página');
+    await click('Agregar un KPI');
+    fireEvent.click(screen.getByRole('tab', { name: 'Canvas' }));
+    await click('Mejora el contraste');
+    expect(screen.getByText('Vista previa, sin aplicar')).toBeTruthy();
+    expect(screen.queryByText(/cannot update visual/)).toBeNull();
+    fireEvent.click(screen.getByRole('tab', { name: 'Página 2' }));
+    expect(screen.queryByText('Vista previa, sin aplicar')).toBeNull();
+    fireEvent.click(screen.getByRole('tab', { name: 'Canvas' }));
+    await click('Mejora el contraste');
+    await click('Aplicar propuesta');
+    const pages = getHeadVersion(loadDraft(window.localStorage, 'pages')!).presentation_ir.pages;
+    expect(pages[0].visuals[0].style.primary_color).toBe('#0b6bcb');
+    expect(pages[1].visuals[0].style.primary_color).not.toBe('#0b6bcb');
+  });
+
   it('los atajos del canvas no editan desde controles de otros paneles', () => {
     render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} />);
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));

@@ -57,14 +57,18 @@ priv fn blended_workbook() -> str {
     "<workbook>${trimmed(BLENDED_SOURCES)}<worksheets>${std.text.join(sheets, "")}</worksheets></workbook>"
 }
 
-priv fn compiled_workbook(xml: str) -> dv.service_migration.SourceAstCompilation needs { dv.service_migration.TableauImport, dv.service_migration.SourceAstCompiler } fails { dv.service_core.ServiceError } {
+priv fn imported_workbook(xml: str) -> dv.service_migration.SourceAst needs { dv.service_migration.TableauImport } fails { dv.service_core.ServiceError } {
     let provenance = dv.service_migration.Provenance.new("book.twb", "a".repeat(64), "tableau")
     let request = object([
         ("protocol", quoted("dataviz.tableau_import.v1")), ("xml", quoted(trimmed(xml))), ("workbook_name", quoted("book")), ("source_name", quoted("book.twb")),
         ("provenance", provenance.to_value()),
     ])
     let imported = dv.service_migration.TableauImport.import_request(std.bytes.of_str(request.encode())) catch { problem => fail internal(problem.code) }
-    let document = dv.service_migration.SourceAst.from_value(imported) catch { problem => fail internal(problem.message) }
+    dv.service_migration.SourceAst.from_value(imported) catch { problem => fail internal(problem.message) }
+}
+
+priv fn compiled_workbook(xml: str) -> dv.service_migration.SourceAstCompilation needs { dv.service_migration.TableauImport, dv.service_migration.SourceAstCompiler } fails { dv.service_core.ServiceError } {
+    let document = imported_workbook(xml)?
     dv.service_migration.SourceAstCompiler.compile_source_ast(document)?
 }
 
@@ -118,7 +122,7 @@ test "blended sheets read each source on its own" {
     }
     let report = field(output.capability_report, "capabilities").encode()
     assert report.contains("by a field that is not in the view") && report.contains("without adding it up")
-    assert !report.contains("outside the executable neutral grammar")
+    assert !report.contains("has no exact equivalent")
 }
 
 priv fn long_choice(count: u64) -> str {
@@ -133,6 +137,8 @@ priv fn chosen(expression: std.json.Value, pick: str) -> str {
         "conditional" => if chosen(children[0], pick) == "true" { chosen(children[1], pick) } else { chosen(children[2], pick) },
         "binary" => if is_text(expression, "op", "or") {
             if chosen(children[0], pick) == "true" { "true" } else { chosen(children[1], pick) }
+        } else if is_text(expression, "op", "and") {
+            chosen(children[1], pick)
         } else {
             "${field(children[1], "value").encode() == pick}"
         },
@@ -168,6 +174,98 @@ test "blended sheets link columns the workbook only lists and follow aliases" {
     assert field(named_in(output.render_plan, "visuals", "Blended"), "query").is_object()
 }
 
+priv fn aliases_named(key: str) -> Vec<Alias> { [Alias { key: quoted("$key$n"), label: quoted("Label $n") } for n in 0..60u64] }
+
+test "repeated references share the blend budget" {
+    let leaf = expression_of("measure_ref", "Leaf", "", [])
+    let root = expression_of("binary", "", "", [leaf.clone(), leaf])
+    let model = std.json.Value.parse("{'metrics':[{'entity':'ds','name':'Leaf','expression':{'kind':'agg','name':'sum','children':[{'kind':'literal'}]}}]}".replace("'", "\""))?
+    let remaining: u64 = 13
+    assert is_aggregated(model, "ds", root, 0, mut remaining)
+    assert !is_aggregated(model, "ds", root, 0, mut remaining)
+    assert !is_row_level(model, "ds", expression_of("literal", "", "", []), 0, mut remaining)
+}
+
+test "many aliases stay shallow and read the same values" {
+    let read = column_ref("Targets", "Region", "string")
+    let right = matched(read, aliases_named("ours"), aliases_named("theirs"))
+    assert nesting(right) <= 20
+    for n in [0u64, 1, 29, 30, 59] {
+        assert chosen(right, "\"theirs$n\"") == "\"ours$n\"" && chosen(right, "\"Label $n\"") == "\"ours$n\""
+        assert chosen(right, "\"ours$n\"") == "null"
+    }
+    assert chosen(right, "\"other\"") == "Region"
+    let has_empty_choice = false
+    walk_expression(right, { node =>
+        if is_kind(node, "conditional") {
+            let empty: Vec<std.json.Value> = [answer.clone() for answer in items(node, "children") if is_kind(answer, "literal") && is_null_field(answer, "value")]
+            has_empty_choice = has_empty_choice || empty.len() > 1
+        }
+    })
+    assert !has_empty_choice
+    assert dv.json.same(matched(read, [], []), read)
+}
+
+test "measures keep their default format in the stored model" {
+    let currency = std.text.replace(WORKBOOK, "<column name='[Sales]'", "<column default-format='c&quot;$$&quot;#,##0' name='[Sales]'")
+    let workbook = std.text.replace(currency, "<column name='[Double]'", "<column default-format='*00000' name='[Double]'")
+    let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(workbook)? }
+    let formats = ["${text(metric, "name")} ${text(metric, "format_string")}" for metric in items(output.semantic_model, "metrics")]
+    assert formats == ["Sales \"$$\"#,##0", "Double "]
+}
+
+test "a calculation without a formula only loses itself" {
+    let blank = "<column name='[Blank]' datatype='real' role='measure' type='quantitative'><calculation class='tableau' formula=''/></column></datasource></datasources>"
+    let workbook = std.text.replace(WORKBOOK, "</datasource></datasources>", blank)
+    let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(workbook)? }
+    assert [text(metric, "name") for metric in items(output.semantic_model, "metrics")] == ["Sales", "Double"]
+    assert field(output.capability_report, "capabilities").encode().contains("Empty Tableau calculation cannot be executed")
+    assert field(named_in(output.render_plan, "visuals", "Highest"), "query").is_object()
+}
+
+test "blended panes follow the measure that replaces their pill" {
+    let used = "<datasources><datasource name='Sales'/><datasource name='Targets'/></datasources><datasource-dependencies datasource='Targets'><column-instance column='[Region]' derivation='None' name='[none:Region:nk]' type='nominal'/><column-instance column='[Goal]' derivation='Sum' name='[sum:Goal:qk]' type='quantitative'/></datasource-dependencies><datasource-dependencies datasource='Sales'/>"
+    let style = "<style><style-rule element='axis'><encoding attr='space' class='0' field='[Sales].[sum:Amount:qk]' field-type='quantitative' fold='true' scope='rows' type='space'/></style-rule></style>"
+    let layers = "<panes><pane><mark class='Automatic'/></pane><pane id='1' y-axis-name='[Targets].[sum:Goal:qk]'><mark class='Line'/></pane><pane id='2' y-axis-name='[Sales].[sum:Amount:qk]'><mark class='Bar'/></pane></panes>"
+    let dual = "<worksheet name='Dual'><table><view>$used</view>$style$layers<rows>([Targets].[sum:Goal:qk] + [Sales].[sum:Amount:qk])</rows><cols>[Sales].[none:Region:nk]</cols></table></worksheet>"
+    let line = "<panes><pane><mark class='Automatic'/><encodings><lod column='[Targets].[sum:Goal:qk]'/></encodings><reference-line axis-column='[Sales].[sum:Amount:qk]' value-column='[Targets].[sum:Goal:qk]'/></pane></panes>"
+    let bullet = "<worksheet name='Bullet'><table><view>$used</view>$line<rows>[Sales].[none:Region:nk]</rows><cols>[Sales].[sum:Amount:qk]</cols></table></worksheet>"
+    let amount = "<column name='[Amount]' datatype='real' role='measure' type='quantitative'/>"
+    let own_goal = "$amount${std.text.replace(amount, "Amount", "Goal")}"
+    let workbook = std.text.replace(std.text.replace(blended_workbook(), "</worksheets>", "$dual$bullet</worksheets>"), amount, own_goal)
+    let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(workbook)? }
+    for (name, kind, role) in [("Dual", "combo", "comparison_metric"), ("Bullet", "bullet", "target_metric")] {
+        let visual = named_in(output.render_plan, "visuals", name)
+        assert text(visual, "kind") == kind
+        assert text(field(visual, "data_roles"), "y_axis") == "measure:Amount" && text(field(visual, "data_roles"), role) == "measure:Goal (Targets)"
+    }
+}
+
+test "blended sheets read names with colons whole" {
+    for colon in [": ", ":"] {
+        let regions = std.text.replace(blended_workbook(), "Region", "Sales${colon}Region")
+        let goals = std.text.replace(regions, "Goal", "Goal${colon}Plan")
+        let workbook = std.text.replace(goals, "Attainment", "Goal${colon}Attainment")
+        let by_region = "<rows>[Sales].[none:Sales${colon}Region:nk]</rows><cols>[Sales].[usr:Goal"
+        assert workbook.contains(by_region)
+        let apart = std.text.replace(workbook, by_region, "<rows>[Sales].[none:Product:nk]</rows><cols>[Sales].[usr:Goal")
+        for (source, reason) in [(workbook, ""), (apart, "link")] {
+            let document = provide { dv.service_migration.TableauImport.Live } { imported_workbook(source)? }
+            let model = provide { std.Log.Null } { compiled_model(document)? }
+            let lowered = lower_sheets(document, model)
+            let pages = std.BTreeMap.new<str, std.json.Value>()
+            for node in lowered.document.root.children { if node.kind == "page" { pages.insert(node.name.clone(), node.attributes.clone()) } }
+            let blended = pages.get_cloned("Blended") ?? std.json.Value.Null
+            let mixed = pages.get_cloned("Mixed") ?? std.json.Value.Null
+            assert field(blended, "columns") == texts(["usr:Goal${std.text.replace(colon, ":", " ")}Plan (Targets):qk"]) && !has(blended, "blend_unavailable")
+            assert field(mixed, "blended_sources") == texts(["Targets"]) && text(mixed, "blend_unavailable") == reason
+        }
+    }
+    for (name, expected) in [("[ds].[none:Goal: Plan:nk]", "Goal: Plan"), ("[Goal: Plan]", "Goal: Plan"), ("[ds].[pcto:sum:Sales:qk]", "Sales")] {
+        assert logical_field_name(name) == expected
+    }
+}
+
 test "blended sheets without a common field are refused" {
     let workbook = std.text.replace(blended_workbook(), "<datasource name='Targets'>\n$REGION_COLUMN", "<datasource name='Targets'>")
     let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(workbook)? }
@@ -184,6 +282,7 @@ test "sheets keep their numbers and buttons in the stored plan" {
     assert highest.len() == 1 && text(highest[0], "name") == "max" && highest[0].encode().contains("\"value\":2")
     assert measures_of(stored, "Listed").len() == 2
     let filters = field(field(named_in(output.render_plan, "visuals", "Main::Lowest"), "query"), "filters").encode()
+    assert filters.contains("\"op\":\"eq\"") && filters.contains("\"values\":[true]")
     assert filters.contains("Sales (range or empty)")
     for plan in [output.render_plan.clone(), stored] {
         let rule: std.json.Value = .Null
@@ -193,6 +292,84 @@ test "sheets keep their numbers and buttons in the stored plan" {
         assert text(rule, "target") == "Highest"
         let button = named_in(plan, "visuals", text(rule, "source"))
         assert text(button, "title") == "See more" && field(button, "query").is_null()
+    }
+}
+
+test "a sheet with parameters still names its source" {
+    let document = provide { dv.service_migration.TableauImport.Live } { imported_workbook(WORKBOOK)? }
+    let sheets = sheets_of(document)
+    let other = sheets.datasources[0].clone()
+    other.name = "other"
+    sheets.datasources.push(other)
+    for i in 0..sheets.worksheets.len() {
+        sheets.worksheets[i].attributes = with(sheets.worksheets[i].attributes, "datasources", texts(["ds", "Parameters"]))
+    }
+    assert datasource_for(sheets, "Lowest") == "ds"
+}
+
+test "year and include keep their input expressions" {
+    let metrics = std.BTreeMap.new<str, std.json.Value>()
+    let day = expression_of("field_ref", "Day", "", [])
+    let body = expression_of("lod", "include", "", [day.clone()])
+    metrics.insert("Value", object([("expression", body.clone())]))
+    let year = bound_expression(day, .Some("year"), metrics)?
+    assert is_kind(year, "func") && is_text(year, "name", "year") && dv.json.same(items(year, "children")[0], day)
+    let total = bound_expression(expression_of("measure_ref", "Value", "", []), .Some("sum"), metrics)?
+    assert is_kind(total, "agg") && is_text(total, "name", "sum") && dv.json.same(items(total, "children")[0], body)
+}
+
+test "membership zones add a control for the set target" {
+    let xml = std.text.replace(WORKBOOK, "</zones>", "<zone id='3' type-v2='setmembership' param='[ds].[Chosen]'/></zones>")
+    let document = provide { dv.service_migration.TableauImport.Live } { imported_workbook(xml)? }
+    let sheets = sheets_of(document)
+    sheets.set_targets.insert(target_key("ds", "Chosen"), "Region")
+    let found = false
+    for node in document.root.children {
+        if node.name != "Main" { continue }
+        let attrs = untagged(dashboard_attributes(sheets, node)?)?
+        for control in items(attrs, "controls") {
+            if is_text(control, "field", "Region") && is_text(control, "set_parameter", "Chosen") && is_text(control, "datasource", "ds") { found = true }
+        }
+    }
+    assert found
+}
+
+test "calculations name the source that owns them" {
+    let document = provide { dv.service_migration.TableauImport.Live } { imported_workbook(WORKBOOK)? }
+    let calculations: Vec<std.json.Value> = []
+    add_calculations(document.root, "", 0, source_names(document), mut calculations)?
+    let matches = [item.encode() for item in calculations if logical_field_name(filled_text(item, "name")) == "Double"]
+    assert matches.len() == 1
+    assert matches[0].contains("[[\"string\",\"owner\"],[\"string\",\"ds\"]]")
+}
+
+test "top filters reach the stored plan only when they count members" {
+    for units in ["records", "percent"] {
+        let filter = "<filter class='categorical' column='[ds].[none:Region:nk]'><groupfilter count='3' end='top' function='end' units='$units'><groupfilter direction='DESC' expression='SUM([Sales])' function='order'><groupfilter function='level-members' level='[none:Region:nk]'/></groupfilter></groupfilter></filter>"
+        let workbook = std.text.replace(WORKBOOK, "<datasource-dependencies datasource='ds'/></view>", "<datasource-dependencies datasource='ds'/>$filter</view>")
+        let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(workbook)? }
+        let is_applied = units == "records"
+        for plan in [output.render_plan.clone(), stored_plan(output)?] {
+            let filters = field(field(named_in(plan, "visuals", "Highest"), "query"), "filters").encode()
+            assert filters.contains("rank_desc") == is_applied
+        }
+        let report = field(output.capability_report, "capabilities").encode()
+        assert report.contains("cannot be ranked exactly") != is_applied
+    }
+}
+
+test "relative weeks follow the first day of the datasource" {
+    let filter = "<datasource-dependencies datasource='ds'/><filter class='relative-date' column='[ds].[none:Day:qk]' first-period='0' last-period='0' period-type='week'/></view>"
+    let sheets = std.text.replace(WORKBOOK, "<datasource-dependencies datasource='ds'/></view>", filter)
+    for options in ["", "<date-options start-of-week='monday'/>"] {
+        let workbook = std.text.replace(sheets, "</datasource></datasources>", "$options<column name='[Day]' datatype='date' role='dimension' type='ordinal'/></datasource></datasources>")
+        let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(workbook)? }
+        let unit = if options.is_empty() { "calendar_week" } else { "calendar_week_monday" }
+        for plan in [output.render_plan.clone(), stored_plan(output)?] {
+            let filters = items(field(named_in(plan, "visuals", "Highest"), "query"), "filters")
+            assert filters.len() == 1 && is_text(filters[0], "op", "relative_date")
+            assert field(filters[0], "values").encode() == "[\"periods\",0,\"$unit\",0]"
+        }
     }
 }
 
@@ -271,4 +448,42 @@ test "tagged mappings keep the first place and the last value of a repeated key"
     let raw = "['mapping',[[['string','a'],['integer','1']],[['string','b'],['null',null]],[['string','a'],['sequence',[['boolean',true]]]]]]"
     assert untagged(std.json.Value.parse(raw.replace("'", "\""))?)?.encode() == "{\"a\":[true],\"b\":null}"
     assert (try untagged(std.json.Value.parse("[\"mapping\",[[[\"string\",\"a\"]]]]")?)).is_err()
+}
+
+priv const STYLED_ZONES: str = "<zone id='3' type-v2='title' x='0' y='90000' w='100000' h='10000'><formatted-text><run bold='true' fontsize='18'>Overview</run></formatted-text><zone-style><format attr='background-color' value='#dfedeb'/><format attr='padding' value='6'/></zone-style></zone><zone id='4' type-v2='text' x='0' y='80000' w='1000' h='1000'><formatted-text><run bold='true'>Select a region from the list</run></formatted-text></zone></zones>"
+
+test "reference lines reach the stored presentation" {
+    let view = "<datasource-dependencies datasource='ds'/></view>"
+    let line = "<panes><pane><mark class='Bar'/><reference-line axis-column='[ds].[max:Double:qk]' formula='average' id='refline0' label-type='automatic' scope='per-table' value-column='[ds].[max:Double:qk]'/></pane></panes>"
+    let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(WORKBOOK.replace(view, "$view$line"))? }
+    let page = named_in(output.presentation_ir, "pages", "Highest")
+    let lines = items(field(items(page, "visuals")[0], "properties"), "reference_lines")
+    assert lines.len() == 1
+    assert text(lines[0], "compute") == "average" && text(lines[0], "scope") == "table"
+}
+
+test "authored looks reach the stored plan" {
+    let workbook = WORKBOOK.replace("</zones>", STYLED_ZONES)
+    let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(workbook)? }
+    let page = named_in(output.presentation_ir, "pages", "Main")
+    let title: std.json.Value = .Null
+    let note: std.json.Value = .Null
+    let plain: std.json.Value = .Null
+    for visual in items(page, "visuals") {
+        if is_text(visual, "visual_id", "Main::title_2") { title = visual.clone() }
+        if is_text(visual, "visual_id", "Main::text_3") { note = visual.clone() }
+        if is_text(visual, "visual_id", "Main::Lowest") { plain = visual.clone() }
+    }
+    assert text(title, "title") == "Overview"
+    let drawn = field(field(title, "properties"), "display_style")
+    assert names_of(drawn).len() == 3
+    assert text(drawn, "background_color") == "#DFEDEB" && field(drawn, "bold").encode() == "true" && field(drawn, "font_size_pt").encode() == "18.0"
+    assert field(field(title, "geometry"), "padding").encode() == "[6.0,6.0,6.0,6.0]"
+    assert text(field(title, "style"), "background_color") == "#DFEDEB" && text(field(title, "style"), "primary_color") == "#111827"
+    assert field(note, "properties").encode() == "{\"display_style\":{\"bold\":true}}"
+    assert field(plain, "style").encode() == default_theme().encode() && field(plain, "properties").encode() == "{}"
+    for plan in [output.render_plan.clone(), stored_plan(output)?] {
+        let properties = field(named_in(plan, "visuals", "Main::title_2"), "properties")
+        assert names_of(properties).len() == 3 && text(properties, "background_color") == "#DFEDEB"
+    }
 }

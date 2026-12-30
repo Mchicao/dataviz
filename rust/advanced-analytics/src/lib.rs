@@ -6,11 +6,10 @@ mod linalg;
 mod plan;
 mod stats;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub const PROTOCOL: &str = "dataviz.advanced_analytics.v1";
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn execute(request: &Value) -> Result<Value, &'static str> {
     let request = request.as_object().ok_or("invalid_request")?;
@@ -23,39 +22,18 @@ pub fn execute(request: &Value) -> Result<Value, &'static str> {
     }
 }
 
-pub fn run(bytes: &[u8]) -> Vec<u8> {
-    let response = if bytes.len() > MAX_INPUT_BYTES {
-        json!({"protocol": PROTOCOL, "status": "rejected", "reason": "input_budget"})
-    } else {
-        let limits = dataviz_json::Limits {
-            max_depth: 32,
-            max_nodes: 2_000_000,
-            max_string: 4096,
-            max_number_len: 64,
-        };
-        match dataviz_json::parse_with(bytes, &limits, &dataviz_json::Policy::DEFAULT) {
-            Err(reason) => json!({"protocol": PROTOCOL, "status": "rejected", "reason": reason}),
-            Ok(request) => match execute(&request) {
-                Ok(result) => json!({"protocol": PROTOCOL, "status": "ok", "result": result}),
-                Err(reason) => {
-                    json!({"protocol": PROTOCOL, "status": "rejected", "reason": reason})
-                }
-            },
-        }
-    };
-    dataviz_response::finish_response(PROTOCOL, &response, MAX_OUTPUT_BYTES)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn rejects_unknown_operations_and_malformed_input() {
-        let output: Value = serde_json::from_slice(&run(br#"{"operation":"sql"}"#)).unwrap();
-        assert_eq!(output["reason"], "unknown_operation");
-        let output: Value = serde_json::from_slice(&run(b"{")).unwrap();
-        assert_eq!(output["status"], "rejected");
+    fn rejects_unknown_operations_and_non_object_requests() {
+        assert_eq!(
+            execute(&json!({"operation":"sql"})),
+            Err("unknown_operation")
+        );
+        assert_eq!(execute(&Value::Null), Err("invalid_request"));
     }
 
     #[test]

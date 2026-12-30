@@ -204,6 +204,9 @@ fn sql_error(e: duckdb::Error) -> ServiceError {
     if s.contains("Interrupt") {
         return deadline();
     }
+    if s.contains(crate::context::TOO_MANY_COMBINATIONS) {
+        return input(crate::context::TOO_MANY_COMBINATIONS);
+    }
     if s.contains("IO Error") {
         return material("Snapshot I/O failure.");
     }
@@ -233,6 +236,9 @@ impl Session {
         let conn = Connection::open_in_memory_with_flags(config).map_err(db)?;
         conn.execute_batch("LOAD parquet; SET parquet_metadata_cache=true;")
             .map_err(db)?;
+        if !cfg!(feature = "bundled-duckdb") {
+            conn.execute_batch("SET TimeZone='UTC';").map_err(db)?;
+        }
         for (i, source) in w.snapshots.iter().enumerate() {
             check(w.end)?;
             let mut cols = vec!["0::BIGINT AS __snapshot_row".to_owned()];
@@ -425,8 +431,9 @@ struct Compiled {
     params: Bindings,
     maps: Vec<Map>,
     checks: Vec<(String, &'static str)>,
+    without_lookups: Option<Plan>,
 }
-fn compile(w: &mut Work, max_bytes: u64) -> ServiceResult<Compiled> {
+fn compile(w: &mut Work, max_bytes: u64, lookups: bool) -> ServiceResult<Compiled> {
     let access = Access {
         tenant: &w.tenant,
         principal: w.principal.as_ref(),
@@ -473,17 +480,20 @@ fn compile(w: &mut Work, max_bytes: u64) -> ServiceResult<Compiled> {
             params,
             maps: Vec::new(),
             checks,
+            without_lookups: None,
         });
     }
+    let original = w.plan.clone();
     let mut source =
         relationships::source(&mut w.plan, &w.model, &manifests, &access, &mut params)?;
-    let (statement, columns) = sql::compile(&w.plan, &w.model, &mut source, &mut params)?;
+    let statement = sql::compile(&w.plan, &w.model, &mut source, &mut params, lookups)?;
     Ok(Compiled {
-        statement: params.keep_used(&statement),
-        columns,
+        statement: params.keep_used(&statement.sql),
+        columns: statement.names,
         params,
         maps: source.maps,
         checks: source.checks,
+        without_lookups: statement.uses_lookups.then_some(original),
     })
 }
 
@@ -543,7 +553,7 @@ impl DuckDBQueryExecutor {
         check(end)?;
         let cap = storage.max_snapshot_bytes();
         let (work, compiled) = blocking(move || {
-            let compiled = compile(&mut work, cap)?;
+            let compiled = compile(&mut work, cap, true)?;
             Ok((work, compiled))
         })
         .await?;
@@ -586,7 +596,7 @@ impl DuckDBQueryExecutor {
                 })
                 .and_then(|i| pool.idle.remove(i))
         };
-        let (work, compiled, candidate) = if let Some(session) = cached {
+        let (mut work, mut compiled, candidate) = if let Some(session) = cached {
             (work, compiled, session)
         } else {
             let engine = self.clone();
@@ -628,7 +638,17 @@ impl DuckDBQueryExecutor {
                 Session::preflight(&this, &work, &compiled)?.attach(&work, &files, paths)?
             };
             let timer = watch.interrupt(session.conn.interrupt_handle());
-            let result = session.run(&work, &compiled, this.limits.max_result_rows);
+            let max_rows = this.limits.max_result_rows;
+            let mut result = session.run(&work, &compiled, max_rows);
+            if result
+                .as_ref()
+                .is_err_and(|e| e.code == "UNSUPPORTED_QUERY")
+                && let Some(plan) = compiled.without_lookups.take()
+            {
+                work.plan = plan;
+                result = compile(&mut work, cap, false)
+                    .and_then(|plain| session.run(&work, &plain, max_rows));
+            }
             drop(timer);
             let left = end.saturating_duration_since(std::time::Instant::now());
             if opened.saturating_sub(left) > SLOW_STATEMENT {

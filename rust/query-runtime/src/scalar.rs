@@ -328,6 +328,16 @@ impl DecimalValue {
         }
     }
 
+    pub fn round_half_away(&self) -> BigInt {
+        let whole = if self.exp >= 0 {
+            &self.coeff * pow10(self.exp as usize)
+        } else {
+            let unit = pow10((-self.exp) as usize);
+            (&self.coeff * 2u32 + &unit) / (unit * 2u32)
+        };
+        BigInt::from_biguint(if self.sign { Sign::Minus } else { Sign::Plus }, whole)
+    }
+
     pub fn context_rounded(&self, sign: bool) -> Result<Self, &'static str> {
         let sign = sign && !self.is_zero();
         round_half_even_digits(sign, self.coeff.clone(), self.exp, DEFAULT_DECIMAL_PREC)
@@ -394,6 +404,16 @@ impl DecimalValue {
             sum.is_negative()
         };
         round_half_even_digits(sign, sum.magnitude().clone(), min_exp, prec)
+    }
+
+    pub fn remainder(&self, other: &Self) -> Result<Self, &'static str> {
+        let exp = self.exp.min(other.exp);
+        if self.exp.abs_diff(other.exp) > 512 || other.coeff.is_zero() {
+            return Err("unsupported");
+        }
+        let a = &self.coeff * pow10((self.exp - exp) as usize);
+        let b = &other.coeff * pow10((other.exp - exp) as usize);
+        round_half_even_digits(self.sign, a % b, exp, DEFAULT_DECIMAL_PREC)
     }
 
     pub fn sub_with_prec(&self, other: &Self, prec: usize) -> Result<Self, &'static str> {

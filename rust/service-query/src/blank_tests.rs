@@ -259,6 +259,56 @@ async fn a_one_to_one_lookup_column_keeps_the_total() {
 }
 
 #[tokio::test]
+async fn tableau_text_dates_preserve_order_and_null_invalid_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let rows = json!([{"k":"a","note":"09-Dec, 2020"},{"k":"b","note":"December 10, 2020"},{"k":"c","note":"2020-12-11"},{"k":"d","note":""},{"k":"e","note":"2021-02-29"},{"k":"f","note":"03/04/2020"},{"k":"g","note":"2020-12-11 14:23:59"}, {"k":"h","note":" 9-Dec, 2020 "},{"k":"i","note":"1900-03-01"},{"k":"j","note":"1900-02-28"},{"k":"k","note":" 03/4/2020 "}]);
+    let raw = json!({"name":"fact","columns":["k","note"],"rows":rows});
+    let store = storage(&root);
+    let snapshot = store
+        .prepare(
+            "tenant",
+            "fact",
+            decode_dataset(&raw, "fact").unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    let reads = Arc::new(Reads::new(vec![snapshot], model(), false));
+    let service = QueryService::new(reads, Some(store), engine(&root, 50), 100).unwrap();
+    let parsed = |mode: &str| json!({"kind":"func","name":"parse_date","children":[field("note"),{"kind":"literal","value":mode}]});
+    let q = query(
+        json!({"from_datasource":"fact","sort_by":by(field("k"),"asc"),"select":[{"alias":"k","expression":field("k")},{"alias":"day","expression":parsed("auto_mdy")},{"alias":"uk","expression":parsed("dd/MM/yyyy")},{"alias":"unknown","expression":parsed("auto")}]}),
+    );
+    let result = service
+        .execute_query("tenant", "v1", q, None, None)
+        .await
+        .unwrap()
+        .encode()
+        .unwrap();
+    let rows = result["rows"].as_array().unwrap();
+    let days: Vec<_> = rows.iter().map(|r| &r["day"]).collect();
+    assert_eq!(
+        json!(days),
+        json!([
+            "2020-12-09",
+            "2020-12-10",
+            "2020-12-11",
+            null,
+            null,
+            "2020-03-04",
+            "2020-12-11",
+            "2020-12-09",
+            "1900-03-01",
+            null,
+            "2020-03-04"
+        ])
+    );
+    assert_eq!(rows[5]["uk"], "2020-04-03");
+    assert!(rows[5]["unknown"].is_null());
+    assert!(rows[10]["uk"].is_null());
+}
+
+#[tokio::test]
 async fn written_dates_are_read_only_when_they_are_unambiguous() {
     let day = json!({"kind":"func","name":"date_trunc","children":[
         field("note"),{"kind":"literal","value":"day"}]});

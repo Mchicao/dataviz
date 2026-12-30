@@ -42,7 +42,7 @@ pub(super) fn source_role(role: &str, kind: &str, raw: &Value) -> Option<&'stati
     })
 }
 
-pub(super) fn readable_title(native: &str) -> String {
+pub fn readable_title(native: &str) -> String {
     let known = match native {
         "pythonVisual" => "Python",
         "scriptVisual" => "R",

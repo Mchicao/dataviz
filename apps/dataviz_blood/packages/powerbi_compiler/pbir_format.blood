@@ -1,0 +1,163 @@
+namespace dv.powerbi_compiler
+
+pub const VC_TITLE: str = "title"
+pub const VC_SUBTITLE: str = "subTitle"
+pub const VC_BACKGROUND: str = "background"
+pub const VC_BORDER: str = "border"
+pub const VC_DROP_SHADOW: str = "dropShadow"
+pub const VC_PADDING: str = "padding"
+pub const VC_GENERAL: str = "general"
+pub const VC_VISUAL_LINK: str = "visualLink"
+
+pub const PAGE_BACKGROUND: str = "background"
+pub const PAGE_OUTSPACE: str = "outspace"
+
+pub const SLICER_MODE_DROPDOWN: str = "'Dropdown'"
+pub const SLICER_MODE_BASIC: str = "'Basic'"
+pub const SLICER_MODE_BETWEEN: str = "'Between'"
+pub const SLICER_ORIENTATION_VERTICAL: str = "0D"
+pub const SLICER_ORIENTATION_HORIZONTAL: str = "1D"
+
+pub fn pbir_clean_hex(raw: str) -> Option<str> { bg_clean_hex(raw) }
+
+pub fn pbir_parse_hex_color(raw: str) -> Option<(str, Option<f64>)> {
+    let trimmed = raw.trim().clone()
+    if bg_clean_hex(trimmed) is .Some(hex) { return .Some((hex, .None)) }
+    if trimmed.len() == 9 && trimmed.byte(0) == '#' {
+        for i in 1..9 { if !bg_hex_digit(trimmed.byte(i)) { return .None } }
+        let alpha = bg_hex_val(trimmed.byte(7)) * 16 + bg_hex_val(trimmed.byte(8))
+        let transparency = std.f64.clamp(std.f64.round((255.0 - alpha.to_f64()) * 100.0 / 255.0), 0.0, 100.0)
+        return .Some((std.text.ascii_upper_str(trimmed[0..7].clone()), .Some(transparency)))
+    }
+    .None
+}
+
+pub fn pbir_is_transparent(raw: str) -> bool { std.text.ascii_lower_str(raw.trim().clone()) == "transparent" }
+
+pub fn pbir_literal_expr(token: str) -> std.json.Value {
+    object_json([("expr", object_json([("Literal", object_json([("Value", text_json(token))]))]))])
+}
+
+pub fn pbir_text_literal(content: str) -> std.json.Value {
+    let escaped = content.replace("'", "''")
+    pbir_literal_expr("'$escaped'")
+}
+
+pub fn pbir_bool_literal(shown: bool) -> std.json.Value {
+    pbir_literal_expr(if shown { "true" } else { "false" })
+}
+
+pub fn pbir_decimal_literal(value: f64) -> Option<std.json.Value> {
+    if !std.f64.is_finite(value) { return .None }
+    let rounded = std.f64.round(value * 100.0) / 100.0
+    let whole = std.f64.trunc(rounded)
+    let formatted = if std.f64.abs(rounded - whole) < 1e-9 {
+        "${whole.to_i64()}D"
+    } else {
+        let scaled = std.f64.round(rounded * 100.0).to_i64()
+        let sign = if scaled < 0 { "-" } else { "" }
+        let magnitude = if scaled < 0 { -scaled } else { scaled }
+        let ipart = magnitude / 100
+        let fpart = magnitude % 100
+        if fpart % 10 == 0 { "$sign$ipart.${fpart / 10}D" } else if fpart < 10 { "$sign$ipart.0${fpart}D" } else { "$sign$ipart.${fpart}D" }
+    }
+    .Some(pbir_literal_expr(formatted))
+}
+
+pub fn pbir_integer_literal(value: i64) -> std.json.Value { pbir_literal_expr("${value}L") }
+
+pub fn pbir_solid_color(hex: str) -> std.json.Value {
+    object_json([("solid", object_json([("color", pbir_text_literal(hex))]))])
+}
+
+pub fn pbir_background_object(raw_color: str, include_show: bool) -> Option<std.json.Value> {
+    let props = members()
+    if pbir_is_transparent(raw_color) {
+        if include_show {
+            put(mut props, "show", pbir_bool_literal(false))
+        } else {
+            put(mut props, "transparency", pbir_literal_expr("100D"))
+        }
+        return .Some(list_json([object_json([("properties", finish(move props))])]))
+    }
+    let .Some(parsed) = pbir_parse_hex_color(raw_color) else { return .None }
+    if include_show { put(mut props, "show", pbir_bool_literal(true)) }
+    put(mut props, "color", pbir_solid_color(parsed.0))
+    let trans = parsed.1 ?? 0.0
+    if pbir_decimal_literal(trans) is .Some(lit) { put(mut props, "transparency", lit) }
+    .Some(list_json([object_json([("properties", finish(move props))])]))
+}
+
+pub fn pbir_border_object(color: str, width_px: f64, radius_px: f64) -> Option<std.json.Value> {
+    let has_width = std.f64.is_finite(width_px) && width_px > 0.0
+    let has_radius = std.f64.is_finite(radius_px) && radius_px > 0.0
+    if !has_width && !has_radius { return .None }
+    let props = members()
+    put(mut props, "show", pbir_bool_literal(true))
+    if !color.is_empty() && pbir_parse_hex_color(color) is .Some(parsed) {
+        put(mut props, "color", pbir_solid_color(parsed.0))
+    }
+    if has_width && pbir_decimal_literal(std.f64.clamp(width_px, 0.0, 30.0)) is .Some(lit) {
+        put(mut props, "width", lit)
+    }
+    if has_radius && pbir_decimal_literal(std.f64.clamp(radius_px, 0.0, 30.0)) is .Some(lit) {
+        put(mut props, "radius", lit)
+    }
+    .Some(list_json([object_json([("properties", finish(move props))])]))
+}
+
+pub fn pbir_slicer_mode_encoding(style: str) -> Option<(str, Option<str>)> {
+    match style {
+        "dropdown" => .Some((SLICER_MODE_DROPDOWN.clone(), .None)),
+        "buttons" => .Some((SLICER_MODE_BASIC.clone(), .Some(SLICER_ORIENTATION_HORIZONTAL.clone()))),
+        "list" => .Some((SLICER_MODE_BASIC.clone(), .Some(SLICER_ORIENTATION_VERTICAL.clone()))),
+        "range" => .Some((SLICER_MODE_BETWEEN.clone(), .None)),
+        _ => .None,
+    }
+}
+
+pub fn pbir_tile_shape_name(form: str) -> str {
+    match form {
+        "rounded_rectangle" => "rectangleRounded",
+        "ellipse" => "oval",
+        "triangle" => "triangleIsoc",
+        "right_triangle" => "triangleRight",
+        "line" => "line",
+        "arrow" => "arrow",
+        "pentagon" => "pentagon",
+        "hexagon" => "hexagon",
+        "octagon" => "octagon",
+        "parallelogram" => "parallelogram",
+        "pill" => "pill",
+        "trapezoid" => "trapezoid",
+        "chevron" => "arrowChevron",
+        "heart" => "heart",
+        "speech_bubble" => "speechbubbleRectangle",
+        _ => "rectangle",
+    }
+}
+
+pub fn pbir_legend_position_name(raw: str) -> Option<str> {
+    match std.text.ascii_lower_str(raw.trim().clone()) {
+        "top" | "top_left" | "topleft" => .Some("Top"),
+        "top_center" | "topcenter" => .Some("TopCenter"),
+        "top_right" | "topright" => .Some("TopRight"),
+        "bottom" | "bottom_left" | "bottomleft" => .Some("Bottom"),
+        "bottom_center" | "bottomcenter" => .Some("BottomCenter"),
+        "bottom_right" | "bottomright" => .Some("BottomRight"),
+        "left" | "left_top" => .Some("Left"),
+        "left_center" | "leftcenter" => .Some("LeftCenter"),
+        "right" | "right_top" => .Some("Right"),
+        "right_center" | "rightcenter" => .Some("RightCenter"),
+        _ => .None,
+    }
+}
+
+pub fn pbir_text_alignment_name(raw: str) -> Option<str> {
+    match std.text.ascii_lower_str(raw.trim().clone()) {
+        "left" => .Some("left"),
+        "center" => .Some("center"),
+        "right" => .Some("right"),
+        _ => .None,
+    }
+}

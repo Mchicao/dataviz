@@ -1,0 +1,210 @@
+namespace dv.service_migration
+
+priv const SELECTED: str = "selectedmeasure"
+
+pub struct CalculationColumn {
+    name: str
+    source: Option<str>
+}
+
+pub struct CalculationGroup {
+    table: str
+    columns: Vec<CalculationColumn>
+    items: Vec<(str, str)>
+    selections: Vec<str>
+}
+
+pub fn CalculationGroup.empty() -> CalculationGroup { CalculationGroup { table: "", columns: [], items: [], selections: [] } }
+
+priv struct ItemGroup {
+    column: Option<str>
+    items: std.BTreeMap<str, str>
+}
+
+priv struct FormulaCall {
+    arguments: Vec<(u64, u64)>
+    close: u64
+}
+
+priv struct AppliedItem {
+    body: str
+    filters: Vec<str>
+}
+
+pub struct CalculationItems {
+    priv groups: std.BTreeMap<str, ItemGroup>
+    priv measures: std.BTreeSet<str>
+}
+
+pub fn CalculationItems.new(groups: Vec<CalculationGroup>, measures: Vec<str>) -> CalculationItems {
+    let neutral = true
+    for group in groups {
+        for selection in group.selections { neutral = neutral && is_unchanged_selection(selection) }
+    }
+    let known = std.BTreeMap.new<str, ItemGroup>()
+    for group in groups {
+        let items = std.BTreeMap.new<str, str>()
+        if neutral {
+            for (name, body) in group.items { items.insert(dv.pycompat.casefold(name), body.clone()) }
+        }
+        known.insert(dv.pycompat.casefold(group.table), ItemGroup { column: item_column(group.columns), items })
+    }
+    let names = std.BTreeSet.new<str>()
+    for name in measures { names.insert(dv.pycompat.casefold(name)) }
+    CalculationItems { groups: known, measures: names }
+}
+
+pub fn CalculationItems.inlined(held: CalculationItems, expression: str) -> Option<str> {
+    if held.groups.is_empty() { return .None }
+    let .Some(tokens) = formula_tokens(expression) else { return .None }
+    let declared = declared_names(tokens)
+    let out = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < tokens.len() {
+        let place = at
+        at += 1
+        if !dv.pbip_dax.is_token(tokens, place, .Word, "calculate") { continue }
+        let .Some(call) = formula_call(tokens, at) else { continue }
+        let .Some(found) = applied_item(held, expression, tokens, call.arguments, declared) else { continue }
+        out.push(expression[copied..tokens[place].start])
+        if place == 0 && call.close + 1 == tokens.len() && found.filters.is_empty() {
+            out.push(found.body)
+        } else {
+            out.push("CALCULATE((\n")
+            out.push(found.body)
+            out.push("\n)")
+            for filter in found.filters {
+                out.push(", ")
+                out.push(filter)
+            }
+            out.push(")")
+        }
+        if out.len() > MAX_FORMULA_BYTES { return .None }
+        copied = tokens[call.close].end
+        at = call.close + 1
+    }
+    if copied == 0 { return .None }
+    out.push(expression[copied..])
+    let .Some(left) = formula_tokens(out) else { return .None }
+    if names_calculation_group(held, left) { return .None }
+    .Some(out)
+}
+
+priv fn item_column(columns: Vec<CalculationColumn>) -> Option<str> {
+    for column in columns {
+        if column.source is .Some(source) && dv.pycompat.casefold(source) == "name" { return .Some(dv.pycompat.casefold(column.name)) }
+    }
+    if columns.len() == 1 && columns[0].source.is_none() { return .Some(dv.pycompat.casefold(columns[0].name)) }
+    .None
+}
+
+priv fn formula_tokens(text: str) -> Option<Vec<dv.pbip_dax.Token>> {
+    if text.len() > MAX_FORMULA_BYTES { return .None }
+    dv.pbip_dax.tokenize(text)
+}
+
+priv fn formula_call(tokens: Vec<dv.pbip_dax.Token>, open: u64) -> Option<FormulaCall> {
+    if !dv.pbip_dax.is_token(tokens, open, .Symbol, "(") { return .None }
+    let arguments: Vec<(u64, u64)> = []
+    let depth: u64 = 0
+    let start = open + 1
+    for at in open..tokens.len() {
+        if tokens[at].kind != dv.pbip_dax.TokenKind.Symbol { continue }
+        match tokens[at].name {
+            "(" | "{" => depth += 1,
+            ")" | "}" => {
+                depth -= 1
+                if depth == 0 {
+                    arguments.push((start, at))
+                    return .Some(FormulaCall { arguments, close: at })
+                }
+            }
+            "," if depth == 1 => {
+                arguments.push((start, at))
+                start = at + 1
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn is_selected_call(tokens: Vec<dv.pbip_dax.Token>, at: u64) -> bool {
+    dv.pbip_dax.is_token(tokens, at, .Word, SELECTED) && dv.pbip_dax.is_token(tokens, at + 1, .Symbol, "(") && dv.pbip_dax.is_token(tokens, at + 2, .Symbol, ")")
+}
+
+priv fn is_unchanged_selection(selection: str) -> bool {
+    let .Some(tokens) = formula_tokens(selection) else { return false }
+    tokens.len() == 3 && is_selected_call(tokens, 0)
+}
+
+priv fn declared_names(tokens: Vec<dv.pbip_dax.Token>) -> std.BTreeSet<str> {
+    let names = std.BTreeSet.new<str>()
+    for at in 0..tokens.len() {
+        if at > 0 && dv.pbip_dax.is_token(tokens, at - 1, .Word, "var") { names.insert(tokens[at].name.clone()) }
+    }
+    names
+}
+
+priv fn with_measure(item: str, measure: dv.pbip_dax.Token, shown: str, declared: std.BTreeSet<str>) -> Option<str> {
+    let .Some(tokens) = formula_tokens(item) else { return .None }
+    let body = ""
+    let copied: u64 = 0
+    for at in 0..tokens.len() {
+        if dv.pbip_dax.is_token(tokens, at, .Text, measure.name) { return .None }
+        if tokens[at].kind != dv.pbip_dax.TokenKind.Word { continue }
+        if declared.contains(tokens[at].name) { return .None }
+        if !tokens[at].name.starts_with(SELECTED) && !tokens[at].name.starts_with("isselectedmeasure") { continue }
+        if !is_selected_call(tokens, at) { return .None }
+        body.push(item[copied..tokens[at].start])
+        body.push(shown)
+        copied = tokens[at + 2].end
+        if body.len() > MAX_FORMULA_BYTES { return .None }
+    }
+    body.push(item[copied..])
+    .Some(body)
+}
+
+priv fn chosen_item(known: CalculationItems, tokens: Vec<dv.pbip_dax.Token>, start: u64, end: u64) -> Option<str> {
+    if end - start != 4 { return .None }
+    if tokens[start].kind != dv.pbip_dax.TokenKind.Table && tokens[start].kind != dv.pbip_dax.TokenKind.Word { return .None }
+    let .Some(group) = known.groups.get_cloned(tokens[start].name) else { return .None }
+    if tokens[start + 1].kind != dv.pbip_dax.TokenKind.Bracket || group.column != .Some(tokens[start + 1].name.clone()) { return .None }
+    if !dv.pbip_dax.is_token(tokens, start + 2, .Symbol, "=") || tokens[start + 3].kind != dv.pbip_dax.TokenKind.Text { return .None }
+    group.items.get_cloned(tokens[start + 3].name)
+}
+
+priv fn names_calculation_group(known: CalculationItems, tokens: Vec<dv.pbip_dax.Token>) -> bool {
+    for at in 0..tokens.len() {
+        let is_table = match tokens[at].kind {
+            .Table => true,
+            .Word => !dv.pbip_dax.is_token(tokens, at + 1, .Symbol, "("),
+            _ => false,
+        }
+        if is_table && known.groups.contains(tokens[at].name) { return true }
+    }
+    false
+}
+
+priv fn applied_item(
+    known: CalculationItems, expression: str, tokens: Vec<dv.pbip_dax.Token>, arguments: Vec<(u64, u64)>, declared: std.BTreeSet<str>,
+) -> Option<AppliedItem> {
+    let (first, after) = arguments[0]
+    if after != first + 1 || tokens[first].kind != dv.pbip_dax.TokenKind.Bracket || !known.measures.contains(tokens[first].name) { return .None }
+    let chosen: Option<str> = .None
+    let filters: Vec<str> = []
+    for i in 1..arguments.len() {
+        let (start, end) = arguments[i]
+        if start == end { return .None }
+        if chosen.is_none() {
+            chosen = chosen_item(known, tokens, start, end)
+            if chosen.is_some() { continue }
+        }
+        filters.push(expression[tokens[start].start..tokens[end - 1].end].clone())
+    }
+    let .Some(item) = chosen else { return .None }
+    let shown = expression[tokens[first].start..tokens[first].end].clone()
+    let .Some(body) = with_measure(item, tokens[first], shown, declared) else { return .None }
+    .Some(AppliedItem { body, filters })
+}

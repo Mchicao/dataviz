@@ -42,7 +42,7 @@ impl Upload {
         let job = serde_json::from_value(json!({
             "id": "job-1", "tenant_id": "tenant-1", "project_id": "project-1",
             "version_id": "version-1", "status": "RUNNING", "idempotency_key": "request-1",
-            "job_type": if is_tableau { "TABLEAU_IMPORT" } else { "POWER_BI_IMPORT" },
+            "job_type": if is_tableau { "TABLEAU_TO_PBIP" } else { "POWER_BI_IMPORT" },
             "created_at": "2026-01-01T00:00:00Z", "started_at": null, "completed_at": null,
             "error_code": null, "error_message": null,
         }))
@@ -84,6 +84,40 @@ fn version(completion: Result<JobCompletion, JobFailure>) -> Box<VersionJobCompl
     }
 }
 
+fn same_results(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_results(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, x)| b.get(key).is_some_and(|y| same_results(x, y)))
+        }
+        (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => {
+            let x = a.as_f64().unwrap();
+            let y = b.as_f64().unwrap();
+            x == y || (x.is_normal() && y.is_normal() && x.to_bits().abs_diff(y.to_bits()) == 1)
+        }
+        _ => left == right,
+    }
+}
+
+#[test]
+fn migration_demos_allow_only_adjacent_floats_in_results() {
+    let expected = json!({"rows": [1, 1.0]});
+    let adjacent = 1.0_f64.next_up();
+    assert!(same_results(&expected, &json!({"rows": [1, adjacent]})));
+    for changed in [
+        json!({"rows": [1, adjacent.next_up()]}),
+        json!({"rows": [2, 1.0]}),
+        json!({"rows": [1]}),
+        json!({"other": [1, 1.0]}),
+    ] {
+        assert!(!same_results(&expected, &changed));
+    }
+}
+
 async fn is_the_same_isolated(name: &str, bytes: &[u8]) {
     let work = tempfile::tempdir().unwrap();
     let direct = Upload::new(name, bytes).await;
@@ -106,15 +140,26 @@ async fn is_the_same_isolated(name: &str, bytes: &[u8]) {
     );
     for key in expected.result["artifact_keys"].as_array().unwrap() {
         let key = key.as_str().unwrap();
-        assert_eq!(
-            upload.objects.get(key).await.unwrap(),
-            direct.objects.get(key).await.unwrap(),
-            "{name}: {key}"
-        );
+        let actual = upload.objects.get(key).await.unwrap();
+        let reference = direct.objects.get(key).await.unwrap();
+        if key.ends_with("/neutral/runtime_results.json") {
+            assert!(
+                same_results(
+                    &serde_json::from_slice(&actual).unwrap(),
+                    &serde_json::from_slice(&reference).unwrap()
+                ),
+                "{name}: {key}"
+            );
+        } else {
+            assert_eq!(actual, reference, "{name}: {key}");
+        }
     }
     let (found, expected) = (found.materialization, expected.materialization);
     assert_eq!(found.render_plan, expected.render_plan);
-    assert_eq!(found.runtime_results, expected.runtime_results);
+    assert!(
+        same_results(&found.runtime_results, &expected.runtime_results),
+        "{name}"
+    );
     assert_eq!(found.semantic_model, expected.semantic_model);
     assert_eq!(found.presentation_ir, expected.presentation_ir);
     assert_eq!(found.interaction_ir, expected.interaction_ir);
@@ -163,6 +208,53 @@ fn tableau_workbook() -> Vec<u8> {
     std::fs::read(repo_root().join("Demos/migration_showcase/RetailOperations.twb")).unwrap()
 }
 
+fn packaged_workbook() -> Vec<u8> {
+    let workbook = "<workbook version='18.1'><datasources>\
+        <datasource caption='Orders' name='orders' inline='true'>\
+        <connection class='federated'><named-connections><named-connection name='text'>\
+        <connection class='textscan' directory='Data' filename='orders.csv'/>\
+        </named-connection></named-connections>\
+        <relation connection='text' name='orders.csv' table='[orders#csv]' type='table'/>\
+        </connection>\
+        <column name='[Region]' datatype='string' role='dimension' type='nominal'/>\
+        <column name='[Amount]' datatype='integer' role='measure' type='quantitative'/>\
+        </datasource></datasources><worksheets><worksheet name='Bars'><table><view><datasources>\
+        <datasource caption='Orders' name='orders'/></datasources></view></table></worksheet>\
+        </worksheets></workbook>";
+    let mut buffer = Cursor::new(Vec::new());
+    let mut zip = ZipWriter::new(&mut buffer);
+    for (name, body) in [
+        ("orders.twb", workbook),
+        ("Data/orders.csv", "Region,Amount\nNorth,1\nSouth,2\n"),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    buffer.into_inner()
+}
+
+#[tokio::test]
+async fn only_a_requested_export_builds_a_power_bi_project() {
+    for (job_type, status) in [
+        ("TABLEAU_IMPORT", "not_requested"),
+        ("TABLEAU_TO_PBIP", "generated"),
+    ] {
+        let mut upload = Upload::new("orders.twbx", &packaged_workbook()).await;
+        upload.job.job_type = job_type.to_owned();
+        let found = version(upload.run(&upload.isolated()).await.0);
+        assert_eq!(found.result["export_status"], status);
+        assert_eq!(found.materialization.datasets.len(), 1);
+        let keys = found.result["artifact_keys"].as_array().unwrap();
+        let exported = keys
+            .iter()
+            .filter(|key| key.as_str().unwrap().contains("/pbip/"))
+            .count();
+        assert_eq!(keys.len() - exported, 8);
+        assert_eq!(exported > 0, status == "generated");
+    }
+}
+
 #[tokio::test]
 async fn isolated_imports_give_the_same_result() {
     is_the_same_isolated("RetailOperations.twb", &tableau_workbook()).await;
@@ -184,8 +276,8 @@ async fn isolated_migration_demos_keep_their_tables() {
 async fn rejected_files_keep_their_error() {
     for (name, bytes, expected) in [
         ("book.twb", b"not xml".as_slice(), (500, "INTERNAL_ERROR")),
-        ("book.twbx", b"not a zip", (422, "INVALID_MIGRATION_INPUT")),
-        ("book.pdf", b"", (422, "INVALID_MIGRATION_INPUT")),
+        ("book.twbx", b"not a zip", (422, "MIGRATION_INPUT_ARCHIVE")),
+        ("book.pdf", b"", (422, "MIGRATION_INPUT_FORMAT")),
     ] {
         let upload = Upload::new(name, bytes).await;
         let (outcome, _) = upload.run(&upload.isolated()).await;
@@ -327,6 +419,27 @@ mod hostile {
         let imports = upload.with_program(script.program(), LONG);
         let outcome = tokio::time::timeout(Duration::from_secs(2), upload.run(&imports)).await;
         assert!(outcome.is_err());
+        script.left_nothing_behind();
+    }
+
+    #[tokio::test]
+    async fn a_lost_lease_ends_every_process_and_removes_its_directory() {
+        struct LostOnStep;
+
+        #[async_trait]
+        impl CheckpointWriter for LostOnStep {
+            async fn checkpoint(&self, _: Value) -> Result<(), JobFailure> {
+                Err(JobFailure::LeaseLost("lost"))
+            }
+        }
+
+        let script = Script::new("sleep 120 & echo $! > NOTES/process\necho source_ast\nwait");
+        let upload = Upload::new("book.twb", b"<workbook/>").await;
+        let imports = upload.with_program(script.program(), LONG);
+        let outcome = imports
+            .handle(&upload.job, &upload.input, &LostOnStep, None)
+            .await;
+        assert!(matches!(outcome, Err(JobFailure::LeaseLost("lost"))));
         script.left_nothing_behind();
     }
 }

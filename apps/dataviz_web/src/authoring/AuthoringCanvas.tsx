@@ -1,13 +1,21 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ImageClientContext } from '../visuals/base/imageClient';
-import type { LocalDataset } from './csv';
+import type { LocalDataset } from './dataset';
 import type { PresentationSnapshot, SemanticModel, VisualLayoutSpec } from './types';
 import type { RequestAnalysis } from '../visuals/advanced/analysisClient';
 import type { CanvasRuntime } from './CanvasVisuals';
 import './canvasVisuals.css';
+import { DARK_SURFACE_TOKENS, backdrops, importedText, isAlphaHex, isDarkSurface, surfaceAccent } from '../visuals/base/surfaceContrast';
+import { chosenAccent } from './presentationBridge';
+import { pagePicture, pictureSurface } from '../visuals/base/pagePicture';
+import type { PictureState } from '../visuals/base/pagePicture';
+import type { Backdrop } from '../visuals/base/surfaceContrast';
+import { coversSlicerTop } from '../visuals/base/slicerCaption';
 import { tr, uiLang } from '../uiText';
 
 export type { CanvasRuntime } from './CanvasVisuals';
+
+interface ScaledCanvasStyle extends React.CSSProperties { '--dv-canvas-scale': number }
 
 const loadRenderer = () => import('./CanvasVisuals');
 const INNER_CONTROLS = 'input, select, textarea, button, a[href], [contenteditable]:not([contenteditable="false"])';
@@ -32,6 +40,8 @@ interface AuthoringCanvasProps {
   onMove: (visual: VisualLayoutSpec, message: string) => void;
   onDeselect: () => void;
   onVisualContextMenu: (x: number, y: number, visualId: string) => void;
+  onToggleVisualMenu: (event: React.MouseEvent<HTMLButtonElement>, visualId: string) => void;
+  openMenuId?: string;
   dataset?: LocalDataset | null;
   model: SemanticModel;
   pageId?: string;
@@ -132,6 +142,35 @@ function computeSnap(
   };
 }
 
+function snapEdge(
+  pos: number,
+  targets: readonly number[],
+  minPos: number,
+  maxPos: number,
+  threshold = 6,
+  gridSize = 10,
+): { guide: number | null; pos: number } {
+  let bestDiff = threshold + 1;
+  let bestTarget: number | null = null;
+  for (const target of targets) {
+    const diff = Math.abs(pos - target);
+    if (diff <= threshold && diff < bestDiff && target >= minPos && target <= maxPos) {
+      bestDiff = diff;
+      bestTarget = target;
+    }
+  }
+  if (bestTarget !== null) {
+    return { guide: bestTarget, pos: bestTarget };
+  }
+  if (gridSize > 0) {
+    const gridPos = Math.round(pos / gridSize) * gridSize;
+    if (Math.abs(gridPos - pos) <= threshold && gridPos >= minPos && gridPos <= maxPos) {
+      return { guide: null, pos: gridPos };
+    }
+  }
+  return { guide: null, pos };
+}
+
 const PLAIN_KINDS = new Set(['image', 'shape', 'text_box']);
 const isPlain = (visual: VisualLayoutSpec) => (PLAIN_KINDS.has(visual.kind) || visual.title === 'visualGroup')
   && /^#fff(?:fff)?$/i.test(visual.format_settings.background_color);
@@ -152,6 +191,8 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
   onMove,
   onDeselect,
   onVisualContextMenu,
+  onToggleVisualMenu,
+  openMenuId,
   dataset,
   model,
   pageId,
@@ -163,15 +204,18 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
   const [guides, setGuides] = useState<{ x?: number[]; y?: number[] }>({});
   const [renderer, setRenderer] = useState<Awaited<ReturnType<typeof loadRenderer>> | null>(null);
   const hasVisuals = presentation.visuals.length > 0;
+  const picture = pagePicture(presentation.canvas.picture, presentation.canvas);
+  const isDrawable = hasVisuals || picture !== undefined;
+  const [pictureState, setPictureState] = useState<PictureState | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
-    if (!hasVisuals || renderer || failed) {return;}
+    if (!isDrawable || renderer || failed) {return;}
     let active = true;
     void loadRenderer().then((module) => {
       if (active) {setRenderer(module);}
     }).catch(() => {if (active) {setFailed(true);}});
     return () => {active = false;};
-  }, [hasVisuals, renderer, failed]);
+  }, [isDrawable, renderer, failed]);
   const language = uiLang();
   const rendered = useMemo(() => hasVisuals && renderer
     ? renderer.renderCanvasVisuals({ analyze, images, dataset, model, pageId, presentation, runtime })
@@ -182,7 +226,13 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
   const drawn = presentation.visuals
     .map((visual, index) => ({ element: rendered[index], visual }))
     .filter(({ visual }) => showHidden || !visual.hidden || visual.id === selectedId)
-    .sort((left, right) => canvasLayer(left.visual) - canvasLayer(right.visual));
+    .sort((left, right) => presentation.pbi_backgrounds
+      ? (left.visual.layer ?? 0) - (right.visual.layer ?? 0)
+      : canvasLayer(left.visual) - canvasLayer(right.visual));
+  const behind = backdrops([...(picture && !(pictureState?.missing && pictureState.sha256 === picture.sha256) ? [pictureSurface(picture, pictureState)] : []), ...drawn.map(({ visual }) => ({
+    background: presentation.pbi_backgrounds || !isPlain(visual) ? visual.format_settings.background_color : 'transparent', figure: visual.figure, id: visual.id, picture: visual.kind === 'image',
+    rect: { ...visual.geometry, left: visual.geometry.x, top: visual.geometry.y },
+  }))], presentation.canvas.background_color);
   useEffect(() => {
     const node = viewportRef.current;
     if (!node) {return;}
@@ -194,6 +244,15 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
     node.addEventListener('wheel', onWheel, { passive: false });
     return () => node.removeEventListener('wheel', onWheel);
   }, [zoom, onZoomChange]);
+
+  const canvasStyle: ScaledCanvasStyle = {
+    '--dv-canvas-scale': zoom / 100,
+    backgroundColor: presentation.canvas.background_color,
+    height: presentation.canvas.height,
+    transform: `scale(${zoom / 100})`,
+    transformOrigin: 'top left',
+    width: presentation.canvas.width,
+  };
 
   return (
     <section className="dv-authoring-workspace" aria-label={tr('Canvas de autoría', 'Authoring canvas')}>
@@ -225,17 +284,13 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
         >
           <div
             className="dv-authoring-canvas"
+            data-pbi-backgrounds={presentation.pbi_backgrounds}
             data-proposal-preview={proposalPreview || undefined}
             ref={canvasRef}
             onClick={(event) => { if (!fromInnerControl(event)) {onDeselect();} }}
-            style={{
-              backgroundColor: presentation.canvas.background_color,
-              height: presentation.canvas.height,
-              transform: `scale(${zoom / 100})`,
-              transformOrigin: 'top left',
-              width: presentation.canvas.width,
-            }}
+            style={canvasStyle}
           >
+            {picture && renderer && <renderer.CanvasPicture images={images} key={pageId} onChange={setPictureState} picture={picture} />}
             {presentation.visuals.length === 0 && (
               <div className="dv-canvas-empty" style={{ '--dv-empty-scale': 100 / zoom } as React.CSSProperties}>
                 <div className="dv-empty-illustration" aria-hidden="true"><span /><span /><span /></div>
@@ -252,6 +307,8 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
             ))}
             {drawn.map(({ element, visual }) => (
               <VisualFrame
+                behind={behind.get(visual.id)}
+                captioned={Boolean(presentation.pbi_backgrounds) && visual.kind === 'slicer' && drawn.some((item) => coversSlicerTop(visual, item.visual))}
                 canEdit={canEdit}
                 canvasRef={canvasRef}
                 element={element ?? <span aria-busy={!failed}>{visual.format_settings.show_title && visual.title}</span>}
@@ -260,6 +317,9 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
                 onResize={onResize}
                 onVisualContextMenu={onVisualContextMenu}
                 onGuidesChange={setGuides}
+                onToggleMenu={(event) => onToggleVisualMenu(event, visual.id)}
+                isMenuOpen={openMenuId === visual.id}
+                zoom={zoom}
                 onSelect={() => onSelect(visual.id)}
                 presentation={presentation}
                 selected={visual.id === selectedId}
@@ -289,7 +349,13 @@ const resizeHandles = (): readonly { id: ResizeHandleId; label: string }[] => [
 export const MIN_VISUAL_WIDTH = 80;
 export const MIN_VISUAL_HEIGHT = 52;
 
+export const MoreIcon = () => (
+  <svg aria-hidden="true" fill="currentColor" height="16" viewBox="0 0 20 20" width="16"><circle cx="4" cy="10" r="1.6" /><circle cx="10" cy="10" r="1.6" /><circle cx="16" cy="10" r="1.6" /></svg>
+);
+
 const VisualFrame: React.FC<{
+  behind?: Backdrop;
+  captioned: boolean;
   canEdit: boolean;
   canvasRef: React.RefObject<HTMLDivElement | null>;
   element: React.ReactElement;
@@ -297,11 +363,14 @@ const VisualFrame: React.FC<{
   onResize: (visual: VisualLayoutSpec, message: string) => void;
   onVisualContextMenu: (x: number, y: number, visualId: string) => void;
   onGuidesChange: (guides: { x?: number[]; y?: number[] }) => void;
+  onToggleMenu: (event: React.MouseEvent<HTMLButtonElement>) => void;
+  isMenuOpen: boolean;
+  zoom: number;
   onSelect: () => void;
   presentation: PresentationSnapshot;
   selected: boolean;
   visual: VisualLayoutSpec;
-}> = ({ canEdit, canvasRef, element, onMove, onResize, onVisualContextMenu, onGuidesChange, onSelect, presentation, selected, visual }) => {
+}> = ({ behind, captioned, canEdit, canvasRef, element, onMove, onResize, onVisualContextMenu, onGuidesChange, onToggleMenu, isMenuOpen, zoom, onSelect, presentation, selected, visual }) => {
   const { width: canvasWidth, height: canvasHeight } = presentation.canvas;
   const [draftGeometry, setDraftGeometry] = useState<VisualLayoutSpec['geometry'] | null>(null);
   const movedRecently = useRef(false);
@@ -310,11 +379,23 @@ const VisualFrame: React.FC<{
     cancelGesture.current?.();
   }, [visual, selected, canEdit, canvasWidth, canvasHeight]);
   const geometry = draftGeometry ?? visual.geometry;
+  const bg = visual.format_settings.background_color;
+  const plain = presentation.pbi_backgrounds ? bg === 'transparent' : isPlain(visual);
+  const transparentBg = plain || bg === 'transparent' || isAlphaHex(bg);
+  const backdrop = behind?.color ?? presentation.canvas.background_color;
+  const dark = !(plain && !presentation.pbi_backgrounds) && isDarkSurface(bg, backdrop);
+  const text = importedText(visual.display_style, plain ? 'transparent' : bg, behind, visual.look);
+  const ink = visual.display_style?.text_color ? '#1F2937' : visual.format_settings.text_color;
+  const defaultInk = /^#1f2937$/i.test(ink);
   const style = {
-    '--dv-accent': visual.format_settings.accent_color,
-    '--dv-ink': visual.format_settings.text_color,
-    backgroundColor: isPlain(visual) ? undefined : visual.format_settings.background_color,
-    color: visual.format_settings.text_color,
+    '--dv-accent': surfaceAccent(chosenAccent(visual), Boolean(dark)),
+    '--dv-card-bg': presentation.pbi_backgrounds ? transparentBg ? 'transparent' : bg : undefined,
+    '--dv-ink': presentation.pbi_backgrounds && defaultInk ? undefined : ink,
+    '--dv-surface': presentation.pbi_backgrounds ? transparentBg ? backdrop : bg : undefined,
+    backgroundColor: plain ? undefined : bg,
+    color: ink,
+    ...(dark && defaultInk ? DARK_SURFACE_TOKENS : {}),
+    ...text,
     height: `${(geometry.height / canvasHeight) * 100}%`,
     left: `${(geometry.x / canvasWidth) * 100}%`,
     top: `${(geometry.y / canvasHeight) * 100}%`,
@@ -399,96 +480,30 @@ const VisualFrame: React.FC<{
       if (altKey) {
         onGuidesChange({});
       } else {
-        const threshold = 6;
-        const gridSize = 10;
         const others = presentation.visuals.filter((v) => v.id !== visual.id);
         const xTargets = [0, Math.round(canvasWidth / 2), canvasWidth, ...others.flatMap((o) => [o.geometry.x, Math.round(o.geometry.x + o.geometry.width / 2), o.geometry.x + o.geometry.width])];
         const yTargets = [0, Math.round(canvasHeight / 2), canvasHeight, ...others.flatMap((o) => [o.geometry.y, Math.round(o.geometry.y + o.geometry.height / 2), o.geometry.y + o.geometry.height])];
 
         if (east) {
-          const curR = x + width;
-          let bestDiff = threshold + 1;
-          let bestT: number | null = null;
-          for (const t of xTargets) {
-            const diff = Math.abs(curR - t);
-            if (diff <= threshold && diff < bestDiff && t - x >= MIN_VISUAL_WIDTH && t <= canvasWidth) {
-              bestDiff = diff;
-              bestT = t;
-            }
-          }
-          if (bestT !== null) {
-            width = bestT - x;
-            guidesX.push(bestT);
-          } else if (gridSize > 0) {
-            const gridR = Math.round(curR / gridSize) * gridSize;
-            if (Math.abs(gridR - curR) <= threshold && gridR - x >= MIN_VISUAL_WIDTH && gridR <= canvasWidth) {
-              width = gridR - x;
-            }
-          }
+          const snapped = snapEdge(x + width, xTargets, x + MIN_VISUAL_WIDTH, canvasWidth);
+          width = snapped.pos - x;
+          if (snapped.guide !== null) {guidesX.push(snapped.guide);}
         } else if (west) {
-          let bestDiff = threshold + 1;
-          let bestT: number | null = null;
-          for (const t of xTargets) {
-            const diff = Math.abs(x - t);
-            if (diff <= threshold && diff < bestDiff && right - t >= MIN_VISUAL_WIDTH && t >= 0) {
-              bestDiff = diff;
-              bestT = t;
-            }
-          }
-          if (bestT !== null) {
-            x = bestT;
-            width = right - x;
-            guidesX.push(bestT);
-          } else if (gridSize > 0) {
-            const gridX = Math.round(x / gridSize) * gridSize;
-            if (Math.abs(gridX - x) <= threshold && right - gridX >= MIN_VISUAL_WIDTH && gridX >= 0) {
-              x = gridX;
-              width = right - x;
-            }
-          }
+          const snapped = snapEdge(x, xTargets, 0, right - MIN_VISUAL_WIDTH);
+          x = snapped.pos;
+          width = right - x;
+          if (snapped.guide !== null) {guidesX.push(snapped.guide);}
         }
 
         if (south) {
-          const curB = y + height;
-          let bestDiff = threshold + 1;
-          let bestT: number | null = null;
-          for (const t of yTargets) {
-            const diff = Math.abs(curB - t);
-            if (diff <= threshold && diff < bestDiff && t - y >= MIN_VISUAL_HEIGHT && t <= canvasHeight) {
-              bestDiff = diff;
-              bestT = t;
-            }
-          }
-          if (bestT !== null) {
-            height = bestT - y;
-            guidesY.push(bestT);
-          } else if (gridSize > 0) {
-            const gridB = Math.round(curB / gridSize) * gridSize;
-            if (Math.abs(gridB - curB) <= threshold && gridB - y >= MIN_VISUAL_HEIGHT && gridB <= canvasHeight) {
-              height = gridB - y;
-            }
-          }
+          const snapped = snapEdge(y + height, yTargets, y + MIN_VISUAL_HEIGHT, canvasHeight);
+          height = snapped.pos - y;
+          if (snapped.guide !== null) {guidesY.push(snapped.guide);}
         } else if (north) {
-          let bestDiff = threshold + 1;
-          let bestT: number | null = null;
-          for (const t of yTargets) {
-            const diff = Math.abs(y - t);
-            if (diff <= threshold && diff < bestDiff && bottom - t >= MIN_VISUAL_HEIGHT && t >= 0) {
-              bestDiff = diff;
-              bestT = t;
-            }
-          }
-          if (bestT !== null) {
-            y = bestT;
-            height = bottom - y;
-            guidesY.push(bestT);
-          } else if (gridSize > 0) {
-            const gridY = Math.round(y / gridSize) * gridSize;
-            if (Math.abs(gridY - y) <= threshold && bottom - gridY >= MIN_VISUAL_HEIGHT && gridY >= 0) {
-              y = gridY;
-              height = bottom - y;
-            }
-          }
+          const snapped = snapEdge(y, yTargets, 0, bottom - MIN_VISUAL_HEIGHT);
+          y = snapped.pos;
+          height = bottom - y;
+          if (snapped.guide !== null) {guidesY.push(snapped.guide);}
         }
         onGuidesChange({ x: guidesX, y: guidesY });
       }
@@ -567,14 +582,18 @@ const VisualFrame: React.FC<{
     onVisualContextMenu(event.clientX, event.clientY, visual.id);
   };
 
-  return (
+  const isTight = visual.geometry.y * zoom / 100 < 52;
+
+  return (<>
     <article
       aria-label={tr(`Editar ${visual.title}`, `Edit ${visual.title}`)}
       aria-haspopup="menu"
       aria-pressed={selected}
       className="dv-editable-visual"
       id={`dv-visual-${visual.id}`}
-      data-plain={isPlain(visual) || undefined}
+      data-plain={plain || undefined}
+      data-captioned={captioned || undefined}
+      data-pbi-text={Object.keys(text).join(' ') || undefined}
       data-selected={selected || undefined}
       data-show-title={String(visual.format_settings.show_title)}
       data-resizing={draftGeometry ? 'true' : undefined}
@@ -609,7 +628,7 @@ const VisualFrame: React.FC<{
       tabIndex={0}
     >
       {!visual.format_settings.show_title && <span aria-hidden="true" className="dv-hidden-title">{tr('Título oculto', 'Hidden title')}</span>}
-      <div className="dv-editable-content">{element}</div>
+      <div className="dv-editable-content" data-visual-kind={visual.kind}>{element}</div>
       {selected && canEdit && resizeHandles().map((handle) => (
         <button
           aria-label={handle.label}
@@ -622,5 +641,20 @@ const VisualFrame: React.FC<{
         />
       ))}
     </article>
-  );
+    {selected && canEdit && !draftGeometry && <button
+      aria-expanded={isMenuOpen}
+      aria-haspopup="menu"
+      aria-label={tr(`Acciones de ${visual.title}`, `Actions for ${visual.title}`)}
+      className="dv-visual-actions"
+      id={`dv-visual-actions-${visual.id}`}
+      onClick={onToggleMenu}
+      style={{
+        right: `${100 - ((geometry.x + geometry.width) / canvasWidth) * 100}%`,
+        top: style.top,
+        transform: `scale(${100 / zoom}) translate(-14px, ${isTight ? '6px' : 'calc(-100% - 6px)'})`,
+      }}
+      title={tr('Acciones del visual', 'Visual actions')}
+      type="button"
+    ><MoreIcon /></button>}
+  </>);
 };

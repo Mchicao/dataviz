@@ -1,5 +1,6 @@
 pub mod audit_semantic;
 pub mod build_showcase;
+pub mod check_postgres;
 pub mod cli;
 pub mod dax;
 pub mod dax_common;
@@ -39,6 +40,7 @@ commands:
   migrate            Analyze or migrate a Tableau workbook (.twb or .twbx).
   validate-migration-oracle  Validate materialized CSV tables against an oracle manifest.
   migration-manifest Emit PostgreSQL schema migration versions and SHA-256 digests.
+  check-postgres     Check a PostgreSQL DSN from standard input without connecting.
   dax-queries        Generate DAX validation queries from RenderPlan and SemanticModel.
   dax-report         Generate pending DAX validation report (oracle -> queries -> comparison).
   validate-dax-numeric  Validate DAX numeric trace JSONL or G0 inventory web oracle.
@@ -93,6 +95,7 @@ pub fn dispatch(args: &[String], streams: &mut Streams<'_>) -> Outcome {
         "migrate" => migrate::run(rest, streams),
         "validate-migration-oracle" => validate_migration_oracle::run(rest, streams),
         "migration-manifest" => migration_manifest::run(rest, streams),
+        "check-postgres" => check_postgres::run(rest),
         "dax-queries" => dax::run_queries(rest, streams),
         "dax-report" => dax::run_report(rest, streams),
         "validate-dax-numeric" => dax::run_validate_numeric(rest, streams),
@@ -104,7 +107,7 @@ pub fn dispatch(args: &[String], streams: &mut Streams<'_>) -> Outcome {
         }
         "validate-migration" => validate_migration::run(rest, streams),
         other => Err(Failure::Usage(format!(
-            "{USAGE_LINE}\ndataviz-tools: error: invalid choice: '{other}' (choose from scan-secrets, audit-semantic, gate0-coverage, validate-semantic, validate-fidelity, validate-pbip, migrate, build-showcase, validate-runtime-numeric, validate-corpus, validate-migration-oracle, migration-manifest, dax-queries, dax-report, validate-dax-numeric, validate-dax-table, rescore-visual, compare-visual, validate-fidelity-corpus, validate-migration)"
+            "{USAGE_LINE}\ndataviz-tools: error: invalid choice: '{other}' (choose from scan-secrets, audit-semantic, gate0-coverage, validate-semantic, validate-fidelity, validate-pbip, migrate, build-showcase, validate-runtime-numeric, validate-corpus, validate-migration-oracle, migration-manifest, check-postgres, dax-queries, dax-report, validate-dax-numeric, validate-dax-table, rescore-visual, compare-visual, validate-fidelity-corpus, validate-migration)"
         ))),
     }
 }

@@ -147,6 +147,8 @@ pub struct BookmarkRecord {
     pub visibility: BookmarkVisibility,
     pub shared_with: Vec<String>,
     pub state: Map<String, Value>,
+    #[serde(default)]
+    pub version_has_row_security: Option<bool>,
     #[serde(serialize_with = "dataviz_service_core::time::iso")]
     pub created_at: DateTime<Utc>,
     #[serde(serialize_with = "dataviz_service_core::time::iso")]
@@ -165,6 +167,7 @@ pub struct BookmarkView {
     pub visibility: BookmarkVisibility,
     pub shared_with: Vec<String>,
     pub state: Map<String, Value>,
+    pub values_withheld: bool,
     #[serde(serialize_with = "dataviz_service_core::time::iso")]
     pub created_at: DateTime<Utc>,
     #[serde(serialize_with = "dataviz_service_core::time::iso")]

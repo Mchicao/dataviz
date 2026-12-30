@@ -602,16 +602,37 @@ fn is_close(a: f64, b: f64, rel_tol: f64, abs_tol: f64) -> bool {
     diff <= (rel_tol * b).abs() || diff <= (rel_tol * a).abs() || diff <= abs_tol
 }
 
+fn whole_number(number: &Number) -> Option<i128> {
+    const LIMIT: f64 = 85_070_591_730_234_615_865_843_651_857_942_052_864.0;
+    num_as_i128(number).or_else(|| {
+        number
+            .as_f64()
+            .filter(|value| value.fract() == 0.0 && value.abs() < LIMIT)
+            .map(|value| value as i128)
+    })
+}
+
+fn numbers_close(left: &Number, right: &Number, rel_tol: f64, abs_tol: f64) -> bool {
+    let (Some(a), Some(b)) = (left.as_f64(), right.as_f64()) else {
+        return false;
+    };
+    let (Some(exact_a), Some(exact_b)) = (whole_number(left), whole_number(right)) else {
+        return is_close(a, b, rel_tol, abs_tol);
+    };
+    let diff = exact_a.abs_diff(exact_b) as f64;
+    diff == 0.0 || diff <= (rel_tol * b).abs() || diff <= (rel_tol * a).abs() || diff <= abs_tol
+}
+
 fn matches_value(
     expected: &Value,
     observed: &Value,
     tolerance: &Map<String, Value>,
     label: &str,
 ) -> Result<bool> {
-    if expected.is_number() {
-        let exp_val = number_value(Some(expected), label)?;
+    if let Value::Number(wanted) = expected {
+        number_value(Some(expected), label)?;
         let obs_label = format!("{label}.observed");
-        let actual = number_value(Some(observed), &obs_label)?;
+        number_value(Some(observed), &obs_label)?;
         let abs_label = format!("{label}.tolerance.absolute");
         let rel_label = format!("{label}.tolerance.relative");
         let absolute = match tolerance.get("absolute") {
@@ -627,7 +648,9 @@ fn matches_value(
                 "{label}.tolerance values must be non-negative"
             )));
         }
-        return Ok(is_close(exp_val, actual, relative, absolute));
+        return Ok(observed
+            .as_number()
+            .is_some_and(|actual| numbers_close(wanted, actual, relative, absolute)));
     }
     if let Some(exp_map) = expected.as_object() {
         let Some(obs_map) = observed.as_object() else {
@@ -747,6 +770,7 @@ fn recompute(
         let field = required_text(recipe.get("field"), &field_label)?;
         let val_label = format!("{label}.source.{field}");
         let mut total = 0.0_f64;
+        let mut whole_total = Some(0_i128);
         for row in rows {
             let Some(cell) = row.get(field) else {
                 return Err(CorpusError::InvalidInput(format!(
@@ -754,6 +778,20 @@ fn recompute(
                 )));
             };
             total += number_value(Some(cell), &val_label)?;
+            whole_total = whole_total
+                .zip(cell.as_number().and_then(whole_number))
+                .and_then(|(sum, value)| sum.checked_add(value));
+        }
+        if total.is_finite()
+            && let Some(exact) = whole_total
+            && exact != total as i128
+        {
+            if let Ok(value) = i64::try_from(exact) {
+                return Ok(value.into());
+            }
+            if let Ok(value) = u64::try_from(exact) {
+                return Ok(value.into());
+            }
         }
         let num = Number::from_f64(total)
             .ok_or_else(|| CorpusError::InvalidInput(format!("{label} must be finite")))?;
@@ -844,6 +882,11 @@ fn validate_observation(
                 "{label}.observed differs from the hashed observation artifact"
             )));
         }
+        if !matches_value(&check["expected"], artifact_observed, tolerance, label)? {
+            return Err(CorpusError::InvalidInput(format!(
+                "{label}.evidence does not match expected within tolerance"
+            )));
+        }
         return Ok(Some(json!({
             "demo_id": ctx.demo_id,
             "visual_id": ctx.visual_id,
@@ -884,6 +927,11 @@ fn validate_observation(
     if !matches_value(&recomputed, &check["observed"], tolerance, label)? {
         return Err(CorpusError::InvalidInput(format!(
             "{label}.observed does not match the recomputed synthetic source value"
+        )));
+    }
+    if !matches_value(&check["expected"], &check["observed"], tolerance, label)? {
+        return Err(CorpusError::InvalidInput(format!(
+            "{label}.observed does not match expected within tolerance"
         )));
     }
     let evidence = check.get("evidence");
@@ -1122,7 +1170,7 @@ fn validate_manifest(
         let source_label = format!("demos[{demo_index}].source");
         let source = mapping(demo.get("source"), &source_label)?;
         let (source_digest, rows) = validate_source(source, has_root, files, demo_id)?;
-        let source_path = source["path"].as_str().unwrap_or_default().to_owned();
+        let source_path = relative_path(source.get("path"), "source.path")?;
         if !seen_sources.insert(source_path.clone()) {
             return Err(CorpusError::InvalidInput(format!(
                 "duplicate source path: {source_path}"

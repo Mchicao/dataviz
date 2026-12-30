@@ -81,6 +81,70 @@ fn filter_nodes(data: &Map<String, Value>, report: &str, scope: &[&str]) -> Resu
         .collect()
 }
 
+fn report_theme_payload(
+    report: &Path,
+    root: &Path,
+    limits: &InputLimits,
+    data: &Map<String, Value>,
+) -> Value {
+    let Some(collection) = data.get("themeCollection") else {
+        return Value::Null;
+    };
+    let static_dir = report.join("StaticResources");
+    if is_contained_dir(&static_dir, root, false).ok() != Some(true) {
+        return Value::Null;
+    }
+    let bounded = InputLimits {
+        max_file_bytes: limits.max_file_bytes.min(16 * 1024 * 1024),
+        ..*limits
+    };
+    dataviz_core_pbi_analyzers::theme::read_report_theme(
+        collection,
+        data.get("resourcePackages").unwrap_or(&Value::Null),
+        true,
+        |rel| {
+            let path = static_dir.join(rel);
+            is_contained_file(&path, root).ok().filter(|found| *found)?;
+            read_json(&path, root, &bounded).ok()
+        },
+    )
+    .map_or(Value::Null, |theme| json!({"pbix_theme":theme}))
+}
+
+#[test]
+fn imported_text_keeps_pbir_caption_and_color() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let folder = root.join("label");
+    std::fs::create_dir(&folder).unwrap();
+    let body = r##"{"visual":{"visualType":"textbox","objects":{"general":[{"properties":{"paragraphs":[{"textRuns":[{"value":"Label","textStyle":{"color":"#112233"}}]}]}}]}}}"##;
+    std::fs::write(folder.join("visual.json"), body).unwrap();
+    let node = visual(&folder, &root, "report", "page", &InputLimits::default()).unwrap();
+    assert_eq!(node["name"], "Label");
+    assert_eq!(node["raw_payload"]["pbix_style"]["text_color"], "#112233");
+}
+
+#[test]
+fn optional_theme_ignores_unreadable_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let report = root.join("Demo.Report");
+    let folder = report.join("StaticResources/RegisteredResources");
+    std::fs::create_dir_all(&folder).unwrap();
+    let data = json!({"themeCollection":{"customTheme":{"name":"C.json","type":1}}});
+    let limits = InputLimits {
+        max_file_bytes: 64,
+        ..InputLimits::default()
+    };
+    let read = || report_theme_payload(&report, &root, &limits, data.as_object().unwrap());
+    for body in ["{".to_owned(), "x".repeat(65)] {
+        std::fs::write(folder.join("C.json"), body).unwrap();
+        assert_eq!(read(), Value::Null);
+    }
+    std::fs::write(folder.join("C.json"), r##"{"background":"#112233"}"##).unwrap();
+    assert_eq!(read()["pbix_theme"]["colors"]["background"], "#112233");
+}
+
 pub(crate) fn report(report: &Path, root: &Path, limits: &InputLimits) -> Result<Value> {
     let report = ensure_contained(report, root, false)?;
     let report_name = name(&report)?;
@@ -89,9 +153,11 @@ pub(crate) fn report(report: &Path, root: &Path, limits: &InputLimits) -> Result
         return Err("PbixProj report layouts are outside the Rust PBIP import".into());
     }
     let mut nodes = Vec::new();
+    let mut report_raw = Value::Null;
     let report_json = definition.join("report.json");
     if is_contained_file(&report_json, root)? {
         let data = object(read_json(&report_json, root, limits)?)?;
+        report_raw = report_theme_payload(&report, root, limits, &data);
         let filters = filter_nodes(&data, report_name, &["report"])?;
         nodes.push(node(
             "unknown",
@@ -147,7 +213,7 @@ pub(crate) fn report(report: &Path, root: &Path, limits: &InputLimits) -> Result
         report_name,
         &["report", report_name],
         json!({"format":"pbir"}),
-        Value::Null,
+        report_raw,
         nodes,
     )
 }
@@ -248,7 +314,7 @@ pub(crate) fn aggregation(expression: &Value) -> Result<(String, String, &'stati
     Ok((entity, property.to_owned(), operation))
 }
 
-pub(crate) fn hierarchy_level(expression: &Value) -> Result<Vec<String>> {
+pub fn hierarchy_level(expression: &Value) -> Result<Vec<String>> {
     let projection = exact_keys(expression, &["Expression", "Level"])
         .ok_or("Unsupported PBIR projection: HierarchyLevel shape")?;
     let hierarchy = exact_keys(&projection["Expression"], &["Hierarchy"])
@@ -369,27 +435,6 @@ pub(crate) fn projection_config(data: &Map<String, Value>) -> Result<Option<Valu
     ))
 }
 
-fn visual_title(data: &Map<String, Value>) -> String {
-    let empty = Value::Null;
-    let title = data
-        .get("visual")
-        .and_then(|v| v.get("visualContainerObjects"))
-        .and_then(|v| v.get("title"))
-        .and_then(Value::as_array)
-        .and_then(|items| items.first())
-        .unwrap_or(&empty);
-    let mut value = title;
-    for key in ["properties", "text", "expr", "Literal", "Value"] {
-        value = value.get(key).unwrap_or(&empty);
-    }
-    match value.as_str() {
-        Some(text) if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') => {
-            text[1..text.len() - 1].replace("''", "'")
-        }
-        _ => String::new(),
-    }
-}
-
 fn selection_nodes(
     data: &Map<String, Value>,
     report: &str,
@@ -452,9 +497,15 @@ fn visual(
             Some(Value::String(text)) => text.clone(),
             Some(_) => return Err("Non-string visualType is outside the Rust PBIP import".into()),
         },
+        _ if data.contains_key("visualGroup") => "visualGroup".to_owned(),
         _ => String::new(),
     };
-    let title = visual_title(&data);
+    let single = data.get("visual").unwrap_or(&Value::Null);
+    let title = dataviz_core_pbi_analyzers::visual_title(single, &visual_type).unwrap_or_default();
+    let style = dataviz_core_pbi_analyzers::theme::text_style(single);
+    if !style.is_empty() {
+        data.insert("pbix_style".into(), Value::Object(style));
+    }
     let label = [title.as_str(), visual_type.as_str(), id]
         .into_iter()
         .find(|text| !text.is_empty())
@@ -473,4 +524,21 @@ fn visual(
         payload(data),
         filters,
     )
+}
+
+#[test]
+fn a_group_without_a_title_is_named_as_a_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let folder = root.join("a1b2");
+    std::fs::create_dir(&folder).unwrap();
+    let group =
+        json!({"name": "a1b2", "position": {"x": 0}, "visualGroup": {"displayName": "Group 1"}});
+    std::fs::write(folder.join("visual.json"), group.to_string()).unwrap();
+    let node = visual(&folder, &root, "Demo.Report", "p1", &InputLimits::default()).unwrap();
+    assert_eq!(node["name"], "visualGroup");
+    assert_eq!(
+        node["attributes"],
+        json!({"visual_id": "a1b2", "visual_type": "visualGroup"})
+    );
 }

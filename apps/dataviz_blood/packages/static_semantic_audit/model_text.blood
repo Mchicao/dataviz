@@ -59,6 +59,21 @@ priv fn assigned_expression(line: str, at: u64) -> Option<str> {
     .Some(line[skip_space(line, sign + 1)..].clone())
 }
 
+priv fn single_quoted_end(text: str, from: u64) -> Option<u64> {
+    let at = from
+    while at < text.len() {
+        if text.byte(at) == '\'' {
+            if at + 1 < text.len() && text.byte(at + 1) == '\'' {
+                at += 2
+                continue
+            }
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
 priv fn declaration(line: str) -> Option<Declaration> {
     let from = skip_space(line, 0)
     let word: u64 = if line[from..].starts_with("measure") { 7 } else if line[from..].starts_with("column") { 6 } else { 0 }
@@ -66,7 +81,16 @@ priv fn declaration(line: str) -> Option<Declaration> {
     let start = skip_space(line, from + word)
     if start == from + word || start == line.len() { return .None }
     let quote = line.byte(start)
-    if quote == '\'' || quote == '"' {
+    if quote == '\'' {
+        if single_quoted_end(line, start + 1) is .Some(end) && end > start + 1 {
+            if assigned_expression(line, end + 1) is .Some(expression) {
+                return .Some(Declaration {
+                    name: dv.pycompat.strip(line[start + 1..end].clone().replace("''", "'")),
+                    expression: expression.clone(),
+                })
+            }
+        }
+    } else if quote == '"' {
         let end = find_byte(line, start + 1, quote)
         if end < line.len() && end > start + 1 {
             if assigned_expression(line, end + 1) is .Some(expression) {
@@ -85,7 +109,11 @@ priv fn table_name(line: str) -> Option<str> {
     let start = skip_space(line, 5)
     if start == 5 || start == line.len() { return .None }
     let quote = line.byte(start)
-    if (quote == '\'' || quote == '"') && find_byte(line, start + 1, quote) == line.len() - 1 && line.len() > start + 2 {
+    if quote == '\'' {
+        if single_quoted_end(line, start + 1) is .Some(end) && end == line.len() - 1 && line.len() > start + 2 {
+            return .Some(dv.pycompat.strip(line[start + 1..end].clone().replace("''", "'")))
+        }
+    } else if quote == '"' && find_byte(line, start + 1, quote) == line.len() - 1 && line.len() > start + 2 {
         return .Some(dv.pycompat.strip(line[start + 1..line.len() - 1].clone()))
     }
     .Some(dv.pycompat.strip(line[start..].clone()))
@@ -96,9 +124,9 @@ priv fn is_property(line: str) -> bool {
     false
 }
 
-priv fn read_objects(name: str, lines: Vec<str>) -> Table {
+priv fn read_objects(name: str, lines: Vec<str>, start_at: u64) -> Table {
     let table = Table { name: name.clone(), objects: std.BTreeMap.new<str, u64>(), names: [], expressions: [] }
-    let at: u64 = 1
+    let at = start_at
     while at < lines.len() {
         let current = declaration(lines[at])
         at += 1
@@ -128,9 +156,15 @@ priv fn read_model(files: Vec<str>) -> Model {
     let model = Model { tables: [], index: std.BTreeMap.new<str, u64>() }
     for content in files {
         let lines = dv.pycompat.splitlines(content)
-        if lines.is_empty() { continue }
-        let .Some(name) = table_name(dv.pycompat.strip(lines[0])) else { continue }
-        let table = read_objects(name, lines)
+        let header: u64 = 0
+        while header < lines.len() {
+            let trimmed = dv.pycompat.strip(lines[header])
+            if !trimmed.is_empty() && !trimmed.starts_with("///") { break }
+            header += 1
+        }
+        if header >= lines.len() { continue }
+        let .Some(name) = table_name(dv.pycompat.strip(lines[header])) else { continue }
+        let table = read_objects(name, lines, header + 1)
         if model.index.get_cloned(name) is .Some(slot) {
             model.tables[slot] = table
         } else {
@@ -153,6 +187,43 @@ priv fn relationship_id(line: str) -> Option<str> {
     .Some(line[start..].clone().trim_matches(" '\"").clone())
 }
 
+priv fn unquote_ident(raw: str) -> str {
+    let trimmed = dv.pycompat.strip(raw)
+    if trimmed.len() >= 2 && trimmed.byte(0) == '\'' && trimmed.byte(trimmed.len() - 1) == '\'' {
+        return trimmed[1..trimmed.len() - 1].clone().replace("''", "'")
+    }
+    if trimmed.len() >= 2 && trimmed.byte(0) == '"' && trimmed.byte(trimmed.len() - 1) == '"' {
+        return trimmed[1..trimmed.len() - 1].clone()
+    }
+    trimmed.trim_matches("'\"").clone()
+}
+
+priv fn split_endpoint(raw: str) -> Option<(str, str)> {
+    let trimmed = dv.pycompat.strip(raw)
+    if trimmed.is_empty() { return .None }
+    let table = ""
+    let dot: u64 = 0
+    if trimmed.byte(0) == '\'' {
+        let .Some(close) = single_quoted_end(trimmed, 1) else { return .None }
+        if close + 1 >= trimmed.len() || trimmed.byte(close + 1) != '.' { return .None }
+        table = trimmed[1..close].clone().replace("''", "'")
+        dot = close + 1
+    } else if trimmed.byte(0) == '"' {
+        let close = find_byte(trimmed, 1, '"')
+        if close + 1 >= trimmed.len() || trimmed.byte(close + 1) != '.' { return .None }
+        table = trimmed[1..close].clone()
+        dot = close + 1
+    } else {
+        dot = find_byte(trimmed, 0, '.')
+        if dot >= trimmed.len() { return .None }
+        table = dv.pycompat.strip(trimmed[0..dot].clone())
+    }
+    let col_raw = dv.pycompat.strip(trimmed[dot + 1..].clone())
+    if table.is_empty() || col_raw.is_empty() { return .None }
+    let col = unquote_ident(col_raw)
+    if col.is_empty() { .None } else { .Some((table, col)) }
+}
+
 priv fn read_relationships(files: Vec<str>) -> Vec<Relationship> {
     let out: Vec<Relationship> = []
     for content in files {
@@ -166,13 +237,27 @@ priv fn read_relationships(files: Vec<str>) -> Vec<Relationship> {
             }
             let colon = find_byte(line, 0, ':')
             if !open || colon == line.len() { continue }
-            let value = dv.pycompat.strip(line[colon + 1..].clone()).trim_matches("'\"").clone()
+            let raw_value = dv.pycompat.strip(line[colon + 1..].clone())
             let last = out.len() - 1
             match line[0..colon] {
-                "fromTable" => out[last].from_table = value,
-                "fromColumn" => out[last].from_column = value,
-                "toTable" => out[last].to_table = value,
-                "toColumn" => out[last].to_column = value,
+                "fromTable" => out[last].from_table = unquote_ident(raw_value),
+                "fromColumn" => {
+                    if out[last].from_table.is_empty() && split_endpoint(raw_value) is .Some(pair) {
+                        out[last].from_table = pair.0
+                        out[last].from_column = pair.1
+                    } else {
+                        out[last].from_column = unquote_ident(raw_value)
+                    }
+                }
+                "toTable" => out[last].to_table = unquote_ident(raw_value),
+                "toColumn" => {
+                    if out[last].to_table.is_empty() && split_endpoint(raw_value) is .Some(pair) {
+                        out[last].to_table = pair.0
+                        out[last].to_column = pair.1
+                    } else {
+                        out[last].to_column = unquote_ident(raw_value)
+                    }
+                }
                 _ => {}
             }
         }

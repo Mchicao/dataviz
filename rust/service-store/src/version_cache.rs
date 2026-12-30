@@ -89,7 +89,7 @@ impl<T> VersionCache<T> {
     }
 }
 
-pub(crate) fn weight(value: &Value) -> usize {
+pub fn weight(value: &Value) -> usize {
     NODE_WEIGHT
         + match value {
             Value::Null | Value::Bool(_) => 0,

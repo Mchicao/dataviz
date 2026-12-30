@@ -38,19 +38,38 @@ function levelText(values: readonly Scalar[], parts: readonly (Part | undefined)
   return kept.length > 0 ? kept.map(({ text }) => text).join(dated ? ' ' : ' / ') : null;
 }
 
-export function axisLevels(visual: InterpretedVisual, groupsTwoNames: boolean): AxisLevels | null {
+export function axisLevels(visual: InterpretedVisual, groupsTwoNames: boolean, nestedNames = false): AxisLevels | null {
   const levels = familyRoles(visual, ['x_axis'], isField);
   if (levels.length < 2) {return null;}
   const columns = levels.map(roleColumn);
   const parts = levels.map((role, level) => partOf(role.ref, columns[level]));
   const ranks = parts.map((part) => (part ? COARSE_TO_FINE.indexOf(part) : -1));
-  if (!visual.clustered_measures && ranks.some((rank, level) => rank <= (ranks[level - 1] ?? -1))) {return null;}
+  if (!visual.clustered_measures && !(nestedNames && parts.every((part) => !part))
+    && ranks.some((rank, level) => rank <= (ranks[level - 1] ?? -1))) {return null;}
   const split = Object.entries(visual.roles).some(([name, role]) => SPLIT_FAMILY.test(name) && isField(role));
   if (!parts.every(Boolean) && (parts.at(-1) || (groupsTwoNames && levels.length === 2 && !split))) {return null;}
   const joined = columns[0].map((_, row) => levelText(columns.map((column) => column[row]), parts));
   const labels = visual.clustered_measures ? joined : joined.map((label) => label?.replace(/^(\d{4}) (Q[1-4])$/, '$1-$2') ?? null);
-  const periods = new Set(labels).size;
-  const exact = columns.findIndex((column) => new Set(labels.map((label, row) => JSON.stringify([label, column[row]]))).size === periods
+  const tuples = labels.map((_, row) => JSON.stringify(columns.map((column) => column[row] ?? null)));
+  const captions = new Map<string | null, string>();
+  const ambiguous = new Set<string | null>();
+  labels.forEach((label, row) => {
+    if (captions.has(label) && captions.get(label) !== tuples[row]) {ambiguous.add(label);}
+    captions.set(label, tuples[row]);
+  });
+  const display = new Map<string, string | null>();
+  tuples.forEach((tuple, row) => {
+    if (display.has(tuple)) {return;}
+    let label = labels[row];
+    if (ambiguous.has(label)) {
+      label = columns.map((column) => JSON.stringify(column[row] ?? null)).join(' / ');
+      while (captions.has(label)) {label = `[${label}]`;}
+      captions.set(label, tuple);
+    }
+    display.set(tuple, label);
+  });
+  const periods = display.size;
+  const exact = columns.findIndex((column) => new Set(tuples.map((tuple, row) => JSON.stringify([tuple, column[row]]))).size === periods
     && new Set(column).size === periods);
   const own = Object.entries(visual.roles).filter(([, role]) => !levels.includes(role) && !levels.some(({ ref }) => ref === role.ref));
   return {
@@ -64,7 +83,7 @@ export function axisLevels(visual: InterpretedVisual, groupsTwoNames: boolean): 
       role_labels: { ...visual.role_labels, [PERIOD_REF]: levels.map(({ ref }) => roleLabel(visual, ref)).join(' · ') },
       roles: {
         ...Object.fromEntries(own),
-        x_axis: { data: labels, ref: PERIOD_REF },
+        x_axis: { data: tuples.map((tuple) => display.get(tuple) ?? null), ref: PERIOD_REF, tupleKeys: tuples },
         ...(exact !== -1 && { axis_level: levels[exact] }),
       },
     },

@@ -10,6 +10,9 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+const DELETION_MINUTES: i64 = 30;
+const FENCE_ABANDONED_MINUTES: i64 = 60;
+
 type Uploaded = BTreeMap<String, DateTime<Utc>>;
 type Keys = BTreeSet<String>;
 pub struct CollectionScan {
@@ -64,7 +67,26 @@ impl DatasetSnapshotStorage {
         }
         Ok(())
     }
+    async fn fence_placed(&self, t: &str) -> ServiceResult<Option<DateTime<Utc>>> {
+        let key = fence(t)?;
+        Ok(self.backend.list_uploaded(&key).await?.remove(&key))
+    }
     pub async fn begin_collection(&self, t: &str) -> ServiceResult<String> {
+        self.begin_collection_at(t, Utc::now()).await
+    }
+    pub(crate) async fn begin_collection_at(
+        &self,
+        t: &str,
+        now: DateTime<Utc>,
+    ) -> ServiceResult<String> {
+        if let Some(placed) = self.fence_placed(t).await?
+            && (now - placed).num_minutes() >= FENCE_ABANDONED_MINUTES
+        {
+            match self.backend.delete(&fence(t)?).await {
+                Err(e) if e.status != 404 => return Err(e),
+                _ => tracing::warn!(tenant = t, %placed, "snapshot_gc_fence_reclaimed"),
+            }
+        }
         let owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let result = match self
             .backend
@@ -179,6 +201,20 @@ impl DatasetSnapshotStorage {
             candidates,
         })
     }
+    pub(crate) async fn delete_until(
+        &self,
+        keys: &[String],
+        deadline: DateTime<Utc>,
+    ) -> ServiceResult<usize> {
+        for (deleted, k) in keys.iter().enumerate() {
+            if Utc::now() >= deadline {
+                tracing::warn!(remaining = keys.len() - deleted, "snapshot_gc_out_of_time");
+                return Ok(deleted);
+            }
+            self.backend.delete(k).await?;
+        }
+        Ok(keys.len())
+    }
     pub async fn collect_unreachable<F: std::future::Future<Output = ServiceResult<()>>>(
         &self,
         t: &str,
@@ -207,14 +243,10 @@ impl DatasetSnapshotStorage {
         }
         self.evict_tenant(t).await?;
         self.verify_fence(t, owner).await?;
+        let deadline =
+            self.fence_placed(t).await?.ok_or_else(fenced)? + TimeDelta::minutes(DELETION_MINUTES);
         before_delete().await?;
-        let result = async {
-            for k in &keys {
-                self.backend.delete(k).await?;
-            }
-            Ok(keys.len())
-        }
-        .await;
+        let result = self.delete_until(&keys, deadline).await;
         self.evict_tenant(t).await?;
         result
     }

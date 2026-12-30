@@ -20,8 +20,8 @@ priv struct Session {
 priv fn is_source(node: SourceNode) -> bool { node.kind == NodeKind.Datasource && node.name != "Parameters" }
 
 pub fn materialize_tableau_datasets(source_ast: SourceAst, package: TableauPackage, options: MaterializeOptions) -> std.BTreeMap<str, MaterializedDataset> needs { HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
-    if options.max_rows == 0 { fail bad_request("max_rows must be positive") }
-    if options.max_cells == .Some(0) { fail bad_request("max_cells must be positive") }
+    if options.max_rows == 0 { fail dv.service_core.ServiceError.bad_request("max_rows must be positive") }
+    if options.max_cells == .Some(0) { fail dv.service_core.ServiceError.bad_request("max_cells must be positive") }
     let selected: Vec<Selected> = []
     for datasource in source_ast.root.children {
         if !is_source(datasource) { continue }
@@ -179,13 +179,18 @@ priv fn write_batches(mut loaded: LoadedRows, shape: Shape, filters: Option<Vec<
     }
 }
 
-priv fn write_dataset(mut loaded: LoadedRows, shape: Shape, path: str, filters: Option<Vec<dv.store_platform.RowFilter>>) -> u64 needs { HyperEngine, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+priv fn write_dataset(mut loaded: LoadedRows, shape: Shape, path: str, filters: Option<Vec<dv.store_platform.RowFilter>>, left: Option<u64>) -> u64 needs { HyperEngine, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
     let sink = std.sync.Mutex.new(ParquetOutput.create(path, shape.schema, shape.shapes)?)
     let outcome = try write_batches(mut loaded, shape, filters, sink)
     let output = std.sync.Mutex.into_inner(move sink)
     try {
         outcome?
-        output.commit()?
+        if left is .Some(limit) && times(output.rows, shape.schema.len()) > limit {
+            output.discard()
+            output.rows
+        } else {
+            output.commit()?
+        }
     } catch {
         problem => {
             output.discard()
@@ -201,7 +206,7 @@ priv fn materialize_one(mut session: Session, item: Selected) needs { HyperEngin
     let found = load_member(session, item, bindings) catch {
         problem => {
             let is_oversized = problem.kind == PackagedErrorKind.SizeLimit
-            let is_engine = file_extension(item.member) == ".hyper" && problem.message.starts_with("Failed to ")
+            let is_engine = problem.kind == PackagedErrorKind.HyperEngine
             if is_engine || (is_oversized && !session.options.skip_oversized) { fail problem.service() }
             return
         }
@@ -219,7 +224,7 @@ priv fn materialize_one(mut session: Session, item: Selected) needs { HyperEngin
     let oversized = filters.is_none() && left is .Some(cells) && times(loaded.rows, width) > cells
     let rows = loaded.rows
     if !oversized {
-        rows = write_dataset(mut loaded, shape, parquet_path, filters) catch {
+        rows = write_dataset(mut loaded, shape, parquet_path, filters, left) catch {
             problem => {
                 loaded.close()
                 fail problem
@@ -228,8 +233,7 @@ priv fn materialize_one(mut session: Session, item: Selected) needs { HyperEngin
     }
     loaded.close()
     let cells = std.u64.saturating_add(session.used_cells, times(rows, width))
-    if session.options.max_cells is .Some(limit) && cells > limit {
-        let _ = try std.sys.Fs.remove(parquet_path)
+    if left is .Some(limit) && times(rows, width) > limit {
         if session.options.skip_oversized { return }
         fail size_limit("Datasource '$name' exceeds the cell limit").service()
     }

@@ -8,9 +8,8 @@ pub shareable service KnowledgeRecords {
     fn get_asset(tenant_id: str, asset_id: str) -> Option<KnowledgeAsset> fails { dv.service_core.ServiceError };
     fn get_asset_version_ref(tenant_id: str, asset_id: str) -> Option<str> fails { dv.service_core.ServiceError };
     fn list_assets(tenant_id: str, asset_kind: Option<AssetKind>, limit: u64, offset: u64) -> AssetPage fails { dv.service_core.ServiceError };
-    fn list_assets_for_scope(tenant_id: str, project_id: str, query: AssetQuery) -> Option<AssetPage> fails { dv.service_core.ServiceError } { .None }
-    fn describe_metric(tenant_id: str, metric_id: str) -> std.json.Value fails { dv.service_core.ServiceError };
-    fn describe_metric_for_scope(tenant_id: str, metric_id: str, scope: MetricScope) -> Option<std.json.Value> fails { dv.service_core.ServiceError } { .None }
+    fn list_assets_for_scope(tenant_id: str, project_id: str, query: AssetQuery) -> AssetPage fails { dv.service_core.ServiceError };
+    fn describe_metric_for_scope(tenant_id: str, metric_id: str, scope: MetricScope) -> std.json.Value fails { dv.service_core.ServiceError };
 }
 
 pub layer KnowledgeRecords.Postgres(pool: sql.pg.Pool): KnowledgeRecords, VersionAuthority
@@ -24,15 +23,12 @@ pub layer KnowledgeRecords.Postgres(pool: sql.pg.Pool): KnowledgeRecords, Versio
     fn list_assets(tenant_id: str, asset_kind: Option<AssetKind>, limit: u64, offset: u64) -> AssetPage fails { dv.service_core.ServiceError } {
         provide { sql.pg.Pooled(pool) } { list_stored_assets(tenant_id, .None, AssetQuery { asset_kind, limit, offset })? }
     }
-    fn list_assets_for_scope(tenant_id: str, project_id: str, query: AssetQuery) -> Option<AssetPage> fails { dv.service_core.ServiceError } {
+    fn list_assets_for_scope(tenant_id: str, project_id: str, query: AssetQuery) -> AssetPage fails { dv.service_core.ServiceError } {
         if project_id.is_empty() { fail bad_request("project_id is required") }
-        provide { sql.pg.Pooled(pool) } { .Some(list_stored_assets(tenant_id, .Some(project_id.clone()), query)?) }
+        provide { sql.pg.Pooled(pool) } { list_stored_assets(tenant_id, .Some(project_id.clone()), query)? }
     }
-    fn describe_metric(tenant_id: str, metric_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
-        provide { sql.pg.Pooled(pool) } { describe_metric(tenant_id, metric_id, MetricScope {})? }
-    }
-    fn describe_metric_for_scope(tenant_id: str, metric_id: str, scope: MetricScope) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
-        provide { sql.pg.Pooled(pool) } { .Some(describe_metric(tenant_id, metric_id, scope)?) }
+    fn describe_metric_for_scope(tenant_id: str, metric_id: str, scope: MetricScope) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { describe_metric(tenant_id, metric_id, scope)? }
     }
     fn get_version(tenant_id: str, version_id: str) -> VersionRecord fails { dv.service_core.ServiceError } {
         provide { sql.pg.Pooled(pool) } { get_stored_version(tenant_id, version_id)? }
@@ -67,42 +63,6 @@ priv fn version_belongs(resource: dv.service_http.ResourceRef, project_id: str, 
     }
 }
 
-priv struct Belonging {
-    seen: std.BTreeMap<str, bool>
-}
-
-priv fn asset_belongs(mut known: Belonging, resource: dv.service_http.ResourceRef, project_id: str, asset_id: str) -> bool
-    needs { KnowledgeRecords, VersionAuthority } fails { dv.service_core.ServiceError } {
-    let version = KnowledgeRecords.get_asset_version_ref(resource.tenant_id, asset_id)?
-    let key = (version ?? "").clone()
-    if known.seen.get_cloned(key) is .Some(answer) { return answer }
-    let answer = version_belongs(resource, project_id, version)?
-    let _ = known.seen.insert(key, answer)
-    answer
-}
-
-priv fn scan_project_page(resource: dv.service_http.ResourceRef, project_id: str, query: AssetQuery) -> AssetPage
-    needs { KnowledgeRecords, VersionAuthority } fails { dv.service_core.ServiceError } {
-    let wanted = std.u64.saturating_add(query.offset, query.limit + 1)
-    let known = Belonging { seen: std.BTreeMap.new<str, bool>() }
-    let matches: Vec<KnowledgeAsset> = []
-    let scanned: u64 = 0
-    while matches.len() < wanted {
-        let page = KnowledgeRecords.list_assets(resource.tenant_id, query.asset_kind, MAX_LIST_LIMIT, scanned)?
-        for asset in page.items {
-            if matches.len() < wanted && asset_belongs(mut known, resource, project_id, asset.asset_id)? { matches.push(asset.clone()) }
-        }
-        if matches.len() >= wanted || !page.has_more { break }
-        if page.items.is_empty() { fail bad_request("knowledge pagination did not make progress") }
-        scanned += page.items.len()
-    }
-    let items: Vec<KnowledgeAsset> = []
-    for i in 0..matches.len() {
-        if i >= query.offset && items.len() < query.limit { items.push(matches[i].clone()) }
-    }
-    AssetPage { items, has_more: matches.len() >= wanted }
-}
-
 pub fn list_knowledge_assets(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, asked: AssetQuery, project_id: Option<str>) -> std.json.Value
     needs { Authorization, KnowledgeRecords, VersionAuthority, std.sys.Clock } fails { dv.service_core.ServiceError } {
     let effective = authorize_read(principal, resource, project_id)?
@@ -112,11 +72,7 @@ pub fn list_knowledge_assets(principal: dv.service_core.Principal, resource: dv.
     }
     let page = AssetPage { items: [], has_more: false }
     if effective is .Some(project) {
-        if KnowledgeRecords.list_assets_for_scope(resource.tenant_id, project, query)? is .Some(scoped) {
-            page = scoped.clone()
-        } else {
-            page = scan_project_page(resource, project, query)?
-        }
+        page = KnowledgeRecords.list_assets_for_scope(resource.tenant_id, project, query)?
     } else {
         page = KnowledgeRecords.list_assets(resource.tenant_id, query.asset_kind, query.limit, query.offset)?
     }
@@ -148,25 +104,6 @@ pub fn get_knowledge_asset(principal: dv.service_core.Principal, resource: dv.se
     out.finish()
 }
 
-priv fn visible_edges(resource: dv.service_http.ResourceRef, project_id: Option<str>, edges: Vec<std.json.Value>) -> Vec<std.json.Value>
-    needs { KnowledgeRecords, VersionAuthority } fails { dv.service_core.ServiceError } {
-    let visible = std.BTreeMap.new<str, bool>()
-    let known = Belonging { seen: std.BTreeMap.new<str, bool>() }
-    let out: Vec<std.json.Value> = []
-    for edge in edges {
-        let .Some(asset_id) = text_at(edge, "from_asset_id") else { continue }
-        if !visible.contains(asset_id) {
-            let shown = KnowledgeRecords.get_asset(resource.tenant_id, asset_id)?.is_some()
-            if shown && project_id is .Some(project) { shown = asset_belongs(mut known, resource, project, asset_id)? }
-            visible.insert(asset_id.clone(), shown)
-        }
-        if !(visible.get_cloned(asset_id) ?? false) { continue }
-        out.push(edge.clone())
-        if out.len() > MAX_LINEAGE_EDGES { break }
-    }
-    out
-}
-
 pub fn get_knowledge_metric(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, metric_id: str, project_id: Option<str>) -> std.json.Value
     needs { Authorization, KnowledgeRecords, VersionAuthority, std.sys.Clock } fails { dv.service_core.ServiceError } {
     let effective = authorize_read(principal, resource, project_id)?
@@ -174,17 +111,10 @@ pub fn get_knowledge_metric(principal: dv.service_core.Principal, resource: dv.s
     if id.is_empty() { fail bad_request("metric_id must not be empty") }
     let missing = dv.service_core.ServiceError.not_found("metric", id)
     let scope = MetricScope { project_id: effective.clone(), version_id: resource.version_id.clone(), lineage_limit: MAX_LINEAGE_EDGES + 1 }
-    let scoped = KnowledgeRecords.describe_metric_for_scope(resource.tenant_id, id, scope) catch { problem => fail if problem.status == 400 { missing } else { problem } }
-    let detail: std.json.Value = .Null
-    if scoped is .Some(found) {
-        detail = found.clone()
-    } else {
-        detail = KnowledgeRecords.describe_metric(resource.tenant_id, id) catch { problem => fail if problem.status == 400 { missing } else { problem } }
-    }
+    let detail = KnowledgeRecords.describe_metric_for_scope(resource.tenant_id, id, scope) catch { problem => fail if problem.status == 400 { missing } else { problem } }
     let metric = member(detail, "metric")
     if effective is .Some(project) && !version_belongs(resource, project, text_at(metric, "canonical_version_id"))? { fail missing }
     let edges = items_at(detail, "used_by")
-    if scoped.is_none() { edges = visible_edges(resource, effective, edges)? }
     let out = Record.new()
     out.put("schema_version", text_value(KNOWLEDGE_SCHEMA_VERSION))
     out.put("as_of", zulu_value(Instant.now()))

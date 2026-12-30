@@ -39,6 +39,65 @@ priv fn bookmarks_are_isolated() needs { sql.Db, dv.service_catalog.BookmarkRepo
     refused(try service.list_bookmarks(alice, id, true, 100), 403, "ACCESS_DENIED", "a suspended tenant")?
 }
 
+priv fn bookmarks_withhold_values_under_row_security() needs { sql.Db, dv.service_catalog.BookmarkRepository, std.Log, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let service = dv.service_catalog.BookmarkService.new()
+    let run = seed()?
+    let tenant = run.tenant.clone()
+    project(tenant, "p1")?
+    let v_rls = "${run.tenant}-v-rls"
+    let v_open = "${run.tenant}-v-open"
+    let v_null = "${run.tenant}-v-null"
+    let checksum = std.text.repeat("b", 64)
+    let rls_model = json("{\"schema_version\":\"2.0.0\",\"name\":\"Secured\",\"entities\":[],\"relationships\":[],\"metrics\":[],\"parameters\":[],\"filters\":[],\"rls_intents\":[{\"entity\":\"Orders\",\"roles\":[\"west\"],\"expression\":{\"kind\":\"literal\",\"value\":true}}]}")?
+    let open_model = json("{\"schema_version\":\"2.0.0\",\"name\":\"Open\",\"entities\":[],\"relationships\":[],\"metrics\":[],\"parameters\":[],\"filters\":[],\"rls_intents\":[]}")?
+    let pres = json("{\"pages\":[{\"page_id\":\"Overview\",\"visuals\":[]}]}")?
+    let inter = json("{\"pages\":[]}")?
+    change(
+        tenant,
+        "INSERT INTO versions(tenant_id, project_id, id, version_number, checksum, semantic_model, presentation_ir, interaction_ir) VALUES ($$1, 'p1', $$2, 1, $$3, $$4, $$5, $$6)",
+        [sql.text(tenant), sql.text(v_rls), sql.text(checksum), dv.store_platform.json_param(rls_model), dv.store_platform.json_param(pres.clone()), dv.store_platform.json_param(inter.clone())],
+    )?
+    change(
+        tenant,
+        "INSERT INTO versions(tenant_id, project_id, id, version_number, checksum, semantic_model, presentation_ir, interaction_ir) VALUES ($$1, 'p1', $$2, 2, $$3, $$4, $$5, $$6)",
+        [sql.text(tenant), sql.text(v_open), sql.text(checksum), dv.store_platform.json_param(open_model), dv.store_platform.json_param(pres), dv.store_platform.json_param(inter)],
+    )?
+    version(tenant, "p1", v_null, 3)?
+    for name in ["alice", "bob"] { role(tenant, name, "project", "p1", "editor")? }
+    let alice = person("alice", tenant)
+    let bob = person("bob", tenant)
+    let state = json("{\"schema_version\":\"1.1.0\",\"target_page_id\":\"Overview\",\"active_filters\":{\"region\":{\"filter_id\":\"region\",\"target_field\":\"Region\",\"operator\":\"equals\",\"values\":[\"SecretWest\"]}},\"slicer_values\":{\"region\":\"SecretSlicer\"},\"analysis\":{\"qa\":{\"question\":\"SecretQuestion\"}}}")?
+    let rls_bm = service.create_bookmark(alice, v_rls, dv.service_catalog.BookmarkCreateRequest {
+        name: "RLS view", state: state.clone(), description: .None, visibility: .Version, shared_with: [],
+    })?
+    change(
+        tenant,
+        "UPDATE version_bookmarks SET state = state || '{\"future_key\":{\"nested\":\"SecretFuture\"}}'::jsonb WHERE tenant_id = $$1 AND id = $$2",
+        [sql.text(tenant), sql.text(rls_bm.id)],
+    )?
+    let open_bm = service.create_bookmark(alice, v_open, dv.service_catalog.BookmarkCreateRequest {
+        name: "Open view", state: state.clone(), description: .None, visibility: .Version, shared_with: [],
+    })?
+    let null_bm = service.create_bookmark(alice, v_null, dv.service_catalog.BookmarkCreateRequest {
+        name: "Null model view", state, description: .None, visibility: .Version, shared_with: [],
+    })?
+    let bob_rls_get = service.get_bookmark(bob, v_rls, rls_bm.id)?
+    let bob_rls_list = service.list_bookmarks(bob, v_rls, true, 100)?
+    expect(bob_rls_list.len() == 1, "one rls bookmark listed")?
+    for view in [bob_rls_get, bob_rls_list[0].clone()] {
+        let encoded = view.to_value().encode()
+        expect(view.values_withheld && view.state.len() == 2, "rls bookmark withholds data values")?
+        expect(!encoded.contains("SecretWest") && !encoded.contains("SecretSlicer") && !encoded.contains("SecretQuestion") && !encoded.contains("SecretFuture") && !encoded.contains("future_key"), "no literal value leaks")?
+    }
+    let alice_rls = service.get_bookmark(alice, v_rls, rls_bm.id)?
+    let alice_json = alice_rls.to_value().encode()
+    expect(!alice_rls.values_withheld && alice_json.contains("SecretSlicer") && alice_json.contains("SecretFuture"), "owner keeps full state")?
+    let bob_open = service.get_bookmark(bob, v_open, open_bm.id)?
+    expect(!bob_open.values_withheld && bob_open.to_value().encode().contains("SecretSlicer"), "open version keeps full state")?
+    let bob_null = service.get_bookmark(bob, v_null, null_bm.id)?
+    expect(bob_null.values_withheld && !bob_null.to_value().encode().contains("SecretWest"), "undetermined row security fails closed")?
+}
+
 priv fn cipher(seed: u8) -> dv.service_catalog.CredentialCipher fails { dv.service_core.ServiceError } {
     let key: Vec<u8> = []
     for _ in 0..32 { key.push(seed) }

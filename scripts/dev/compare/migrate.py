@@ -150,7 +150,7 @@ def verdict(last: dict[str, Run], folders: dict[str, Path]) -> tuple[bool, list[
             "PARITY DEFECT, different errors" if rust.error and blood.error else "PARITY DEFECT",
             *(f"{name}: {run.error or 'accepted'}" for name, run in last.items()),
         ]
-    with multiprocessing.get_context("fork").Pool(1) as apart:
+    with multiprocessing.get_context("spawn").Pool(1) as apart:
         found = apart.apply(folder_differences, (folders["rust"], folders["blood"]))
     notes = [f"{rust.failed} failed visuals in both"] if rust.failed else []
     if rust.failed != blood.failed:

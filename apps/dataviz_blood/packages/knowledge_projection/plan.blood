@@ -18,6 +18,7 @@ priv struct Projection {
     metric_assets: Vec<std.json.Value>
     entities: Vec<std.json.Value>
     metric_entries: Vec<std.json.Value>
+    omitted: Vec<std.json.Value>
 }
 
 priv fn claim(mut seen: std.BTreeMap<str, bool>, name: str, kind: str, place: str) fails { ProjectionError } {
@@ -25,9 +26,13 @@ priv fn claim(mut seen: std.BTreeMap<str, bool>, name: str, kind: str, place: st
     seen.insert(name.clone(), true)
 }
 
+priv fn leave_out(position: str, mut out: Projection, mut tracker: Tracker) fails { ProjectionError } {
+    reserve_output(mut tracker, position.len())?
+    out.omitted.push(text(position))
+}
+
 priv fn plan_field(field: std.json.Value, name: str, move place: FieldPlace, mut out: Projection, mut tracker: Tracker) fails { ProjectionError } {
     let path = "entities/${place.entity}/fields/$name"
-    check_path(path)?
     let description = description_of(field)?
     if present(field, "expression") is .Some(expression) {
         check_expression(expression, place.max_ast_depth, mut tracker)?
@@ -79,8 +84,13 @@ priv fn plan_entities(entities: std.json.Value, scope: Scope, max_ast_depth: u64
             tick(mut tracker)?
             check_object(field, "invalid_field")?
             check_keys(field, FIELD_KEYS, "unknown_field_property")?
-            let field_name = display_name(field, "invalid_field_name")?
+            let field_name = required_text(field, "name", "invalid_field_name")?
             claim(mut seen_fields, field_name, "field", "entity")?
+            if !is_valid_node_path("entities/$name/fields/$field_name") {
+                leave_out("entities/$i/fields/$at", mut out, mut tracker)?
+                continue
+            }
+            check_display_name(field_name)?
             let place = FieldPlace { scope, entity: name, fingerprint: hashes[at].clone(), max_ast_depth }
             plan_field(field, field_name, move place, mut out, mut tracker)?
         }
@@ -115,14 +125,18 @@ priv fn plan_metrics(metrics: std.json.Value, scope: Scope, max_ast_depth: u64, 
         let metric = items.get(i)
         check_object(metric, "invalid_metric")?
         check_keys(metric, METRIC_KEYS, "unknown_metric_field")?
-        let name = display_name(metric, "invalid_metric_name")?
+        let name = required_text(metric, "name", "invalid_metric_name")?
         claim(mut seen, name, "metric", "semantic model")?
         let .Some(expression) = metric.get_view("expression") else {
             fail invalid("invalid_metric", "metric expression is required")
         }
         check_expression(expression, max_ast_depth, mut tracker)?
         let path = "metrics/$name"
-        check_path(path)?
+        if !is_valid_node_path(path) {
+            leave_out("metrics/$i", mut out, mut tracker)?
+            continue
+        }
+        check_display_name(name)?
         let description = description_of(metric)?
         let natural_key = "${scope.semantic_asset_id}:$path"
         let fingerprint = canonical_sha256(metric, mut tracker)?
@@ -172,7 +186,7 @@ pub fn plan_projection(root: std.json.Value, budget: Budget, stats: PrescanStats
         kind: "semantic_model", natural_key: "semantic:$ir_checksum", name: model.name,
         description: model.description, fingerprint: ir_checksum.clone(),
     }
-    let out = Projection { tables: [], columns: [], metric_assets: [], entities: [], metric_entries: [] }
+    let out = Projection { tables: [], columns: [], metric_assets: [], entities: [], metric_entries: [], omitted: [] }
     plan_entities(model.entities, scope, budget.max_ast_depth, mut out, mut tracker)?
     plan_relationships(model.relationships, scope, mut out, mut tracker)?
     plan_metrics(model.metrics, scope, budget.max_ast_depth, mut out, mut tracker)?
@@ -186,6 +200,7 @@ pub fn plan_projection(root: std.json.Value, budget: Budget, stats: PrescanStats
     response.push("metric_assets", list_of(move out.metric_assets))
     response.push("semantic_entities", list_of(move out.entities))
     response.push("metric_entries", list_of(move out.metric_entries))
+    if !out.omitted.is_empty() { response.push("omitted", list_of(move out.omitted)) }
     response.finish()
 }
 

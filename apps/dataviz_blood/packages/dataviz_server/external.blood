@@ -3,7 +3,7 @@ namespace dv.dataviz_server
 priv const PRIVATE_HOSTS: str = "DATAVIZ_SOURCE_PRIVATE_HOSTS"
 priv const PLAINTEXT_HOSTS: str = "DATAVIZ_SOURCE_PLAINTEXT_HOSTS"
 priv const LOGIN_REQUIRED: str = "EXTERNAL_SOURCE_LOGIN_REQUIRED"
-priv const MARK_LOADED: str = "UPDATE external_sources SET loaded_at=now(),loaded_rows=$$4,loaded_by=$$5 WHERE tenant_id=$$1 AND project_id=$$2 AND entity=$$3"
+priv const MARK_LOADED: str = "UPDATE external_sources SET loaded_at=now(),loaded_by=$$4 WHERE tenant_id=$$1 AND project_id=$$2 AND entity=$$3"
 
 pub struct SourceNetwork {
     allowed: std.BTreeSet<str>
@@ -116,14 +116,19 @@ priv fn ExternalAccess.login(access: ExternalAccess, principal: dv.service_core.
     dv.service_sources.Login { username: saved.username.clone(), password: password.clone() }
 }
 
-priv fn mark_loaded(tx: dv.store.Tenant, principal: dv.service_core.Principal, project: str, rows: Vec<(str, u64)>) needs { sql.Db } fails { dv.service_core.ServiceError } {
-    for (entity, count) in rows {
-        let _ = tx.exec(MARK_LOADED, [sql.text(principal.tenant_id), sql.text(project), sql.text(entity), sql.int(count.to_i64()), sql.text(principal.id)])?
+priv fn mark_loaded(tx: dv.store.Tenant, principal: dv.service_core.Principal, project: str, entities: Vec<str>) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    for entity in entities {
+        let _ = tx.exec(MARK_LOADED, [sql.text(principal.tenant_id), sql.text(project), sql.text(entity), sql.text(principal.id)])?
     }
 }
 
 priv fn skipped_columns(columns: Vec<dv.service_sources.SkippedColumn>) -> std.json.Value {
     dv.service_http.list_value([record_of([("name", dv.service_http.string(skipped.name)), ("reason", dv.service_http.string(skipped.reason))]).finish() for skipped in columns])
+}
+
+priv fn concerning(entity: str, problem: dv.service_core.ServiceError) -> dv.service_core.ServiceError {
+    if !problem.code.starts_with("EXTERNAL_SOURCE_") { return problem.clone() }
+    dv.service_core.ServiceError.uncorrelated(problem.status, problem.code, entity)
 }
 
 priv struct ExternalRows {
@@ -140,11 +145,11 @@ priv fn ExternalAccess.read_tables(access: ExternalAccess, principal: dv.service
     let out = ExternalRows { tables: [], rows: [], skipped: dv.service_http.Record.new() }
     for entity in entities {
         let source = ready_source(principal, project, entity)?
-        let login = access.login(principal, project, source.server)?
-        let endpoint = access.network.endpoint(source.server)?
+        let login = access.login(principal, project, source.server) catch { problem => fail concerning(entity, problem) }
+        let endpoint = access.network.endpoint(source.server) catch { problem => fail concerning(entity, problem) }
         limits.max_millis = std.u64.saturating_sub(budget, (std.sys.Clock.now() - started) / 1000000)
         if limits.max_millis == 0 { fail dv.service_core.ServiceError.new("The load took too long. Load fewer tables at a time.", 413, "TABULAR_BUDGET_EXCEEDED") }
-        let loaded = dv.service_sources.load_external_source(entity, source, endpoint, login, limits, never_cancelled)?
+        let loaded = dv.service_sources.load_external_source(entity, source, endpoint, login, limits, never_cancelled) catch { problem => fail concerning(entity, problem) }
         limits.max_bytes = std.u64.saturating_sub(limits.max_bytes, loaded.table.memory_bytes())
         out.rows.push((entity.clone(), loaded.table.row_count))
         if !loaded.skipped.is_empty() { out.skipped.put(entity, skipped_columns(loaded.skipped)) }
@@ -162,13 +167,12 @@ priv fn ExternalAccess.load(access: ExternalAccess, request: dv.service_http.Tab
     needs { SourceHost, sql.Db, dv.service_connectors.DnsResolver, dv.service_sources.SqlServerReader } fails { dv.service_core.ServiceError } {
     let principal = request.principal
     let read = access.read_tables(principal, request.project_id, entities)?
-    let rows = read.rows.clone()
     let bound = managed_sources().bind_sources(load_request(request, entities), read.tables.clone(), authorize, |tx: dv.store.Tenant, version: dv.service_core.Version, counted: Option<u64>| -> Result<(), dv.service_core.ServiceError> {
         if counted.is_none() { return .Ok(()) }
-        try mark_loaded(tx, principal, request.project_id, rows)
+        try mark_loaded(tx, principal, request.project_id, entities)
     })?
     let counts = dv.service_http.Record.new()
-    for (entity, count) in rows { counts.put(entity, std.json.Value.from_u64(count)) }
+    for (entity, count) in read.rows { counts.put(entity, std.json.Value.from_u64(count)) }
     let answer = dv.semantic_authoring.with_member(bound.to_json_value(), "rows", counts.finish())
     dv.semantic_authoring.with_member(answer, "skipped_columns", read.skipped.finish())
 }
@@ -180,6 +184,9 @@ pub layer ExternalSourceService.Managed(pool: sql.pg.Pool, access: ExternalAcces
     }
     fn warnings(principal: dv.service_core.Principal, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
         provide { sql.pg.Pooled(pool) } { dv.store_platform.migration_warnings(principal.tenant_id, principal.id, project)? }
+    }
+    fn review_count(principal: dv.service_core.Principal, project: str) -> i64 fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.migration_review_count(principal.tenant_id, principal.id, project)? }
     }
     fn advice(principal: dv.service_core.Principal, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
         let head = provide { sql.pg.Pooled(pool) } { dv.store_authoring.get_authoring_head(principal.tenant_id, project, false)?.to_value() }

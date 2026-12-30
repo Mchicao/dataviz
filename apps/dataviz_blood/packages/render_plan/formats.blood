@@ -51,6 +51,7 @@ priv fn visual_format(lookup: ModelLookup, visual: std.json.Value, kind: str) ->
     if kind == "card" || kind == "kpi" || kind == "decomposition_tree" {
         return first_format(lookup, visual, ["value", "y_axis", "label"])
     }
+    if kind == "slicer" { return first_format(lookup, visual, ["label"]) }
     if !shares_format(kind) { return .None }
     let formats = std.BTreeMap.new<str, ()>()
     let quantities = std.BTreeMap.new<(str, str), ()>()
@@ -71,6 +72,32 @@ priv fn visual_format(lookup: ModelLookup, visual: std.json.Value, kind: str) ->
     .Some(formats.keys_cloned()[0].clone())
 }
 
+priv fn role_reference(name: str, aggregation: str, first: str, is_metric: bool) -> str {
+    if first != aggregation {
+        "field:${name}__${if aggregation.is_empty() { "value" } else { aggregation.clone() }}"
+    } else if is_metric {
+        "measure:$name"
+    } else {
+        "field:$name"
+    }
+}
+
+pub fn role_labels(visual: std.json.Value, is_metric: str -> bool) -> std.json.Value {
+    let aliases = std.BTreeMap.new<str, str>()
+    let known = std.BTreeSet.new<str>()
+    let out = members()
+    for binding in array(visual, "bindings") {
+        let name = text(binding, "field_name").to_owned()
+        let aggregation = text(binding, "aggregation").to_owned()
+        if !aliases.contains(name) { aliases.insert(name.clone(), aggregation.clone()) }
+        let label = text(binding, "display_name")
+        if is_blank(label) || label == name { continue }
+        let target = role_reference(name, aggregation, aliases.get_cloned(name) ?? "", is_metric(name))
+        if known.insert(target.clone()) { put_text(mut out, target, label) }
+    }
+    finish(move out)
+}
+
 pub fn role_formats(visual: std.json.Value, format_of: str -> Option<str>) -> std.json.Value {
     let aliases = std.BTreeMap.new<str, str>()
     let quantities = std.BTreeMap.new<(str, str), ()>()
@@ -87,13 +114,7 @@ pub fn role_formats(visual: std.json.Value, format_of: str -> Option<str>) -> st
             quantities.insert((name.clone(), aggregation.clone()), ())
             let format = binding_format(binding, own)
             if !is_count(aggregation) && !format.is_empty() {
-                let target = if first != aggregation {
-                    "field:${name}__${if aggregation.is_empty() { "value" } else { aggregation.clone() }}"
-                } else if is_metric {
-                    "measure:$name"
-                } else {
-                    "field:$name"
-                }
+                let target = role_reference(name, aggregation, first, is_metric)
                 if positions.get_cloned(target) is .Some(position) {
                     formats[position] = (target.clone(), format.clone())
                 } else {

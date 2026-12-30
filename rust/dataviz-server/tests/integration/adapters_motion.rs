@@ -14,8 +14,8 @@ use dataviz_service_http::MotionWorker as HttpMotionWorker;
 use dataviz_service_insight::{
     AnalysisRepository, AnalysisService, AnalysisSnapshot as InsightSnapshot,
     ArtifactAnalysisRepository, ArtifactSourceObservations, AuthoringStore, AuthorizationPort,
-    Clock as InsightClock, DatasetResult, FreshnessStatus, QuerySpec,
-    ResourceRef as InsightResourceRef, StoredAnalysis, VersionRecord,
+    Clock as InsightClock, DatasetResult, FreshnessStatus, QueryPolicy, QuerySpec,
+    ResourceRef as InsightResourceRef, StoredAnalysis, VersionRecord, analysis_checksum,
 };
 use dataviz_service_motion::{
     AnalysisSnapshot as MotionSnapshot, MotionSpec, MotionWorker, MotionWorkerOptions,
@@ -91,9 +91,9 @@ struct StubAuthoringStore;
 
 #[async_trait]
 impl AuthoringStore for StubAuthoringStore {
-    async fn get_authoring_state(
+    async fn get_authoring_head(
         &self,
-        _tenant_id: &str,
+        _principal: &Principal,
         _project_id: &str,
     ) -> ServiceResult<Map<String, Value>> {
         Err(ServiceError::access_denied())
@@ -242,9 +242,26 @@ async fn make_analysis(policy_ref: &str) -> (Arc<AnalysisService>, InsightSnapsh
 
 #[tokio::test]
 async fn snapshot_authorizer_fails_closed_without_caller_for_other_tenant_and_on_tamper() {
-    let (analysis, _snapshot) = make_analysis("pol-1").await;
-    let motion_snapshot = MotionSnapshot::from_value(&vector_snapshot_json()).unwrap();
+    let alice = principal("tenant-a", "alice");
+    let policy_ref = analysis_checksum(&json!({
+        "principal": alice.id,
+        "roles": ["owner"],
+        "grants": [],
+        "identity": {
+            "tenant": alice.tenant_id,
+            "issuer": alice.issuer,
+            "email": alice.email,
+        },
+        "query_policy": QueryPolicy::default().to_value(),
+    }))
+    .unwrap();
+    let (analysis, _snapshot) = make_analysis(&policy_ref).await;
+    let mut snapshot_value = vector_snapshot_json();
+    snapshot_value["policy_ref"] = json!(&policy_ref);
+    let motion_snapshot = MotionSnapshot::from_value(&snapshot_value).unwrap();
     let authorizer = AnalysisSnapshotAuthorizer::new(analysis);
+
+    assert!(with_caller(alice.clone(), authorizer.authorize(&motion_snapshot)).await);
 
     assert!(!authorizer.authorize(&motion_snapshot).await);
 
@@ -254,10 +271,9 @@ async fn snapshot_authorizer_fails_closed_without_caller_for_other_tenant_and_on
     let revoked = principal("tenant-a", "bob");
     assert!(!with_caller(revoked, authorizer.authorize(&motion_snapshot)).await);
 
-    let mut tampered = vector_snapshot_json();
+    let mut tampered = snapshot_value;
     tampered["rows"][0]["small"] = json!(0.00002);
     let tampered_snapshot = MotionSnapshot::from_value(&tampered).unwrap();
-    let alice = principal("tenant-a", "alice");
     assert!(!with_caller(alice, authorizer.authorize(&tampered_snapshot)).await);
 }
 

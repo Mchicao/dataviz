@@ -112,3 +112,64 @@ fn corpus_rollup_sums_cases() {
         json!({"demos": 2, "visuals": 6, "match": 4, "mismatch": 2, "not_evaluable": 0, "checked_values": 14})
     );
 }
+
+#[test]
+fn strict_json_numbers_and_duplicate_keys() {
+    assert_eq!(rejected(b"not-json"), "invalid_json");
+    assert_eq!(
+        rejected(
+            format!(
+                r#"{{"protocol":"{PROTOCOL}","op":"evaluate_visual","x":18446744073709551616}}"#
+            )
+            .as_bytes()
+        ),
+        "integer_out_of_range"
+    );
+    assert_eq!(
+        rejected(
+            format!(
+                r#"{{"protocol":"{PROTOCOL}","op":"evaluate_visual","x":-9223372036854775809}}"#
+            )
+            .as_bytes()
+        ),
+        "integer_out_of_range"
+    );
+    assert_eq!(
+        rejected(
+            format!(r#"{{"protocol":"{PROTOCOL}","op":"evaluate_visual","x":1e400}}"#).as_bytes()
+        ),
+        "invalid_json"
+    );
+    assert_eq!(
+        rejected(
+            format!(
+                r#"{{"protocol":"{PROTOCOL}","op":"evaluate_visual","op":"summarize_corpus"}}"#
+            )
+            .as_bytes()
+        ),
+        "json_duplicate_key"
+    );
+    assert_eq!(
+        rejected(format!(r#"{{"protocol":"{PROTOCOL}","x":-0}}"#).as_bytes()),
+        "unknown_op"
+    );
+    let raw_visual = |zero_token: &str| {
+        let query = r#"{"from_datasource":"ds","group_by":[{"kind":"field_ref","name":"k"}],"select":[{"alias":"x","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"v"}]}}]}"#;
+        let body = format!(
+            r#"{{"protocol":"{PROTOCOL}","op":"evaluate_visual","visual":{{"name":"v","query":{query}}},"runtime_result":{{"field:k":[1,{zero_token}],"measure:x":[1.0,1.0]}},"context":{{"datasets":{{"ds":{{"rows":[{{"k":1,"v":1.0}}]}}}}}}}}"#
+        );
+        serde_json::from_slice::<Value>(&handle(body.as_bytes())).unwrap()
+    };
+    let neg_zero = raw_visual("-0");
+    assert_eq!(neg_zero["status"], "ok");
+    assert_eq!(
+        neg_zero["result"]["differences"],
+        json!(["extra group: (0,)"])
+    );
+    let neg_float = raw_visual("-0.0");
+    assert_eq!(neg_float["status"], "ok");
+    assert_eq!(
+        neg_float["result"]["differences"],
+        json!(["extra group: (-0.0,)"])
+    );
+}

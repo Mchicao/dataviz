@@ -99,7 +99,7 @@ static SENSITIVE_KEY: LazyLock<Regex> =
 
 static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
     compile(&format!(
-        r"^(?:\*+|{x}+|<[^>]+>|{your}[_ \-].*|{change}[_ \-].*|{none}|{null}|{fls}|{tru}|{credential}\.{current}\(\)|{environment}\.[a-zA-Z_{WORD_EXTRA}]+)$",
+        r"^(?:\[REDACTED\]|\*+|{x}+|<[^>]+>|{your}[_ \-].*|{change}[_ \-].*|{none}|{null}|{fls}|{tru}|{credential}\.{current}\(\)|{environment}\.[a-zA-Z_{WORD_EXTRA}]+)$",
         x = lit("x"),
         your = lit("your"),
         change = lit("change"),
@@ -122,7 +122,7 @@ static QUOTED_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
 
 static UNQUOTED: LazyLock<Regex> = LazyLock::new(|| {
     compile(&format!(
-        r#"(?P<key>{})[{WS}]*[:=][{WS}]*(?P<value>[^;,&{WS}\]\}}\)'"][^;,&{WS}\]\}}\)]*)"#,
+        r#"(?P<key>{})[{WS}]*[:=][{WS}]*(?P<value>(?:\[REDACTED\]|[^;,&{WS}\]\}}\)'"])(?:\[REDACTED\]|[^;,&{WS}\]\}}\)])*)"#,
         sensitive_keys()
     ))
 });
@@ -570,7 +570,16 @@ impl<'a> JsonWalk<'a> {
                                 ));
                             }
                         };
-                        if !blank {
+                        let already_redacted = self
+                            .nodes
+                            .get(self.cursor)
+                            .and_then(Value::as_array)
+                            .is_some_and(|child| {
+                                child.len() == 2
+                                    && child[0].as_str() == Some("s")
+                                    && child[1].as_str() == Some(REDACTED)
+                            });
+                        if !blank && !already_redacted {
                             self.output.push(json!(["s", REDACTED]));
                             self.redactions += 1;
                             self.findings.push(field_finding(self.source, key_text));

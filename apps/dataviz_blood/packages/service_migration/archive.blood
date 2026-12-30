@@ -64,16 +64,16 @@ pub struct ArchiveLimits {
 
 priv fn archive_failure(error: ArchiveError, invalid: str) -> dv.service_core.ServiceError {
     match error {
-        .Invalid => invalid_migration_input(invalid),
-        .TooLarge => invalid_migration_input(TOO_LARGE),
+        .Invalid => migration_input_error("ARCHIVE", invalid),
+        .TooLarge => migration_input_error("TOO_LARGE", TOO_LARGE),
         .Unsupported | .Io => dv.service_core.ServiceError.internal("archive member could not be read"),
     }
 }
 
 priv fn bounded_directory(archive: str, limits: ArchiveLimits, invalid: str) -> ArchiveDirectory needs { ArchiveReader } fails { dv.service_core.ServiceError } {
     let directory = ArchiveReader.directory(archive, UNLIMITED, UNLIMITED) catch { error => fail archive_failure(error, invalid) }
-    if directory.file_count() > limits.max_files { fail invalid_migration_input(TOO_MANY_FILES) }
-    if directory.declared_size() > limits.max_expanded_bytes { fail invalid_migration_input(TOO_LARGE) }
+    if directory.file_count() > limits.max_files { fail migration_input_error("TOO_MANY_FILES", TOO_MANY_FILES) }
+    if directory.declared_size() > limits.max_expanded_bytes { fail migration_input_error("TOO_LARGE", TOO_LARGE) }
     directory
 }
 
@@ -82,11 +82,11 @@ pub fn validate_pbit_archive(archive: str, limits: ArchiveLimits) needs { Archiv
     let remaining = limits.max_expanded_bytes
     for i in 0..directory.entries.len() {
         if directory.entries[i].is_dir { continue }
-        let .Some(path) = safe_archive_path(directory.entries[i].name) else { fail invalid_migration_input(UNSAFE_PATH) }
+        let .Some(path) = safe_archive_path(directory.entries[i].name) else { fail migration_input_error("UNSAFE_PATH", UNSAFE_PATH) }
         let relative = dv.pycompat.lower(path)
         if relative != "datamodelschema" && relative != "report/layout" { continue }
         let content = ArchiveReader.read(archive, i, remaining) catch { error => fail archive_failure(error, INVALID_TEMPLATE) }
-        if content.len() > remaining { fail invalid_migration_input(TOO_LARGE) }
+        if content.len() > remaining { fail migration_input_error("TOO_LARGE", TOO_LARGE) }
         remaining -= content.len()
     }
 }
@@ -106,13 +106,13 @@ pub fn extract_powerbi_archive(archive: str, destination: str, limits: ArchiveLi
     let directory = bounded_directory(archive, limits, INVALID_PROJECT)?
     for i in 0..directory.entries.len() {
         let entry = directory.entries.get_cloned(i) ?? continue
-        let .Some(relative) = safe_archive_path(entry.name) else { fail invalid_migration_input(UNSAFE_PATH) }
+        let .Some(relative) = safe_archive_path(entry.name) else { fail migration_input_error("UNSAFE_PATH", UNSAFE_PATH) }
         let target = join_path(destination, relative)
         if entry.is_dir {
             make_directory(target)?
             continue
         }
-        if relative.is_empty() { fail invalid_migration_input(UNSAFE_PATH) }
+        if relative.is_empty() { fail migration_input_error("UNSAFE_PATH", UNSAFE_PATH) }
         make_directory(parent_of(target))?
         let _ = ArchiveReader.extract(archive, i, target, entry.size) catch { error => fail archive_failure(error, INVALID_PROJECT) }
     }
@@ -127,11 +127,11 @@ pub fn locate_powerbi_project(root: str) -> str needs { std.sys.Fs } fails { dv.
     let pending: Vec<str> = [root.clone()]
     while pending.try_pop() is .Some(current) {
         for entry in list_directory(current)? {
-            if entry.name.ends_with(".pbip") { projects.push(current.clone()) }
+            if dv.pycompat.lower(entry.name).ends_with(".pbip") { projects.push(current.clone()) }
             if entry.kind == std.sys.FileKind.Dir { pending.push(join_path(current, entry.name)) }
         }
     }
-    if projects.len() > 1 { fail invalid_migration_input("The Power BI archive must contain exactly one PBIP project.") }
+    if projects.len() > 1 { fail migration_input_error("PROJECT", "The Power BI archive must contain exactly one PBIP project.") }
     if projects.len() == 1 { return projects[0].clone() }
     let candidates: Vec<str> = [root.clone()]
     for entry in list_directory(root)? { candidates.push(join_path(root, entry.name)) }
@@ -139,6 +139,6 @@ pub fn locate_powerbi_project(root: str) -> str needs { std.sys.Fs } fails { dv.
     for path in candidates {
         if is_directory(join_path(path, "Model")) && is_directory(join_path(path, "Report")) { recognized.push(path.clone()) }
     }
-    if recognized.len() != 1 { fail invalid_migration_input("The ZIP does not contain a recognizable PBIP/PbixProj project.") }
+    if recognized.len() != 1 { fail migration_input_error("PROJECT", "The ZIP does not contain a recognizable PBIP/PbixProj project.") }
     recognized[0].clone()
 }

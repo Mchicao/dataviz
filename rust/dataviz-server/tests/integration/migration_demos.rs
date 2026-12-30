@@ -140,7 +140,7 @@ async fn migration_demos_keep_their_source_totals_and_order() {
             project_id: "project-a".to_owned(),
             version_id: "version-a".to_owned(),
             job_type: if is_tableau {
-                "TABLEAU_IMPORT"
+                "TABLEAU_TO_PBIP"
             } else {
                 "POWER_BI_IMPORT"
             }

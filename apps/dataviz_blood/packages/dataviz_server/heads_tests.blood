@@ -47,21 +47,30 @@ test "a cached head is only used for the stored revision of its own tenant" {
     }
 }
 
-priv fn kept_page(page: Option<str>) needs { VersionCache } {
-    let version = dv.store_authoring.QueryVersion {
-        semantic_model: .None, presentation_ir: .None, interaction_ir: .None, checksum: "sum", dataset_binding_sha256: .None, runtime_revision: "1:a",
+priv fn kept_content(tenant: str, version: str, revision: str) needs { VersionCache } {
+    let content = dv.store_authoring.VersionContent {
+        version: dv.store_authoring.QueryVersion {
+            semantic_model: .None, presentation_ir: .None, interaction_ir: .None, checksum: "sum", dataset_binding_sha256: .None, runtime_revision: revision.clone(),
+        },
+        render_plan: .None,
     }
-    let row = dv.store_authoring.RuntimeRow { version, render_plan: .None, runtime_results: .None, credential_scan: .None }
-    std.sync.Shared.release(VersionCache.keep_page("a", page_entry("v1", page), "1:a", move row))
+    std.sync.Shared.release(VersionCache.keep_content(tenant, version, revision, move content))
+}
+
+priv fn kept_page(tenant: str, page: Option<str>, revision: str) needs { VersionCache } {
+    let row = dv.store_authoring.RuntimePage { revision: revision.clone(), runtime_results: .None, selected_page: .None, credential_scan: .None }
+    std.sync.Shared.release(VersionCache.keep_page(tenant, page_entry("v1", page), revision, move row))
 }
 
 priv fn page_checksum(tenant: str, version: str, page: Option<str>, revision: str) -> Option<str> needs { VersionCache } {
     provide { StoredRows(["revision"], [[sql.text(revision)]]) } {
         match move (try page_row(tenant, version, page, revision)) {
             .Err(_) => .None
-            .Ok(row) => {
-                let checksum = row.with { held => held.version.checksum.clone() }
+            .Ok(pair) => {
+                let (content, row) = pair
+                let checksum = content.with { held => held.version.checksum.clone() }
                 std.sync.Shared.release(move row)
+                std.sync.Shared.release(move content)
                 .Some(checksum)
             }
         }
@@ -70,7 +79,8 @@ priv fn page_checksum(tenant: str, version: str, page: Option<str>, revision: st
 
 test "a cached page is only used for the stored revision of its own tenant and page" {
     provide { VersionCache.Memory } {
-        kept_page(.Some("Sales"))
+        kept_content("a", "v1", "1:a")
+        kept_page("a", .Some("Sales"), "1:a")
         assert page_checksum("a", "v1", .Some("Sales"), "1:a") == .Some("sum")
         assert page_checksum("b", "v1", .Some("Sales"), "1:a").is_none()
         assert page_checksum("a", "v1", .Some("Costs"), "1:a").is_none()
@@ -79,4 +89,100 @@ test "a cached page is only used for the stored revision of its own tenant and p
     }
     assert page_entry("v1", .None) != page_entry("v1", .Some(""))
     assert page_entry("v", .Some("1:x")) != page_entry("v:1", .Some("x"))
+}
+
+priv layer RuntimeRows(revision: str, stored: str): sql.Db needs { CardCalls } {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if kind is .Exec { return .Exec { changes: 0 } }
+        if s.contains("SELECT v.render_plan, v.semantic_model") {
+            let _ = CardCalls.bump("content")
+            return .Rows { rows: sql.Rows { columns: ["render_plan", "semantic_model", "presentation_ir", "interaction_ir", "checksum", "dataset_binding_sha256", "runtime_revision"], items: [sql.Record { vals: [sql.text("{\"visuals\":[]}"), sql.null(), sql.null(), sql.null(), sql.text("sum"), sql.null(), sql.text(stored)] }] } }
+        }
+        if s.contains("v.credential_scan, v.semantic_model, v.presentation_ir") {
+            let _ = CardCalls.bump("whole")
+            return .Rows { rows: sql.Rows {
+                columns: ["semantic_model", "presentation_ir", "interaction_ir", "checksum", "dataset_binding_sha256", "runtime_revision", "render_plan", "runtime_results", "credential_scan", "selected_page"],
+                items: [sql.Record { vals: [sql.null(), sql.null(), sql.null(), sql.text("sum"), sql.null(), sql.text(revision), sql.text("{\"visuals\":[]}"), sql.null(), sql.null(), sql.null()] }],
+            } }
+        }
+        let _ = CardCalls.bump("slice")
+        .Rows { rows: sql.Rows { columns: ["credential_scan", "runtime_revision", "selected_page", "runtime_results"], items: [sql.Record { vals: [sql.null(), sql.text(revision), sql.null(), sql.text("{\"visuals\":{}}")] }] } }
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Usage }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+}
+
+priv fn read_page(tenant: str, page: Option<str>, known: str, revision: str, stored: str) -> Option<str> needs { VersionCache, CardCalls } {
+    provide { RuntimeRows(revision, stored) } {
+        match move (try page_row(tenant, "v1", page, known)) {
+            .Err(_) => .None
+            .Ok(pair) => {
+                let (content, row) = pair
+                let found = content.with { held => held.version.runtime_revision.clone() }
+                let same = row.with { held => held.revision == found }
+                std.sync.Shared.release(move row)
+                std.sync.Shared.release(move content)
+                if same { .Some(found) } else { .None }
+            }
+        }
+    }
+}
+
+priv fn reads() -> (u64, u64, u64) needs { CardCalls } { (CardCalls.count("whole"), CardCalls.count("slice"), CardCalls.count("content")) }
+
+test "pages of a revision read the documents once, share them and keep them to their tenant and revision" {
+    provide { VersionCache.Memory, CardCalls.Memory } {
+        assert read_page("a", .None, "1:a", "1:a", "1:a") == .Some("1:a")
+        assert read_page("a", .Some("Sales"), "1:a", "1:a", "1:a") == .Some("1:a")
+        assert read_page("a", .Some("Costs"), "1:a", "1:a", "1:a") == .Some("1:a")
+        assert reads() == (1, 2, 0)
+        assert read_page("a", .Some("Sales"), "1:a", "1:a", "1:a") == .Some("1:a")
+        assert read_page("a", .None, "1:a", "1:a", "1:a") == .Some("1:a")
+        assert reads() == (1, 2, 0)
+        assert read_page("b", .Some("Sales"), "1:a", "1:a", "1:a") == .Some("1:a")
+        assert read_page("b", .Some("Costs"), "1:a", "1:a", "1:a") == .Some("1:a")
+        assert reads() == (2, 3, 0)
+        assert read_page("a", .Some("Costs"), "2:a", "2:a", "2:a") == .Some("2:a")
+        assert read_page("a", .Some("Sales"), "2:a", "2:a", "2:a") == .Some("2:a")
+        assert reads() == (3, 4, 0)
+        assert read_page("a", .Some("Overview"), "1:a", "1:a", "1:a") == .Some("1:a")
+        assert reads() == (4, 4, 0)
+        assert read_page("a", .Some("Orders"), "1:a", "3:a", "3:a") == .Some("3:a")
+        assert reads() == (4, 5, 1)
+        assert read_page("a", .Some("Returns"), "3:a", "4:a", "5:a").is_none()
+        assert reads() == (4, 6, 2)
+    }
+}
+
+priv fn is_recalled(tenant: str, version: str, page: Option<str>, revision: str, day: str) -> bool needs { VersionCache } fails { std.Malformed } {
+    recalled_results(tenant, version, page, revision, std.time.parse_date(day)?).is_some()
+}
+
+test "recomputed results need the same page and day and every visual" {
+    let complete = json(r#"{"visuals":{"Sales":{"measure:total":[3,1,2]}}}"#)?
+    let failed = json(r#"{"visuals":{"Sales":{"measure:total":3},"Costs":{"status":"data_unavailable","reason":"query_unavailable"}}}"#)?
+    let plan = json(r#"{"visuals":[{"name":"Sales","query":{}},{"name":"Costs","query":{}}]}"#)?
+    let day = std.time.parse_date("2026-03-04")?
+    provide { VersionCache.Memory } {
+        remember_results("a", "v1", .Some("Costs"), "1:a", day, plan, failed)
+        assert !is_recalled("a", "v1", .Some("Costs"), "1:a", "2026-03-04")?
+        let unread = json(r#"{"visuals":[{"name":"Sales","query":{}},{"name":"Costs","query":null}]}"#)?
+        remember_results("a", "v1", .Some("Unread"), "1:a", day, unread, failed)
+        assert is_recalled("a", "v1", .Some("Unread"), "1:a", "2026-03-04")?
+        remember_results("a", "v1", .Some("Sales"), "1:a", day, plan, complete)
+        assert recalled_results("a", "v1", .Some("Sales"), "1:a", day) is .Some(found) && found.encode() == complete.encode()
+        assert !is_recalled("b", "v1", .Some("Sales"), "1:a", "2026-03-04")?
+        assert !is_recalled("a", "v2", .Some("Sales"), "1:a", "2026-03-04")?
+        assert !is_recalled("a", "v1", .Some("Costs"), "1:a", "2026-03-04")?
+        assert !is_recalled("a", "v1", .None, "1:a", "2026-03-04")?
+        assert !is_recalled("a", "v1", .Some("Sales"), "2:a", "2026-03-04")?
+        assert !is_recalled("a", "v1", .Some("Sales"), "1:a", "2026-03-05")?
+        let wide = dv.service_http.single("visuals", dv.service_http.single("Sales", dv.service_http.single("measure:total", dv.service_http.string("x".repeat(MAX_WEIGHT)))))
+        remember_results("a", "v1", .Some("Wide"), "1:a", day, plan, wide)
+        assert !is_recalled("a", "v1", .Some("Wide"), "1:a", "2026-03-04")?
+        assert is_recalled("a", "v1", .Some("Sales"), "1:a", "2026-03-04")?
+    }
 }

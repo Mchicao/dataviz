@@ -424,6 +424,30 @@ async fn open_requests_and_proposals_are_listed_without_people() {
 }
 
 #[tokio::test]
+async fn a_proposal_shows_its_changes_without_people_or_payloads() {
+    let args = json!({"action":"get_proposal","project_id":"p","proposal_id":"b"});
+    let path = "GET /api/projects/p/agent/proposals";
+    let change = json!({"kind":"remove","target":"visual","name":"sales","title":null});
+    let mut raw = change.clone();
+    raw["payload"] = json!("hidden");
+    let read = route(
+        "versions",
+        args,
+        path,
+        Value::Null,
+        json!({"items":[
+            {"proposal_id":"a","changes":[{"name":"hidden"}]},
+            {"proposal_id":"b","status":"pending","destructive":true,"high_cost":false,"change_count":1,"author":"hidden","proposal_sha256":"hidden","changes":[raw]}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        read,
+        json!({"proposal_id":"b","status":"pending","destructive":true,"high_cost":false,"change_count":1,"changes":[change]})
+    );
+}
+
+#[tokio::test]
 async fn job_invitations_and_enterprise_schedules_use_distinct_routes() {
     route(
         "import_dashboard",
@@ -586,6 +610,10 @@ async fn rejects_mixed_actions_and_invalid_batches_before_http() {
         (
             "manage_knowledge",
             json!({"action":"revoke_source","project_id":"p","source_id":"../s"}),
+        ),
+        (
+            "versions",
+            json!({"action":"get_proposal","project_id":"p"}),
         ),
     ] {
         let result = server

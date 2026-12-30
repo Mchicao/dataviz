@@ -20,7 +20,7 @@ enum Shown {
     Unknown,
 }
 
-fn parts(pill: &str) -> Option<(&str, &str)> {
+pub(super) fn parts(pill: &str) -> Option<(&str, &str)> {
     let body = pill
         .rsplit_once(':')
         .filter(|(_, tail)| !tail.is_empty() && tail.bytes().all(|item| item.is_ascii_digit()))
@@ -41,11 +41,15 @@ fn shown(pill: &str) -> Shown {
     }
     match parts(pill) {
         Some(("none", name)) if !name.contains(['[', ']']) => Shown::Dimension(name.to_owned()),
-        Some((prefix, _)) if super::AGGREGATES.contains(&prefix) || RUNNING.contains(&prefix) => {
+        Some((prefix, _)) if super::AGGREGATES.contains(&prefix) || is_running(prefix) => {
             Shown::Value
         }
         _ => Shown::Unknown,
     }
+}
+
+pub(super) fn is_running(prefix: &str) -> bool {
+    RUNNING.contains(&prefix)
 }
 
 fn dimensions(pills: &[String]) -> Option<(Vec<String>, bool)> {
@@ -62,7 +66,7 @@ fn dimensions(pills: &[String]) -> Option<(Vec<String>, bool)> {
     Some((names, lists_measures))
 }
 
-fn aggregate(prefix: &str) -> Option<(&'static str, &'static str)> {
+pub(super) fn aggregate(prefix: &str) -> Option<(&'static str, &'static str)> {
     Some(match prefix {
         "sum" => ("SUM", ""),
         "avg" => ("AVG", "Avg. "),

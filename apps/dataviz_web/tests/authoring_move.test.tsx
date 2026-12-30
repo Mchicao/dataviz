@@ -1,16 +1,11 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { createRef } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  VisualAuthoringEditor,
-  addVisual,
-  applyOps,
-  createAuthoringDocument,
-  createVisual,
-  getHeadVersion,
-  loadDraft,
-  materializeVisuals,
-} from '../src/authoring';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { addVisual, materializeVisuals } from '../src/authoring/visualOperations';
+import { applyOps, getHeadVersion } from '../src/authoring/versioning';
+import { createAuthoringDocument, createVisual } from '../src/authoring/seed';
+import { loadDraft } from '../src/authoring/storage';
 import { presentationFromIR } from '../src/authoring/presentationBridge';
 import { AuthoringCanvas } from '../src/authoring/AuthoringCanvas';
 

@@ -26,8 +26,6 @@ use crate::types::{
     source_read_error,
 };
 
-pub const DEFAULT_MAX_ROWS: usize = 10_000;
-pub const DEFAULT_MAX_SECONDS: f64 = 30.0;
 pub const EXTRACT_BATCH_SIZE: usize = 256;
 pub const EXTRACT_CURSOR_NAME: &str = "dv_extract_cursor";
 
@@ -226,44 +224,6 @@ impl<'a> FromSql<'a> for PgFiniteTimestamptz {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PgCell {
-    Null,
-    Bool(bool),
-    Int64(i64),
-    Decimal(i128),
-    String(String),
-    Date(i32),
-    TimestampMicros { micros: i64, aware: bool },
-}
-
-pub fn sanitize_postgres_error(message: &str) -> String {
-    let cleaned: String = message
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect();
-    let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.is_empty() {
-        return "Configured PostgreSQL source could not be read.".into();
-    }
-    let lowered = compact.to_ascii_lowercase();
-    if lowered.contains("password")
-        || lowered.contains("postgres://")
-        || lowered.contains("postgresql://")
-        || lowered.contains("secret")
-        || lowered.contains("token")
-    {
-        return "Configured PostgreSQL source could not be read.".into();
-    }
-    let max_chars = 200;
-    if compact.chars().count() > max_chars {
-        let prefix: String = compact.chars().take(max_chars - 3).collect();
-        format!("{prefix}...")
-    } else {
-        compact
-    }
-}
-
 #[async_trait]
 pub trait SecretResolver: Send + Sync {
     async fn resolve(&self, credential_ref: &CredentialRef) -> ServiceResult<String>;
@@ -285,8 +245,11 @@ pub trait PostgresExtractSession: Send {
         params: &[PredicateValue],
         schema: &[PhysicalField],
     ) -> ServiceResult<()>;
-    async fn fetch_batch(&mut self, schema: &[PhysicalField])
-    -> ServiceResult<Option<RecordBatch>>;
+    async fn fetch_batch(
+        &mut self,
+        schema: &[PhysicalField],
+        timeout_ms: u64,
+    ) -> ServiceResult<Option<RecordBatch>>;
     async fn close(mut self: Box<Self>);
 }
 
@@ -614,13 +577,19 @@ impl PostgresExtractSession for TokioPostgresSession {
     async fn fetch_batch(
         &mut self,
         schema: &[PhysicalField],
+        timeout_ms: u64,
     ) -> ServiceResult<Option<RecordBatch>> {
         if !self.cursor_open {
             return Ok(None);
         }
         let client = self.require_client()?;
-        let rows = match client.query(FETCH_BATCH_SQL, &[]).await {
-            Ok(rows) => rows,
+        let timeout = format!("SET LOCAL statement_timeout = {}", timeout_ms.max(1));
+        let result = tokio::try_join!(biased;
+            client.batch_execute(&timeout),
+            client.query_typed(FETCH_BATCH_SQL, &[]),
+        );
+        let rows = match result {
+            Ok(((), rows)) => rows,
             Err(err) => {
                 let mapped = map_pg_error(&err);
                 self.rollback_and_reset().await;
@@ -1039,8 +1008,7 @@ impl PostgresSourceDirectory {
             ctx.authorize.authorize().await?;
             check_budget(ctx.profile, ctx.started, *ctx.bytes_seen, ctx.cancel).await?;
             let batch_timeout = remaining_timeout_ms(ctx.profile, ctx.started, ctx.cancel).await?;
-            session.refresh_timeout(batch_timeout).await?;
-            let Some(batch) = session.fetch_batch(ctx.schema).await? else {
+            let Some(batch) = session.fetch_batch(ctx.schema, batch_timeout).await? else {
                 break;
             };
             if batch.num_rows() == 0 {
@@ -1116,4 +1084,48 @@ struct ExtractContext<'a> {
     bytes_seen: &'a mut usize,
     authorize: &'a dyn AuthorizeGuard,
     cancel: &'a dyn CancelGuard,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn fetch_sends_timeout_and_execute_before_the_first_reply() {
+        let (wire, mut server) = tokio::io::duplex(4096);
+        server
+            .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+            .await
+            .unwrap();
+        let (client, connection) = Config::new()
+            .user("reader")
+            .ssl_mode(SslMode::Disable)
+            .connect_raw(wire, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        let mut bytes = [0; 4096];
+        let startup = server.read_u32().await.unwrap() as usize;
+        server.read_exact(&mut bytes[..startup - 4]).await.unwrap();
+        let mut session = TokioPostgresSession::new(client);
+        session.in_transaction = true;
+        session.cursor_open = true;
+        let mut fetch = session.fetch_batch(&[], 73);
+        assert!(fetch.as_mut().now_or_never().is_none());
+        let mut connection = std::pin::pin!(connection);
+        assert!(connection.as_mut().now_or_never().is_none());
+        let len = server.read(&mut bytes).now_or_never().unwrap().unwrap();
+        let mut frames = &bytes[..len];
+        let mut tags = Vec::new();
+        while !frames.is_empty() {
+            tags.push(frames[0]);
+            let size = u32::from_be_bytes(frames[1..5].try_into().unwrap()) as usize;
+            frames = &frames[1 + size..];
+        }
+        assert_eq!(tags, b"QPBDES");
+        let request = String::from_utf8_lossy(&bytes[..len]);
+        assert!(request.contains("SET LOCAL statement_timeout = 73"));
+        assert!(request.contains(FETCH_BATCH_SQL));
+    }
 }

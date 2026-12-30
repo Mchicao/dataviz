@@ -1,0 +1,401 @@
+namespace dv.powerbi_compiler
+
+priv const DEFAULT_DATA_COLORS: [str; 8] = [
+    "#118DFF", "#12239E", "#E66C37", "#6B007B", "#E044A7", "#744EC2", "#D9B300", "#D64550",
+]
+
+priv struct BgRule {
+    show: Option<bool>
+    color: Option<std.json.Value>
+    transparency: Option<f64>
+}
+
+priv struct ReportTheme {
+    base_name: Option<str>
+    colors: std.BTreeMap<str, str>
+    data_colors: Vec<str>
+    rules: std.BTreeMap<str, BgRule>
+    text_rules: std.json.Value
+}
+
+priv fn empty_bg_rule() -> BgRule { BgRule { show: .None, color: .None, transparency: .None } }
+
+priv fn is_transparent_default(native: str) -> bool {
+    native == "basicShape" || native == "shape" || native == "image" || native == "group" || native == "visualGroup"
+}
+
+priv fn is_fluent2_transparent(native: str) -> bool {
+    match native {
+        "actionButton" | "advancedSlicerVisual" | "basicShape" | "bookmarkNavigator"
+        | "cardVisual" | "group" | "visualGroup" | "image" | "pageNavigator"
+        | "shape" | "slicer" | "textbox" => true,
+        _ => false,
+    }
+}
+
+priv fn is_shell_transparent_kind(native: str) -> bool {
+    is_transparent_default(native) || native == "textbox" || native == "aiNarratives" || native == "slicer" || native == "actionButton"
+}
+
+priv fn bg_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn bg_hex_val(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    (b - 'A').to_u64() + 10
+}
+
+priv fn bg_byte_hex(v: u64) -> str {
+    let hi = (v / 16) % 16
+    let lo = v % 16
+    let digits = "0123456789ABCDEF"
+    let h = digits[hi..hi + 1].clone()
+    let l = digits[lo..lo + 1].clone()
+    "$h$l"
+}
+
+priv fn bg_clean_hex(raw: str) -> Option<str> {
+    let trimmed = raw.trim().clone()
+    if trimmed.len() == 7 && trimmed.byte(0) == '#' {
+        for i in 1..7 { if !bg_hex_digit(trimmed.byte(i)) { return .None } }
+        return .Some(std.text.ascii_upper_str(trimmed))
+    }
+    if trimmed.len() == 4 && trimmed.byte(0) == '#' {
+        for i in 1..4 { if !bg_hex_digit(trimmed.byte(i)) { return .None } }
+        let upper = std.text.ascii_upper_str(trimmed)
+        let r = upper[1..2].clone()
+        let g = upper[2..3].clone()
+        let b = upper[3..4].clone()
+        return .Some("#$r$r$g$g$b$b")
+    }
+    .None
+}
+
+priv fn bg_hex_rgb(hex: str) -> Option<(u64, u64, u64)> {
+    let clean = bg_clean_hex(hex)?
+    let r = bg_hex_val(clean.byte(1)) * 16 + bg_hex_val(clean.byte(2))
+    let g = bg_hex_val(clean.byte(3)) * 16 + bg_hex_val(clean.byte(4))
+    let b = bg_hex_val(clean.byte(5)) * 16 + bg_hex_val(clean.byte(6))
+    .Some((r, g, b))
+}
+
+priv fn bg_rgb_hex(r: u64, g: u64, b: u64) -> str { "#${bg_byte_hex(r)}${bg_byte_hex(g)}${bg_byte_hex(b)}" }
+
+priv fn bg_adjust(channel: u64, p: f64) -> u64 {
+    let c = channel.to_f64()
+    let next = if p > 0.0 { c + (255.0 - c) * p } else { c * (1.0 + p) }
+    std.f64.round(std.f64.clamp(next, 0.0, 255.0)).to_u64()
+}
+
+priv fn bg_tint_shade(hex: str, percent: f64) -> Option<str> {
+    let rgb = bg_hex_rgb(hex)?
+    let p = std.f64.clamp(percent, -1.0, 1.0)
+    if p == 0.0 { return .Some(bg_rgb_hex(rgb.0, rgb.1, rgb.2)) }
+    .Some(bg_rgb_hex(bg_adjust(rgb.0, p), bg_adjust(rgb.1, p), bg_adjust(rgb.2, p)))
+}
+
+priv fn bg_mix(fg: u64, bg: u64, alpha: f64) -> u64 {
+    let mixed = fg.to_f64() * alpha + bg.to_f64() * (1.0 - alpha)
+    std.f64.round(std.f64.clamp(mixed, 0.0, 255.0)).to_u64()
+}
+
+priv fn bg_blend_over(fg: str, bg: str, transparency: f64) -> Option<str> {
+    let f = bg_hex_rgb(fg)?
+    let b = bg_hex_rgb(bg)?
+    let alpha = (100.0 - std.f64.clamp(transparency, 0.0, 100.0)) / 100.0
+    .Some(bg_rgb_hex(bg_mix(f.0, b.0, alpha), bg_mix(f.1, b.1, alpha), bg_mix(f.2, b.2, alpha)))
+}
+
+priv fn parse_bg_transparency(value: std.json.Value) -> Option<f64> {
+    let parsed: Option<f64> = value.as_f64()
+    if parsed.is_none() {
+        let token = value.as_str() ?? text_at(value, ["expr", "Literal", "Value"]) ?? ""
+        if !token.is_empty() {
+            let end = token.len()
+            while end > 0 && (token.byte(end - 1) == 'D' || token.byte(end - 1) == 'L' || token.byte(end - 1) == 'M') { end -= 1 }
+            if (try std.num.parse_f64(token[0..end])) is .Ok(v) { parsed = .Some(v) }
+        }
+    }
+    let n = parsed?
+    if !std.f64.is_finite(n) { return .None }
+    .Some(std.f64.clamp(n, 0.0, 100.0))
+}
+
+priv fn parse_bg_show(value: std.json.Value) -> Option<bool> {
+    if value.as_bool() is .Some(flag) { return .Some(flag) }
+    match value.as_str() ?? text_at(value, ["expr", "Literal", "Value"]) ?? "" {
+        "true" => .Some(true),
+        "false" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn parse_bg_rule(obj: std.json.Value) -> BgRule {
+    if !obj.is_object() { return empty_bg_rule() }
+    let color_val = at(obj, ["color"])
+    let color: Option<std.json.Value> = if color_val.is_null() { .None } else { .Some(color_val) }
+    BgRule {
+        show: parse_bg_show(at(obj, ["show"])),
+        color,
+        transparency: parse_bg_transparency(at(obj, ["transparency"])),
+    }
+}
+
+priv fn merge_bg_rule(mut base: BgRule, over: BgRule) {
+    if over.show.is_some() { base.show = over.show }
+    if over.color.is_some() { base.color = over.color.clone() }
+    if over.transparency.is_some() { base.transparency = over.transparency }
+}
+
+priv fn report_theme(nodes: Vec<Node>) -> ReportTheme {
+    let out = ReportTheme {
+        base_name: .None,
+        colors: std.BTreeMap.new<str, str>(),
+        data_colors: [],
+        rules: std.BTreeMap.new<str, BgRule>(),
+        text_rules: .Null,
+    }
+    let best: std.json.Value = .Null
+    for node in nodes {
+        let found = at(node.raw, ["pbix_theme"])
+        if !found.is_object() { continue }
+        if !best.is_object() || found.len() > best.len() { best = found }
+    }
+    if !best.is_object() { return out }
+    out.base_name = text_at(best, ["base_name"])
+    out.text_rules = at(best, ["visual_text"])
+    let scale: Vec<str> = match out.base_name ?? "" {
+        "Fluent2-CY26SU03" => ["#DEEFFF", "#D9B300", "#118DFF"],
+        "Fluent2-CY26SU04" | "Fluent2-CY26SU05" | "Fluent2-CY26SU06" | "Fluent2-CY26SU07" |
+        "Fluent2-CY26SU08" | "Fluent2-CY26SU09" | "Fluent2-CY26SU10" | "Fluent2-CY26SU11" |
+        "Fluent2-CY26SU12" => ["#FCE4D6", "#FAFAFA", "#D4EDFC"],
+        _ => [],
+    }
+    if !scale.is_empty() {
+        out.colors.insert("minimum", scale[0].clone())
+        out.colors.insert("center", scale[1].clone())
+        out.colors.insert("maximum", scale[2].clone())
+    }
+    let colors = at(best, ["colors"])
+    for key in keys_of(colors) {
+        if text_at(colors, [key.clone()]) is .Some(raw) {
+            if bg_clean_hex(raw) is .Some(hex) { out.colors.insert(key.clone(), hex) }
+        }
+    }
+    for item in items_of(at(best, ["data_colors"])) {
+        if out.data_colors.len() == 64 { break }
+        out.data_colors.push(bg_clean_hex(item.as_str() ?? "") ?? "")
+    }
+    let rules = at(best, ["visual_backgrounds"])
+    for key in keys_of(rules) {
+        out.rules.insert(key.clone(), parse_bg_rule(at(rules, [key.clone()])))
+    }
+    out
+}
+
+priv fn resolve_named_color(name: str, theme: ReportTheme) -> Option<str> {
+    let text = unquote_literal(name)
+    if bg_clean_hex(text) is .Some(hex) { return .Some(hex) }
+    if theme.colors.get_cloned(text) is .Some(hex) { return .Some(hex) }
+    if text == "background" { return .Some("#FFFFFF") }
+    if text == "foreground" { return .Some("#252423") }
+    .None
+}
+
+priv fn resolve_theme_data_color(tdc: std.json.Value, theme: ReportTheme) -> Option<str> {
+    let id = u64_of(at(tdc, ["ColorId"]))?
+    let pct = at(tdc, ["Percent"]).as_f64() ?? 0.0
+    if !std.f64.is_finite(pct) { pct = 0.0 }
+    let base: str = if id == 0 {
+        theme.colors.get_cloned("background") ?? "#FFFFFF"
+    } else if id == 1 {
+        theme.colors.get_cloned("foreground") ?? "#252423"
+    } else {
+        let slot = id - 2
+        if slot < theme.data_colors.len() && !theme.data_colors[slot].is_empty() {
+            theme.data_colors[slot].clone()
+        } else if slot < 8 {
+            DEFAULT_DATA_COLORS[slot].clone()
+        } else {
+            return .None
+        }
+    }
+    bg_tint_shade(base, pct)
+}
+
+priv fn resolve_bg_color(value: std.json.Value, theme: ReportTheme) -> Option<str> {
+    if value.as_str() is .Some(text) { return resolve_named_color(text, theme) }
+    if has(value, "ColorId") { return resolve_theme_data_color(value, theme) }
+    let inner = at(value, ["solid", "color"])
+    if inner.as_str() is .Some(text) { return resolve_named_color(text, theme) }
+    let expr = at(inner, ["expr"])
+    if text_at(expr, ["Literal", "Value"]) is .Some(lit) { return resolve_named_color(lit, theme) }
+    let tdc = at(expr, ["ThemeDataColor"])
+    if tdc.is_object() { return resolve_theme_data_color(tdc, theme) }
+    .None
+}
+
+priv fn text_property(native: str, raw: std.json.Value, theme: ReportTheme, key: str) -> std.json.Value {
+    let own = at(raw, ["pbix_style", key.clone()])
+    if !own.is_null() { return own }
+    let specific = at(theme.text_rules, [native.clone(), key.clone()])
+    if !specific.is_null() || native == "textbox" || native == "actionButton" { return specific }
+    at(theme.text_rules, ["*", key.clone()])
+}
+
+priv fn apply_text(native: str, raw: std.json.Value, theme: ReportTheme, mut out: Members) {
+    if resolve_bg_color(text_property(native, raw, theme, "text_color"), theme) is .Some(color) { put_text(mut out, "text_color", color) }
+    if text_property(native, raw, theme, "font_size_pt").as_f64() is .Some(size) && size >= 1.0 && size <= 400.0 {
+        put(mut out, "font_size_pt", float_json(size))
+    }
+    for key in ["bold", "italic"] {
+        if text_property(native, raw, theme, key).as_bool() is .Some(value) { put(mut out, key, bool_json(value)) }
+    }
+    let align = text_property(native, raw, theme, "text_align").as_str() ?? ""
+    if align == "left" || align == "center" || align == "right" { put_text(mut out, "text_align", align) }
+    let vertical = text_property(native, raw, theme, "vertical_align").as_str() ?? ""
+    if vertical == "top" || vertical == "middle" || vertical == "bottom" { put_text(mut out, "vertical_align", vertical) }
+}
+
+fn text_paragraphs(raw: std.json.Value, theme: ReportTheme) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for paragraph in items_of(at(raw, ["pbix_style", "paragraphs"])) {
+        let runs: Vec<std.json.Value> = []
+        for run in items_of(at(paragraph, ["runs"])) {
+            let members: Vec<(str, std.json.Value)> = []
+            for key in keys_of(run) {
+                let value = at(run, [key.clone()])
+                if key != "color" {
+                    members.push((key.clone(), value))
+                } else if resolve_bg_color(value, theme) is .Some(color) {
+                    members.push((key.clone(), text_json(color)))
+                }
+            }
+            runs.push(object_json(members))
+        }
+        let members: Vec<(str, std.json.Value)> = [("runs", list_json(runs))]
+        if has(paragraph, "align") { members.push(("align", at(paragraph, ["align"]))) }
+        out.push(object_json(members))
+    }
+    list_json(out)
+}
+
+priv fn is_fluent2_theme(theme: ReportTheme) -> bool {
+    if theme.base_name is .Some(name) { name.starts_with("Fluent2-") } else { false }
+}
+
+priv fn visual_own_rule(raw: std.json.Value) -> BgRule {
+    let pbix = at(raw, ["pbix_background"])
+    if pbix.is_object() { return parse_bg_rule(pbix) }
+    let entries = if at(raw, ["visualGroup"]).is_object() { items_of(at(raw, ["visualGroup", "objects", "background"])) } else { items_of(at(raw, ["visual", "visualContainerObjects", "background"])) }
+    if !entries.is_empty() {
+        let props = at(entries[0], ["properties"])
+        if props.is_object() { return parse_bg_rule(props) }
+    }
+    empty_bg_rule()
+}
+
+priv fn visual_background(native: str, raw: std.json.Value, theme: ReportTheme) -> Option<str> {
+    let own = visual_own_rule(raw)
+    let effective = empty_bg_rule()
+    if theme.rules.get_cloned("*") is .Some(star) { merge_bg_rule(mut effective, star) }
+    if (is_fluent2_theme(theme) && is_fluent2_transparent(native)) || is_transparent_default(native) {
+        effective.show = .Some(false)
+    }
+    if theme.rules.get_cloned(native) is .Some(typed) { merge_bg_rule(mut effective, typed) }
+    if native == "visualGroup" {
+        if theme.rules.get_cloned("group") is .Some(grouped) { merge_bg_rule(mut effective, grouped) }
+    }
+    merge_bg_rule(mut effective, own)
+
+    let show = effective.show ?? !is_transparent_default(native)
+    let transparency = std.f64.clamp(effective.transparency ?? 0.0, 0.0, 100.0)
+    if !show || transparency >= 100.0 { return .Some("transparent") }
+    let color: str = if effective.color is .Some(c) {
+        resolve_bg_color(c, theme) ?? (theme.colors.get_cloned("background") ?? "#FFFFFF")
+    } else {
+        theme.colors.get_cloned("background") ?? "#FFFFFF"
+    }
+    if transparency <= 0.0 {
+        if color == "#FFFFFF" {
+            if effective.show == .Some(true) && is_shell_transparent_kind(native) { return .Some(color) }
+            return .None
+        }
+        return .Some(color)
+    }
+    let alpha = std.f64.round(std.f64.clamp((100.0 - transparency) * 255.0 / 100.0, 1.0, 254.0)).to_u64()
+    .Some("$color${bg_byte_hex(alpha)}")
+}
+
+priv fn page_bg_rule(raw: std.json.Value, pbix_key: str, object_key: str) -> BgRule {
+    let pbix = at(raw, [pbix_key.clone()])
+    if pbix.is_object() { return parse_bg_rule(pbix) }
+    let entries = items_of(at(raw, ["objects", object_key.clone()]))
+    if !entries.is_empty() {
+        let props = at(entries[0], ["properties"])
+        if props.is_object() { return parse_bg_rule(props) }
+    }
+    empty_bg_rule()
+}
+
+priv struct PageRules {
+    outspace: BgRule
+    page: BgRule
+}
+
+priv fn page_rules_of(raw: std.json.Value, theme: ReportTheme) -> PageRules {
+    let outspace = empty_bg_rule()
+    if theme.rules.get_cloned("page_outspace") is .Some(rule) { merge_bg_rule(mut outspace, rule) }
+    merge_bg_rule(mut outspace, page_bg_rule(raw, "pbix_outspace", "outspace"))
+
+    let page = empty_bg_rule()
+    if is_fluent2_theme(theme) {
+        page.color = .Some(text_json("#FAFAFA"))
+        page.transparency = .Some(14.0)
+    }
+    if theme.rules.get_cloned("page") is .Some(rule) { merge_bg_rule(mut page, rule) }
+    merge_bg_rule(mut page, page_bg_rule(raw, "pbix_background", "background"))
+    PageRules { outspace, page }
+}
+
+priv fn page_picture(raw: std.json.Value, theme: ReportTheme) -> Option<std.json.Value> {
+    if !has(raw, "page_pictures") { return .None }
+    let rules = page_rules_of(raw, theme)
+    let page_trans = std.f64.clamp(rules.page.transparency ?? 100.0, 0.0, 100.0)
+    let outspace_trans = std.f64.clamp(rules.outspace.transparency ?? 0.0, 0.0, 100.0)
+    let picture = at(raw, ["page_pictures", "background"])
+    let opacity = (100.0 - page_trans) / 100.0
+    if page_trans >= 100.0 || !picture.is_object() {
+        picture = at(raw, ["page_pictures", "outspace"])
+        opacity = page_trans * (100.0 - outspace_trans) / 10000.0
+    }
+    if opacity <= 0.0 || !picture.is_object() { return .None }
+    set_member(mut picture, "opacity", float_json(opacity))
+    .Some(picture)
+}
+
+priv fn page_background(raw: std.json.Value, theme: ReportTheme) -> str {
+    let rules = page_rules_of(raw, theme)
+    let outspace = rules.outspace.clone()
+    let page = rules.page.clone()
+    let outspace_trans = std.f64.clamp(outspace.transparency ?? 0.0, 0.0, 100.0)
+    let backdrop: str = "#FFFFFF"
+    if outspace_trans < 100.0 {
+        if outspace.color is .Some(c) {
+            if resolve_bg_color(c, theme) is .Some(resolved) {
+                backdrop = bg_blend_over(resolved, "#FFFFFF", outspace_trans) ?? "#FFFFFF"
+            }
+        }
+    }
+
+    let page_trans = std.f64.clamp(page.transparency ?? 100.0, 0.0, 100.0)
+    if page_trans >= 100.0 { return backdrop }
+    if page.color is .Some(c) {
+        if resolve_bg_color(c, theme) is .Some(resolved) {
+            return bg_blend_over(resolved, backdrop, page_trans) ?? backdrop
+        }
+    }
+    backdrop
+}

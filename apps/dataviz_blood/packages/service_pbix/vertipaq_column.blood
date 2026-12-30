@@ -4,6 +4,7 @@ pub const XM_DATA_ID_NULL: u64 = 2
 pub const XM_FIRST_DATA_ID: u64 = 3
 priv const BIT_PACKED_RUN: u64 = 0xffffffff
 priv const ROW_ID_BYTES: u64 = 16
+priv const SEGMENT_PLAN_BYTES: u64 = 192
 priv const VALUE_DICTIONARY_TYPE: i64 = 2
 
 pub struct ColumnSchemaEntry {
@@ -43,32 +44,71 @@ pub struct ColumnDecoder {
     pub segments: Vec<DecodedSegmentPlan>
 }
 
-priv fn read_bitpacked(words: [u64], entries: u64, bit_width: u32, min_data_id: u64) -> Vec<u64> fails { PbixModelError } {
+@derive(Copy)
+pub struct SegmentIdCursor {
+    segment: u64
+    run_index: u64
+    run_used: u64
+    packed_offset: u64
+    in_packed: bool
+    remaining: u64
+}
+
+priv fn validate_bitpacked(words: [u64], entries: u64, bit_width: u32, min_data_id: u64) -> u64 fails { PbixModelError } {
+    if entries == 0 || bit_width == 0 || bit_width > 64 { return 0 }
     if words.len == 0 { fail invalid("vertipaq_bitpack_empty") }
-    let out: Vec<u64> = []
+    if words.len == 1 && words[0] == 0 { return entries }
+    let width = bit_width.to_u64()
+    let slots = 64 / width
+    if (entries - 1) / slots >= words.len { fail invalid("vertipaq_bitpack_truncated") }
+    let mask = if width == 64 { std.u64.MAX } else { (1u64 << width) - 1 }
+    if min_data_id > std.u64.MAX - mask {
+        let word_index: u64 = 0
+        let slot: u64 = 0
+        for _ in 0..entries {
+            let raw = (words[word_index] >> (slot * width)) & mask
+            let _ = try { raw.checked_add(min_data_id)? } catch { std.Overflow {} => fail invalid("vertipaq_id_overflow") }
+            slot += 1
+            if slot == slots {
+                slot = 0
+                word_index += 1
+            }
+        }
+    }
+    entries
+}
+
+priv fn push_bitpacked(
+    words: [u64], start: u64, count: u64, bit_width: u32, min_data_id: u64, null_id: Option<u64>, mut ids: Vec<Option<u64>>,
+) fails { PbixModelError } {
     if words.len == 1 && words[0] == 0 {
-        out = Vec.filled(entries, min_data_id)
-        return out
+        let item: Option<u64> = if null_id == .Some(min_data_id) { .None } else { .Some(min_data_id) }
+        for _ in 0..count { ids.push(item) }
+        return
     }
     let width = bit_width.to_u64()
     let slots = 64 / width
-    if (entries - 1) / slots < words.len { out = Vec.with_capacity(entries) }
     let mask = if width == 64 { std.u64.MAX } else { (1u64 << width) - 1 }
-    for word in words {
-        for slot in 0..slots {
-            if out.len() >= entries { return out }
-            let raw = (word >> (slot * width)) & mask
-            out.push(try { raw.checked_add(min_data_id)? } catch { std.Overflow {} => fail invalid("vertipaq_id_overflow") })
+    let word_index = start / slots
+    let slot = start % slots
+    for _ in 0..count {
+        let raw = (words[word_index] >> (slot * width)) & mask
+        let id = try { raw.checked_add(min_data_id)? } catch { std.Overflow {} => fail invalid("vertipaq_id_overflow") }
+        ids.push(if null_id == .Some(id) { .None } else { .Some(id) })
+        slot += 1
+        if slot == slots {
+            slot = 0
+            word_index += 1
         }
     }
-    if out.len() < entries { fail invalid("vertipaq_bitpack_truncated") }
-    out
 }
 
 priv fn decode_mode(model: AbfDataModel, schema: ColumnSchemaEntry, scaled: Option<ScaledOffset>, mut budget: DecodeBudget) -> ColumnDecodeMode needs { std.sys.Clock } fails { PbixModelError } {
     if schema.dictionary is .Some(file) {
         let bytes = model.member(file, mut budget)?
-        return .Dictionary(parse_dictionary(bytes.view_of(), mut budget)?)
+        let values = parse_dictionary(bytes.view_of(), mut budget)?
+        budget.release(bytes.len())
+        return .Dictionary(move values)
     }
     if !schema.is_value_encoded() { return .Absent }
     let shifted = scaled.is_some()
@@ -103,6 +143,11 @@ priv fn segment_plan(meta: SegmentMeta, move segment: IdfSegment, value_encoded:
     DecodedSegmentPlan { segment: .Some(segment), meta: adjusted, per_entry, real_len: seen, null_id }
 }
 
+priv fn blank_plan(meta: SegmentMeta) -> DecodedSegmentPlan fails { PbixModelError } {
+    if meta.records > 0 && meta.min_data_id != XM_DATA_ID_NULL { fail PbixModelError.unsupported("column_values_without_encoding") }
+    DecodedSegmentPlan { segment: .None, meta, per_entry: [], real_len: meta.records, null_id: .None }
+}
+
 pub fn ColumnDecoder.build(model: AbfDataModel, schema: ColumnSchemaEntry, scaled: Option<ScaledOffset>, mut budget: DecodeBudget) -> ColumnDecoder needs { std.sys.Clock } fails { PbixModelError } {
     let mode = decode_mode(model, schema, scaled, mut budget)?
     let segments: Vec<DecodedSegmentPlan> = []
@@ -110,16 +155,18 @@ pub fn ColumnDecoder.build(model: AbfDataModel, schema: ColumnSchemaEntry, scale
         budget.check_deadline()?
         let meta_bytes = model.member("${idf}meta", mut budget)?
         let metas = parse_idfmeta(meta_bytes.view_of())?
+        budget.release(meta_bytes.len())
+        budget.reserve(metas.len() * SEGMENT_PLAN_BYTES)?
         if mode is .Absent {
-            for meta in metas {
-                segments.push(DecodedSegmentPlan { segment: .None, meta, per_entry: [], real_len: meta.records, null_id: .None })
-            }
+            for meta in metas { segments.push(blank_plan(meta)?) }
             continue
         }
         let idf_bytes = model.member(idf, mut budget)?
-        let parsed = parse_idf(idf_bytes.view_of(), budget)?
+        let parsed = parse_idf(idf_bytes.view_of(), mut budget)?
+        budget.release(idf_bytes.len())
         if parsed.len() < metas.len() { fail invalid("vertipaq_segment_mismatch") }
         for i in 0..metas.len() {
+            budget.reserve(parsed[i].primary.len() * 8)?
             let segment = std.mem.replace(mut parsed[i], IdfSegment { primary: [], sub_segment: [] })
             segments.push(segment_plan(metas[i], move segment, mode is .Hidx { .. })?)
         }
@@ -133,39 +180,64 @@ pub fn ColumnDecoder.segment_lengths(decoder: ColumnDecoder) -> Vec<u64> {
     lengths
 }
 
-pub fn ColumnDecoder.decode_segment_ids(decoder: ColumnDecoder, index: u64, mut budget: DecodeBudget) -> Vec<Option<u64>> fails { PbixModelError } {
+pub fn ColumnDecoder.open_segment_ids(decoder: ColumnDecoder, index: u64) -> SegmentIdCursor fails { PbixModelError } {
     if index >= decoder.segments.len() { fail invalid("vertipaq_segment_index") }
     let plan: view DecodedSegmentPlan = decoder.segments[index]
     if decoder.mode is .Absent {
-        if plan.real_len > MEMORY_CAP_BYTES / ROW_ID_BYTES { fail memory_error() }
-        let empty: Option<u64> = .None
-        return Vec.filled(plan.real_len, empty)
+        return SegmentIdCursor { segment: index, run_index: 0, run_used: 0, packed_offset: 0, in_packed: false, remaining: plan.real_len }
     }
     let .Some(segment) = plan.segment else { fail invalid("vertipaq_segment_missing") }
-    let packed: Vec<u64> = []
-    if plan.meta.count_bit_packed > 0 && plan.meta.bit_width > 0 {
-        let packed_bytes = std.u64.saturating_mul(plan.meta.count_bit_packed, 8)
-        budget.reserve(packed_bytes)?
-        packed = read_bitpacked(segment.sub_segment.view_of(), plan.meta.count_bit_packed, plan.meta.bit_width, plan.meta.min_data_id)?
-        budget.release(packed_bytes)
-    }
-    let id_bytes = std.u64.saturating_mul(plan.real_len, ROW_ID_BYTES)
-    budget.reserve(id_bytes)?
-    let ids = Vec.with_capacity<Option<u64>>(plan.real_len)
-    let used: u64 = 0
-    for i in 0..plan.per_entry.len() {
+    let packed_len = validate_bitpacked(segment.sub_segment.view_of(), plan.meta.count_bit_packed, plan.meta.bit_width, plan.meta.min_data_id)?
+    let packed_used: u64 = 0
+    let total_rows: u64 = 0
+    let runs = std.num.min(plan.per_entry.len(), segment.primary.len())
+    for i in 0..runs {
         let count = plan.per_entry[i]
         if count == 0 { continue }
+        total_rows = try { total_rows.checked_add(count)? } catch { std.Overflow {} => fail invalid("row_count_mismatch") }
         let value = segment.primary[i].data_value.to_u64()
-        if value + used == BIT_PACKED_RUN {
-            if count > packed.len() - used { fail invalid("vertipaq_bitpack_overrun") }
-            for id in packed[used..used + count] { ids.push(if plan.null_id == .Some(id) { .None } else { .Some(id) }) }
-            used += count
-        } else {
-            let item: Option<u64> = if plan.null_id == .Some(value) { .None } else { .Some(value) }
-            for _ in 0..count { ids.push(item) }
+        if std.u64.saturating_add(value, packed_used) == BIT_PACKED_RUN {
+            if count > packed_len - packed_used { fail invalid("vertipaq_bitpack_overrun") }
+            packed_used += count
         }
     }
-    budget.release(id_bytes)
+    if total_rows != plan.real_len { fail invalid("row_count_mismatch") }
+    SegmentIdCursor { segment: index, run_index: 0, run_used: 0, packed_offset: 0, in_packed: false, remaining: plan.real_len }
+}
+
+pub fn SegmentIdCursor.next_window(mut cursor: SegmentIdCursor, decoder: ColumnDecoder, limit: u64) -> Vec<Option<u64>> fails { PbixModelError } {
+    let take = std.num.min(limit, cursor.remaining)
+    if decoder.mode is .Absent || take == 0 {
+        cursor.remaining -= take
+        let empty: Option<u64> = .None
+        return Vec.filled(take, empty)
+    }
+    let plan: view DecodedSegmentPlan = decoder.segments[cursor.segment]
+    let .Some(segment) = plan.segment else { fail invalid("vertipaq_segment_missing") }
+    let ids = Vec.with_capacity<Option<u64>>(take)
+    while ids.len() < take {
+        let count = plan.per_entry[cursor.run_index]
+        if cursor.run_used >= count {
+            cursor.run_index += 1
+            cursor.run_used = 0
+            continue
+        }
+        let value = segment.primary[cursor.run_index].data_value.to_u64()
+        if cursor.run_used == 0 { cursor.in_packed = std.u64.saturating_add(value, cursor.packed_offset) == BIT_PACKED_RUN }
+        let step = std.num.min(count - cursor.run_used, take - ids.len())
+        if cursor.in_packed {
+            push_bitpacked(segment.sub_segment.view_of(), cursor.packed_offset, step, plan.meta.bit_width, plan.meta.min_data_id, plan.null_id, mut ids)?
+            cursor.packed_offset += step
+        } else {
+            let item: Option<u64> = if plan.null_id == .Some(value) { .None } else { .Some(value) }
+            for _ in 0..step { ids.push(item) }
+        }
+        cursor.run_used += step
+        if cursor.run_used == count {
+            cursor.run_index += 1
+            cursor.run_used = 0
+        }
+    }
+    cursor.remaining -= take
     ids
 }

@@ -1,5 +1,76 @@
 namespace dv.semantic_authoring
 
+priv fn removed_owner(removed: std.BTreeMap<str, ()>, id: str) -> bool {
+    if removed.contains(id) { return true }
+    let at = id.rfind("::") catch { std.NotFound { .. } => return false }
+    if at + 2 == id.len() || !removed.contains(id[0..at]) { return false }
+    for i in (at + 2)..id.len() {
+        if !std.text.is_ascii_digit(id.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn kept_conditions(doc: std.json.Value, key: str, removed: std.BTreeMap<str, ()>) -> std.json.Value {
+    let kept: Vec<std.json.Value> = []
+    for item in entries(doc, key, []) {
+        if flagged(item, "is_interactive_slicer") && removed_owner(removed, text(item, "filter_id")) { continue }
+        kept.push(item.clone())
+    }
+    with_member(doc, key, list_value(move kept))
+}
+
+pub fn prune_slicer_conditions(doc: std.json.Value, before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    let removed = std.BTreeMap.new<str, ()>()
+    for page in entries(before, "pages", []) {
+        for item in entries(page, "visuals", []) {
+            if text(item, "intent") == "slicer_filter" { removed.insert(text(item, "visual_id").to_owned(), ()) }
+        }
+    }
+    for page in entries(after, "pages", []) {
+        for item in entries(page, "visuals", []) { removed.remove(text(item, "visual_id")) }
+    }
+    if removed.is_empty() { return doc.clone() }
+    let pages: Vec<std.json.Value> = []
+    for page in entries(doc, "pages", []) { pages.push(kept_conditions(page, "filters", removed)) }
+    with_member(kept_conditions(doc, "global_filters", removed), "pages", list_value(move pages))
+}
+
+priv fn filter_targets(report: std.json.Value) -> std.BTreeMap<str, ()> {
+    let targets = std.BTreeMap.new<str, ()>()
+    for page in entries(report, "pages", []) {
+        targets.insert("page:${dv.pycompat.lower(text(page, "page_id"))}", ())
+        for visual in entries(page, "visuals", []) {
+            targets.insert("visual:${dv.pycompat.lower(text(visual, "visual_id"))}", ())
+        }
+    }
+    targets
+}
+
+priv fn scope_token(value: str) -> str {
+    let token = dv.pycompat.lower(dv.pycompat.strip(value))
+    let separator = token.find(":") catch { std.NotFound { .. } => return token }
+    "${token[0..separator]}:${dv.pycompat.strip(token[separator + 1..])}"
+}
+
+pub fn prune_deleted_scopes(mut model: SemanticModel, before: std.json.Value, after: std.json.Value) {
+    if model.section(.Filter).is_empty() { return }
+    let original = filter_targets(before)
+    let current = filter_targets(after)
+    let filters: Vec<std.json.Value> = []
+    for filter in model.section(.Filter) {
+        let scopes = entries(filter, "applies_to", [])
+        let kept: Vec<std.json.Value> = []
+        for scope in scopes {
+            let token = scope_token(scope.as_str() ?? "")
+            if !original.contains(token) || current.contains(token) { kept.push(scope.clone()) }
+        }
+        if kept.len() == scopes.len() { filters.push(filter.clone()) }
+        else if !kept.is_empty() { filters.push(with_member(filter, "applies_to", list_value(move kept))) }
+    }
+    let target: Target = .Filter
+    model.sections[target.index()] = filters
+}
+
 priv enum Failure {
     Value { message: str }
     Type { message: str }
@@ -116,6 +187,7 @@ priv fn check_page(page: std.json.Value, visuals: std.BTreeMap<str, ()>, pages: 
         check_page_reference(member(tooltip, "target_page_id"), pages, context)?
     }
     for navigation in entries(page, "navigations", []) {
+        if text(navigation, "kind") == "bookmark" && member(navigation, "target_page_id").as_str().is_some() { continue }
         let context = "Navigation ${py_str(text(navigation, "action_id"))} references nonexistent target_page_id"
         check_page_reference(member(navigation, "target_page_id"), pages, context)?
     }

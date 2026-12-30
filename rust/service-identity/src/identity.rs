@@ -428,6 +428,11 @@ pub fn validate_boundary_claims(
     let subject = strip(sub);
     let id = if issuer_set.len() > 1 {
         issuer_scoped_principal_id(strip(iss), subject)
+    } else if subject.starts_with(&issuer_scoped_principal_id(strip(iss), "")) {
+        return BoundaryOutcome::TokenError(OidcTokenErrorPayload {
+            message: DEFAULT_TOKEN_ERROR_MESSAGE.to_string(),
+            warning: Some(json!({"code": "ambiguous_subject"})),
+        });
     } else {
         subject.to_string()
     };
@@ -458,4 +463,41 @@ fn claims_strip_and_split_on_python_whitespace() {
     );
     let audiences = coerce_audiences(Some(&json!(["\x1caudience\x1f", "\x1d\x1e"])));
     assert!(matches!(audiences, Ok(value) if value == BTreeSet::from(["audience".to_owned()])));
+}
+
+#[test]
+fn a_single_issuer_refuses_subjects_that_read_as_a_scoped_id() {
+    use serde_json::json;
+
+    let answer = |issuers: &[&str], subject: &str| {
+        let claims = json!({
+            "sub": subject,
+            "iss": "https://auth.test",
+            "aud": "dataviz-api",
+            "exp": {"kind": "datetime", "micros": 60_000_000},
+            "tenant_id": "tenant-a",
+        });
+        match validate_boundary_claims(issuers, &["dataviz-api"], 0, 0, claims.as_object().unwrap())
+        {
+            BoundaryOutcome::Principal(principal) => principal.id,
+            BoundaryOutcome::TokenError(error) => error.warning.unwrap()["code"].to_string(),
+            BoundaryOutcome::ValueError(error) => error,
+        }
+    };
+    let single = ["https://auth.test"];
+    assert_eq!(
+        answer(&single, " https://auth.test#alice"),
+        "\"ambiguous_subject\""
+    );
+    assert_eq!(
+        answer(&single, "https://other.test#alice"),
+        "https://other.test#alice"
+    );
+    assert_eq!(
+        answer(
+            &["https://auth.test", "https://b.test"],
+            "https://auth.test#alice"
+        ),
+        "https://auth.test#https://auth.test#alice"
+    );
 }

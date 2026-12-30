@@ -55,6 +55,33 @@ fn compiled_model(ast: &Value) -> Value {
 }
 
 #[test]
+fn quoted_measure_formats_are_read_without_their_delimiters() {
+    let cases = [
+        (r##""""$""#,##0""##, r##""$"#,##0"##),
+        (r##""$"#,##0"##, r##""$"#,##0"##),
+        (r##"#,##0.0,,"M""##, r##"#,##0.0,,"M""##),
+        (r#""0.0%""#, "0.0%"),
+        ("0.0%", "0.0%"),
+    ];
+    for (written, expected) in cases {
+        let table =
+            format!("{SALES}\tmeasure Total = SUM(Sales[Id])\n\t\tformatString: {written}\n");
+        let ast = import(&[("tables/Sales.tmdl", &table)]).unwrap();
+        let nodes = ast["root"]["children"][0]["children"][0]["children"]
+            .as_array()
+            .unwrap();
+        let measure = nodes
+            .iter()
+            .find(|node| node["origin_tag"] == "measure")
+            .unwrap();
+        assert_eq!(
+            measure["attributes"]["format_string"], expected,
+            "{written}"
+        );
+    }
+}
+
+#[test]
 fn quoted_relationship_endpoints_survive_import_and_compilation() {
     let cases = [
         (

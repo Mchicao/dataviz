@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::errors::{artifact_immutable, invalid_migration_input, invalid_migration_source};
+use crate::errors::{artifact_immutable, invalid_migration_source, migration_input_error};
 use crate::paths::suffix;
 
 pub fn source_key<'a>(tenant_id: &str, value: Option<&'a Value>) -> ServiceResult<&'a str> {
@@ -55,7 +55,8 @@ pub fn tableau_suffix(source_name: &str) -> ServiceResult<String> {
     if matches!(suffix.as_str(), ".twb" | ".twbx") {
         return Ok(suffix);
     }
-    Err(invalid_migration_input(
+    Err(migration_input_error(
+        "FORMAT",
         "The source must be a Tableau TWB or TWBX file.",
     ))
 }
@@ -65,7 +66,8 @@ pub fn powerbi_suffix(source_name: &str) -> ServiceResult<String> {
     if matches!(suffix.as_str(), ".pbit" | ".pbix" | ".zip") {
         return Ok(suffix);
     }
-    Err(invalid_migration_input(
+    Err(migration_input_error(
+        "FORMAT",
         "Power BI imports require PBIX, PBIT, or a ZIP containing one PBIP/PbixProj project.",
     ))
 }
@@ -82,7 +84,8 @@ pub async fn download_source(
 ) -> ServiceResult<()> {
     match objects.download_to(key, destination, max_bytes).await {
         Ok(_) => Ok(()),
-        Err(error) if error.status == 400 => Err(invalid_migration_input(
+        Err(error) if error.status == 400 => Err(migration_input_error(
+            "TOO_LARGE",
             "The source exceeds the configured size limit.",
         )),
         Err(error) => Err(error),
@@ -106,12 +109,12 @@ pub async fn put_immutable(
 async fn stage_under(
     objects: &SharedObjects,
     prefix: &str,
-    files: &[(String, &str)],
+    files: &[(String, &[u8])],
 ) -> ServiceResult<Vec<String>> {
     let mut keys = Vec::with_capacity(files.len());
     for (relative, content) in files {
         let key = format!("{prefix}/{relative}");
-        put_immutable(objects.as_ref(), &key, content.as_bytes()).await?;
+        put_immutable(objects.as_ref(), &key, content).await?;
         keys.push(key);
     }
     Ok(keys)
@@ -120,7 +123,7 @@ async fn stage_under(
 pub async fn stage_artifacts(
     objects: &SharedObjects,
     job: &Job,
-    files: &[(String, &str)],
+    files: &[(String, &[u8])],
 ) -> ServiceResult<Vec<String>> {
     let prefix = format!(
         "{}/projects/{}/versions/{}/staging/{}",

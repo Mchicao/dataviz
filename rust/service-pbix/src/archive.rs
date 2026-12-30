@@ -9,7 +9,6 @@ use crate::error::{
     MAX_ARCHIVE_BYTES, MAX_ARCHIVE_EXPANDED_BYTES, MAX_ARCHIVE_FILES, MAX_JSON_BYTES,
     MAX_ZIP_DIRECTORY_BYTES, PbixModelError, PbixResult, READ_CHUNK_BYTES,
 };
-use crate::security::sanitize_json_value;
 
 const EOCD_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
 const EOCD_MIN_LEN: usize = 22;
@@ -190,27 +189,24 @@ pub(crate) fn read_archive_json<R: Read + Seek>(
     Ok(out)
 }
 
+fn decode_utf16(bytes: &[u8], big_endian: bool) -> PbixResult<String> {
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    if !rest.is_empty() {
+        return Err(PbixModelError::invalid("ValueError"));
+    }
+    let read = if big_endian {
+        u16::from_be_bytes
+    } else {
+        u16::from_le_bytes
+    };
+    char::decode_utf16(pairs.iter().map(|pair| read(*pair)))
+        .collect::<Result<_, _>>()
+        .map_err(|_| PbixModelError::invalid("ValueError"))
+}
+
 pub fn decode_layout_bytes(data: &[u8]) -> PbixResult<(String, &'static str)> {
     if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) {
-        let be = data[0] == 0xfe;
-        let body = &data[2..];
-        if !body.len().is_multiple_of(2) {
-            return Err(PbixModelError::invalid("ValueError"));
-        }
-        let units: Vec<u16> = body
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|p| {
-                if be {
-                    u16::from_be_bytes([p[0], p[1]])
-                } else {
-                    u16::from_le_bytes([p[0], p[1]])
-                }
-            })
-            .collect();
-        let text = String::from_utf16(&units).map_err(|_| PbixModelError::invalid("ValueError"))?;
-        return Ok((text, "utf-16-bom"));
+        return Ok((decode_utf16(&data[2..], data[0] == 0xfe)?, "utf-16-bom"));
     }
     if let Some(body) = data.strip_prefix(&[0xef, 0xbb, 0xbf]) {
         let text = std::str::from_utf8(body).map_err(|_| PbixModelError::invalid("ValueError"))?;
@@ -221,22 +217,7 @@ pub fn decode_layout_bytes(data: &[u8]) -> PbixResult<(String, &'static str)> {
     if !head.is_empty() && nulls * 8 > head.len() {
         let even_nulls = head.iter().step_by(2).filter(|&&b| b == 0).count();
         let be = nulls.saturating_sub(even_nulls) < even_nulls;
-        if !data.len().is_multiple_of(2) {
-            return Err(PbixModelError::invalid("ValueError"));
-        }
-        let units: Vec<u16> = data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|p| {
-                if be {
-                    u16::from_be_bytes([p[0], p[1]])
-                } else {
-                    u16::from_le_bytes([p[0], p[1]])
-                }
-            })
-            .collect();
-        let text = String::from_utf16(&units).map_err(|_| PbixModelError::invalid("ValueError"))?;
+        let text = decode_utf16(data, be)?;
         return Ok((text, if be { "utf-16-be" } else { "utf-16-le" }));
     }
     let text = std::str::from_utf8(data).map_err(|_| PbixModelError::invalid("ValueError"))?;
@@ -277,117 +258,9 @@ pub(crate) fn sanitize_path(source: &Path, workspace_root: Option<&Path>) -> Str
     }
 }
 
-fn write_python_json_string(text: &str, out: &mut String) {
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn write_python_json_value(value: &Value, out: &mut String) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Number(num) => {
-            let raw = num.to_string();
-            if raw.contains(['.', 'e', 'E']) {
-                if let Ok(parsed) = raw.parse::<f64>() {
-                    out.push_str(&dataviz_pycompat::float_repr(parsed));
-                } else {
-                    out.push_str(&raw);
-                }
-            } else {
-                out.push_str(&raw);
-            }
-        }
-        Value::String(s) => write_python_json_string(s, out),
-        Value::Array(items) => {
-            out.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
-                }
-                write_python_json_value(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            for (idx, (k, v)) in map.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
-                }
-                write_python_json_string(k, out);
-                out.push_str(": ");
-                write_python_json_value(v, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-pub fn format_python_json(value: &Value) -> String {
-    let mut out = String::new();
-    write_python_json_value(value, &mut out);
-    out
-}
-
-pub fn sanitize_layout(data: &Value) -> PbixResult<Value> {
-    let (mut safe, _) = sanitize_json_value(data, "Report/Layout")?;
-    if let Some(sections) = safe.get_mut("sections").and_then(Value::as_array_mut) {
-        for section in sections {
-            if let Some(visuals) = section
-                .get_mut("visualContainers")
-                .and_then(Value::as_array_mut)
-            {
-                for visual in visuals {
-                    for key in ["config", "query", "dataTransforms", "filters"] {
-                        let Some(embedded_str) =
-                            visual.get(key).and_then(Value::as_str).map(str::to_owned)
-                        else {
-                            continue;
-                        };
-                        if embedded_str.is_empty() {
-                            continue;
-                        }
-                        let Ok(parsed) = serde_json::from_str::<Value>(&embedded_str) else {
-                            continue;
-                        };
-                        let source_label = format!("Report/Layout.{key}");
-                        let (sanitized, report) = sanitize_json_value(&parsed, &source_label)?;
-                        if report.redactions > 0
-                            && let Some(obj) = visual.as_object_mut()
-                        {
-                            obj.insert(
-                                key.to_owned(),
-                                Value::String(format_python_json(&sanitized)),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(safe)
-}
-
 pub(crate) fn validate_and_index_members<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
-    strict: bool,
+    template: bool,
 ) -> PbixResult<(Option<usize>, bool, bool, usize)> {
     let mut layout_idx: Option<usize> = None;
     let mut model_present = false;
@@ -410,24 +283,22 @@ pub(crate) fn validate_and_index_members<R: Read + Seek>(
         let trimmed = normalized.trim_end_matches('/');
         let lower = trimmed.to_ascii_lowercase();
 
-        if strict {
-            let bad_name = entry.encrypted()
-                || trimmed.contains('\0')
-                || trimmed.contains(':')
-                || trimmed
-                    .split('/')
-                    .any(|part| matches!(part, "" | "." | ".."))
-                || lower == "datamodelschema"
-                || (lower == "datamodel"
-                    && (raw_name != "DataModel"
-                        || entry.size() == 0
-                        || !matches!(
-                            entry.compression(),
-                            CompressionMethod::Stored | CompressionMethod::Deflated
-                        )));
-            if bad_name {
-                return Err(PbixModelError::invalid("Unsupported PBIX member"));
-            }
+        let bad_name = entry.encrypted()
+            || trimmed.contains('\0')
+            || trimmed.contains(':')
+            || trimmed
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+            || (lower == "datamodelschema" && !template)
+            || (lower == "datamodel"
+                && (raw_name != "DataModel"
+                    || entry.size() == 0
+                    || !matches!(
+                        entry.compression(),
+                        CompressionMethod::Stored | CompressionMethod::Deflated
+                    )));
+        if bad_name {
+            return Err(PbixModelError::invalid("Unsupported PBIX member"));
         }
 
         if lower == "report/layout" {

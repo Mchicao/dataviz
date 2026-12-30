@@ -363,6 +363,30 @@ fn missing_paths_and_outside_workspace_provenance_remain_supported() {
     );
 }
 
+#[test]
+fn uppercase_pbip_entry_file_is_found_when_importing_a_folder() {
+    let scratch = Scratch::fixture();
+    let lower = scratch.0.join("SyntheticSales.pbip");
+    let upper = scratch.0.join("Sales.PBIP");
+    fs::rename(&lower, &upper).unwrap();
+    let imported = import_project(&scratch.0, &scratch.0).unwrap();
+    assert_eq!(imported["origin_kind"], "power_bi");
+    assert!(
+        imported["root"]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|child| child["name"] != "Sales.PBIP")
+    );
+    fs::write(scratch.0.join("Other.pbip"), b"{}").unwrap();
+    assert_eq!(
+        import_project(&scratch.0, &scratch.0)
+            .unwrap_err()
+            .to_string(),
+        "Ambiguous PBIP project: multiple .pbip entry files found"
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn internal_windows_junction_rejects_without_following_it() {

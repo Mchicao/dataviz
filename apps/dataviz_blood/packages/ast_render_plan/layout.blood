@@ -44,7 +44,7 @@ priv fn read_geometry(attrs: Py, page: Option<PageSize>) -> Geometry fails { Fai
     let .Small(z) = offset_or_zero(attrs, "z_order")? else { fail refused("z_order conversion") }
     let hidden = is_true_text(attrs, "hidden")?
     if is_true_text(attrs, "hidden-by-user")? { hidden = true }
-    let geometry = Geometry { x: box.x, y: box.y, width: box.width, height: box.height, z, floating: is_set(attrs, "floating"), hidden, full: true }
+    let geometry = Geometry { x: box.x, y: box.y, width: box.width, height: box.height, z, floating: is_set(attrs, "floating"), hidden, full: true, padding: no_sides() }
     let _ = presented_geometry(geometry)?
     geometry
 }
@@ -117,9 +117,17 @@ priv fn presentation(c: Compiler, visual: Visual, projections: std.BTreeMap<str,
     put_text(mut out, "visual_id", visual.name)
     put_text(mut out, "intent", intent(visual.kind))
     put_text(mut out, "title", visual.title)
-    put(mut out, "geometry", finish(presented_geometry(visual.geometry)?))
+    let geometry = presented_geometry(visual.geometry)?
+    let padding = visual.geometry.padding
+    if has_sides(padding) {
+        put(mut geometry, "padding", list_json([number_json(padding.top)?, number_json(padding.right)?, number_json(padding.bottom)?, number_json(padding.left)?]))
+    }
+    put(mut out, "geometry", finish(move geometry))
     put(mut out, "bindings", list_json(bindings))
     if visual.unavailable is .Some(reason) { put_text(mut out, "query_unavailable_reason", reason) }
+    if !visual.styling.style.is_empty() { put(mut out, "style", style_json(visual.styling.style)) }
+    let properties = styled_properties(visual.styling)
+    if properties.len() > 0 { put(mut out, "properties", properties) }
     finish(move out)
 }
 
@@ -146,6 +154,28 @@ priv fn is_undated(c: Compiler, roles: Vec<Role>, datasource: Option<str>) -> bo
     let .Some(source) = datasource else { return false }
     let .Some(field) = source_field(c, source, time) else { return false }
     has_datatype(field, ["boolean", "integer", "real", "string"])
+}
+
+priv fn lost_forecast(c: Compiler, bindings: Bindings, datasource: str) -> str {
+    if is_undated(c, bindings.roles, .Some(datasource.clone())) { return "" }
+    let dimensions = std.BTreeSet.new<str>()
+    let has_values = false
+    let adds = true
+    for role in bindings.roles {
+        let projection = bindings.projections.get_cloned(role.reference) ?? Projection { name: "", operation: .None }
+        let operation = projection.operation ?? ""
+        let is_field = role.reference.starts_with("field:")
+        if is_field && (operation.is_empty() || operation == "year") {
+            dimensions.insert(role.reference.clone())
+        } else if is_field || role.reference.starts_with("measure:") {
+            let shown = if operation.is_empty() { metric_of(c, projection.name) } else { operation }
+            has_values = true
+            if is_field || (shown != "sum" && shown != "count") { adds = false }
+        }
+    }
+    if !has_values || dimensions.is_empty() { return "" }
+    if dimensions.len() > 1 { return SPLIT_FORECAST }
+    if adds { "" } else { AVERAGED_FORECAST }
 }
 
 priv fn read_forecast(c: Compiler, attrs: Py, datasource: Option<str>, mut roles: Vec<Role>) -> Option<std.json.Value> fails { Fail } {

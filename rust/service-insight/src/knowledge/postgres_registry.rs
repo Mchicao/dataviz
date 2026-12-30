@@ -16,6 +16,15 @@ use crate::knowledge::models::{
 use crate::knowledge::projection::{ProjectionInput, resolve_postgres_projection_plan};
 use crate::knowledge::read::KnowledgeReadRepository;
 
+const UNPROJECTED_VERSIONS_SQL: &str = "SELECT p.id AS project_id, \
+           v.version_number::bigint AS version_number \
+    FROM projects p JOIN versions v ON v.tenant_id=p.tenant_id AND v.project_id=p.id \
+      AND v.version_number=p.published_version \
+    WHERE p.tenant_id=$1::text AND NOT EXISTS (\
+      SELECT 1 FROM knowledge_assets a WHERE a.tenant_id=v.tenant_id \
+        AND a.asset_kind='semantic_model' AND a.natural_key='semantic:' || v.checksum) \
+    ORDER BY p.id LIMIT 100";
+
 const INSIGHT_VISIBILITY_SQL: &str = "(asset_kind <> 'insight' OR EXISTS (\
     SELECT 1 FROM versions v \
     WHERE v.tenant_id = knowledge_assets.tenant_id \
@@ -38,6 +47,7 @@ pub struct SemanticProjectionResult {
     pub metric_assets: Vec<KnowledgeAsset>,
     pub semantic_entities: Vec<SemanticEntity>,
     pub metric_entries: Vec<MetricRegistryEntry>,
+    pub omitted: Vec<String>,
 }
 
 struct VerifiedVersion {
@@ -56,6 +66,31 @@ pub struct PostgresKnowledgeRegistry {
 impl PostgresKnowledgeRegistry {
     pub fn new(db: Database) -> Self {
         Self { db }
+    }
+
+    pub async fn project_missing_versions(&self, tenant_id: &str) -> ServiceResult<u64> {
+        let tx = self.db.transaction(tenant_id).await?;
+        let rows = tx.query(UNPROJECTED_VERSIONS_SQL, &[&tenant_id]).await?;
+        tx.commit().await?;
+        let mut projected = 0;
+        for row in rows {
+            let project_id: String = row.get("project_id");
+            let version_number: i64 = row.get("version_number");
+            match self
+                .project_published_version(tenant_id, &project_id, version_number)
+                .await
+            {
+                Ok(_) => projected += 1,
+                Err(error) => tracing::error!(
+                    tenant = tenant_id,
+                    project = %project_id,
+                    version = version_number,
+                    error_code = %error.code,
+                    "knowledge_projection_failed"
+                ),
+            }
+        }
+        Ok(projected)
     }
 
     fn decode_asset(row: &Row) -> ServiceResult<KnowledgeAsset> {
@@ -618,6 +653,7 @@ impl PostgresKnowledgeRegistry {
             metric_assets,
             semantic_entities,
             metric_entries,
+            omitted: plan.omitted,
         })
     }
 
@@ -936,31 +972,20 @@ impl KnowledgeReadRepository for PostgresKnowledgeRegistry {
         asset_kind: Option<AssetKind>,
         limit: usize,
         offset: usize,
-    ) -> ServiceResult<Option<(Vec<KnowledgeAsset>, bool)>> {
+    ) -> ServiceResult<(Vec<KnowledgeAsset>, bool)> {
         if project_id.is_empty() {
             return Err(ServiceError::bad_request("project_id is required"));
         }
-        Ok(Some(
-            Self::list_assets_for_scope(
-                self,
-                tenant_id,
-                Some(project_id),
-                version_id,
-                asset_kind,
-                limit,
-                offset,
-            )
-            .await?,
-        ))
-    }
-
-    async fn describe_metric(
-        &self,
-        tenant_id: &str,
-        metric_id: &str,
-    ) -> ServiceResult<Map<String, Value>> {
-        self.describe_metric_inner(tenant_id, metric_id, None, None, 101)
-            .await
+        Self::list_assets_for_scope(
+            self,
+            tenant_id,
+            Some(project_id),
+            version_id,
+            asset_kind,
+            limit,
+            offset,
+        )
+        .await
     }
 
     async fn describe_metric_for_scope(
@@ -970,10 +995,8 @@ impl KnowledgeReadRepository for PostgresKnowledgeRegistry {
         project_id: Option<&str>,
         version_id: Option<&str>,
         lineage_limit: usize,
-    ) -> ServiceResult<Option<Map<String, Value>>> {
-        Ok(Some(
-            self.describe_metric_inner(tenant_id, metric_id, project_id, version_id, lineage_limit)
-                .await?,
-        ))
+    ) -> ServiceResult<Map<String, Value>> {
+        self.describe_metric_inner(tenant_id, metric_id, project_id, version_id, lineage_limit)
+            .await
     }
 }

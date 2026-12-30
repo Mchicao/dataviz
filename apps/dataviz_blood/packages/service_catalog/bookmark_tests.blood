@@ -111,3 +111,125 @@ test "the bookmark quota holds" {
         assert (try BookmarkService.with_limit(0)).is_err()
     }
 }
+
+test "selections preserve target_entity and reject unknown keys or forbidden entities" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, MemoryBookmarks } {
+        seed_bookmarks()
+        let service = BookmarkService.new()
+        let alice = person("alice", "tenant-alpha", [.Read])
+        let selections = "{\"marks\":{\"selection_id\":\"sel_marks\",\"source_visual_id\":\"marks\",\"target_entity\":\"Stores\",\"target_field\":\"Region\",\"mode\":\"single\",\"selected_values\":[\"East\"],\"is_cleared_on_deselect\":true},\"marks::field:1\":{\"selection_id\":\"sel_marks::field:1\",\"source_visual_id\":\"marks\",\"target_entity\":\"Stores\",\"target_field\":\"Category\",\"mode\":\"single\",\"selected_values\":[\"Furniture\"],\"is_cleared_on_deselect\":true}}"
+        let raw = parsed("{\"schema_version\":\"1.1.0\",\"target_page_id\":\"Overview\",\"active_filters\":{},\"active_selections\":${selections},\"parameter_states\":{},\"active_drills\":{},\"slicer_values\":{},\"navigator_selections\":{},\"navigator_mark_selections\":{},\"analysis\":{},\"map_views\":{}}")?
+        let request = draft_request("Cross Filter", .Private, [])?
+        request.state = raw
+        let created = service.create_bookmark(alice, "ver-1", request)?
+        let .Some(saved_view) = created.state.get_view("active_selections") else { fail internal("missing active_selections") }
+        let saved_selections = saved_view.to_owned()
+        let .Some(primary) = saved_selections.get_view("marks") else { fail internal("missing primary selection") }
+        let .Some(secondary) = saved_selections.get_view("marks::field:1") else { fail internal("missing secondary selection") }
+        assert (member_text(primary.to_owned(), "target_entity") ?? "") == "Stores"
+        assert (member_text(secondary.to_owned(), "target_entity") ?? "") == "Stores"
+        let bad_entity = parsed("{\"schema_version\":\"1.1.0\",\"target_page_id\":\"Overview\",\"active_selections\":{\"marks\":{\"selection_id\":\"sel_marks\",\"source_visual_id\":\"marks\",\"target_entity\":\"secret_store\",\"target_field\":\"Region\",\"selected_values\":[\"East\"]}}}")?
+        let bad_key = parsed("{\"schema_version\":\"1.1.0\",\"target_page_id\":\"Overview\",\"active_selections\":{\"marks\":{\"selection_id\":\"sel_marks\",\"source_visual_id\":\"marks\",\"target_field\":\"Region\",\"selected_values\":[\"East\"],\"extra\":1}}}")?
+        let bad_states: Vec<std.json.Value> = [bad_entity, bad_key]
+        for state in bad_states {
+            let bad_request = draft_request("Bad Selection", .Private, [])?
+            bad_request.state = state.clone()
+            assert refusal(try service.create_bookmark(alice, "ver-1", bad_request)) == "400 INVALID_BOOKMARK_REQUEST"
+        }
+    }
+}
+
+priv layer FixedBookmarkRepository(stored: BookmarkRecord): BookmarkRepository {
+    fn list(tenant_id: str, version_id: str, principal_id: str, include_shared: bool, limit: i64) -> Vec<BookmarkRecord> fails { dv.service_core.ServiceError } {
+        [stored.clone()]
+    }
+    fn get(tenant_id: str, version_id: str, bookmark_id: str, principal_id: str) -> Option<BookmarkRecord> fails { dv.service_core.ServiceError } {
+        Option<BookmarkRecord>.Some(stored.clone())
+    }
+    fn create(tenant_id: str, params: BookmarkCreate) -> BookmarkRecord fails { dv.service_core.ServiceError } {
+        stored.clone()
+    }
+    fn update(tenant_id: str, params: BookmarkUpdate) -> Option<BookmarkRecord> fails { dv.service_core.ServiceError } {
+        Option<BookmarkRecord>.Some(stored.clone())
+    }
+    fn delete(tenant_id: str, version_id: str, bookmark_id: str, owner_principal_id: str) -> bool fails { dv.service_core.ServiceError } {
+        false
+    }
+}
+
+priv fn assert_bookmark_redacted(view: BookmarkView, forbidden: [str]) {
+    assert !view.is_owner && view.values_withheld
+    assert view.state.len() == 2
+    assert (member_text(view.state, "schema_version") ?? "") == "1.0.0"
+    assert (member_text(view.state, "target_page_id") ?? "") == "Overview"
+    let encoded = view.to_value().encode()
+    assert encoded.contains("\"values_withheld\":true")
+    for literal in forbidden {
+        assert !encoded.contains(literal)
+    }
+}
+
+test "row security withholds data values from non-owners while preserving owner and open views" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, MemoryBookmarks } {
+        seed_bookmarks()
+        let service = BookmarkService.new()
+        let alice = person("alice", "tenant-alpha", [.Read])
+        let bob = person("bob", "tenant-alpha", [.Read])
+        let created = service.create_bookmark(alice, "ver-1", draft_request("Shared Report View", .Shared, ["bob"])?)?
+        let id = created.id.clone()
+        assert !created.values_withheld
+        let open_bob = service.get_bookmark(bob, "ver-1", id)?
+        assert !open_bob.values_withheld && open_bob.to_value().encode().contains("California")
+        let forbidden: [str; 13] = [
+            "West", "California", "Top sales by state", "top_n", "sales_map", "-98.5", "39.5",
+            "active_filters", "active_selections", "parameter_states", "slicer_values", "analysis", "map_views",
+        ]
+        for flag in [Option<bool>.Some(true), Option<bool>.None] {
+            BookmarkFixture.set_version_row_security("tenant-alpha", "ver-1", flag)
+            assert_bookmark_redacted(service.get_bookmark(bob, "ver-1", id)?, forbidden)
+            let listed = service.list_bookmarks(bob, "ver-1", true, 100)?
+            assert listed.len() == 1
+            assert_bookmark_redacted(listed[0].clone(), forbidden)
+            let owner_view = service.get_bookmark(alice, "ver-1", id)?
+            assert owner_view.is_owner && !owner_view.values_withheld
+            let owner_json = owner_view.to_value().encode()
+            assert owner_json.contains("California") && owner_json.contains("Top sales by state")
+        }
+    }
+}
+
+test "unknown state keys are withheld by default under row security" {
+    provide { std.sys.Clock.Test } {
+        set_fixed_now()
+        let service = BookmarkService.new()
+        let alice = person("alice", "tenant-alpha", [.Read])
+        let bob = person("bob", "tenant-alpha", [.Read])
+        let id = "bm_0123456789abcdef0123456789abcdef"
+        let extended = with_member(sample_state()?, "future_unknown_key", "{\"nested\":\"FutureSecret999\"}")?
+        let forbidden: [str; 4] = ["FutureSecret999", "future_unknown_key", "West", "California"]
+        for flag in [Option<bool>.Some(true), Option<bool>.None] {
+            let stored = BookmarkRecord {
+                id: id.clone(), tenant_id: "tenant-alpha", project_id: "proj-1", version_id: "ver-1",
+                owner_principal_id: "alice", name: "Shared Report View", description: .None, visibility: .Version,
+                shared_with: [], state: extended.clone(), version_has_row_security: flag, created_at: at(0), updated_at: at(0),
+            }
+            provide { FixedBookmarkRepository(stored) } {
+                assert_bookmark_redacted(service.get_bookmark(bob, "ver-1", id)?, forbidden)
+                let listed = service.list_bookmarks(bob, "ver-1", true, 100)?
+                assert listed.len() == 1
+                assert_bookmark_redacted(listed[0].clone(), forbidden)
+                let owner_view = service.get_bookmark(alice, "ver-1", id)?
+                assert !owner_view.values_withheld && owner_view.to_value().encode().contains("FutureSecret999")
+            }
+        }
+        let open_record = BookmarkRecord {
+            id: id.clone(), tenant_id: "tenant-alpha", project_id: "proj-1", version_id: "ver-1",
+            owner_principal_id: "alice", name: "Shared Report View", description: .None, visibility: .Version,
+            shared_with: [], state: extended, version_has_row_security: Option<bool>.Some(false), created_at: at(0), updated_at: at(0),
+        }
+        provide { FixedBookmarkRepository(open_record) } {
+            let open_view = service.get_bookmark(bob, "ver-1", id)?
+            assert !open_view.values_withheld && open_view.to_value().encode().contains("FutureSecret999")
+        }
+    }
+}

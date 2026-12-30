@@ -33,8 +33,6 @@ const ARGS: &[Arg] = &[
     ),
     Arg::flag(&["--analyze-only"], "Solo analizar calculos sin migrar."),
     Arg::flag(&["--no-validate"], "Saltar validacion post-migracion."),
-    Arg::flag(&["--open"], "Abrir carpeta al finalizar (si es exitosa)."),
-    Arg::flag(&["--verbose", "-v"], "Logs detallados."),
 ];
 
 fn analyze_workbook(source_path: &Path, xml: &str, streams: &mut Streams<'_>) -> Outcome {
@@ -104,8 +102,8 @@ pub fn run(args: &[String], streams: &mut Streams<'_>) -> Outcome {
     };
     let matches = parser.parse(args)?;
     let source = Path::new(matches.text("--twb"));
+    let (xml, _hash) = read_twb_xml(source, MAX_XML_BYTES, MAX_SOURCE_BYTES)?;
     let resolved = fs::canonicalize(source).map_err(|error| Failure::io(source, &error))?;
-    let (xml, _hash) = read_twb_xml(&resolved, MAX_XML_BYTES, MAX_SOURCE_BYTES)?;
     if matches.flag("--analyze-only") {
         return analyze_workbook(&resolved, &xml, streams);
     }
@@ -126,8 +124,6 @@ pub fn run(args: &[String], streams: &mut Streams<'_>) -> Outcome {
             "Page names passed to --page must not be blank.",
         ));
     }
-    let _open = matches.flag("--open");
-    let _verbose = matches.flag("--verbose");
     let server_bin = server_binary();
     let mut cmd = Command::new(&server_bin);
     cmd.args([

@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { diff } from '../authoring/diff';
 import { jsonEqual } from '../authoring/jsonEqual';
 import { readReview, ReviewError } from './api';
@@ -12,6 +13,7 @@ export interface PublicationReviewPanelProps {
   initialCandidateId?: string;
   locale: 'en' | 'es';
   onClose: () => void;
+  requests?: (selectedId: string, busy: boolean, review: (candidateId: string) => void) => ReactNode;
 }
 type ReviewState = { status: 'idle' | 'loading' } | { status: 'ready'; review: PublicationReview } | { status: 'error'; reason: ReviewError['reason'] };
 type Copy = typeof publicationCopy['en'] | typeof publicationCopy['es'];
@@ -64,7 +66,7 @@ export function PublicationReviewEvidence({ review, locale = 'en' }: { review: P
   return <ReviewEvidence review={review} t={publicationCopy[locale]} />;
 }
 
-export function PublicationReviewPanel({ projectId, fetchReview, initialCandidateId = '', locale, onClose }: PublicationReviewPanelProps) {
+export function PublicationReviewPanel({ projectId, fetchReview, initialCandidateId = '', locale, onClose, requests }: PublicationReviewPanelProps) {
   const t = publicationCopy[locale];
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
@@ -91,10 +93,12 @@ export function PublicationReviewPanel({ projectId, fetchReview, initialCandidat
     }).finally(() => { window.clearTimeout(timeout); });
     return () => { window.clearTimeout(timeout); controller.abort(); };
   }, [fetchReview, projectId, selection]);
+  const review = (candidateId: string) => { setDraft(candidateId); setSelection(({ attempt }) => ({ attempt: attempt + 1, id: candidateId })); };
   return <section className="dv-publication-review" aria-labelledby={`${id}-heading`} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); onClose(); } }}>
     <header><h2 id={`${id}-heading`} ref={heading} tabIndex={-1}>{t.title}</h2><button onClick={onClose} type="button">{t.close}</button></header>
     <p>{t.readonly}</p>
-    <form onSubmit={(event) => { event.preventDefault(); if (draft.trim()) { setSelection({ attempt: selection.attempt + 1, id: draft.trim() }); } }}>
+    {requests?.(selection.id, state.status === 'loading', review)}
+    <form onSubmit={(event) => { event.preventDefault(); if (draft.trim()) { review(draft.trim()); } }}>
       <label htmlFor={`${id}-candidate`}>{t.id}</label><input autoComplete="off" id={`${id}-candidate`} maxLength={256} value={draft} onChange={(event) => setDraft(event.target.value)} />
       <button disabled={!draft.trim() || state.status === 'loading'} type="submit">{t.review}</button>
     </form>

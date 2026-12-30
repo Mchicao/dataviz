@@ -1,7 +1,9 @@
 import React from 'react';
 import type { VisualProps } from '../base/types';
 import { roleFormat } from '../base/data';
+import { axisRangeFor, hasFixedRange, mirrored } from '../base/visualLook';
 import { MeasureColorLegend, measureColorText } from '../base/measureColor';
+import { ReferenceLines, computedLine, drawnLine, linesOn, measuredColumn, settledLines } from '../base/referenceLines';
 import { renderSeriesLegend } from '../base/seriesLegend';
 import {
   ChartFrame, EmptyVisual, axisScale, chartSummary, dateOrder, formatAxis, formatDetail, interpolateColor,
@@ -45,7 +47,7 @@ function useNumericPlot(props: VisualProps, xs: number[], ys: number[], colorFam
     left,
     legend: colors.tint
       ? <MeasureColorLegend color={colors.tint} fontSize={legendFont} left={left} y={frame.height - 3} />
-      : renderSeriesLegend(colors.legend, frame.height, legendFont),
+      : renderSeriesLegend(colors.legend, frame.height, legendFont, colors.paint),
     legendFont,
     summary: `${roleLabel(visual, yRef)} × ${roleLabel(visual, xRef)}`,
     xAt,
@@ -58,8 +60,9 @@ const numericRows = (xs: readonly unknown[], ys: readonly unknown[]): number[] =
     .filter((row) => Number.isFinite(xs[row]) && Number.isFinite(ys[row]))
 );
 
-export const CircleViewVisual: React.FC<VisualProps> = (props) => {
-  const { visual } = props;
+export const CircleViewVisual: React.FC<VisualProps> = (received) => {
+  const visual = React.useMemo(() => settledLines(received.visual, true), [received.visual]);
+  const props = { ...received, visual };
   const frame = useVisualMeta(visual);
   const { sid, title, typeScale, width, height } = frame;
   const { connect_by: joined, horizontal } = visual;
@@ -80,15 +83,32 @@ export const CircleViewVisual: React.FC<VisualProps> = (props) => {
   const valueRef = valueRole?.ref ?? '';
   const format = roleFormat(visual, valueRef);
   const slots = [...new Set(rows.map((row) => categories[row] ?? null))];
+  const axes = visual.look?.axes;
   const ordered = dateOrder(slots).map((index) => slots[index]);
+  if (axes?.category?.reversed) {ordered.reverse();}
   const slotOf = new Map(ordered.map((slot, index) => [slot, index]));
   const numbers = rows.map((row) => values[row] as number);
-  const ticks = axisScale(maxOf(numbers), minOf(numbers, 0), Math.max(2, Math.min(6, Math.floor(horizontal ? width / 90 : (height - 70) / 30))));
+  const cellLines = visual.look?.reference_lines?.filter((line) => line.scope === 'cell' && line.compute !== 'constant') ?? [];
+  const bySlot = new Map(cellLines.length > 0 ? slots.map((slot) => [slot, [] as number[]]) : []);
+  if (cellLines.length > 0) {for (const row of rows) {bySlot.get(categories[row] ?? null)?.push(row);}}
+  const cells = cellLines.flatMap((line) => {
+    const column = measuredColumn(visual, line);
+    return [...bySlot.values()].flatMap((own) => {
+      const value = computedLine(line.compute, own.map((row) => column[row] ?? null));
+      return value === null ? [] : [{ line: drawnLine(visual, line, value), row: own[0] }];
+    });
+  });
+  const spans = linesOn(visual, 'value');
+  const drawn = [...numbers, ...spans.map(({ value }) => value), ...cells.map(({ line }) => line.value)];
+  const valueRange = axisRangeFor(visual, valueRole);
+  const fixed = hasFixedRange(valueRange);
+  const ticks = axisScale(maxOf(drawn), minOf(drawn), Math.max(2, Math.min(6, Math.floor(horizontal ? width / 90 : (height - 70) / 30))), undefined, valueRange);
+  const inRange = (value: number) => !fixed || (value >= ticks.min && value <= ticks.max);
   const left = Math.min(labelGutter(horizontal ? ordered.map(textOf) : ticks.ticks.map((tick) => formatAxis(tick, valueRef, format)), fontSize), width * 0.35);
   const axis = planCategories(ordered, width - left - RIGHT, height, fontSize);
   const bottom = Math.max(TOP + 20, height - colors.legendHeight - (horizontal ? fontSize + 10 : categoryRole ? axis.height : 8));
   const band = (horizontal ? bottom - TOP : width - left - RIGHT) / ordered.length;
-  const shareOf = (value: number) => (value - ticks.min) / (ticks.max - ticks.min || 1);
+  const shareOf = mirrored((value) => (value - ticks.min) / (ticks.max - ticks.min || 1), 1, axes?.value?.reversed);
   const valueAt = (value: number) => (horizontal ? left + shareOf(value) * (width - left - RIGHT) : bottom - shareOf(value) * (bottom - TOP));
   const slotAt = (row: number) => (horizontal ? TOP : left) + ((slotOf.get(categories[row] ?? null) ?? 0) + 0.5) * band;
   const valueTicks = { at: valueAt, format: (tick: number) => formatAxis(tick, valueRef, format), ticks: ticks.ticks };
@@ -119,11 +139,12 @@ export const CircleViewVisual: React.FC<VisualProps> = (props) => {
         ? <RowTicks band={band} fontSize={fontSize} names={ordered.map(textOf)} top={TOP} x={left - 6} />
         : <CategoryTicks categories={axis} fontSize={fontSize} xAt={(index) => left + (index + 0.5) * band} y={bottom} />)}
       {joins.map(([key, own]) => {
-        const reach = own.map((row) => values[row] as number);
+        const reach = own.map((row) => values[row] as number).filter(inRange);
+        if (reach.length < 2) {return null;}
         const [from, to, slot] = [valueAt(minOf(reach)), valueAt(maxOf(reach)), slotAt(own[0])];
         return <line data-circle-join="true" key={key} stroke="var(--dv-axis-line, #b9c2cb)" strokeWidth="2" {...(horizontal ? { x1: from, x2: to, y1: slot, y2: slot } : { x1: slot, x2: slot, y1: from, y2: to })} />;
       })}
-      {[...rows].sort((one, other) => radius(other) - radius(one)).map((row) => {
+      {[...rows].filter((row) => inRange(values[row] as number)).sort((one, other) => radius(other) - radius(one)).map((row) => {
         const names = [categoryRole && textOf(categories[row]), detailRole && textOf(roleColumn(detailRole)[row]), colors.textAt(row)].filter(Boolean);
         const label = [...new Set(names)].join(' / ');
         const size = sizes[row];
@@ -135,7 +156,11 @@ export const CircleViewVisual: React.FC<VisualProps> = (props) => {
           </circle>
         );
       })}
-      {colors.tint ? <MeasureColorLegend color={colors.tint} fontSize={legendFont} left={left} y={height - 3} /> : renderSeriesLegend(colors.legend, height, legendFont)}
+      <ReferenceLines at={valueAt} end={horizontal ? bottom : width - RIGHT} fontSize={legendFont} lines={spans.filter(({ value }) => inRange(value))} start={horizontal ? TOP : left} upright={horizontal} width={width} />
+      {cells.filter(({ line }) => inRange(line.value)).map(({ line, row }, index) => (
+        <ReferenceLines at={valueAt} end={slotAt(row) + band * 0.42} fontSize={legendFont} key={index} lines={[line]} start={slotAt(row) - band * 0.42} upright={horizontal} width={width} />
+      ))}
+      {colors.tint ? <MeasureColorLegend color={colors.tint} fontSize={legendFont} left={left} y={height - 3} /> : renderSeriesLegend(colors.legend, height, legendFont, colors.paint)}
     </ChartFrame>
   );
 };

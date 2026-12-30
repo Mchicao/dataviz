@@ -1,0 +1,118 @@
+namespace dv.pbip_exporter
+
+priv fn has_one_order(dataset: Dataset, field: str, target: str) -> bool needs { TableRows } {
+    let slots = column_slots(dataset.columns)
+    let .Some(shown) = slots.get_cloned(field) else { return false }
+    let .Some(order) = slots.get_cloned(target) else { return false }
+    let orders = std.BTreeMap.new<str, str>()
+    let is_ordered = true
+    dataset.each_row([shown, order], { row, at =>
+        let label = dataset.cell(row, shown, at)
+        let key = if label is .Str(content) { "s${dv.pycompat.casefold(content)}" } else { compact_json(label) }
+        let value = compact_json(dataset.cell(row, order, at))
+        if orders.get_cloned(key) is .Some(known) { is_ordered = known == value } else { orders.insert(key, value) }
+        is_ordered
+    }) catch { ExportError { } => return false }
+    is_ordered
+}
+
+pub fn Export.owned_field(x: Export, name: str) -> Option<(str, str)> {
+    if x.qualified_field(name) is .Some(found) { return .Some(found) }
+    let owners = x.owners(name)
+    if owners.len() == 1 { .Some((owners[0].clone(), name.clone())) } else { .None }
+}
+
+priv fn Export.is_calculated(x: Export, table: str, name: str) -> bool {
+    for entity in x.model.entities {
+        if entity.name != table { continue }
+        for field in entity.fields {
+            if field.name == name { return !field.expression.is_empty() }
+        }
+    }
+    false
+}
+
+priv fn Export.sort_column(x: Export, is_power_bi: bool, shown: str, order: str) -> Option<(str, str, str)> needs { TableRows } {
+    if x.metric_named(shown).is_some() { return .None }
+    let .Some(field) = x.owned_field(shown) else { return .None }
+    let target = order.clone()
+    if x.owned_field(order) is .Some(found) {
+        if found.0 != field.0 { return .None }
+        target = found.1.clone()
+    } else if !x.has_field(field.0, order) {
+        return .None
+    }
+    if target != field.1 {
+        if x.is_calculated(field.0, field.1) || x.is_calculated(field.0, target) {
+            if !is_power_bi { return .None }
+        } else {
+            let .Some(slot) = dataset_slot(x.datasets, field.0) else { return .None }
+            if !has_one_order(x.datasets[slot], field.1, target) { return .None }
+        }
+    }
+    .Some((field.0.clone(), field.1.clone(), target))
+}
+
+priv fn returns_to(sorts: std.BTreeMap<str, str>, table: str, name: str, target: str) -> bool {
+    let next = target.clone()
+    while next != name {
+        let .Some(found) = sorts.get_cloned(pair_key(table, next)) else { return false }
+        next = found
+    }
+    true
+}
+
+priv fn keeps_sort(mut sorts: std.BTreeMap<str, str>, table: str, name: str, target: str) -> bool {
+    if name == target { return true }
+    if sorts.get_cloned(pair_key(table, name)) is .Some(earlier) { return earlier == target }
+    if returns_to(sorts, table, name, target) { return false }
+    sorts.insert(pair_key(table, name), target.clone())
+    true
+}
+
+pub fn Export.bind_sort_columns(mut x: Export, mut view: Presentation) -> Vec<Approximation> needs { TableRows } {
+    let notes: Vec<Approximation> = []
+    let sorts = std.BTreeMap.new<str, str>()
+    let checked = std.BTreeMap.new<str, Option<(str, str, str)>>()
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            let visual = view.pages[p].visuals[v].clone()
+            let declared = any_value(visual.properties, "sort_by_columns")
+            if !declared.is_object() { continue }
+            let is_lost = false
+            for b in 0..visual.bindings.len() {
+                let binding = visual.bindings[b].clone()
+                let order = text(declared, binding.binding_id, "")
+                if !order.is_empty() {
+                    let key = pair_key(binding.field_name, order)
+                    if !checked.contains(key) { checked.insert(key.clone(), x.sort_column(view.origin == "power_bi", binding.field_name, order)) }
+                    let is_kept = false
+                    if (binding.aggregation ?? "").is_empty() && checked.get_cloned(key) is .Some(.Some(found)) {
+                        is_kept = keeps_sort(mut sorts, found.0, found.1, found.2)
+                    }
+                    if !is_kept && !binding.sort_order.is_empty() { is_lost = true }
+                }
+                if is_lost { view.pages[p].visuals[v].bindings[b].sort_order = "" }
+            }
+            if is_lost && !is_unreadable(visual) {
+                notes.push(approximation(
+                    "hidden_sort", visual.visual_id,
+                    "sorted by a field that cannot order its column in Power BI; exported without it",
+                ))
+            }
+        }
+    }
+    for e in 0..x.model.entities.len() {
+        let table = x.model.entities[e].name.clone()
+        let fields = x.model.entities[e].fields.clone()
+        for source in fields {
+            let key = pair_key(table, source.name)
+            let .Some(target) = sorts.get_cloned(key) else { continue }
+            let helper = x.surrogates.get_cloned(key) ?? source.name.clone()
+            for f in 0..fields.len() {
+                if fields[f].name == source.name || fields[f].name == helper { x.model.entities[e].fields[f].sort_by_column = target.clone() }
+            }
+        }
+    }
+    notes
+}

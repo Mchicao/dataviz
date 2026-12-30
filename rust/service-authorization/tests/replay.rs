@@ -1,7 +1,7 @@
 use dataviz_service_authorization::authz::{
-    AuthoringAction, AuthzOutcome, EffectiveOutcome, GrantQuery, Permission, PermissionGrant,
-    ResourceTarget, RoleGrant, authorize_apply_authoring, authorize_permission, clean_required_id,
-    compute_effective_permissions, evaluate_grants,
+    AuthoringAction, AuthzOutcome, EffectiveOutcome, Permission, ResourceTarget,
+    authorize_apply_authoring, authorize_permission, clean_required_id,
+    compute_effective_permissions,
 };
 use serde_json::{Value, json};
 
@@ -57,61 +57,10 @@ fn optional(value: &Value) -> Option<&str> {
     (!value.is_null()).then(|| value.as_str().unwrap())
 }
 
-fn assignments(value: &Value) -> impl Iterator<Item = &Value> {
-    items(value).iter().inspect(|entry| {
-        let count = if entry.get("issuer").is_some() { 6 } else { 5 };
-        assert_eq!(entry.as_object().unwrap().len(), count);
-    })
-}
-
-fn grants(request: &Value) -> Value {
-    let query = GrantQuery {
-        tenant_id: request["tenant_id"].as_str().unwrap(),
-        principal_id: request["principal_id"].as_str().unwrap(),
-        principal_issuer: optional(&request["issuer"]),
-        organization_id: request["organization_id"].as_str().unwrap(),
-        project_id: optional(request.get("project_id").unwrap()),
-        version_id: optional(request.get("version_id").unwrap()),
-    };
-    let roles: Vec<_> = assignments(&request["role_assignments"])
-        .map(|entry| RoleGrant {
-            tenant_id: entry["tenant_id"].as_str().unwrap(),
-            principal_id: entry["principal_id"].as_str().unwrap(),
-            issuer: optional(&entry["issuer"]),
-            scope: entry["scope"].as_str().unwrap(),
-            resource_id: entry["resource_id"].as_str().unwrap(),
-            role: entry["role"].as_str().unwrap(),
-        })
-        .collect();
-    let permissions: Vec<_> = assignments(&request["permission_assignments"])
-        .map(|entry| PermissionGrant {
-            tenant_id: entry["tenant_id"].as_str().unwrap(),
-            principal_id: entry["principal_id"].as_str().unwrap(),
-            issuer: optional(&entry["issuer"]),
-            scope: entry["scope"].as_str().unwrap(),
-            resource_id: entry["resource_id"].as_str().unwrap(),
-            permission: entry["permission"].as_str().unwrap(),
-        })
-        .collect();
-    let (roles, permissions, scope) = evaluate_grants(&query, &roles, &permissions).unwrap();
-    success(json!({"roles": roles, "permissions": permissions, "scope": scope.as_str()}))
-}
-
 fn evaluate(request: &Value) -> Value {
     assert_eq!(request["protocol"], PROTOCOL);
     let op = request["op"].as_str().unwrap();
     let fields = request.as_object().unwrap().len();
-    if op == "evaluate_grants" {
-        assert_eq!(
-            fields,
-            if request.get("issuer").is_some() {
-                10
-            } else {
-                9
-            }
-        );
-        return grants(request);
-    }
     let fields = if let Some(issuer) = request.get("principal_issuer") {
         if let Some(issuer) = optional(issuer) {
             clean_required_id(issuer).unwrap();
@@ -303,50 +252,4 @@ fn validates_rbac_cross_tenant_and_apply_authoring() {
     assert_eq!(invalid["status"], "value_error");
     assert_eq!(invalid["error_class"], "ValueError");
     assert_eq!(invalid["message"], "'superadmin' is not a valid Role");
-}
-
-#[test]
-fn evaluates_hierarchical_grants_and_artifact_isolation() {
-    let out = grants(&json!({
-        "tenant_id": "t1", "principal_id": "u1", "organization_id": "org-1",
-        "project_id": "proj-1", "version_id": "ver-1",
-        "role_assignments": [
-            {"tenant_id": "t1", "principal_id": "u1", "scope": "organization", "resource_id": "org-1", "role": "viewer"},
-            {"tenant_id": "t1", "principal_id": "u1", "scope": "project", "resource_id": "proj-2", "role": "owner"},
-            {"tenant_id": "t1", "principal_id": "u1", "scope": "version", "resource_id": "ver-1", "role": "editor"},
-            {"tenant_id": "t2", "principal_id": "u1", "scope": "organization", "resource_id": "org-1", "role": "owner"},
-        ],
-        "permission_assignments": [
-            {"tenant_id": "t1", "principal_id": "u1", "scope": "project", "resource_id": "proj-1", "permission": "apply_authoring"},
-            {"tenant_id": "t1", "principal_id": "u1", "scope": "version", "resource_id": "ver-2", "permission": "publish"},
-        ],
-    }));
-    assert_eq!(out["status"], "ok");
-    assert_eq!(out["result"]["scope"], "version");
-    assert_eq!(out["result"]["roles"], json!(["editor", "viewer"]));
-    assert_eq!(out["result"]["permissions"], json!(["apply_authoring"]));
-}
-
-#[test]
-fn isolates_grants_across_issuers_with_identical_subjects() {
-    let issuer = "https://idp-a.example";
-    let mut request = json!({
-        "tenant_id": "t1", "principal_id": "alice", "issuer": issuer, "organization_id": "org-1",
-        "project_id": "p1", "version_id": null,
-        "role_assignments": [
-            {"tenant_id": "t1", "principal_id": "alice", "issuer": issuer, "scope": "project", "resource_id": "p1", "role": "owner"},
-        ],
-        "permission_assignments": [
-            {"tenant_id": "t1", "principal_id": "alice", "issuer": issuer, "scope": "project", "resource_id": "p1", "permission": "publish"},
-        ],
-    });
-    let allowed = grants(&request);
-    assert_eq!(allowed["status"], "ok");
-    assert_eq!(allowed["result"]["roles"], json!(["owner"]));
-    assert_eq!(allowed["result"]["permissions"], json!(["publish"]));
-    request["issuer"] = json!("https://idp-b.example");
-    let foreign = grants(&request);
-    assert_eq!(foreign["status"], "ok");
-    assert_eq!(foreign["result"]["roles"], json!([]));
-    assert_eq!(foreign["result"]["permissions"], json!([]));
 }

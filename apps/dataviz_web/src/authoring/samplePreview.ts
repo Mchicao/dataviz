@@ -27,8 +27,22 @@ export function sampleResultsFor(
 ): RuntimeResults {
   return {
     schema_version: RUNTIME_RESULTS_SCHEMA_VERSION,
-    visuals: Object.fromEntries(visuals.map((visual) => [visual.name, sampleSeriesFor(visual, model, pageId)])),
+    visuals: Object.fromEntries(visuals.map((visual) => [visual.name, sortedSeries(visual, sampleSeriesFor(visual, model, pageId))])),
   };
+}
+
+export function sortedSeries(
+  { sort }: VisualLayoutSpec,
+  series: Record<string, Scalar | readonly Scalar[]>,
+): Record<string, Scalar | readonly Scalar[]> {
+  const keys = sort && Object.entries(series).find(([ref]) => ref.slice(ref.indexOf(':') + 1) === sort.by)?.[1];
+  if (!sort || !Array.isArray(keys)) {return series;}
+  const before = (left: Scalar, right: Scalar) => (left === right ? 0 : left === null ? 1 : right === null ? -1 : left < right ? -1 : 1);
+  const order = keys.map((_, index) => index)
+    .sort((left, right) => (sort.direction === 'desc' ? before(keys[right], keys[left]) : before(keys[left], keys[right])));
+  return Object.fromEntries(Object.entries(series).map(([ref, column]) => [
+    ref, Array.isArray(column) && column.length === keys.length ? order.map((index) => column[index]) : column,
+  ]));
 }
 
 export function sampleSeriesFor(
@@ -157,7 +171,7 @@ type VisualShape = Pick<VisualLayoutSpec, 'kind' | 'data_roles'>;
 
 export function isScalarVisual({ kind, data_roles }: VisualShape): boolean {
   return kind === 'card' || kind === 'kpi' || kind === 'gauge'
-    || (kind === 'multi_row_card' && !Object.values(data_roles).some((ref) => ref.startsWith('field:')));
+    || ((kind === 'multi_row_card' || kind === 'text_box') && !Object.values(data_roles).some((ref) => ref.startsWith('field:')));
 }
 
 const SOURCE_ROW_KINDS = new Set(['density', 'heatmap', 'polygon', 'sankey', 'sunburst']);

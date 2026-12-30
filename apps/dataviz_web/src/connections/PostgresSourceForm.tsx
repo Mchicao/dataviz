@@ -64,7 +64,9 @@ export function PostgresSourceForm({ api, state, canImport, locale, onImported, 
           if (!controller.signal.aborted) {setError(copy.tabularReloadFailed);}
         }
       } else {
-        setError(`${error_ instanceof Error ? error_.message : copy.importFailed} ${copy.postgresRetry}`);
+        const status = (error_ as { status?: number }).status;
+        const retryable = status === undefined || status === 408 || status === 429 || status >= 500;
+        setError(`${error_ instanceof Error ? error_.message : copy.importFailed}${retryable ? ` ${copy.postgresRetry}` : ''}`);
       }
     }
     if (active.current === controller) {

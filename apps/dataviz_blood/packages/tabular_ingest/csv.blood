@@ -25,7 +25,7 @@ priv fn take_line_end(data: str, mut at: u64) {
     if c == '\r' && byte_at(data, at) == '\n' { at += 1 }
 }
 
-priv fn read_quoted(data: str, mut at: u64, mut out: str) {
+priv fn read_quoted(data: str, mut at: u64, mut out: str) -> bool {
     at += 1
     let start = at
     while at < data.len() {
@@ -35,23 +35,26 @@ priv fn read_quoted(data: str, mut at: u64, mut out: str) {
         }
         out.push(data[start..at])
         at += 1
-        if byte_at(data, at) != '"' { return }
+        if byte_at(data, at) != '"' { return true }
         start = at
         at += 1
     }
     out.push(data[start..at])
+    false
 }
 
-priv fn read_cell(data: str, mut at: u64) -> str {
+priv fn read_cell(data: str, mut at: u64, mut closed: bool) -> str {
     let out = ""
-    if byte_at(data, at) == '"' { read_quoted(data, mut at, mut out) }
+    closed = if byte_at(data, at) == '"' { read_quoted(data, mut at, mut out) } else { true }
     let start = at
     while at < data.len() && data.byte(at) != ',' && !is_line_end(data.byte(at)) { at += 1 }
     out.push(data[start..at])
     out
 }
 
-priv fn next_record(data: str, mut at: u64, limits: Limits, mut cells: Vec<Cell>) -> Option<Record> fails { IngestError } {
+priv fn next_record(
+    data: str, mut at: u64, limits: Limits, strict_header: bool, mut cells: Vec<Cell>,
+) -> Option<Record> fails { IngestError } {
     cells.truncate(0)
     let start = at
     if at >= data.len() { return .None }
@@ -68,11 +71,16 @@ priv fn next_record(data: str, mut at: u64, limits: Limits, mut cells: Vec<Cell>
     let cell_start = start
     loop {
         let quoted = byte_at(data, cell_start) == '"'
-        let text = read_cell(data, mut at)
+        let closed = true
+        let text = read_cell(data, mut at, mut closed)
         if text.len() > limits.max_cell_bytes {
             fail budget("cell_budget", "CSV cell exceeds the import cell byte budget.")
         }
         if cells.len() >= limits.max_columns { fail budget("column_budget", "CSV exceeds the import column budget.") }
+        if !closed {
+            if strict_header { fail bad_header() }
+            fail malformed_csv()
+        }
         cells.push(Cell { text, quoted })
         if at >= data.len() {
             let newline = at > cell_start && is_line_end(data.byte(at - 1))
@@ -156,13 +164,13 @@ pub fn preview_csv(body: [u8], limits: Limits) -> Preview fails { IngestError } 
     let data = prepare_body(body, limits)?
     let at: u64 = 0
     let cells: Vec<Cell> = []
-    let .Some(header) = next_record(data, mut at, limits, mut cells)? else { fail bad_header() }
+    let .Some(header) = next_record(data, mut at, limits, true, mut cells)? else { fail bad_header() }
     check_header_quotes(data[header.start..header.end])?
     check_carriage_returns(data, header.end)?
     let fields = header_schema(cells, limits)?
     if !header.newline { fail malformed_csv() }
     let rows: u64 = 0
-    while next_record(data, mut at, limits, mut cells)? is .Some(record) {
+    while next_record(data, mut at, limits, false, mut cells)? is .Some(record) {
         if !is_blank_record(data, record, cells) && cells.len() != fields.len() { fail malformed_csv() }
         rows += 1
         if rows > limits.max_rows { fail budget("row_budget", "CSV exceeds the import row or time budget.") }

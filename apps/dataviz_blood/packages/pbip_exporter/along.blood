@@ -1,0 +1,637 @@
+namespace dv.pbip_exporter
+
+priv const MAX_OPENED: u64 = 32
+priv const NO_EXACT_FORM: str = "a table calculation uses a function without an exact DAX form"
+priv const INCOMPLETE_CELLS: str = "This table calculation needs a value in every cell that it crosses"
+priv const SINGLE_VALUE: str = "A single value has no percentile rank"
+
+pub struct SheetColumn {
+    pub name: str
+    pub shown_name: str
+    pub expression: Vec<Expression>
+    pub keeps_order: bool
+}
+
+pub struct SheetSort {
+    pub expression: Expression
+    pub is_desc: bool
+}
+
+pub struct Sheet {
+    pub table: str
+    pub columns: Vec<SheetColumn>
+    pub sorts: Vec<SheetSort>
+}
+
+priv struct SheetOrder {
+    kind: str
+    column: u64
+    expression: Vec<Expression>
+    is_desc: bool
+}
+
+priv struct AlongFunction {
+    op: str
+    value: Vec<Expression>
+    decimal: bool
+    is_nested: bool
+}
+
+priv struct AddedColumn {
+    name: str
+    dax: str
+}
+
+priv struct RowOrder {
+    clause: str = ""
+    added: Vec<AddedColumn> = []
+    reads_values: bool = false
+}
+
+priv struct AlongWriter {
+    sheet: Sheet
+    metrics: Vec<Metric>
+    along: Vec<u64>
+    every: Vec<u64>
+    values: Vec<str> = []
+    lines: Vec<str> = []
+    functions: Vec<AlongFunction> = []
+    is_placed: bool = false
+    before: bool = false
+    after: bool = false
+}
+
+pub fn named_metric(metrics: Vec<Metric>, name: str) -> Option<Metric> {
+    for metric in metrics {
+        if metric.name == name { return .Some(metric.clone()) }
+    }
+    .None
+}
+
+priv fn is_along(expr: Expression) -> bool { expr.kind == "window" && expr.op.starts_with("along:") }
+
+priv fn is_reading_along(expr: Expression, metrics: Vec<Metric>, depth: u64) -> bool {
+    let visited = std.BTreeMap.new<str, u64>()
+    visit_along(expr, metrics, depth, mut visited)
+}
+
+priv fn visit_along(expr: Expression, metrics: Vec<Metric>, depth: u64, mut visited: std.BTreeMap<str, u64>) -> bool {
+    if is_along(expr) { return true }
+    if expr.kind == "measure_ref" && depth < (visited.get_cloned(expr.name) ?? MAX_OPENED) && named_metric(metrics, expr.name) is .Some(metric) {
+        visited.insert(expr.name.clone(), depth)
+        if visit_along(metric.expression, metrics, depth + 1, mut visited) { return true }
+    }
+    for child in expr.children {
+        if visit_along(child, metrics, depth, mut visited) { return true }
+    }
+    false
+}
+
+pub fn reads_along(metric: Metric, metrics: Vec<Metric>) -> bool { is_reading_along(metric.expression, metrics, 0) }
+
+priv fn opened_along(expr: Expression, table: str, metrics: Vec<Metric>, depth: u64) -> Expression fails { ExportError } {
+    if !is_reading_along(expr, metrics, depth) { return expr.clone() }
+    if expr.kind == "measure_ref" && named_metric(metrics, expr.name) is .Some(metric) {
+        if !metric.entity.is_empty() && metric.entity != table {
+            fail value_error("a table calculation reads a measure of another table")
+        }
+        return opened_along(metric.expression, table, metrics, depth + 1)?
+    }
+    let out = expr.clone()
+    let children: Vec<Expression> = []
+    for child in expr.children { children.push(opened_along(child, table, metrics, depth)?) }
+    out.children = children
+    out
+}
+
+pub fn is_alike(a: Expression, b: Expression) -> bool {
+    if a.kind != b.kind || a.name != b.name || a.op != b.op || a.children.len() != b.children.len() { return false }
+    if a.entity != b.entity && !a.entity.is_empty() && !b.entity.is_empty() { return false }
+    if compact_json(a.value) != compact_json(b.value) { return false }
+    for i in 0..a.children.len() {
+        if !is_alike(a.children[i], b.children[i]) { return false }
+    }
+    true
+}
+
+priv fn reads_field_name(expr: Expression, name: str) -> bool {
+    if expr.kind == "field_ref" && expr.name == name { return true }
+    for child in expr.children {
+        if reads_field_name(child, name) { return true }
+    }
+    false
+}
+
+priv fn is_aggregated(expr: Expression) -> bool {
+    if has_text(["agg", "lod", "modify", "measure_ref", "literal", "parameter_ref"], expr.kind) { return true }
+    for child in expr.children {
+        if !is_aggregated(child) { return false }
+    }
+    !expr.children.is_empty()
+}
+
+priv fn is_counted(expr: Expression, metrics: Vec<Metric>, depth: u64) -> bool {
+    if expr.kind == "agg" {
+        if !expr.children.is_empty() && (expr.children[0].kind == "agg" || expr.children[0].kind == "measure_ref") {
+            return is_counted(expr.children[0], metrics, depth)
+        }
+        return expr.name.starts_with("count")
+    }
+    if expr.kind == "measure_ref" && depth < MAX_OPENED && named_metric(metrics, expr.name) is .Some(metric) {
+        return is_counted(metric.expression, metrics, depth + 1)
+    }
+    false
+}
+
+priv fn along_type(expr: Expression, metrics: Vec<Metric>, depth: u64) -> str {
+    if expr.kind == "measure_ref" && depth < MAX_OPENED {
+        let .Some(metric) = named_metric(metrics, expr.name) else { return "unknown" }
+        return match metric.data_type {
+            "string" => "string",
+            "integer" => "integer",
+            "decimal" => "decimal",
+            "boolean" => "boolean",
+            "date" => "date",
+            "datetime" | "timestamp" | "time" => "timestamp",
+            _ => along_type(metric.expression, metrics, depth + 1),
+        }
+    }
+    if expr.kind == "agg" && expr.name.starts_with("count") { return "integer" }
+    if expr.data_type == "integer" { return "integer" }
+    if expr.kind == "agg" && !expr.children.is_empty() && has_text(["sum", "min", "max"], expr.name) && expr.children[0].data_type == "integer" { return "integer" }
+    if expr.kind == "window" {
+        if !expr.children.is_empty() && has_text(["lookup", "min", "max", "total"], expr.op.split(":")[0]) {
+            return along_type(expr.children[0], metrics, depth)
+        }
+        return "decimal"
+    }
+    match value_type(expr) {
+        "text" => "string",
+        "number" => "decimal",
+        "truth" => "boolean",
+        "date" => "date",
+        "moment" => "timestamp",
+        _ => "unknown",
+    }
+}
+
+priv fn bound_name(name: str, data_type: str) -> Expression {
+    Expression { kind: "bound", name: name.clone(), data_type: data_type.clone() }
+}
+
+priv fn typed_child(child: Expression, data_type: str) -> Expression {
+    let typed = child.clone()
+    typed.data_type = data_type.clone()
+    typed
+}
+
+priv fn check_exact(expr: Expression, metrics: Vec<Metric>, depth: u64) fails { ExportError } {
+    if depth > MAX_OPENED { fail value_error("a table calculation reads a measure that reads itself") }
+    if expr.kind == "measure_ref" && named_metric(metrics, expr.name) is .Some(metric) {
+        let translated = formula_to_dax(metric.expression, metric.entity, "")?
+        if !translated.loss.is_empty() {
+            fail value_error("a table calculation reads ${dv.pycompat.repr(metric.name)}, which has no exact DAX form")
+        }
+        check_exact(metric.expression, metrics, depth + 1)?
+        return
+    }
+    for child in expr.children { check_exact(child, metrics, depth)? }
+}
+
+priv fn exact_dax(expr: Expression, table: str) -> str fails { ExportError } {
+    let translated = fragment_to_dax(expr, table)?
+    if !translated.loss.is_empty() { fail value_error(std.text.join(translated.notes, "; ")) }
+    translated.dax
+}
+
+priv fn Sheet.column_dax(sheet: Sheet, column: u64) -> str {
+    "${quote_table(sheet.table)}${bracket_column(sheet.columns[column].name)}"
+}
+
+priv fn Sheet.listed(sheet: Sheet, columns: Vec<u64>) -> str {
+    std.text.join([sheet.column_dax(column) for column in columns], ", ")
+}
+
+priv fn Sheet.position(sheet: Sheet, expr: Expression) -> Option<u64> {
+    for i in 0..sheet.columns.len() {
+        let column = sheet.columns[i].clone()
+        let is_named = expr.kind == "field_ref" && expr.name == column.shown_name
+        if is_named && (expr.entity.is_empty() || expr.entity == sheet.table) { return .Some(i) }
+        for own in column.expression {
+            if is_alike(own, expr) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn Sheet.sorted_column(sheet: Sheet, expr: Expression) -> Option<u64> fails { ExportError } {
+    let is_listed = expr.kind == "agg" && expr.name == "min" && !expr.children.is_empty() && expr.children[0].kind == "conditional"
+    let is_total = expr.kind == "lod" && expr.name == "exclude"
+    if !is_listed && !is_total { return .None }
+    let left_out: Vec<u64> = []
+    if is_total {
+        for i in 1..expr.children.len() {
+            if sheet.position(expr.children[i]) is .Some(other) { left_out.push(other) }
+        }
+    }
+    let found: Vec<u64> = []
+    for i in 0..sheet.columns.len() {
+        let is_found = if is_total { !left_out.contains(i) } else { reads_field_name(expr, sheet.columns[i].shown_name) }
+        if is_found { found.push(i) }
+    }
+    if found.len() == 1 && (is_total || sheet.columns[found[0]].expression.is_empty()) { return .Some(found[0]) }
+    if found.len() < 2 && sheet.columns.len() == 1 { return .None }
+    fail value_error("the order of the sheet cannot be told for each field")
+}
+
+priv fn Sheet.orders(sheet: Sheet) -> Vec<Vec<SheetOrder>> fails { ExportError } {
+    let orders: Vec<Vec<SheetOrder>> = []
+    for _ in sheet.columns {
+        let none: Vec<SheetOrder> = []
+        orders.push(none)
+    }
+    let pending: Vec<SheetOrder> = []
+    for sort in sheet.sorts {
+        let expression: Vec<Expression> = [sort.expression.clone()]
+        if sheet.position(sort.expression) is .Some(column) {
+            for order in pending { orders[column].push(order.clone()) }
+            pending = []
+            orders[column].push(SheetOrder { kind: "column", column, expression, is_desc: sort.is_desc })
+        } else if sheet.sorted_column(sort.expression)? is .Some(column) {
+            let kind = "listed"
+            if sort.expression.kind == "lod" {
+                kind = "total"
+                expression = [sort.expression.children[0].clone()]
+            }
+            orders[column].push(SheetOrder { kind, column, expression, is_desc: sort.is_desc })
+        } else {
+            pending.push(SheetOrder { kind: "value", column: 0, expression, is_desc: sort.is_desc })
+        }
+    }
+    if orders.len() == 1 {
+        for order in pending { orders[0].push(order.clone()) }
+    }
+    for i in 0..orders.len() {
+        let is_ordered = false
+        for order in orders[i] { is_ordered = is_ordered || (order.kind == "column" && order.column == i) }
+        if !is_ordered { orders[i].push(SheetOrder { kind: "column", column: i, expression: [], is_desc: false }) }
+    }
+    orders
+}
+
+priv fn steady(value: str) -> str {
+    "(VAR __raw = $value RETURN IF(__raw = 0, 0, ROUND(__raw, MIN(15, 14 - INT(LOG10(ABS(__raw)))))))"
+}
+
+priv fn with_columns(rows: str, columns: Vec<AddedColumn>) -> str {
+    if columns.is_empty() { return rows.clone() }
+    let added = ["\"${column.name}\", ${column.dax}" for column in columns]
+    "ADDCOLUMNS($rows, ${std.text.join(added, ", ")})"
+}
+
+priv fn ranked_dax(rows: str, method: str, direction: str, value: str, decimal: bool) -> str fails { ExportError } {
+    if direction != "asc" && direction != "desc" { fail value_error(NO_EXACT_FORM) }
+    let first = if direction == "asc" { "<" } else { ">" }
+    let same = "$first="
+    let ahead = "FILTER(__ranked, [@r] $first __of)"
+    let place = match method {
+        "competition" => "COUNTROWS($ahead) + 1",
+        "dense" => "COUNTROWS(DISTINCT(SELECTCOLUMNS($ahead, \"@r\", [@r]))) + 1",
+        "modified" => "COUNTROWS(FILTER(__ranked, [@r] $same __of))",
+        "unique" => "COUNTROWS(FILTER(__ranked, [@r] $first __of || ([@r] = __of && [@n] < __at))) + 1",
+        "percentile" => "IF(COUNTROWS(__ranked) = 1, ERROR(\"$SINGLE_VALUE\"), DIVIDE(COUNTROWS(FILTER(__ranked, [@r] $same __of)) - 1, COUNTROWS(__ranked) - 1))",
+        _ => fail value_error(NO_EXACT_FORM),
+    }
+    let at = if method == "unique" { "VAR __at = [@n] " } else { "" }
+    let rounded = if decimal { steady(value) } else { value.clone() }
+    "(${at}VAR __own = $value VAR __of = IF(ISBLANK(__own), BLANK(), $rounded) VAR __ranked = ADDCOLUMNS(FILTER($rows, NOT ISBLANK($value)), \"@r\", $rounded) RETURN IF(ISBLANK(__own), BLANK(), $place))"
+}
+
+priv fn moved_place(from: i64) -> str {
+    if from == 0 { "__at" } else if from < 0 { "__at - ${0 - from}" } else { "__at + $from" }
+}
+
+priv fn place_number(content: str) -> i64 fails { ExportError } {
+    let parsed: Option<i64> = try std.num.parse_i64(content)
+    let .Some(number) = parsed else { fail value_error(NO_EXACT_FORM) }
+    number
+}
+
+priv fn position_dax(rows: str, op: str) -> str fails { ExportError } {
+    match op {
+        "index" => "[@n]",
+        "first" => "1 - [@n]",
+        "last" => "COUNTROWS($rows) - [@n]",
+        "size" => "COUNTROWS($rows)",
+        _ => fail value_error(NO_EXACT_FORM),
+    }
+}
+
+priv fn lookup_dax(rows: str, offset: str, value: str) -> str fails { ExportError } {
+    if offset == "first" { return "MAXX(FILTER($rows, [@n] = 1), $value)" }
+    if offset == "last" { return "MAXX(FILTER($rows, [@n] = COUNTROWS($rows)), $value)" }
+    "(VAR __at = [@n] RETURN MAXX(FILTER($rows, [@n] = ${moved_place(place_number(offset)?)}), $value))"
+}
+
+priv fn framed_dax(rows: str, parts: Vec<str>, value: str) -> str fails { ExportError } {
+    let iterator = if parts[0] == "product" { "PRODUCTX" } else { iterator_name(parts[0]) ?? "" }
+    if iterator.is_empty() { fail value_error(NO_EXACT_FORM) }
+    let tests: Vec<str> = []
+    if parts[1] != "*" { tests.push("[@n] >= ${moved_place(place_number(parts[1])?)}") }
+    if parts[2] != "*" { tests.push("[@n] <= ${moved_place(place_number(parts[2])?)}") }
+    let bounded = !tests.is_empty()
+    if parts[0] == "median" { tests.push("NOT ISBLANK($value)") }
+    let frame = if tests.is_empty() { rows.clone() } else { "FILTER($rows, ${std.text.join(tests, " && ")})" }
+    let found = "$iterator($frame, $value)"
+    if parts[0] == "count" { found = "COALESCE($found, 0)" }
+    if bounded { "(VAR __at = [@n] RETURN $found)" } else { found }
+}
+
+priv fn along_function_dax(rows: str, op: str, value: Option<str>, decimal: bool) -> str fails { ExportError } {
+    let parts = op.split(":")
+    let .Some(input) = value else { return position_dax(rows, op)? }
+    if parts.len() == 2 && parts[0] == "lookup" { return lookup_dax(rows, parts[1], input)? }
+    if parts.len() != 3 { fail value_error(NO_EXACT_FORM) }
+    if parts[0] == "rank" { return ranked_dax(rows, parts[1], parts[2], input, decimal)? }
+    framed_dax(rows, parts, input)?
+}
+
+priv fn AlongWriter.value_dax(w: AlongWriter, expr: Expression) -> str fails { ExportError } {
+    if contains_window(expr) || !is_aggregated(expr) { fail value_error(NO_EXACT_FORM) }
+    check_exact(expr, w.metrics, 0)?
+    let dax = exact_dax(expr, w.sheet.table)?
+    if expr.kind != "measure_ref" { dax = "CALCULATE($dax)" }
+    if is_counted(expr, w.metrics, 0) { "COALESCE($dax, 0)" } else { dax }
+}
+
+priv fn AlongWriter.placed_value(mut w: AlongWriter, dax: str, data_type: str) -> Expression {
+    let index = w.values.len()
+    for i in 0..w.values.len() {
+        if w.values[i] == dax {
+            index = i
+            break
+        }
+    }
+    if index == w.values.len() { w.values.push(dax.clone()) }
+    bound_name("[@v$index]", data_type)
+}
+
+priv fn AlongWriter.filters(w: AlongWriter, left_out: Vec<u64>) -> str {
+    let filters: Vec<str> = ["ALLSELECTED()"]
+    for i in 0..w.sheet.columns.len() {
+        if !left_out.contains(i) { filters.push("VALUES(${w.sheet.column_dax(i)})") }
+    }
+    std.text.join(filters, ", ")
+}
+
+priv fn AlongWriter.total(mut w: AlongWriter, value: Expression) -> Expression fails { ExportError } {
+    let dax = w.value_dax(value)?
+    let name = "__t${w.lines.len()}"
+    let filters = w.filters(w.along)
+    w.lines.push("VAR $name = CALCULATE($dax, $filters)")
+    bound_name(name, along_type(value, w.metrics, 0))
+}
+
+priv fn AlongWriter.mark_frame(mut w: AlongWriter, from: str, to: str) fails { ExportError } {
+    let first: i64 = if from == "*" { 0 } else { place_number(from)? }
+    let last: i64 = if to == "*" { 0 } else { place_number(to)? }
+    if from != "*" && to != "*" && first > last { fail value_error(NO_EXACT_FORM) }
+    if first < 0 || last < 0 { w.before = true }
+    if first > 0 || last > 0 { w.after = true }
+    if from != "*" || to != "*" { w.is_placed = true }
+}
+
+priv fn AlongWriter.mark(mut w: AlongWriter, op: str) fails { ExportError } {
+    let parts = op.split(":")
+    if op == "size" {
+        w.before = true
+        w.after = true
+    } else if op == "index" || op == "first" || op == "lookup:first" {
+        w.before = true
+        w.is_placed = true
+    } else if op == "last" || op == "lookup:last" {
+        w.after = true
+        w.is_placed = true
+    } else if parts.len() == 2 && parts[0] == "lookup" {
+        let offset = place_number(parts[1])?
+        if offset < 0 { w.before = true }
+        if offset > 0 { w.after = true }
+        w.is_placed = true
+    } else if parts.len() == 3 && parts[0] == "rank" {
+        if parts[1] == "unique" { w.is_placed = true }
+    } else if parts.len() == 3 {
+        w.mark_frame(parts[1], parts[2])?
+    } else {
+        fail value_error(NO_EXACT_FORM)
+    }
+}
+
+priv fn AlongWriter.lower_function(mut w: AlongWriter, expr: Expression, is_nested: bool) -> Expression fails { ExportError } {
+    if expr.children.len() > 1 { fail value_error("a table calculation inside another cannot be exact") }
+    if expr.op == "total" {
+        if expr.children.is_empty() { fail value_error(NO_EXACT_FORM) }
+        return w.total(expr.children[0])?
+    }
+    let value: Vec<Expression> = []
+    let decimal = false
+    if !expr.children.is_empty() {
+        let kind = along_type(expr.children[0], w.metrics, 0)
+        let is_moved = expr.op.starts_with("lookup:") && kind != "boolean"
+        decimal = kind != "integer"
+        if kind != "integer" && kind != "decimal" && kind != "unknown" && !is_moved { fail value_error(NO_EXACT_FORM) }
+        value.push(w.lower(expr.children[0], true)?)
+    }
+    if expr.op == "lookup:0" {
+        if value.is_empty() { fail value_error(NO_EXACT_FORM) }
+        return value[0].clone()
+    }
+    w.mark(expr.op)?
+    let index = w.functions.len()
+    w.functions.push(AlongFunction { op: expr.op.clone(), value, decimal, is_nested })
+    bound_name("[@w$index]", along_type(expr, w.metrics, 0))
+}
+
+priv fn AlongWriter.lower(mut w: AlongWriter, expr: Expression, is_nested: bool) -> Expression fails { ExportError } {
+    if expr.kind == "window" { return w.lower_function(expr, is_nested)? }
+    let data_type = along_type(expr, w.metrics, 0)
+    if w.sheet.position(expr) is .Some(column) {
+        let dax = w.sheet.column_dax(column)
+        return w.placed_value(dax, data_type)
+    }
+    if expr.kind == "literal" || expr.kind == "parameter_ref" { return expr.clone() }
+    if has_text(["agg", "lod", "modify", "measure_ref"], expr.kind) {
+        let dax = w.value_dax(expr)?
+        return w.placed_value(dax, data_type)
+    }
+    if expr.children.is_empty() { fail value_error(NO_EXACT_FORM) }
+    let out = expr.clone()
+    let children: Vec<Expression> = []
+    for child in expr.children { children.push(w.lower(child, is_nested)?) }
+    out.children = children
+    out
+}
+
+priv fn AlongWriter.order_dax(mut w: AlongWriter, order: SheetOrder) -> str fails { ExportError } {
+    let value = order.expression[0].clone()
+    let dax = w.value_dax(value)?
+    if order.kind == "total" {
+        let key = w.sheet.column_dax(order.column)
+        let totals = "__s${w.lines.len()}"
+        let table = quote_table(w.sheet.table)
+        w.lines.push("VAR $totals = CALCULATETABLE(ADDCOLUMNS(SUMMARIZE($table, $key), \"@s\", $dax), ALLSELECTED())")
+        dax = "(VAR __key = $key RETURN MAXX(FILTER($totals, $key == __key), [@s]))"
+    }
+    let kind = along_type(value, w.metrics, 0)
+    if kind != "integer" && kind != "decimal" && kind != "unknown" { fail value_error("a table calculation follows an order by text or dates") }
+    dax
+}
+
+priv fn AlongWriter.ordered(mut w: AlongWriter) -> RowOrder fails { ExportError } {
+    let orders = w.sheet.orders()?
+    let out = RowOrder {}
+    let by: Vec<str> = []
+    for column in w.along.clone() {
+        for order in orders[column].clone() {
+            let direction = if order.is_desc { "DESC BLANKS LAST" } else { "ASC BLANKS FIRST" }
+            if order.kind == "column" {
+                let own = w.sheet.columns[order.column].clone()
+                if !own.keeps_order {
+                    fail value_error("Power BI can order the text of ${dv.pycompat.repr(own.shown_name)} in another way")
+                }
+                by.push("${w.sheet.column_dax(order.column)}, $direction")
+                continue
+            }
+            if order.kind == "value" { out.reads_values = true }
+            let name = "@o${out.added.len()}"
+            let dax = w.order_dax(order)?
+            by.push("[$name], $direction")
+            out.added.push(AddedColumn { name, dax })
+        }
+    }
+    out.clause = "ORDERBY(${std.text.join(by, ", ")})"
+    out
+}
+
+priv fn AlongWriter.own_cell(w: AlongWriter) -> str {
+    std.text.join(["${w.sheet.column_dax(column)} == __c$column" for column in w.along], " && ")
+}
+
+priv fn AlongWriter.add_functions(mut w: AlongWriter, rows: str) -> str fails { ExportError } {
+    let current = rows.clone()
+    let shown: Vec<AddedColumn> = []
+    let nested: Vec<(u64, bool)> = []
+    for i in 0..w.functions.len() { nested.push((i, w.functions[i].is_nested)) }
+    for is_first in [true, false] {
+        for (index, is_nested) in nested {
+            if is_nested != is_first { continue }
+            let function = w.functions[index].clone()
+            let value: Option<str> = .None
+            if !function.value.is_empty() { value = .Some(exact_dax(function.value[0], w.sheet.table)?) }
+            let dax = along_function_dax(current, function.op, value, function.decimal)?
+            if is_nested {
+                w.lines.push("VAR __rows$index = ADDCOLUMNS($current, \"@w$index\", $dax)")
+                current = "__rows$index"
+            } else {
+                shown.push(AddedColumn { name: "@w$index", dax })
+            }
+        }
+    }
+    let own = w.own_cell()
+    w.lines.push("VAR __own_row = FILTER($current, $own)")
+    w.lines.push("VAR __shown = ${with_columns("__own_row", shown)}")
+    current
+}
+
+priv fn AlongWriter.checked(mut w: AlongWriter, order: RowOrder, result: str) -> str {
+    let cells = "SUMMARIZE(${quote_table(w.sheet.table)}, ${w.sheet.listed(w.along)})"
+    let left_out = w.along.clone()
+    for column in w.every { left_out.push(column) }
+    let filters = w.filters(left_out)
+    let own = w.own_cell()
+    w.lines.push("VAR __cells = CALCULATETABLE(${with_columns(cells, order.added)}, $filters)")
+    w.lines.push("VAR __every = ADDCOLUMNS(__cells, \"@m\", ROWNUMBER(__cells, ${order.clause}))")
+    w.lines.push("VAR __at_row = MAXX(__own_row, [@n])")
+    w.lines.push("VAR __at_cell = MAXX(FILTER(__every, $own), [@m])")
+    let tests: Vec<str> = []
+    if w.before { tests.push("__at_row <> __at_cell") }
+    if w.after { tests.push("COUNTROWS(__rows) - __at_row <> COUNTROWS(__cells) - __at_cell") }
+    "IF(${std.text.join(tests, " || ")}, ERROR(\"$INCOMPLETE_CELLS\"), $result)"
+}
+
+priv fn AlongWriter.result(mut w: AlongWriter, body: Expression, kind: str) -> str fails { ExportError } {
+    let dax = exact_dax(body, w.sheet.table)?
+    if kind != "boolean" { return "MAXX(__shown, $dax)" }
+    w.lines.push("VAR __flag = MAXX(__shown, (VAR __is = $dax RETURN IF(ISBLANK(__is), BLANK(), IF(__is, 1, 0))))")
+    "IF(ISBLANK(__flag), BLANK(), __flag = 1)"
+}
+
+priv fn AlongWriter.write(mut w: AlongWriter, given: Expression) -> str fails { ExportError } {
+    let kind = along_type(given, w.metrics, 0)
+    let body = w.lower(given, false)?
+    let is_checked = !w.every.is_empty() && (w.before || w.after)
+    if is_checked { w.is_placed = true }
+    let order = if w.is_placed { w.ordered()? } else { RowOrder {} }
+    if is_checked && order.reads_values { fail value_error("a table calculation across missing cells follows a measure") }
+    let every_column: Vec<u64> = []
+    for i in 0..w.sheet.columns.len() { every_column.push(i) }
+    let columns: Vec<AddedColumn> = []
+    for i in 0..w.values.len() { columns.push(AddedColumn { name: "@v$i", dax: w.values[i].clone() }) }
+    for added in order.added { columns.push(added.clone()) }
+    let lines = ["VAR __c$column = SELECTEDVALUE(${w.sheet.column_dax(column)})" for column in w.along]
+    for line in w.lines { lines.push(line.clone()) }
+    w.lines = lines
+    let filters = w.filters(w.along)
+    let grouped = "SUMMARIZE(${quote_table(w.sheet.table)}, ${w.sheet.listed(every_column)})"
+    w.lines.push("VAR __rows = CALCULATETABLE(${with_columns(grouped, columns)}, $filters)")
+    let rows = "__rows"
+    if w.is_placed {
+        w.lines.push("VAR __placed = ADDCOLUMNS(__rows, \"@n\", ROWNUMBER(__rows, ${order.clause}))")
+        rows = "__placed"
+    }
+    let _ = w.add_functions(rows)?
+    let result = w.result(body, kind)?
+    if is_checked { result = w.checked(order, result) }
+    let scope = ["ISINSCOPE(${w.sheet.column_dax(column)})" for column in every_column]
+    "IF(${std.text.join(scope, " && ")},\n${std.text.join(w.lines, "\n")}\nRETURN $result\n)"
+}
+
+priv fn along_written(expr: Expression, sheet: Sheet, metrics: Vec<Metric>) -> Expression fails { ExportError } {
+    if !is_along(expr) {
+        if expr.kind == "window" { fail value_error(NO_EXACT_FORM) }
+        if !contains_window(expr) { check_exact(expr, metrics, 0)? }
+        let out = expr.clone()
+        let children: Vec<Expression> = []
+        for child in expr.children {
+            children.push(if expr.kind == "binary" && child.kind == "measure_ref" {
+                typed_child(child, along_type(child, metrics, 0))
+            } else {
+                along_written(child, sheet, metrics)?
+            })
+        }
+        out.children = children
+        return out
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(expr.op["along:".len()..])
+    let count = parsed ?? 0
+    if count == 0 || count >= expr.children.len() { fail value_error(NO_EXACT_FORM) }
+    let along: Vec<u64> = []
+    let every: Vec<u64> = []
+    for i in 1..expr.children.len() {
+        let .Some(column) = sheet.position(expr.children[i]) else {
+            fail value_error("a table calculation runs along a field that the visual does not show")
+        }
+        if i <= count { along.push(column) } else { every.push(column) }
+    }
+    let writer = AlongWriter { sheet: sheet.clone(), metrics: metrics.clone(), along, every }
+    let dax = writer.write(expr.children[0])?
+    let kind = along_type(expr.children[0], metrics, 0)
+    bound_name(dax, kind)
+}
+
+pub fn measure_dax(metric: Metric, sheet: Sheet, metrics: Vec<Metric>) -> str fails { ExportError } {
+    if !metric.entity.is_empty() && metric.entity != sheet.table {
+        fail value_error("a table calculation runs along fields of another table")
+    }
+    let opened = opened_along(metric.expression, sheet.table, metrics, 0)?
+    exact_dax(along_written(opened, sheet, metrics)?, sheet.table)?
+}

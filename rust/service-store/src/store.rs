@@ -8,7 +8,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Row, Transaction};
 
 use crate::authoring_read::IrDocuments;
-use crate::runtime_rows::RuntimeRow;
+use crate::runtime_rows::{RuntimePage, VersionContent};
 use crate::snapshots::{DatasetSnapshotStorage, RuntimeResults, TenantCache};
 use crate::version_cache::VersionCache;
 
@@ -60,7 +60,6 @@ impl LifecycleSettings {
 }
 
 pub struct StoreOptions {
-    pub min_connections: usize,
     pub max_connections: usize,
     pub max_query_rows: i64,
     pub require_restricted_runtime_login: bool,
@@ -74,7 +73,6 @@ pub struct StoreOptions {
 impl Default for StoreOptions {
     fn default() -> Self {
         Self {
-            min_connections: 1,
             max_connections: 10,
             max_query_rows: DEFAULT_MAX_QUERY_ROWS,
             require_restricted_runtime_login: false,
@@ -89,7 +87,7 @@ impl Default for StoreOptions {
 
 impl StoreOptions {
     fn validate(&self) -> Result<(), String> {
-        if self.min_connections < 1 || self.max_connections < self.min_connections {
+        if self.max_connections < 1 {
             return Err("Invalid PostgreSQL pool bounds".into());
         }
         if self.max_query_rows < 1 {
@@ -109,7 +107,8 @@ pub struct PostgresStore {
     pub(crate) tenant_cache: Option<Arc<dyn TenantCache>>,
     pub(crate) runtime_results: Option<Arc<dyn RuntimeResults>>,
     pub(crate) documents: Arc<VersionCache<IrDocuments>>,
-    pub(crate) runtime_rows: Arc<VersionCache<RuntimeRow>>,
+    pub(crate) runtime_pages: Arc<VersionCache<RuntimePage>>,
+    pub(crate) runtime_content: Arc<VersionCache<VersionContent>>,
 }
 
 pub enum StoreTransaction<'a> {
@@ -201,7 +200,8 @@ impl PostgresStore {
             tenant_cache: options.tenant_cache,
             runtime_results: options.runtime_results,
             documents: Arc::default(),
-            runtime_rows: Arc::default(),
+            runtime_pages: Arc::default(),
+            runtime_content: Arc::default(),
         };
         if options.require_restricted_runtime_login
             && let Err(error) = store.assert_restricted_runtime_login().await
@@ -295,9 +295,8 @@ mod tests {
 
     #[test]
     fn construction_rejects_invalid_bounds() {
-        let bounds = |min_connections, max_connections, max_query_rows| {
+        let bounds = |max_connections, max_query_rows| {
             StoreOptions {
-                min_connections,
                 max_connections,
                 max_query_rows,
                 ..StoreOptions::default()
@@ -305,12 +304,11 @@ mod tests {
             .validate()
         };
         let pool = Err("Invalid PostgreSQL pool bounds".to_owned());
-        assert_eq!(bounds(0, 10, 1), pool);
-        assert_eq!(bounds(3, 2, 1), pool);
+        assert_eq!(bounds(0, 1), pool);
         assert_eq!(
-            bounds(1, 1, 0),
+            bounds(1, 0),
             Err("max_query_rows must be positive".to_owned())
         );
-        assert_eq!(bounds(1, 1, 1), Ok(()));
+        assert_eq!(bounds(1, 1), Ok(()));
     }
 }

@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -7,8 +8,6 @@ use dataviz_service_core::ServiceError;
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: &str = "dataviz.pbix-model.v4";
-pub const MAX_BATCH_ROWS: usize = 262_144;
-pub const MAX_BATCH_BYTES: usize = 128 * 1024 * 1024;
 pub const WORKER_CHUNK_ROWS: usize = 65_536;
 pub const MEMORY_CAP_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub const MAX_ARCHIVE_FILES: usize = 20_000;
@@ -19,7 +18,6 @@ pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub const READ_CHUNK_BYTES: usize = 64 * 1024;
 pub const ROW_GROUP_ROWS: usize = 122_880;
 pub const ROW_GROUP_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_MODEL_DECODE_PAGES: usize = 1_000_000;
 pub const MAX_DICTIONARY_STRINGS: usize = 50_000_000;
 pub const MAX_IDF_SEGMENTS: usize = 1_000_000;
 
@@ -35,109 +33,6 @@ pub const INVALID_MEASURE_REASONS: &[&str] = &[
     "measure_invalid_format",
     "measure_invalid_metadata",
     "measure_calculation_group",
-];
-
-pub const SECURITY_DIAGNOSTICS: &[&str] = &[
-    "security_role",
-    "security_role_membership",
-    "security_table_permission",
-    "security_column_permission",
-];
-
-pub const BUDGET_DIAGNOSTICS: &[&str] = &[
-    "max_tables",
-    "max_rows",
-    "max_cells",
-    "output_limit",
-    "timeout",
-    "invalid_max_seconds",
-    "MemoryError",
-    "OSError",
-];
-
-pub const UNSUPPORTED_DIAGNOSTICS: &[&str] = &[
-    "metadata_source",
-    "model_mode_direct_query",
-    "model_mode_push",
-    "model_mode_dual",
-    "model_mode_direct_lake",
-    "model_mode_other",
-    "model_no_tables",
-    "model_no_data_tables",
-    "table_no_columns",
-    "table_no_partitions",
-    "column_state_no_data",
-    "column_state_calc_needed",
-    "column_state_error",
-    "column_state_other",
-    "column_type_other",
-    "column_data_type_binary",
-    "column_data_type_variant",
-    "column_data_type_unknown",
-    "column_data_type_other",
-    "column_summarize_by",
-    "partition_type_query",
-    "partition_type_none",
-    "partition_type_entity",
-    "partition_type_calc_group",
-    "partition_type_inferred",
-    "partition_type_other",
-    "partition_mode_direct_query",
-    "partition_mode_push",
-    "partition_mode_dual",
-    "partition_mode_direct_lake",
-    "partition_mode_other",
-    "partition_state_no_data",
-    "partition_state_error",
-    "partition_state_other",
-    "measure_state_no_data",
-    "measure_state_calc_needed",
-    "measure_state_semantic_error",
-    "measure_state_evaluation_error",
-    "measure_state_dependency_error",
-    "measure_state_syntax_error",
-    "measure_state_other",
-    "expression_kind_other",
-    "relationship_type_other",
-    "relationship_state_no_data",
-    "relationship_state_error",
-    "relationship_state_other",
-    "relationship_active_other",
-    "relationship_join_date_part_only",
-    "relationship_join_on_date_other",
-    "relationship_cardinality_other",
-    "relationship_cross_filter_auto",
-    "relationship_cross_filter_other",
-    "value_encoded_base_id",
-    "value_encoded_magnitude",
-    "scalar_nonfinite_decimal",
-    "scalar_decimal_precision",
-    "scalar_bytes",
-    "scalar_type_other",
-];
-
-pub const INVALID_DIAGNOSTICS: &[&str] = &[
-    "invalid_path",
-    "missing_data_model",
-    "model_row_count",
-    "empty_text",
-    "duplicate_name",
-    "missing_sort_by_column",
-    "partition_record_count",
-    "measure_unknown_table",
-    "relationship_missing_endpoint",
-    "schema_table_mismatch",
-    "frame_column_mismatch",
-    "value_encoded_id",
-    "row_count_mismatch",
-    "invalid_scan_report",
-    "empty_tables",
-    "model_roles",
-    "invalid_table_schema",
-    "invalid_measure_metadata",
-    "row_count_overflow",
-    "invalid_row_value",
-    "empty_batch",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,38 +72,6 @@ impl PbixRejectionCode {
             _ => 422,
         }
     }
-}
-
-pub fn is_allowed_diagnostic(code: PbixRejectionCode, detail: &str) -> bool {
-    match code {
-        PbixRejectionCode::Security => SECURITY_DIAGNOSTICS.contains(&detail),
-        PbixRejectionCode::Unsupported => UNSUPPORTED_DIAGNOSTICS.contains(&detail),
-        PbixRejectionCode::Budget => BUDGET_DIAGNOSTICS.contains(&detail),
-        PbixRejectionCode::Invalid => {
-            INVALID_DIAGNOSTICS.contains(&detail) || is_exception_name(detail)
-        }
-        PbixRejectionCode::Failed => is_exception_name(detail),
-    }
-}
-
-fn is_exception_name(name: &str) -> bool {
-    if matches!(
-        name,
-        "BadZipFile" | "BadZipfile" | "LargeZipFile" | "ExecTraceAbort" | "error"
-    ) {
-        return true;
-    }
-    for suffix in ["Error", "Exception"] {
-        if let Some(prefix) = name.strip_suffix(suffix)
-            && (prefix.is_empty()
-                || (prefix.len() <= 59
-                    && prefix.as_bytes()[0].is_ascii_uppercase()
-                    && prefix.bytes().all(|b| b.is_ascii_alphanumeric())))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 pub fn invalid_measure_expression(reason: &str) -> Result<String, PbixModelError> {
@@ -387,10 +250,6 @@ impl DecodeBudget {
         }
     }
 
-    pub fn memory_cap(&self) -> usize {
-        self.memory_cap
-    }
-
     pub fn current_allocated(&self) -> usize {
         self.allocated.load(Ordering::Relaxed)
     }
@@ -399,6 +258,54 @@ impl DecodeBudget {
 pub struct MemoryReservation {
     bytes: usize,
     allocated: Arc<AtomicUsize>,
+}
+
+impl MemoryReservation {
+    pub fn grow(&mut self, bytes: usize, budget: &DecodeBudget) -> PbixResult<()> {
+        self.merge(budget.reserve_memory(bytes)?);
+        Ok(())
+    }
+
+    pub fn merge(&mut self, mut other: Self) {
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
+
+    pub fn hold<T>(self, value: T) -> Reserved<T> {
+        Reserved {
+            value,
+            memory: self,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Reserved<T> {
+    value: T,
+    memory: MemoryReservation,
+}
+
+impl<T> Reserved<T> {
+    pub fn grow(&mut self, bytes: usize, budget: &DecodeBudget) -> PbixResult<()> {
+        self.memory.grow(bytes, budget)
+    }
+
+    pub fn into_parts(self) -> (T, MemoryReservation) {
+        (self.value, self.memory)
+    }
+}
+
+impl<T> Deref for Reserved<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> DerefMut for Reserved<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
 }
 
 impl Drop for MemoryReservation {
@@ -415,11 +322,4 @@ impl fmt::Debug for MemoryReservation {
             .field("bytes", &self.bytes)
             .finish()
     }
-}
-
-pub fn check_memory_cap(size: usize, cap: usize) -> PbixResult<()> {
-    if size > cap {
-        return Err(PbixModelError::budget("MemoryError"));
-    }
-    Ok(())
 }

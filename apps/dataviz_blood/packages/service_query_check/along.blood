@@ -1,0 +1,202 @@
+namespace dv.service_query_check
+
+priv const ALONG_STEPS: str = "[['North',1,10],['North',2,20],['North',3,null],['North',4,5],['South',1,7],['South',2,3],['South',4,6]]"
+priv const ALONG_YEARS: str = "[['Q1',2023,10],['Q2',2023,20],['Q1',2024,15],['Q2',2024,10]]"
+
+priv fn along_sales() -> str { sum("Sales", "amount") }
+
+priv fn table_call(op: str, children: [str]) -> str { "{'kind':'window','name':'lookup','op':'$op','children':[${listed(children)}]}" }
+
+priv fn over_sales(op: str) -> str { table_call(op, [along_sales()]) }
+
+priv fn addressed(count: u64, body: str, dimensions: [str]) -> str {
+    let children: Vec<str> = [body.clone()]
+    for name in dimensions { children.push(field("Sales", name)) }
+    table_call("along:$count", children)
+}
+
+priv fn along_step(body: str) -> str { addressed(1, body, ["step"]) }
+
+priv fn along_limit(op: str, expression: str, value: str) -> str { "{'op':'$op','expression':$expression,'values':[$value]}" }
+
+priv fn along_choice(op: str, expression: str) -> str { "{'op':'$op','expression':$expression,'values':[7,10]}" }
+
+priv fn along_sorts(first: str, direction: str) -> str { "{'expression':${col(first)},'direction':'$direction'}" }
+
+priv fn millionths(value: std.json.Value) -> str {
+    if value.as_f64() is .Some(number) { "${std.f64.round(number * 1000000.0).to_i64()}" } else { "null" }
+}
+
+priv fn shown_values(data: dv.service_query.Dataset) -> str {
+    let value: Option<std.json.Value> = try data.to_value()
+    let .Some(found) = value else { return "not encodable" }
+    let .Some(rows) = found.get_view("rows") else { return "no rows" }
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        if rows.at_view(i) is .Some(row) && row.get_view("shown") is .Some(cell) { out.push(millionths(cell.to_owned())) }
+    }
+    listed(out)
+}
+
+priv fn along_table(rows: str) -> str {
+    let out: Vec<str> = []
+    let given = j(rows)
+    for i in 0..given.len() {
+        if given.at_view(i) is .Some(row) && row.at_view(0) is .Some(area) && row.at_view(1) is .Some(step) && row.at_view(2) is .Some(amount) {
+            out.push("{'region':${canon(area.to_owned())},'step':${canon(step.to_owned())},'amount':${canon(amount.to_owned())}}")
+        }
+    }
+    "{'name':'Sales','columns':['region','step','amount'],'rows':[${listed(out)}]}"
+}
+
+priv fn along_query(root: str, rows: str, policies: str, query: str) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let running = along_step(over_sales("sum:*:0"))
+    let model = "{'entities':[{'name':'Sales','fields':[{'name':'region'},{'name':'step'},{'name':'amount'}]}],'metrics':[{'name':'Running','entity':'Sales','expression':$running}],'rls_intents':[$policies]}"
+    ask(root, 50, 100, canned(model, [stored(root, "Sales", along_table(rows))?]), spec(query)?)?
+}
+
+priv fn along_sheet(root: str, rows: str, measure: str, filters: [str], policies: str) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let area = field("Sales", "region")
+    let step = field("Sales", "step")
+    let select: Vec<str> = [picked("region", area), picked("step", step), picked("shown", measure)]
+    let sorts: Vec<str> = [along_sorts("region", "asc"), along_sorts("step", "asc")]
+    along_query(root, rows, policies, "{'from_datasource':'Sales','group_by':[$area,$step],'select':[${listed(select)}],'filters':[${listed(filters)}],'sort_by':[${listed(sorts)}]}")?
+}
+
+priv fn expect_shown(name: str, outcome: Result<dv.service_query.Dataset, dv.service_core.ServiceError>, wanted: str) needs { Report } {
+    let numbers: Vec<str> = []
+    let given = j("[$wanted]")
+    for i in 0..given.len() {
+        if given.at_view(i) is .Some(cell) { numbers.push(millionths(cell.to_owned())) }
+    }
+    match outcome {
+        .Ok(data) => expect_text(name, shown_values(data), listed(numbers)),
+        .Err(problem) => Report.check(name, false, "stopped: ${shown(problem)}"),
+    }
+}
+
+priv fn accumulated(op: str, start: str, function: str, value: str) -> str {
+    let placed = bin("eq", table_call("count:*:0", [value.clone()]), table_call("index", []))
+    let total = bin(op, lit(start), table_call(function, [value.clone()]))
+    "{'kind':'conditional','children':[$placed,$total,${lit("null")}]}"
+}
+
+priv fn along_functions(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let before = over_sales("lookup:-1")
+    let change = bin("div", bin("sub", along_sales(), before), func("abs", [before.clone()]))
+    let filled = func("coalesce", [along_sales(), lit("0")])
+    let difference = bin("sub", filled, table_call("lookup:-1", [filled.clone()]))
+    let share = bin("div", along_sales(), over_sales("total"))
+    let cases: Vec<(str, str)> = [
+        (over_sales("sum:*:0"), "10,30,30,35,7,10,16"),
+        (over_sales("max:*:0"), "10,20,20,20,7,7,7"),
+        (accumulated("add", "5", "sum:*:0", along_sales()), "15,35,null,null,12,15,21"),
+        (accumulated("mul", "2", "product:*:0", along_sales()), "20,400,null,null,14,42,252"),
+        (accumulated("add", "0", "sum:*:0", lit("1")), "1,2,3,4,1,2,3"),
+        (over_sales("count:*:0"), "1,2,2,3,1,2,3"),
+        (over_sales("avg:-1:0"), "10,15,20,5,7,5,4.5"),
+        (over_sales("sum:*:*"), "35,35,35,35,16,16,16"),
+        (over_sales("median:*:*"), "10,10,10,10,6,6,6"),
+        (over_sales("total"), "35,35,35,35,16,16,16"),
+        (table_call("index", []), "1,2,3,4,1,2,3"),
+        (table_call("first", []), "0,-1,-2,-3,0,-1,-2"),
+        (table_call("last", []), "3,2,1,0,2,1,0"),
+        (table_call("size", []), "4,4,4,4,3,3,3"),
+        (before, "null,10,20,null,null,7,3"),
+        (over_sales("lookup:first"), "10,10,10,10,7,7,7"),
+        (over_sales("lookup:last"), "5,5,5,5,6,6,6"),
+        (over_sales("rank:competition:desc"), "2,1,null,3,1,3,2"),
+        (difference, "null,10,-20,5,null,-4,3"),
+        (change, "null,1,null,null,null,-0.5714286,1"),
+        (share, "0.2857143,0.5714286,null,0.1428571,0.4375,0.1875,0.375"),
+    ]
+    for (body, wanted) in cases {
+        expect_shown("a function runs along its dimension: $body", try along_sheet(root, ALONG_STEPS, along_step(body), [], ""), wanted)
+    }
+}
+
+priv fn along_ranks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let rows = "[['a',1,5],['b',1,5],['c',1,3],['d',1,null]]"
+    let cases: Vec<(str, str)> = [
+        ("rank:competition:desc", "1,1,3,null"),
+        ("rank:competition:asc", "2,2,1,null"),
+        ("rank:dense:desc", "1,1,2,null"),
+        ("rank:modified:desc", "2,2,3,null"),
+        ("rank:unique:desc", "1,2,3,null"),
+        ("rank:percentile:asc", "1,1,0,null"),
+    ]
+    for (op, wanted) in cases {
+        expect_shown("equal values share a rank: $op", try along_sheet(root, rows, addressed(1, over_sales(op), ["region"]), [], ""), wanted)
+    }
+}
+
+priv fn along_alone(root: str, rows: str, sort: str, direction: str) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let area = field("Sales", "region")
+    let running = addressed(1, over_sales("sum:*:0"), ["region"])
+    let select: Vec<str> = [picked("region", area), picked("sales", along_sales()), picked("shown", running)]
+    along_query(root, rows, "", "{'from_datasource':'Sales','group_by':[$area],'select':[${listed(select)}],'sort_by':[${along_sorts(sort, direction)}]}")?
+}
+
+priv fn along_orders(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let rows = "[['x',1,1],['y',1,5],['z',1,3]]"
+    let cases: Vec<(str, str, str)> = [
+        ("region", "asc", "1,6,9"),
+        ("region", "desc", "3,8,9"),
+        ("sales", "desc", "5,8,9"),
+        ("sales", "asc", "1,4,9"),
+    ]
+    for (sort, direction, wanted) in cases {
+        expect_shown("the order of the sheet: $sort $direction", try along_alone(root, rows, sort, direction), wanted)
+    }
+    expect_shown("an empty name runs first", try along_alone(root, "[['a',1,5],[null,1,1]]", "region", "asc"), "6,1")
+    let both = addressed(2, over_sales("sum:*:0"), ["step", "region"])
+    expect_shown("two dimensions run in their order", try along_sheet(root, ALONG_YEARS, both, [], ""), "10,45,30,55")
+    let previous = addressed(1, over_sales("lookup:-1"), ["step", "region"])
+    expect_shown("the previous year of the same quarter", try along_sheet(root, ALONG_YEARS, previous, [], ""), "null,10,null,20")
+}
+
+priv fn along_gaps(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let across: Vec<str> = ["region", "step"]
+    let index = addressed(1, table_call("index", []), across)
+    expect_shown("a complete start keeps its positions", try along_sheet(root, ALONG_STEPS, index, [], ""), "1,1,1,1,2,2,2")
+    let running = addressed(1, over_sales("sum:*:0"), across)
+    expect_shown("a missing cell adds nothing", try along_sheet(root, ALONG_STEPS, running, [], ""), "10,20,null,5,17,23,11")
+    for body in [table_call("last", []), over_sales("lookup:1")] {
+        expect("a missing cell never moves a position: $body", (try along_sheet(root, ALONG_STEPS, addressed(1, body, across), [], "")).is_err())
+    }
+}
+
+priv fn along_filters(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let running = measured("Running")
+    let late = along_limit("gte", field("Sales", "step"), "2")
+    let index = along_limit("lte", along_step(table_call("index", [])), "2")
+    let first = modify("rank_desc", "", "", [field("Sales", "region"), along_sales()])
+    let cases: Vec<(str, Vec<str>, str)> = [
+        ("a row filter runs before", [late.clone()], "20,20,25,3,9"),
+        ("a table filter runs after", [index], "10,30,7,10"),
+        ("both filters keep their place", [late, along_limit("gte", running, "20")], "20,20,25"),
+        ("a value filter runs before", [along_limit("gte", along_sales(), "6")], "10,30,7,13"),
+        ("a table filter chooses values", [along_choice("in", running)], "10,7,10"),
+        ("a table filter leaves values out", [along_choice("not_in", running)], "30,30,35,16"),
+        ("the first groups are chosen before", [along_limit("lte", first, "1")], "10,30,30,35"),
+    ]
+    for (name, filters, wanted) in cases {
+        expect_shown(name, try along_sheet(root, ALONG_STEPS, running, filters, ""), wanted)
+    }
+    let whole = "{'kind':'lod','name':'exclude','children':[${along_sales()},${field("Sales", "step")}]}"
+    for total in [along_step(over_sales("total")), whole] {
+        let share = bin("div", along_sales(), total)
+        expect_shown("a share keeps its total under a table filter", try along_sheet(root, ALONG_STEPS, share, [along_limit("gte", running, "16")], ""), "0.5714285714,null,0.1428571429,0.375")
+    }
+    let south = bin("eq", col("region"), "{'kind':'literal','value':'South','data_type':'string'}")
+    let policies = "{'entity':'Sales','roles':['owners'],'expression':$south}"
+    expect_shown("row security runs before", try along_sheet(root, ALONG_STEPS, running, [], policies), "7,10,16")
+}
+
+pub fn along_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    along_functions(root)
+    along_ranks(root)
+    along_orders(root)
+    along_gaps(root)
+    along_filters(root)
+}

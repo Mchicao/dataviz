@@ -39,6 +39,12 @@ fn lists_members<'a>(n: Node<'a, '_>, levels: &mut BTreeSet<&'a str>) -> bool {
     }
 }
 
+fn is_whole_level(n: Node<'_, '_>) -> bool {
+    tag(n) == "groupfilter"
+        && attr(n, "function") == "level-members"
+        && elements(n).next().is_none()
+}
+
 fn has_fixed_members(set: Node<'_, '_>) -> bool {
     let is_identity = set
         .attributes()
@@ -52,13 +58,13 @@ fn has_fixed_members(set: Node<'_, '_>) -> bool {
         match parts.as_slice() {
             [all, listed @ ..] if !listed.is_empty() => {
                 levels.insert(attr(*all, "level"));
-                tag(*all) == "groupfilter"
-                    && attr(*all, "function") == "level-members"
-                    && elements(*all).next().is_none()
-                    && listed.iter().all(|part| lists_members(*part, &mut levels))
+                is_whole_level(*all) && listed.iter().all(|part| lists_members(*part, &mut levels))
             }
             _ => false,
         }
+    } else if is_whole_level(rule) {
+        levels.insert(attr(rule, "level"));
+        true
     } else {
         lists_members(rule, &mut levels)
     };

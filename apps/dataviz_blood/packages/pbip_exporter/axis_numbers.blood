@@ -1,0 +1,91 @@
+namespace dv.pbip_exporter
+
+@derive(Eq)
+priv struct AxisNumber {
+    units: i64 = 0
+    decimals: i64 = -1
+    format: str = ""
+    is_lost: bool = false
+}
+
+@derive(Eq)
+priv struct FormatShape {
+    body: str
+    commas: u64
+    decimals: u64
+    unit: str = ""
+}
+
+priv fn number_run(run: str) -> Option<FormatShape> {
+    let point: u64 = 0
+    while point < run.len() && run.byte(point) != '.' { point += 1 }
+    let whole = point
+    while whole > 0 && run.byte(whole - 1) == ',' { whole -= 1 }
+    let first = if point < run.len() { point + 1 } else { point }
+    let last = run.len()
+    while last > first && run.byte(last - 1) == ',' { last -= 1 }
+    for i in first..last { if run.byte(i) != '0' { return .None } }
+    .Some(FormatShape { body: run[0..whole].clone(), commas: point - whole + run.len() - last, decimals: last - first })
+}
+
+priv fn format_shape(format: str) -> Option<FormatShape> {
+    let found: Vec<FormatShape> = []
+    let body = ""
+    let at: u64 = 0
+    while at < format.len() {
+        let letter = format.byte(at)
+        let end = at + 1
+        if letter == '#' || letter == '0' {
+            while end < format.len() && is_digit_mark(format.byte(end)) { end += 1 }
+            let run = number_run(format[at..end].clone())?
+            body = "$body${run.body}"
+            run.body = ""
+            for unit in ["\"K\"", "\"M\"", "\"B\""] {
+                if run.commas > 0 && format[end..].starts_with(unit) { run.unit = unit.clone() }
+            }
+            at = end + run.unit.len()
+            if found.any(|known| known != run) { return .None }
+            found.push(run)
+            continue
+        }
+        if letter == '"' {
+            while end < format.len() && format.byte(end) != '"' { end += 1 }
+            if end == format.len() { return .None }
+            end += 1
+        } else {
+            if letter == '\\' && end < format.len() { end += 1 }
+            while end < format.len() && format.byte(end) >= 128 && format.byte(end) < 192 { end += 1 }
+        }
+        body = "$body${format[at..end]}"
+        at = end
+    }
+    if found.is_empty() { return .None }
+    found[0].body = body
+    .Some(found[0].clone())
+}
+
+priv fn spread_decimals(shape: FormatShape, fallback: i64) -> i64 {
+    if shape.commas > 1 && shape.decimals == 0 { 1 } else { fallback }
+}
+
+priv fn axis_number(own: str, declared: Option<str>, has_labels: bool) -> AxisNumber {
+    let lost = AxisNumber { is_lost: true }
+    let .Some(format) = declared else {
+        let .Some(shape) = format_shape(own) else { return AxisNumber { } }
+        return if shape.commas > 0 { AxisNumber { units: 1, decimals: spread_decimals(shape, -1) } } else { AxisNumber { } }
+    }
+    let .Some(wanted) = format_shape(format) else { return lost }
+    let digits = wanted.decimals.to_i64()
+    let exact = AxisNumber { units: 1, decimals: spread_decimals(wanted, digits) }
+    if own.is_empty() {
+        if has_labels { return lost }
+        exact.format = format.clone()
+        return exact
+    }
+    let .Some(known) = format_shape(own) else { return lost }
+    if known.body != wanted.body { return lost }
+    if known.commas == wanted.commas && known.unit == wanted.unit { return exact }
+    let units: i64 = if wanted.commas == 1 && wanted.unit == "\"K\"" { 1000 } else if wanted.commas == 2 && wanted.unit == "\"M\"" { 1000000 } else { 0 }
+    if units == 0 || known.commas > 0 { return lost }
+    AxisNumber { units, decimals: if digits > 0 { digits } else { -1 } }
+}

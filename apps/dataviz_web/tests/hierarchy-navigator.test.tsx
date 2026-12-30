@@ -3,7 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, test, vi } from 'vitest';
 
 import { HierarchyNavigatorVisual, buildFlatHierarchy, buildRecursiveHierarchy } from '../src/visuals/advanced/HierarchyNavigatorVisual';
-import type { HierarchyNavigatorSpec } from '../src/interactions';
+import type { HierarchyNavigatorSpec } from '../src/visuals/advanced/navigatorContract';
 
 const recursive: HierarchyNavigatorSpec = {
   data: { idField: 'EmployeeId', labelField: 'EmployeeName', parentField: 'ManagerId', pathFields: [] }, geometry: {}, kind: 'hierarchy', mode: 'recursive', navigationId: 'abc', pageId: 'Navigate', pathSeparator: '|', searchable: true, selectionParameters: { id: 'PId', label: 'PName', path: [] }, sourceSelection: { emitField: 'EmployeeId', listen: false }, sourceVisualId: 'Navigate::Source',

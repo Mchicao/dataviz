@@ -1,64 +1,30 @@
-import { INTERACTION_IR_SCHEMA_VERSION, validateInteractionValues } from './types';
+import { filterTarget, validateField, validateFilter } from './filterRules';
+import { INTERACTION_IR_SCHEMA_VERSION } from './types';
 import type {
   ActiveDrill,
-  ActiveSelection,
   AllowlistedQueryPredicate,
   DrillSpec,
   FilterCondition,
-  FilterOperator,
   InteractionIR,
   InteractionState,
-  NavigationAction,
   PageInteractionSpec,
+  SelectedField,
 } from './types';
-import type { SelectionMode } from '../runtime/types';
 
 const MAX_NAVIGATION_HISTORY = 100;
 
-function filterTarget(filter: Pick<FilterCondition, 'target_entity' | 'target_field'>): Pick<AllowlistedQueryPredicate, 'entity' | 'field'> {
-  const field = filter.target_field;
-  if (filter.target_entity) {
-    const entity = filter.target_entity;
-    return { entity, field: field.startsWith(`${entity}.`) ? field.slice(entity.length + 1) : field };
-  }
-  const dot = field.indexOf('.');
-  if (dot === -1) {return { field };}
-  if (!dot || dot !== field.lastIndexOf('.') || dot === field.length - 1) {
-    throw new Error('Ambiguous qualified filter target');
-  }
-  return { entity: field.slice(0, dot), field: field.slice(dot + 1) };
-}
-
-const ALLOWED_FILTER_OPERATORS: readonly FilterOperator[] = [
-  'equals',
-  'not_equals',
-  'in',
-  'not_in',
-  'greater_than',
-  'less_than',
-  'greater_than_or_equals',
-  'less_than_or_equals',
-  'between',
-  'is_not_null',
-  'relative_date',
-  'contains',
-  'not_contains',
-  'starts_with',
-  'not_starts_with',
-  'ends_with',
-  'not_ends_with',
-  'top_n',
-] as const;
-
-export interface RestorableInteractionSnapshot {
-  readonly targetPageId: string;
-  readonly activeFilters?: Record<string, FilterCondition>;
-  readonly activeSelections?: Record<string, unknown>;
-  readonly activeDrills?: Record<string, ActiveDrill>;
-}
-
 type PageState = Pick<InteractionState, 'activeFilters' | 'activeSelections' | 'activeDrills'>;
+type CrossFilterRules = NonNullable<PageInteractionSpec['cross_filters']>;
 type IndexedPage = Omit<PageInteractionSpec, 'drills'> & { drills: ReadonlyMap<string, DrillSpec> };
+
+const filters = (rule: CrossFilterRules[number]): boolean => (rule.behavior ?? 'filter') === 'filter';
+
+function isSwitchedOff(filter: FilterCondition, rules: CrossFilterRules): boolean {
+  if (!filter.is_interactive_slicer || filter.target_visual_ids?.length) {return false;}
+  const owner = filter.filter_id.replace(/::\d+$/, '');
+  const own = rules.filter(({ source_visual_id: source }) => source === filter.filter_id || source === owner);
+  return own.length > 0 && !own.some(filters);
+}
 
 function activeDrill(drill: DrillSpec): ActiveDrill {
   return {
@@ -70,21 +36,6 @@ function activeDrill(drill: DrillSpec): ActiveDrill {
     hierarchy_levels: [...(drill.hierarchy_levels ?? [])],
     target_visual_id: drill.target_visual_id,
   };
-}
-
-function validateField(field: string): void {
-  if (!field || typeof field !== 'string') {
-    throw new Error('Field name must be a non-empty string');
-  }
-}
-
-function validateFilter(filter: FilterCondition): void {
-  validateField(filter.target_field);
-  if (!ALLOWED_FILTER_OPERATORS.includes(filter.operator)) {
-    throw new Error(`Filter operator '${filter.operator}' is not allowed`);
-  }
-  validateInteractionValues(filter.operator, filter.values);
-  if (!filterTarget(filter).field) {throw new Error('Filter field is required');}
 }
 
 export class InteractionEngine {
@@ -115,7 +66,6 @@ export class InteractionEngine {
       navigationHistory: [currentPageId],
     };
 
-    this.initializeGlobalFilters(ir.global_filters ?? []);
     this.initializePageInteractions(currentPageId);
   }
 
@@ -134,22 +84,6 @@ export class InteractionEngine {
     return page && (page.activeFilters[filterId] ?? null);
   }
 
-  private rememberPage(pageId: string): void {
-    const history = this.state.navigationHistory;
-    history.push(pageId);
-    if (history.length > MAX_NAVIGATION_HISTORY) {history.shift();}
-  }
-
-  private initializeGlobalFilters(filters: FilterCondition[]): void {
-    for (const filter of filters) {
-      validateFilter(filter);
-      this.state.activeFilters[filter.filter_id] = {
-        ...filter,
-        scope: filter.scope ?? 'workbook',
-      };
-    }
-  }
-
   private initializePageInteractions(pageId: string): void {
     const page = this.pages.get(pageId);
     if (!page) {return;}
@@ -160,19 +94,6 @@ export class InteractionEngine {
         this.state.activeFilters[filter.filter_id] = {
           ...filter,
           scope: filter.scope ?? 'page',
-        };
-      }
-    }
-
-    if (page.selections) {
-      for (const sel of page.selections) {
-        this.state.activeSelections[sel.source_visual_id] = {
-          is_cleared_on_deselect: sel.is_cleared_on_deselect ?? true,
-          mode: sel.mode ?? 'single',
-          selected_values: sel.selected_values ? [...sel.selected_values] : [],
-          selection_id: sel.selection_id,
-          source_visual_id: sel.source_visual_id,
-          target_field: sel.target_field,
         };
       }
     }
@@ -210,70 +131,40 @@ export class InteractionEngine {
   public select(
     sourceVisualId: string,
     targetField: string,
-    values: unknown[],
-    mode: SelectionMode = 'single',
-    selectionId = `sel_${sourceVisualId}`,
+    value: unknown,
     targetEntity?: string,
+    otherFields: readonly SelectedField[] = [],
   ): InteractionState {
     validateField(targetField);
+    for (const { target_field: field } of otherFields) {validateField(field);}
 
-    const existing = this.state.activeSelections[sourceVisualId];
+    const { activeSelections } = this.state;
+    const existing = activeSelections[sourceVisualId];
+    const others = Object.entries(activeSelections)
+      .filter(([key, selection]) => key !== sourceVisualId && selection.source_visual_id === sourceVisualId);
+    const isSameMark = others.length === otherFields.length && otherFields.every((field) => others.some(([, selection]) => (
+      selection.target_field === field.target_field && selection.target_entity === field.target_entity
+      && selection.selected_values[0] === field.value
+    )));
     const isClearedOnDeselect = existing?.is_cleared_on_deselect ?? true;
-    let nextValues: unknown[] = [];
+    const isCleared = isClearedOnDeselect && isSameMark && existing?.target_field === targetField && existing.target_entity === targetEntity
+      && existing.selected_values.length === 1 && existing.selected_values[0] === value;
 
-    switch (mode) {
-      case 'single': {
-        const val = values[0];
-        if (
-          isClearedOnDeselect &&
-          existing &&
-          existing.selected_values.length === 1 &&
-          existing.selected_values[0] === val
-        ) {
-          nextValues = [];
-        } else {
-          nextValues = val === undefined ? [] : [val];
-        }
-        break;
-      }
-      case 'multi': {
-        const currentSet = new Set(existing ? existing.selected_values : []);
-        for (const val of values) {
-          if (currentSet.has(val)) {
-            currentSet.delete(val);
-          } else {
-            currentSet.add(val);
-          }
-        }
-        nextValues = [...currentSet];
-        break;
-      }
-      case 'range': {
-        if (values.length !== 2) {
-          throw new Error('Range selection mode requires exactly 2 values [min, max]');
-        }
-        nextValues = [...values];
-        break;
-      }
-      case 'literal_list': {
-        nextValues = [...values];
-        break;
-      }
-      default: {
-        throw new Error(`Unsupported selection mode '${mode}'`);
-      }
+    for (const key of [sourceVisualId, ...others.map(([key]) => key)]) {delete activeSelections[key];}
+    if (isCleared) {return this.getState();}
+    const fields = [{ target_entity: targetEntity, target_field: targetField, value }, ...otherFields];
+    for (const [index, { target_entity, target_field, value: selected }] of fields.entries()) {
+      const suffix = index ? `::field:${index}` : '';
+      activeSelections[`${sourceVisualId}${suffix}`] = {
+        is_cleared_on_deselect: isClearedOnDeselect,
+        mode: 'single',
+        selected_values: [selected],
+        selection_id: `sel_${sourceVisualId}${suffix}`,
+        source_visual_id: sourceVisualId,
+        ...(target_entity && { target_entity }),
+        target_field,
+      };
     }
-
-    this.state.activeSelections[sourceVisualId] = {
-      is_cleared_on_deselect: isClearedOnDeselect,
-      mode,
-      selected_values: nextValues,
-      selection_id: selectionId,
-      source_visual_id: sourceVisualId,
-      ...(targetEntity && { target_entity: targetEntity }),
-      target_field: targetField,
-    };
-
     return this.getState();
   }
 
@@ -291,53 +182,11 @@ export class InteractionEngine {
     return this.getState();
   }
 
-  public drillDown(targetVisualId: string): InteractionState {
+  public drill(targetVisualId: string, step: 1 | -1): void {
     const drill = this.state.activeDrills[targetVisualId];
-    if (!drill) {
-      throw new Error(`No drill specification found for visual '${targetVisualId}'`);
+    if (drill && (step > 0 ? drill.allow_drill_down : drill.allow_drill_up)) {
+      drill.current_level_index = Math.max(0, Math.min(drill.current_level_index + step, drill.hierarchy_levels.length - 1));
     }
-    if (!drill.allow_drill_down) {
-      throw new Error(`Drill down is disabled for visual '${targetVisualId}'`);
-    }
-    if (drill.current_level_index >= drill.hierarchy_levels.length - 1) {
-      return this.getState();
-    }
-
-    drill.current_level_index += 1;
-    return this.getState();
-  }
-
-  public drillUp(targetVisualId: string): InteractionState {
-    const drill = this.state.activeDrills[targetVisualId];
-    if (!drill) {
-      throw new Error(`No drill specification found for visual '${targetVisualId}'`);
-    }
-    if (!drill.allow_drill_up) {
-      throw new Error(`Drill up is disabled for visual '${targetVisualId}'`);
-    }
-    if (drill.current_level_index <= 0) {
-      return this.getState();
-    }
-
-    drill.current_level_index -= 1;
-    return this.getState();
-  }
-
-  public drillThrough(
-    sourceVisualId: string,
-    targetPageId?: string,
-  ): InteractionState {
-    const drill = this.state.activeDrills[sourceVisualId];
-    const pageId = targetPageId ?? drill?.drill_through_page_id;
-    if (!pageId) {
-      throw new Error(`Drill-through target page not specified for visual '${sourceVisualId}'`);
-    }
-    return this.navigate({
-      action_id: `nav_drill_${sourceVisualId}`,
-      kind: 'page_nav',
-      target_page_id: pageId,
-      trigger_source_id: sourceVisualId,
-    });
   }
 
   public showTooltip(sourceVisualId: string): InteractionState {
@@ -360,142 +209,57 @@ export class InteractionEngine {
     return this.getState();
   }
 
-  public restoreSnapshot(snapshot: RestorableInteractionSnapshot): InteractionState {
-    const targetPage = snapshot.targetPageId || this.state.currentPageId;
-
-    const validatedFilters: Record<string, FilterCondition> = {};
-    if (snapshot.activeFilters) {
-      for (const [filterId, filter] of Object.entries(snapshot.activeFilters)) {
-        validateFilter(filter);
-        validatedFilters[filterId] = {
-          ...structuredClone(filter),
-          scope: filter.scope ?? 'page',
-        };
-      }
-    }
-
-    const validatedSelections: Record<string, ActiveSelection> = {};
-    if (snapshot.activeSelections) {
-      for (const [sourceVisualId, rawSel] of Object.entries(snapshot.activeSelections)) {
-        if (!rawSel || typeof rawSel !== 'object') {continue;}
-        const sel = rawSel as Partial<ActiveSelection>;
-        if (typeof sel.target_field !== 'string' || !Array.isArray(sel.selected_values)) {continue;}
-        validateField(sel.target_field);
-        validatedSelections[sourceVisualId] = {
-          is_cleared_on_deselect: sel.is_cleared_on_deselect ?? true,
-          mode: sel.mode ?? 'single',
-          selected_values: [...sel.selected_values],
-          selection_id: sel.selection_id ?? `sel_${sourceVisualId}`,
-          source_visual_id: sel.source_visual_id ?? sourceVisualId,
-          ...(sel.target_entity && { target_entity: sel.target_entity }),
-          target_field: sel.target_field,
-        };
-      }
-    }
-
-    if (targetPage === this.state.currentPageId) {
-      this.state.activeTooltip = null;
-    } else {
-      this.activatePage(targetPage);
-      this.rememberPage(targetPage);
-    }
-
-    this.state.activeSelections = {};
+  public restore(
+    pageId: string,
+    activeFilters: InteractionState['activeFilters'],
+    activeSelections: InteractionState['activeSelections'],
+    restoredDrills: (declared: InteractionState['activeDrills']) => InteractionState['activeDrills'],
+  ): InteractionState {
+    this.goTo(pageId);
+    this.state.activeTooltip = null;
     this.state.activeDrills = {};
-    this.initializePageInteractions(targetPage);
-
-    this.state.activeFilters = validatedFilters;
-    for (const [sourceVisualId, sel] of Object.entries(validatedSelections)) {
-      this.state.activeSelections[sourceVisualId] = sel;
-    }
-
-    if (snapshot.activeDrills) {
-      for (const [visualId, savedDrill] of Object.entries(snapshot.activeDrills)) {
-        if (!savedDrill || typeof savedDrill !== 'object') {continue;}
-        const existing = this.state.activeDrills[visualId];
-        const levels = existing?.hierarchy_levels?.length
-          ? existing.hierarchy_levels
-          : (Array.isArray(savedDrill.hierarchy_levels) ? [...savedDrill.hierarchy_levels] : []);
-        for (const field of levels) {
-          validateField(field);
-        }
-        const maxIndex = Math.max(0, levels.length - 1);
-        const clampedIndex = Math.max(0, Math.min(Number(savedDrill.current_level_index ?? 0), maxIndex));
-        this.state.activeDrills[visualId] = {
-          allow_drill_down: existing?.allow_drill_down ?? savedDrill.allow_drill_down ?? true,
-          allow_drill_up: existing?.allow_drill_up ?? savedDrill.allow_drill_up ?? true,
-          current_level_index: clampedIndex,
-          drill_id: existing?.drill_id ?? savedDrill.drill_id ?? `drill_${visualId}`,
-          drill_through_page_id: existing?.drill_through_page_id ?? savedDrill.drill_through_page_id ?? null,
-          hierarchy_levels: levels,
-          target_visual_id: visualId,
-        };
-      }
-    }
-
+    this.initializePageInteractions(pageId);
+    this.state.activeFilters = activeFilters;
+    this.state.activeSelections = activeSelections;
+    Object.assign(this.state.activeDrills, restoredDrills(this.state.activeDrills));
     return this.getState();
   }
 
-  public navigate(action: NavigationAction): InteractionState {
-    if (!action || !action.kind) {
-      throw new Error('NavigationAction must have a valid kind');
+  public goTo(pageId: string): InteractionState {
+    if (pageId !== this.state.currentPageId) {
+      this.activatePage(pageId);
+      const history = this.state.navigationHistory;
+      history.push(pageId);
+      if (history.length > MAX_NAVIGATION_HISTORY) {history.shift();}
     }
+    return this.getState();
+  }
 
-    switch (action.kind) {
-      case 'bookmark':
-      case 'page_nav': {
-        const targetPage = action.target_page_id;
-        if (!targetPage) {
-          throw new Error(`${action.kind} requires target_page_id`);
-        }
-        if (targetPage !== this.state.currentPageId) {
-          this.activatePage(targetPage);
-          this.rememberPage(targetPage);
-        }
-        break;
-      }
-      case 'url_nav': {
-        const url = action.target_url;
-        if (!url || typeof url !== 'string') {
-          throw new Error('url_nav requires target_url string');
-        }
-        const lowerUrl = url.trim().toLowerCase();
-        if (
-          lowerUrl.startsWith('javascript:') ||
-          lowerUrl.startsWith('data:') ||
-          lowerUrl.startsWith('vbscript:')
-        ) {
-          throw new Error(`Unsafe URL target scheme rejected: ${url}`);
-        }
-        break;
-      }
-      case 'back': {
-        if (this.state.navigationHistory.length > 1) {
-          this.state.navigationHistory.pop();
-          const previousPage =
-            this.state.navigationHistory[this.state.navigationHistory.length - 1];
-          this.activatePage(previousPage);
-        }
-        break;
-      }
-      case 'clear_filters': {
-        const activeFilters: Record<string, FilterCondition> = {};
-        for (const [id, filter] of Object.entries(this.state.activeFilters)) {
-          if (filter.scope === 'workbook') {
-            activeFilters[id] = filter;
-          }
-        }
-        this.state.activeFilters = activeFilters;
-        for (const selKey of Object.keys(this.state.activeSelections)) {
-          this.state.activeSelections[selKey].selected_values = [];
-        }
-        break;
-      }
-      default: {
-        throw new Error(`Unsupported navigation kind '${(action as NavigationAction).kind}'`);
+  public goBack(): InteractionState {
+    const history = this.state.navigationHistory;
+    if (history.length > 1) {
+      history.pop();
+      this.activatePage(history[history.length - 1]);
+    }
+    return this.getState();
+  }
+
+  public clearFilters(restore?: true | readonly string[]): InteractionState {
+    const includes = (id: string) => !restore || restore === true || restore.includes(id);
+    this.state.activeFilters = Object.fromEntries(Object.entries(this.state.activeFilters).filter(([, filter]) =>
+      filter.scope === 'workbook' || !includes(filter.filter_id)));
+    this.state.activeSelections = Object.fromEntries(Object.entries(this.state.activeSelections).filter(([, selection]) =>
+      !includes(selection.source_visual_id)));
+    if (restore) {
+      for (const filter of this.pages.get(this.state.currentPageId)?.filters ?? []) {
+        if (filter.scope !== 'workbook' && includes(filter.filter_id)) {this.applyFilter(filter);}
       }
     }
+    return this.getState();
+  }
 
+  public clearSlicers(): InteractionState {
+    this.state.activeFilters = Object.fromEntries(Object.entries(this.state.activeFilters).filter(([, filter]) => !filter.is_interactive_slicer));
     return this.getState();
   }
 
@@ -508,13 +272,13 @@ export class InteractionEngine {
     skippedFilters?: ReadonlySet<string>,
   ): void {
     const local = pageId === targetPageId;
+    const crossFilterRules = this.pages.get(pageId)?.cross_filters ?? [];
     for (const filter of Object.values(state.activeFilters)) {
       if (skippedFilters?.has(filter.filter_id)) {continue;}
       const applies = filter.target_visual_ids?.length
         ? filter.target_visual_ids.includes(targetVisualId)
-        : filter.scope === 'workbook' || local;
+        : filter.scope === 'workbook' || (local && !isSwitchedOff(filter, crossFilterRules));
       if (applies) {
-        validateFilter(filter);
         predicates.push({
           ...filterTarget(filter),
           operator: filter.operator,
@@ -529,14 +293,10 @@ export class InteractionEngine {
         selection.source_visual_id !== targetVisualId &&
         selection.selected_values.length > 0
       ) {
-        const crossFilterRules = this.pages.get(pageId)?.cross_filters ?? [];
         const rules = crossFilterRules.filter((rule) => rule.source_visual_id === selection.source_visual_id);
-        const matchingRule = rules.find((rule) => rule.target_visual_ids?.includes(targetVisualId))
-          ?? (local ? rules.find((rule) => !rule.target_visual_ids?.length) : undefined);
-        if (!local && !matchingRule) {continue;}
-        const behavior = matchingRule ? matchingRule.behavior ?? 'filter' : rules.length ? 'none' : 'filter';
-        if (behavior === 'filter') {
-          validateField(selection.target_field);
+        const targeted = rules.filter((rule) => rule.target_visual_ids?.includes(targetVisualId));
+        const matching = targeted.length || !local ? targeted : rules.filter((rule) => !rule.target_visual_ids?.length);
+        if (matching.length ? matching.some(filters) : local && !rules.length) {
           predicates.push({
             ...(selection.target_entity ? filterTarget(selection) : { field: selection.target_field }),
             operator: selection.mode === 'range' ? 'between' : 'in',

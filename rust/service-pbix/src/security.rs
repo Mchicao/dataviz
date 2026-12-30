@@ -2,31 +2,12 @@ use std::collections::HashSet;
 
 use dataviz_credential_safety::{
     MAX_BYTES, MAX_DEPTH, MAX_NODES, MAX_TEXT_BYTES, PROTOCOL as CS_PROTOCOL, REDACTED,
-    execute_bytes, sanitize_text as cs_sanitize_text,
+    execute_bytes,
 };
 use serde_json::{Map, Value, json};
 
 use crate::error::{PbixModelError, PbixResult};
 use crate::types::{CredentialFinding, CredentialScanReport};
-
-fn report_from_cs(report: dataviz_credential_safety::Report) -> CredentialScanReport {
-    CredentialScanReport {
-        findings: report
-            .findings
-            .into_iter()
-            .map(|f| CredentialFinding {
-                kind: f.kind.to_owned(),
-                severity: f.severity.to_owned(),
-                source: f.source,
-                line: f.line,
-                message: f.message,
-            })
-            .collect(),
-        scanned_files: report.scanned_files,
-        redactions: report.redactions,
-        skipped_files: report.skipped_files,
-    }
-}
 
 fn parse_report_value(value: &Value) -> PbixResult<CredentialScanReport> {
     let obj = value
@@ -95,11 +76,6 @@ fn parse_report_value(value: &Value) -> PbixResult<CredentialScanReport> {
         redactions,
         skipped_files,
     })
-}
-
-pub fn sanitize_text(text: &str, source: &str) -> (String, CredentialScanReport) {
-    let (safe, report) = cs_sanitize_text(text, source);
-    (safe, report_from_cs(report))
 }
 
 fn is_blank_value(value: &Value) -> bool {

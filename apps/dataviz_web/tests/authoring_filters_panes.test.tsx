@@ -1,11 +1,9 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  VisualAuthoringEditor,
-  createAuthoringDocument,
-  getHeadVersion,
-  loadDraft,
-} from '../src/authoring';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { createAuthoringDocument } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
+import { loadDraft } from '../src/authoring/storage';
 import { FiltersPanel } from '../src/authoring/FiltersPanel';
 import { validateCanonicalSemanticModel } from '../src/authoring/types';
 

@@ -56,14 +56,25 @@ priv fn report_slow(datasource: str, snapshots: Vec<PreparedSnapshot>, load_ns: 
     ])
 }
 
-priv fn run_attached(move candidate: Session, files: Vec<Files>, w: Work, compiled: Compiled, generation: u64, load_start: u64) -> Dataset needs { QueryEngine, std.sys.Fs, dv.duckdb.Sys, std.Log } fails { dv.service_core.ServiceError } {
+priv fn run_compiled(mut session: Session, w: Work, compiled: Compiled, max_bytes: u64) -> Dataset needs { QueryEngine } fails { dv.service_core.ServiceError } {
+    let outcome = try QueryEngine.run(mut session, w, compiled)
+    if outcome is .Err(problem) && problem.code == "UNSUPPORTED_QUERY" && compiled.without_lookups is .Some(plan) {
+        let again = w.clone()
+        again.plan = plan.clone()
+        let plain = compile_work(mut again, max_bytes, false)?
+        return QueryEngine.run(mut session, again, plain)?
+    }
+    outcome?
+}
+
+priv fn run_attached(move candidate: Session, files: Vec<Files>, w: Work, compiled: Compiled, max_bytes: u64, generation: u64, load_start: u64) -> Dataset needs { QueryEngine, std.sys.Fs, dv.duckdb.Sys, std.Log } fails { dv.service_core.ServiceError } {
     let run_start = std.perf.now_ns()
     if run_start >= w.end {
         close_session(move candidate)
         fail late()
     }
     let session = attached(move candidate, files, w, compiled)?
-    let outcome = try QueryEngine.run(mut session, w, compiled)
+    let outcome = try run_compiled(mut session, w, compiled, max_bytes)
     report_slow(w.plan.query.from_datasource, w.snapshots, run_start.saturating_sub(load_start), std.perf.now_ns().saturating_sub(run_start))
     match move outcome {
         .Ok(data) => {
@@ -89,7 +100,7 @@ priv fn run_staged(o: SnapshotOptions, w: Work, compiled: Compiled, generation: 
     let staging = try stage_all(o, w)
     match move staging {
         .Ok(files) => {
-            let outcome = try run_attached(move candidate, files, w, compiled, generation, load_start)
+            let outcome = try run_attached(move candidate, files, w, compiled, o.max_snapshot_bytes, generation, load_start)
             close_all(move files)
             outcome?
         }
@@ -102,7 +113,7 @@ priv fn run_staged(o: SnapshotOptions, w: Work, compiled: Compiled, generation: 
 
 pub fn execute_work(o: SnapshotOptions, move w: Work) -> Dataset needs { std.Log, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
     check_deadline(w.end)?
-    let compiled = compile_work(mut w, o.max_snapshot_bytes)?
+    let compiled = compile_work(mut w, o.max_snapshot_bytes, true)?
     let generation = QueryEngine.enter(w.tenant, w.end)?
     defer QueryEngine.leave(w.tenant)
     let epoch = cache_generation(o, w.tenant)?

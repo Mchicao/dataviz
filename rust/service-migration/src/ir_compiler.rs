@@ -66,7 +66,9 @@ pub fn compile_powerbi_ast(
         .attribute("mode")
         .is_some_and(|mode| mode == "vertipaq")
     {
-        return dax.lower_context(model, notes, model_culture(&document.root));
+        let (mut model, notes) = dax.lower_context(model, notes, model_culture(&document.root))?;
+        model["description"] = json!(expected_description(&notes));
+        return Ok((model, notes));
     }
     Ok((model, notes))
 }
@@ -560,11 +562,15 @@ mod tests {
         }
     }
 
-    fn document(measure: &str) -> SourceAst {
+    fn measures_document(measures: &[(&str, &str)]) -> SourceAst {
+        let measures: Vec<_> = measures
+            .iter()
+            .map(|(name, formula)| json!({"name": name, "expression": ["SUM(", formula, ")"]}))
+            .collect();
         let model = json!({"tables": [{
             "name": "Sales",
             "columns": [{"name": "Amount", "dataType": "double", "summarizeBy": "none"}],
-            "measures": [{"name": "Total", "expression": ["SUM(", measure, ")"]}]
+            "measures": measures
         }]});
         let mut root = SourceNode::power_bi("sn_root".into(), "document", "pbit", "source");
         root.children = vec![tom_model_node(model, "pbit", "source").unwrap()];
@@ -576,15 +582,100 @@ mod tests {
         }
     }
 
+    fn document(measure: &str) -> SourceAst {
+        measures_document(&[("Total", measure)])
+    }
+
+    fn vertipaq(mut document: SourceAst) -> SourceAst {
+        document
+            .root
+            .attributes
+            .insert("mode".into(), "vertipaq".into());
+        document
+    }
+
+    struct ResolvingDax;
+
+    impl DaxLowering for ResolvingDax {
+        fn compile_batch(&self, batch: &DaxBatch) -> ServiceResult<Vec<Option<Value>>> {
+            Ok(vec![None; batch.formulas.len()])
+        }
+
+        fn lower_context(
+            &self,
+            mut model: Value,
+            notes: Vec<String>,
+            _: Option<&str>,
+        ) -> ServiceResult<(Value, Vec<String>)> {
+            if let Some(metrics) = model["metrics"].as_array_mut() {
+                for metric in metrics {
+                    if text(metric, "name") == "Total" {
+                        metric["expression"] = json!({"kind":"agg","name":"sum","entity":"",
+                            "value":null,"data_type":"unknown","op":"","distinct":false,"children":[]});
+                    }
+                }
+            }
+            Ok((
+                model,
+                notes
+                    .into_iter()
+                    .filter(|note| !note.starts_with("measure 'Total':"))
+                    .collect(),
+            ))
+        }
+    }
+
     #[test]
     fn model_keeps_the_declared_tables_and_measures() {
         let dax = RecordingDax::default();
-        let (model, _) = compile_powerbi_ast(&document("Sales[Amount]"), &dax).unwrap();
+        let (model, notes) = compile_powerbi_ast(&document("Sales[Amount]"), &dax).unwrap();
         assert_eq!(*dax.formulas.lock().unwrap(), ["SUM(\nSales[Amount]\n)"]);
         assert_eq!(text(&model, "name"), "source");
         assert_eq!(text(&model["entities"][0], "name"), "Sales");
         assert_eq!(text(&model["metrics"][0], "name"), "Total");
+        assert_eq!(
+            notes,
+            [
+                "measure 'Total': its DAX formula could not be converted, so visuals that use it show no data"
+            ]
+        );
+        assert_eq!(
+            text(&model, "description"),
+            "Compiled from Power BI Source AST (best-effort). Approximations:\n - measure 'Total': its DAX formula could not be converted, so visuals that use it show no data"
+        );
         assert!(dax.contexts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lowered_measures_leave_the_model_description() {
+        let document = vertipaq(measures_document(&[
+            ("Total", "Sales[Amount]"),
+            ("Other", "Sales[Amount]"),
+        ]));
+        let (model, notes) = compile_powerbi_ast(&document, &ResolvingDax).unwrap();
+        assert_eq!(
+            notes,
+            [
+                "measure 'Other': its DAX formula could not be converted, so visuals that use it show no data"
+            ]
+        );
+        assert_eq!(
+            text(&model, "description"),
+            "Compiled from Power BI Source AST (best-effort). Approximations:\n - measure 'Other': its DAX formula could not be converted, so visuals that use it show no data"
+        );
+        assert_eq!(text(&model["metrics"][0]["expression"], "kind"), "agg");
+        assert_eq!(text(&model["metrics"][1]["expression"], "kind"), "opaque");
+    }
+
+    #[test]
+    fn a_fully_lowered_model_lists_no_approximations() {
+        let document = vertipaq(document("Sales[Amount]"));
+        let (model, notes) = compile_powerbi_ast(&document, &ResolvingDax).unwrap();
+        assert!(notes.is_empty());
+        assert_eq!(
+            text(&model, "description"),
+            "Compiled from Power BI Source AST (best-effort)."
+        );
     }
 
     #[test]

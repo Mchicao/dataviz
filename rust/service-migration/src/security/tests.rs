@@ -423,6 +423,74 @@ fn untranslatable_tableau_policies_hide_the_data() {
     ));
 }
 
+fn chained(steps: usize, growing: bool) -> String {
+    let mut columns = String::from(
+        "<column name='[Chain 0]' datatype='boolean'><calculation formula='ISMEMBEROF(&quot;Admins&quot;)'/></column>",
+    );
+    for step in 1..=steps {
+        let previous = format!("[Chain {}]", step - 1);
+        let formula = match growing {
+            true => format!(
+                "{previous} AND [Region] = &quot;a{step}&quot; OR {previous} AND [Region] = &quot;b{step}&quot;"
+            ),
+            false => format!("{previous} OR {previous}"),
+        };
+        columns.push_str(&format!(
+            "<column name='[Chain {step}]' datatype='boolean'><calculation formula='{formula}'/></column>"
+        ));
+    }
+    format!(
+        "{HEADER}{columns}<filter class='categorical' column='[Chain {steps}]'><groupfilter function='member' level='[Chain {steps}]' member='true'/></filter></datasource></datasources></workbook>"
+    )
+}
+
+fn review_of(outcome: &super::SecurityOutcome) -> Option<&Value> {
+    outcome
+        .diagnostics
+        .iter()
+        .find(|entry| entry["code"] == "SECURITY_POLICY_REQUIRES_REVIEW")
+}
+
+#[test]
+fn a_calculation_is_translated_once_per_depth() {
+    let (model, outcome) = migrate(&chained(30, false));
+    assert_eq!(outcome.policies, 1);
+    assert!(review_of(&outcome).is_none(), "{:?}", outcome.diagnostics);
+    assert_eq!(outcome.roles, BTreeSet::from(["Admins".to_owned()]));
+    let row = json!({"Region": "West"});
+    assert!(sees(&model, row.clone(), "x@example.com", &["Admins"]));
+    assert!(!sees(&model, row, "x@example.com", &[]));
+
+    let (_, outcome) = migrate(&chained(34, false));
+    let review = review_of(&outcome).unwrap();
+    assert!(
+        review["message"]
+            .as_str()
+            .unwrap()
+            .contains("nested too deeply")
+    );
+}
+
+#[test]
+fn a_calculation_beyond_the_work_budget_hides_the_data() {
+    let (model, outcome) = migrate(&chained(20, true));
+    assert_eq!(outcome.policies, 1);
+    assert!(outcome.roles.is_empty());
+    let review = review_of(&outcome).unwrap();
+    assert!(
+        review["message"]
+            .as_str()
+            .unwrap()
+            .contains("needs more work")
+    );
+    assert!(!sees(
+        &model,
+        json!({"Region": "West"}),
+        "x@example.com",
+        &["Admins"]
+    ));
+}
+
 fn roles(children: Vec<(&str, Value)>) -> SourceAst {
     let node = |tag: &str, name: &str, attributes: Value, children| SourceNode {
         node_id: name.into(),

@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use crate::rows::{Derived, Rows};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Number, Value};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -20,8 +21,8 @@ pub const MAX_DATASETS: usize = 1_024;
 pub const MAX_FIELDS_PER_ENTITY: usize = 2_048;
 pub const MAX_RELATIONSHIPS: usize = 4_096;
 pub const MAX_RLS_INTENTS: usize = 2_048;
-pub const MAX_ROWS_PER_DATASET: usize = 1_000_000;
-pub const MAX_TOTAL_ROWS: usize = 1_000_000;
+pub const MAX_ROWS_PER_DATASET: usize = 5_000_000;
+pub const MAX_TOTAL_ROWS: usize = 5_000_000;
 pub const MAX_METRICS: usize = 4_096;
 pub const MAX_PARAMETERS: usize = 1_024;
 pub const MAX_FILTERS: usize = 2_048;
@@ -184,6 +185,8 @@ pub struct Field {
     pub source_column: String,
     #[serde(default)]
     pub expression: Option<Expression>,
+    #[serde(skip)]
+    pub sort_by_column: String,
 }
 
 fn default_unknown() -> String {
@@ -231,6 +234,10 @@ fn default_cross_filter() -> String {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Metric {
+    #[serde(skip)]
+    pub window_axis: String,
+    #[serde(skip)]
+    pub written: Option<Result<String, String>>,
     pub name: String,
     pub expression: Expression,
     #[serde(default)]
@@ -292,6 +299,7 @@ pub struct RLSIntent {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(remote = "Self")]
 pub struct Expression {
     pub kind: String,
     #[serde(default)]
@@ -310,11 +318,29 @@ pub struct Expression {
     pub children: Vec<Expression>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+impl<'de> Deserialize<'de> for Expression {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut expression = Self::deserialize(deserializer)?;
+        if expression.distinct && expression.kind == "agg" && expression.name == "count" {
+            expression.name = "count_distinct".to_owned();
+        }
+        Ok(expression)
+    }
+}
+
+impl Serialize for Expression {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Dataset {
     pub name: String,
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<Value>>,
+    pub rows: Rows,
+    #[serde(skip)]
+    pub(crate) derived: Vec<Derived>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -326,6 +352,8 @@ pub struct PresentationIR {
     pub title: String,
     #[serde(default)]
     pub pages: Vec<PagePresentation>,
+    #[serde(default)]
+    pub theme: Value,
     #[serde(default)]
     pub metadata: Value,
 }
@@ -344,6 +372,10 @@ pub struct PagePresentation {
     pub height: f64,
     #[serde(default)]
     pub visuals: Vec<VisualPresentation>,
+    #[serde(default)]
+    pub theme: Value,
+    #[serde(default)]
+    pub properties: Value,
 }
 
 fn default_page_width() -> f64 {
@@ -366,8 +398,14 @@ pub struct VisualPresentation {
     pub geometry: VisualGeometry,
     #[serde(default)]
     pub bindings: Vec<DataBinding>,
+    #[serde(default)]
+    pub style: Value,
     #[serde(default = "default_true")]
     pub is_visible: bool,
+    #[serde(default)]
+    pub accessibility: Value,
+    #[serde(default)]
+    pub properties: Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -382,6 +420,10 @@ pub struct VisualGeometry {
     pub height: f64,
     #[serde(default)]
     pub z_index: i64,
+    #[serde(default)]
+    pub layout_mode: String,
+    #[serde(default)]
+    pub padding: Vec<f64>,
 }
 
 impl Default for VisualGeometry {
@@ -392,6 +434,8 @@ impl Default for VisualGeometry {
             width: 400.0,
             height: 300.0,
             z_index: 0,
+            layout_mode: String::new(),
+            padding: Vec::new(),
         }
     }
 }
@@ -417,6 +461,8 @@ pub struct DataBinding {
     pub display_name: Option<String>,
     #[serde(default)]
     pub sort_order: Option<String>,
+    #[serde(default)]
+    pub position: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -897,58 +943,7 @@ pub fn format_f64_python(f: f64) -> Result<String, ExportError> {
             "PBIR filter literals must be finite",
         ));
     }
-    let s = serde_json::to_string(&f)
-        .map_err(|_| ExportError::value_error("PBIR filter literals must be finite"))?;
-    let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
-        (true, rest)
-    } else {
-        (false, s.as_str())
-    };
-    let abs = f.abs();
-    let formatted = if abs != 0.0 && !(1e-4..1e16).contains(&abs) {
-        if let Some((mant, exp_str)) = body.split_once(['e', 'E']) {
-            let exp_val: i32 = exp_str.parse().unwrap_or(0);
-            let sign = if exp_val < 0 { '-' } else { '+' };
-            format!("{mant}e{sign}{:02}", exp_val.abs())
-        } else if let Some((int_part, frac_part)) = body.split_once('.') {
-            if abs >= 1e16 {
-                let digits = format!("{int_part}{frac_part}");
-                let trimmed = digits.trim_end_matches('0');
-                let sig = if trimmed.is_empty() { "0" } else { trimmed };
-                let exp = (int_part.len() as i32) - 1;
-                let mant = if sig.len() == 1 {
-                    sig.to_string()
-                } else {
-                    format!("{}.{}", &sig[..1], &sig[1..])
-                };
-                format!("{mant}e+{exp:02}")
-            } else {
-                let zeros = frac_part.bytes().take_while(|&b| b == b'0').count();
-                let sig_all = &frac_part[zeros..];
-                let sig = sig_all.trim_end_matches('0');
-                let exp = -((zeros as i32) + 1);
-                let mant = if sig.len() <= 1 {
-                    sig.to_string()
-                } else {
-                    format!("{}.{}", &sig[..1], &sig[1..])
-                };
-                format!("{mant}e-{:02}", exp.abs())
-            }
-        } else {
-            body.to_string()
-        }
-    } else if let Some((mant, exp_str)) = body.split_once(['e', 'E']) {
-        let exp_val: i32 = exp_str.parse().unwrap_or(0);
-        let sign = if exp_val < 0 { '-' } else { '+' };
-        format!("{mant}e{sign}{:02}", exp_val.abs())
-    } else {
-        body.to_string()
-    };
-    if neg {
-        Ok(format!("-{formatted}"))
-    } else {
-        Ok(formatted)
-    }
+    Ok(dataviz_pycompat::float_repr(f))
 }
 
 pub fn decode_nonfinite_marker(value: &Value) -> Option<&'static str> {
@@ -1154,7 +1149,7 @@ fn validate_expr_node(
             }
             if !matches!(
                 expr.name.as_str(),
-                "lookup" | "min" | "max" | "sum" | "size"
+                "lookup" | "min" | "max" | "sum" | "avg" | "size"
             ) {
                 return Err(ExportError::value_error(format!(
                     "window function not allowed: {}",
@@ -1231,22 +1226,7 @@ fn validate_expr_node(
             }
         }
         "binary" => {
-            if !matches!(
-                expr.op.as_str(),
-                "add"
-                    | "sub"
-                    | "mul"
-                    | "div"
-                    | "concat"
-                    | "eq"
-                    | "ne"
-                    | "lt"
-                    | "le"
-                    | "gt"
-                    | "ge"
-                    | "and"
-                    | "or"
-            ) {
+            if expr.op != "mod" && dataviz_pbip_dax::binary_op_to_dax(&expr.op).is_none() {
                 return Err(ExportError::value_error(format!(
                     "binary op not allowed: {}",
                     py_repr_str(&expr.op)
@@ -1264,39 +1244,22 @@ fn validate_expr_node(
                     "to_integer requires exactly one argument",
                 ));
             }
-            if !matches!(
-                expr.name.as_str(),
-                "abs"
-                    | "round"
-                    | "floor"
-                    | "ceil"
-                    | "coalesce"
-                    | "is_blank"
-                    | "lower"
-                    | "upper"
-                    | "substring"
-                    | "length"
-                    | "trim"
-                    | "year"
-                    | "month"
-                    | "day"
-                    | "quarter"
-                    | "hour"
-                    | "minute"
-                    | "second"
-                    | "date_add"
-                    | "date_diff"
-                    | "date_trunc"
-                    | "today"
-                    | "now"
-                    | "cast"
-                    | "contains"
-                    | "regexp_extract"
-                    | "regexp_replace"
-                    | "split"
-                    | "to_string"
-                    | "to_integer"
-            ) {
+            if crate::dax::scalar_func_to_dax(&expr.name).is_none()
+                && !matches!(
+                    expr.name.as_str(),
+                    "date_add"
+                        | "date_diff"
+                        | "parse_date"
+                        | "parse_datetime"
+                        | "date_trunc"
+                        | "cast"
+                        | "regexp_extract"
+                        | "regexp_replace"
+                        | "split"
+                        | "to_string"
+                        | "to_integer"
+                )
+            {
                 return Err(ExportError::value_error(format!(
                     "scalar function not allowed: {}",
                     py_repr_str(&expr.name)
@@ -1304,10 +1267,7 @@ fn validate_expr_node(
             }
         }
         "agg" => {
-            if !matches!(
-                expr.name.as_str(),
-                "sum" | "avg" | "count" | "count_distinct" | "min" | "max" | "median"
-            ) {
+            if dataviz_pbip_dax::agg_to_dax_name(&expr.name).is_none() {
                 return Err(ExportError::value_error(format!(
                     "aggregation function not allowed: {}",
                     py_repr_str(&expr.name)

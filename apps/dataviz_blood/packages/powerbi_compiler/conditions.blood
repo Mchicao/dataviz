@@ -35,14 +35,27 @@ priv fn filter_name(node: Node, raw: std.json.Value, tables: Tables) -> std.json
     text_json(if node.name.is_empty() { node.id } else { node.name })
 }
 
-priv fn filter_conditions(node: Node, scope: FilterScopeArgs, tables: Tables, mut state: State) -> Option<Vec<Cond>> fails { Fail } {
+priv fn matches_filter_level(raw: std.json.Value, levels: std.BTreeMap<str, Option<Column>>) -> bool {
+    let .Some(name) = raw.get_view("pbix_hierarchy") else { return true }
+    let .Some(hierarchy) = name.as_str() else { return false }
+    let .Some(entity) = text_at(raw, ["field", "Column", "Expression", "SourceRef", "Entity"]) else { return false }
+    let .Some(property) = text_at(raw, ["field", "Column", "Property"]) else { return false }
+    let key = level_key([entity.clone(), hierarchy.clone(), property.clone()])
+    let resolved = levels.get_cloned(key) ?? .None
+    let .Some(column) = resolved else { return false }
+    column.entity == entity && column.name == property
+}
+
+priv fn filter_conditions(node: Node, scope: FilterScopeArgs, tables: Tables, tokens: Tokens, mut state: State) -> Option<Vec<Cond>> fails { Fail } {
     let raw = if node.raw.is_object() { node.raw.clone() } else { finish(members()) }
     let name_value = filter_name(node, raw, tables)?
     let name = py_str(name_value)?
     if unapplied_filter_card(raw, tables)? { return .Some([]) }
-    let .Some(semantics) = native_filter_semantics(raw, tables, mut state.work)? else {
+    let resolved: Option<Vec<Semantics>> = .None
+    if matches_filter_level(raw, tokens.levels) { resolved = native_filter_semantics(raw, tables, mut state.work)? }
+    let .Some(semantics) = resolved else {
         let shown = if name_value.is_str() { repr(tables, name) } else { name }
-        note(mut state, "filter $shown: raw predicate preserved; no exact InteractionIR operator")
+        note(mut state, "filter $shown: its condition could not be converted")
         return .None
     }
     let base_id = if scope.filter_id.is_empty() { node.id.clone() } else { scope.filter_id.clone() }

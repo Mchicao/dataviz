@@ -19,11 +19,17 @@ pub(super) fn is_hidden(visual: &Value) -> bool {
     visual["pbix_hidden"] == true || visual["isHidden"] == true
 }
 
+pub(super) fn is_hidden_page(page: &Node) -> bool {
+    page.raw
+        .as_ref()
+        .is_some_and(|raw| raw["visibility"] == "HiddenInViewMode")
+}
+
 pub(super) fn authored_hidden(visual: &Value, siblings: &HashMap<&str, &Value>) -> bool {
     chain("", visual, siblings).any(|(_, visual)| is_hidden(visual))
 }
 
-fn chain<'a>(
+pub(super) fn chain<'a>(
     id: &'a str,
     visual: &'a Value,
     siblings: &'a HashMap<&'a str, &'a Value>,

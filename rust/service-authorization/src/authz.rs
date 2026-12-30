@@ -245,24 +245,6 @@ impl<'a> ResourceTarget<'a> {
     }
 }
 
-pub struct RoleGrant<'a> {
-    pub tenant_id: &'a str,
-    pub principal_id: &'a str,
-    pub issuer: Option<&'a str>,
-    pub scope: &'a str,
-    pub resource_id: &'a str,
-    pub role: &'a str,
-}
-
-pub struct PermissionGrant<'a> {
-    pub tenant_id: &'a str,
-    pub principal_id: &'a str,
-    pub issuer: Option<&'a str>,
-    pub scope: &'a str,
-    pub resource_id: &'a str,
-    pub permission: &'a str,
-}
-
 pub struct AccessDenied {
     pub reason: &'static str,
     pub message: &'static str,
@@ -297,52 +279,6 @@ pub fn is_covered(
         Some(ResourceScope::Version) => version_id == Some(resource_id),
         None => false,
     }
-}
-
-pub struct GrantQuery<'a> {
-    pub tenant_id: &'a str,
-    pub principal_id: &'a str,
-    pub principal_issuer: Option<&'a str>,
-    pub organization_id: &'a str,
-    pub project_id: Option<&'a str>,
-    pub version_id: Option<&'a str>,
-}
-
-pub fn evaluate_grants(
-    query: &GrantQuery<'_>,
-    role_assignments: &[RoleGrant<'_>],
-    permission_assignments: &[PermissionGrant<'_>],
-) -> Result<(BTreeSet<String>, BTreeSet<String>, ResourceScope), &'static str> {
-    let tenant = clean_required_id(query.tenant_id)?;
-    let principal = clean_required_id(query.principal_id)?;
-    let query_principal = effective_principal_id(principal, query.principal_issuer);
-    let org = clean_required_id(query.organization_id)?;
-    let project = clean_optional_id(query.project_id);
-    let version = clean_optional_id(query.version_id);
-    let target = ResourceTarget {
-        tenant_id: tenant,
-        project_id: project,
-        version_id: version,
-    };
-    let mut roles = BTreeSet::new();
-    for entry in role_assignments {
-        if entry.tenant_id == tenant
-            && effective_principal_id(entry.principal_id, entry.issuer) == query_principal
-            && is_covered(entry.scope, entry.resource_id, org, project, version)
-        {
-            roles.insert(entry.role.to_owned());
-        }
-    }
-    let mut permissions = BTreeSet::new();
-    for entry in permission_assignments {
-        if entry.tenant_id == tenant
-            && effective_principal_id(entry.principal_id, entry.issuer) == query_principal
-            && is_covered(entry.scope, entry.resource_id, org, project, version)
-        {
-            permissions.insert(entry.permission.to_owned());
-        }
-    }
-    Ok((roles, permissions, target.scope()))
 }
 
 pub fn compute_effective_permissions(

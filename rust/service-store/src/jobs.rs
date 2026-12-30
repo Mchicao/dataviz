@@ -22,7 +22,6 @@ const QUOTA_SQL: &str = "SELECT COALESCE(q.concurrent_jobs, 3)::bigint AS job_li
                     LEFT JOIN api_quotas q ON q.tenant_id=t.id
                     LEFT JOIN jobs j ON j.tenant_id=t.id AND j.status IN ('PENDING','RUNNING')
                     WHERE t.id=$1 GROUP BY q.concurrent_jobs, q.queued_jobs";
-const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 #[derive(Debug, Clone)]
 pub struct JobRequest {
@@ -91,30 +90,7 @@ pub(crate) const POPULATED_VERSION_COLUMNS: &str = "v.id,
                               false) AS is_untouched_start";
 
 fn lease_token() -> String {
-    let mut random = Vec::with_capacity(48);
-    for _ in 0..3 {
-        random.extend_from_slice(Uuid::new_v4().as_bytes());
-    }
-    random.retain({
-        let mut index = 0usize;
-        move |_| {
-            let keep = !matches!(index % 16, 6 | 8);
-            index += 1;
-            keep
-        }
-    });
-    random.truncate(32);
-    let mut token = String::with_capacity(43);
-    for chunk in random.chunks(3) {
-        let bits = chunk.iter().enumerate().fold(0u32, |bits, (index, byte)| {
-            bits | u32::from(*byte) << (16 - 8 * index)
-        });
-        for position in 0..=chunk.len() {
-            let sextet = (bits >> (18 - 6 * position)) & 0x3f;
-            token.push(char::from(BASE64_URL[sextet as usize]));
-        }
-    }
-    token
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 async fn lock_tenant(transaction: &TenantTransaction, tenant_id: &str) -> ServiceResult<bool> {
@@ -573,12 +549,12 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn lease_tokens_are_unpadded_url_safe_and_unique() {
+    fn lease_tokens_are_url_safe_and_unique() {
         let tokens: HashSet<String> = (0..256).map(|_| lease_token()).collect();
         assert_eq!(tokens.len(), 256);
         for token in &tokens {
-            assert_eq!(token.len(), 43);
-            assert!(token.bytes().all(|byte| BASE64_URL.contains(&byte)));
+            assert_eq!(token.len(), 64);
+            assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
         }
     }
 }

@@ -1,7 +1,7 @@
 namespace dv.dataviz_server
 
-priv fn remember(mut table: VersionTable<u64>, tenant: str, version: str, revision: str, value: u64) {
-    drop_entry(keep_version(mut table, VersionEntry<u64> { tenant: tenant.clone(), version: version.clone(), revision: revision.clone(), value: std.sync.Shared.new<u64>(value) }))
+priv fn remember(mut table: VersionTable<u64>, tenant: str, version: str, revision: str, value: u64, weight: u64) {
+    drop_entries(keep_version(mut table, VersionEntry<u64> { tenant: tenant.clone(), version: version.clone(), revision: revision.clone(), weight, value: std.sync.Shared.new<u64>(value) }))
 }
 
 priv fn reused(mut table: VersionTable<u64>, tenant: str, version: str, revision: str) -> Option<u64> {
@@ -17,20 +17,102 @@ priv fn reused(mut table: VersionTable<u64>, tenant: str, version: str, revision
 
 test "only the same revision of the same tenant is reused" {
     let table = new_table<u64>()
-    remember(mut table, "a", "v", "1", 10)
+    remember(mut table, "a", "v", "1", 10, 1)
     assert reused(mut table, "a", "v", "1") == .Some(10)
     assert reused(mut table, "b", "v", "1").is_none()
     assert reused(mut table, "a", "v", "2").is_none()
-    remember(mut table, "a", "v", "2", 20)
+    remember(mut table, "a", "v", "2", 20, 1)
     assert reused(mut table, "a", "v", "1").is_none()
-    for n in 1..MAX_VERSIONS { remember(mut table, "a", "v$n", "1", n) }
+    for n in 1..MAX_VERSIONS { remember(mut table, "a", "v$n", "1", n, 1) }
     assert reused(mut table, "a", "v", "2") == .Some(20)
-    remember(mut table, "a", "last", "1", 0)
+    remember(mut table, "a", "last", "1", 0, 1)
     assert reused(mut table, "a", "v1", "1").is_none()
     assert reused(mut table, "a", "v", "2").is_some()
     assert table.entries.len() == MAX_VERSIONS
     let VersionTable { entries } = move table
-    for entry in move entries { drop_entry(move entry) }
+    drop_entries(move entries)
+}
+
+test "versions are kept by weight and the newest one always stays" {
+    let table = new_table<u64>()
+    for n in 0..8u64 { remember(mut table, "a", "v$n", "1", n, 1) }
+    assert reused(mut table, "a", "v0", "1") == .Some(0)
+    remember(mut table, "a", "half", "1", 1, MAX_WEIGHT / 2)
+    remember(mut table, "a", "rest", "1", 2, MAX_WEIGHT / 2)
+    assert table.entries.len() == 2
+    remember(mut table, "a", "more", "1", 3, 1)
+    assert reused(mut table, "a", "half", "1").is_none()
+    assert reused(mut table, "a", "rest", "1") == .Some(2)
+    remember(mut table, "a", "wide", "1", 4, MAX_WEIGHT + 1)
+    assert table.entries.len() == 1
+    assert reused(mut table, "a", "wide", "1") == .Some(4)
+    remember(mut table, "a", "wide", "2", 5, 1)
+    remember(mut table, "a", "small", "1", 6, 1)
+    assert reused(mut table, "a", "wide", "2") == .Some(5)
+    let VersionTable { entries } = move table
+    drop_entries(move entries)
+}
+
+test "documents weigh their text and structure" {
+    assert json_weight(json("[1,\"abc\",null]")?) == 388
+    assert json_weight(json("{\"key\":true}")?) == 291
+}
+
+priv fn sample_binding(tag: str) -> dv.service_query.SnapshotBinding {
+    dv.service_query.SnapshotBinding {
+        runtime_revision: tag.clone(), checksum: .Some(tag.clone()), dataset_binding_sha256: .Some("digest"), binding_identity: std.json.Value.Null, snapshot: .None,
+    }
+}
+
+priv fn held_checksum(tenant: str, version: str, datasource: str, revision: str) -> Option<str> needs { VersionCache } {
+    match move VersionCache.binding(tenant, version, datasource, revision) {
+        .None => .None
+        .Some(held) => {
+            let found: Option<dv.service_query.SnapshotBinding> = held.with { binding => binding.clone() }
+            std.sync.Shared.release(move held)
+            let checksum: Option<str> = .None
+            if found is .Some(binding) { checksum = binding.checksum.clone() }
+            checksum
+        }
+    }
+}
+
+test "a bound snapshot is served again only for its own table and revision" {
+    provide { VersionCache.Memory } {
+        std.sync.Shared.release(VersionCache.keep_binding("t", "v", "orders", "1", 1, sample_binding("orders:1")))
+        std.sync.Shared.release(VersionCache.keep_binding("t", "v", "returns", "1", 1, sample_binding("returns:1")))
+        assert held_checksum("t", "v", "orders", "1") == .Some("orders:1")
+        assert held_checksum("t", "v", "returns", "1") == .Some("returns:1")
+        assert held_checksum("t", "v", "orders", "2").is_none()
+        assert held_checksum("t", "v", "unbound", "1").is_none()
+        assert held_checksum("u", "v", "orders", "1").is_none()
+        std.sync.Shared.release(VersionCache.keep_binding("t", "v", "orders", "2", 1, sample_binding("orders:2")))
+        assert held_checksum("t", "v", "orders", "1").is_none()
+        assert held_checksum("t", "v", "returns", "1") == .Some("returns:1")
+        assert held_checksum("t", "v", "orders", "2") == .Some("orders:2")
+    }
+}
+
+test "related tables are recalled together only when every one is remembered" {
+    provide { VersionCache.Memory } {
+        assert recalled_binding("t", "v", "orders", "1").is_none()
+        assert remembered_bindings("t", "v", ["orders"], "1").is_none()
+        std.sync.Shared.release(VersionCache.keep_binding("t", "v", "orders", "1", 1, sample_binding("orders")))
+        match move remembered_bindings("t", "v", ["orders"], "1") {
+            .None => { assert false }
+            .Some(bindings) => { assert bindings.len() == 1 && bindings[0].checksum == .Some("orders") }
+        }
+        assert remembered_bindings("t", "v", ["orders", "returns"], "1").is_none()
+        assert remembered_bindings("t", "v", ["orders"], "2").is_none()
+        std.sync.Shared.release(VersionCache.keep_binding("t", "v", "returns", "1", 1, sample_binding("returns")))
+        match move remembered_bindings("t", "v", ["orders", "returns"], "1") {
+            .None => { assert false }
+            .Some(bindings) => {
+                assert bindings.len() == 2
+                assert bindings[0].checksum == .Some("orders") && bindings[1].checksum == .Some("returns")
+            }
+        }
+    }
 }
 
 priv fn viewer() -> dv.service_core.Principal needs { std.sys.Clock } {
@@ -50,7 +132,7 @@ priv fn read_as(held: std.sync.Shared<dv.service_query.LoadedVersion>, who: Opti
 test "an unchanged version is parsed once and still checks the viewer" {
     let secured = json(r#"{"semantic_model":{"entities":[{"name":"fact","fields":[{"name":"owner"}]}],"rls_intents":[{"entity":"fact","roles":["owners"],"expression":{"kind":"binary","op":"eq","children":[{"kind":"field_ref","name":"owner"},{"kind":"principal"}]}}]},"runtime_revision":"1"}"#)?
     provide { std.sys.Clock.Fixed, VersionCache.Memory } {
-        std.sync.Shared.release(VersionCache.keep_loaded("tenant", "v1", "1", dv.service_query.LoadedVersion.new(move secured)))
+        std.sync.Shared.release(VersionCache.keep_loaded("tenant", "v1", "1", 1, dv.service_query.LoadedVersion.new(move secured)))
         for _ in 0..3 {
             let .Some(held) = VersionCache.loaded("tenant", "v1", "1") else { return }
             assert held.strong_count() == 2

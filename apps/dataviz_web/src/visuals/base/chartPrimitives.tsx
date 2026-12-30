@@ -1,5 +1,5 @@
 import React from 'react';
-import type { InterpretedRole, InterpretedVisual, Scalar } from '../../runtime/types';
+import type { AxisRangeLook, InterpretedRole, InterpretedVisual, Scalar } from '../../runtime/types';
 import { columnForRef, dateText, formatAxisValue, formatScalar } from './data';
 import { FALLBACK_PLOT, useMeasuredSize } from './measuredSize';
 import { markTooltip } from './markTooltip';
@@ -26,11 +26,25 @@ export function visualSid(name: string): string {
 
 export function useVisualMeta(visual: { name: string; title: string | null }) {
   const frame = useMeasuredSize();
+  const focusCarry = React.useRef<{ hadFocus: boolean; node: HTMLElement | null }>({ hadFocus: false, node: null });
+  const ref = React.useCallback((node: HTMLElement | null) => {
+    const previous = focusCarry.current.node;
+    if (node === null && previous?.contains(document.activeElement)) {
+      focusCarry.current.hadFocus = true;
+    } else if (node && focusCarry.current.hadFocus) {
+      focusCarry.current.hadFocus = false;
+      if (document.activeElement === document.body) {
+        parkContainer(node.querySelector('svg, [role="group"], [role="grid"], table') ?? node);
+      }
+    }
+    focusCarry.current.node = node;
+    frame.ref(node);
+  }, [frame.ref]);
   const typeScale = typeScaleFor(frame.width, frame.height);
   const heading = frame.measured ? headingFont(typeScale) * HEADING_LINE + frameGap(typeScale) : 0;
   return {
     height: Math.max(24, frame.height - heading),
-    ref: frame.ref,
+    ref,
     sid: visualSid(visual.name),
     title: displayTitle(visual.title ?? '', visual.name),
     typeScale,
@@ -54,26 +68,549 @@ export function roleColumn(role: InterpretedRole | undefined): Scalar[] {
   return role ? columnForRef(role.ref, role.data) : [];
 }
 
+export interface SelectAttrsOptions {
+  readonly key?: string;
+  readonly pressed?: boolean;
+  readonly rawLabel?: boolean;
+  readonly selected?: boolean;
+  readonly x?: number;
+  readonly y?: number;
+}
+
 export function selectAttrs(
   onSelect: (() => void) | undefined,
   label: Scalar,
-  withKeyboard = true,
+  options?: SelectAttrsOptions,
 ): Record<string, unknown> {
   if (!onSelect) {return {};}
+  const text = String(label);
   return {
-    'aria-label': `${tr('Seleccionar', 'Select')} ${String(label)}`,
+    'aria-label': options?.rawLabel ? text : `${tr('Seleccionar', 'Select')} ${text}`,
+    ...(options?.pressed !== undefined && { 'aria-pressed': options.pressed }),
+    'data-dv-mark': options?.key ?? text,
+    ...(options?.selected && { 'data-dv-selected': 'true' }),
+    ...(options?.x !== undefined && { 'data-dv-x': options.x }),
+    ...(options?.y !== undefined && { 'data-dv-y': options.y }),
     onClick: onSelect,
-    ...(withKeyboard
-      ? {
-          onKeyDown: (e: React.KeyboardEvent) => {
-            if (e.key === 'Enter' || e.key === ' ') {onSelect();}
-          },
-        }
-      : {}),
+    onKeyDown: (e: React.KeyboardEvent) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        if (!e.repeat) {onSelect();}
+      }
+    },
     role: 'button',
     style: { cursor: 'pointer' },
     tabIndex: 0,
   };
+}
+
+type MarkElement = HTMLElement | SVGElement;
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const NAV_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']);
+
+function markList(container: Element): MarkElement[] {
+  return [...container.querySelectorAll<MarkElement>('[data-dv-mark]')];
+}
+
+function markIdentity(marks: readonly MarkElement[], mark: MarkElement): [string, number] {
+  const key = mark.dataset.dvMark ?? '';
+  let occ = 0;
+  for (const item of marks) {
+    if (item === mark) {break;}
+    if (item.dataset.dvMark === key) {occ += 1;}
+  }
+  return [key, occ];
+}
+
+function findByIdentity(marks: readonly MarkElement[], key: string | null, occ: number): MarkElement | undefined {
+  if (key === null) {return undefined;}
+  const matches = marks.filter((mark) => mark.dataset.dvMark === key);
+  return matches[occ] ?? matches[0];
+}
+
+function preferredMark(marks: readonly MarkElement[], lastKey: string | null, lastOcc: number): MarkElement | undefined {
+  const last = findByIdentity(marks, lastKey, lastOcc);
+  return (last?.dataset.dvSelected === 'true' ? last : undefined)
+    ?? marks.find((mark) => mark.dataset.dvSelected === 'true')
+    ?? last
+    ?? marks[0];
+}
+
+function setRovingTabIndex(marks: readonly MarkElement[], active: MarkElement | undefined): void {
+  for (const mark of marks) {
+    const next = mark === active ? '0' : '-1';
+    if (mark.getAttribute('tabindex') !== next) {
+      mark.setAttribute('tabindex', next);
+    }
+  }
+}
+
+function focusElement(element: Element): void {
+  (element as HTMLElement).focus({ preventScroll: true });
+}
+
+function stickyHeaderBottom(container: Element, target: Element, frameTop: number): number {
+  const thead = container.querySelector('thead');
+  if (!thead || thead.contains(target)) {return frameTop;}
+  let bottom = frameTop;
+  const measure = (element: Element) => {
+    if (getComputedStyle(element).position === 'sticky') {
+      bottom = Math.max(bottom, element.getBoundingClientRect().bottom);
+    }
+  };
+  measure(thead);
+  for (const cell of thead.querySelectorAll('th')) {measure(cell);}
+  return bottom;
+}
+
+function revealInScrollFrame(target: Element, container: Element, scroller: HTMLElement): void {
+  const frameRect = scroller.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  if (frameRect.height > 0 && targetRect.height > 0) {
+    const scaleY = scroller.offsetHeight > 0 ? frameRect.height / scroller.offsetHeight : 1;
+    const viewTop = frameRect.top + scroller.clientTop * scaleY;
+    const viewBottom = scroller.clientHeight > 0 ? viewTop + scroller.clientHeight * scaleY : frameRect.bottom;
+    const topLimit = stickyHeaderBottom(container, target, viewTop);
+    if (targetRect.top < topLimit) {
+      scroller.scrollTop = Math.max(0, scroller.scrollTop - Math.ceil((topLimit - targetRect.top) / scaleY - 1e-6));
+    } else if (targetRect.bottom > viewBottom) {
+      scroller.scrollTop += Math.ceil((targetRect.bottom - viewBottom) / scaleY - 1e-6);
+    }
+  } else if (typeof (target as HTMLElement).scrollIntoView === 'function') {
+    (target as HTMLElement).scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  if (frameRect.width > 0 && targetRect.width > 0) {
+    const scaleX = scroller.offsetWidth > 0 ? frameRect.width / scroller.offsetWidth : 1;
+    const viewLeft = frameRect.left + scroller.clientLeft * scaleX;
+    const viewRight = scroller.clientWidth > 0 ? viewLeft + scroller.clientWidth * scaleX : frameRect.right;
+    if (targetRect.left < viewLeft) {
+      scroller.scrollLeft = Math.max(0, scroller.scrollLeft - Math.ceil((viewLeft - targetRect.left) / scaleX - 1e-6));
+    } else if (targetRect.right > viewRight) {
+      scroller.scrollLeft += Math.ceil((targetRect.right - viewRight) / scaleX - 1e-6);
+    }
+  }
+}
+
+function parkContainer(container: Element): void {
+  if (!container.hasAttribute('tabindex')) {
+    container.setAttribute('tabindex', '-1');
+    container.addEventListener('blur', () => container.removeAttribute('tabindex'), { once: true });
+  }
+  focusElement(container);
+}
+
+interface GridCoord {
+  readonly mark: MarkElement;
+  readonly x: number;
+  readonly xEnd: number;
+  readonly y: number;
+}
+
+function gridCoords(marks: readonly MarkElement[]): GridCoord[] | null {
+  const coords: GridCoord[] = [];
+  for (const mark of marks) {
+    const x = mark.dataset.dvX;
+    const y = mark.dataset.dvY;
+    if (x === undefined || y === undefined) {return null;}
+    const start = Number(x);
+    const span = Math.max(1, (mark as HTMLTableCellElement).colSpan || 1);
+    coords.push({ mark, x: start, xEnd: start + span - 1, y: Number(y) });
+  }
+  return coords;
+}
+
+function spanGap(a: { x: number; xEnd: number }, b: { x: number; xEnd: number }): number {
+  return a.xEnd < b.x ? b.x - a.xEnd : b.xEnd < a.x ? a.x - b.xEnd : 0;
+}
+
+function nearestMark(
+  marks: readonly MarkElement[],
+  lastIndex: number,
+  lastCoord: { x: number; xEnd: number; y: number } | null,
+  lastY: number | null,
+): MarkElement | undefined {
+  if (marks.length === 0) {return undefined;}
+  if (lastCoord) {
+    const coords = gridCoords(marks);
+    if (coords) {
+      return [...coords].sort((a, b) => (
+        Math.abs(a.y - lastCoord.y) - Math.abs(b.y - lastCoord.y)
+        || spanGap(a, lastCoord) - spanGap(b, lastCoord)
+        || Math.abs(a.x - lastCoord.x) - Math.abs(b.x - lastCoord.x)
+      ))[0]?.mark;
+    }
+  }
+  if (lastY !== null) {
+    let best: MarkElement | undefined;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (const mark of marks) {
+      const y = mark.dataset.dvY;
+      if (y === undefined) {best = undefined; break;}
+      const dist = Math.abs(Number(y) - lastY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = mark;
+      }
+    }
+    if (best) {return best;}
+  }
+  return marks[Math.max(0, Math.min(marks.length - 1, lastIndex))];
+}
+
+function nextInGrid(
+  grid: readonly GridCoord[],
+  here: { x: number; xEnd: number; y: number },
+  key: string,
+  ctrlKey: boolean,
+  rowHomeEnd: boolean,
+): MarkElement | undefined {
+  if (key === 'Home') {
+    if (ctrlKey || !rowHomeEnd) {return grid[0]?.mark;}
+    return grid.filter((item) => item.y === here.y).sort((a, b) => a.x - b.x)[0]?.mark;
+  }
+  if (key === 'End') {
+    if (ctrlKey || !rowHomeEnd) {return grid[grid.length - 1]?.mark;}
+    return grid.filter((item) => item.y === here.y).sort((a, b) => b.x - a.x)[0]?.mark;
+  }
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    const dir = key === 'ArrowRight' ? 1 : -1;
+    return grid
+      .filter((item) => item.y === here.y && (item.x - here.x) * dir > 0)
+      .sort((a, b) => (a.x - b.x) * dir)[0]?.mark;
+  }
+  if (key === 'ArrowUp' || key === 'ArrowDown') {
+    const dir = key === 'ArrowDown' ? 1 : -1;
+    return grid
+      .filter((item) => spanGap(item, here) === 0 && (item.y - here.y) * dir > 0)
+      .sort((a, b) => (a.y - b.y) * dir || Math.abs(a.x - here.x) - Math.abs(b.x - here.x))[0]?.mark
+      ?? grid
+        .filter((item) => (item.y - here.y) * dir > 0)
+        .sort((a, b) => (a.y - b.y) * dir || spanGap(a, here) - spanGap(b, here) || Math.abs(a.x - here.x) - Math.abs(b.x - here.x))[0]?.mark;
+  }
+  return undefined;
+}
+
+function nextMark(
+  marks: readonly MarkElement[],
+  current: MarkElement,
+  key: string,
+  ctrlKey: boolean,
+  isTable: boolean,
+): MarkElement | undefined {
+  const index = marks.indexOf(current);
+  if (index === -1 || marks.length === 0) {return undefined;}
+  const coords = gridCoords(marks);
+  const is2d = coords !== null && (isTable || (
+    new Set(coords.map((coord) => coord.x)).size > 1
+    && new Set(coords.map((coord) => coord.y)).size > 1
+  ));
+  if (is2d) {
+    return nextInGrid(coords, coords[index], key, ctrlKey, isTable);
+  }
+  if (key === 'Home') {return marks[0];}
+  if (key === 'End') {return marks[marks.length - 1];}
+  const delta = key === 'ArrowRight' || key === 'ArrowDown' ? 1 : -1;
+  return marks[Math.max(0, Math.min(marks.length - 1, index + delta))];
+}
+
+export interface ChartMarksOptions {
+  readonly defaultRole?: string;
+  readonly descId?: string;
+  readonly hint?: string;
+  readonly hintId: string;
+  readonly label?: string;
+  readonly labelId?: string;
+  readonly onEdge?: (direction: 'up' | 'down' | 'home' | 'end') => boolean;
+  readonly scrollRef?: React.RefObject<HTMLElement | null>;
+}
+
+export function useChartMarks(ref: React.RefObject<Element | null>, options: ChartMarksOptions): void {
+  const { defaultRole, descId, hint, hintId, label, labelId, onEdge, scrollRef } = options;
+  const latest = React.useRef<{ onEdge?: ChartMarksOptions['onEdge']; scrollRef?: ChartMarksOptions['scrollRef'] }>({});
+  latest.current = { onEdge, scrollRef };
+  const state = React.useRef<{
+    activeMark: MarkElement | null;
+    hadFocus: boolean;
+    hintNode: Element | null;
+    lastCoord: { x: number; xEnd: number; y: number } | null;
+    lastIndex: number;
+    lastKey: string | null;
+    lastOcc: number;
+    lastY: number | null;
+    lostMark: MarkElement | null;
+    pending: { ctrlKey: boolean; from?: { x: number; xEnd: number; y: number }; key: string } | null;
+  }>({ activeMark: null, hadFocus: false, hintNode: null, lastCoord: null, lastIndex: 0, lastKey: null, lastOcc: 0, lastY: null, lostMark: null, pending: null });
+  const bound = React.useRef<{ cleanup: () => void; listen: Element; node: Element } | null>(null);
+
+  React.useLayoutEffect(() => {
+    const container = ref.current;
+    const listenNode = (scrollRef?.current && container && scrollRef.current.contains(container) ? scrollRef.current : container) ?? null;
+    if (bound.current && (bound.current.node !== container || bound.current.listen !== listenNode)) {
+      bound.current.cleanup();
+      bound.current = null;
+      if (state.current.hintNode && (!container || !container.parentElement?.contains(state.current.hintNode))) {
+        state.current.hintNode.remove();
+        state.current.hintNode = null;
+      }
+    }
+    if (!container || !listenNode) {return;}
+    const isTable = container.tagName === 'TABLE';
+    const recordFocus = (marks: readonly MarkElement[], mark: MarkElement) => {
+      const [key, occ] = markIdentity(marks, mark);
+      const index = marks.indexOf(mark);
+      const x = mark.dataset.dvX;
+      const y = mark.dataset.dvY;
+      const lastCoord = x !== undefined && y !== undefined
+        ? { x: Number(x), xEnd: Number(x) + Math.max(1, (mark as HTMLTableCellElement).colSpan || 1) - 1, y: Number(y) }
+        : null;
+      state.current = {
+        ...state.current,
+        activeMark: mark,
+        hadFocus: true,
+        lastCoord,
+        lastIndex: index === -1 ? state.current.lastIndex : index,
+        lastKey: key,
+        lastOcc: occ,
+        lastY: y === undefined ? null : Number(y),
+        lostMark: null,
+        pending: null,
+      };
+    };
+
+    if (!bound.current) {
+      const onFocusIn = (event: Event) => {
+        const raw = event.target instanceof Element ? event.target : null;
+        const closest = raw?.closest<MarkElement>('[data-dv-mark]') ?? null;
+        if (closest && container.contains(closest) && (raw === closest || !raw?.closest('a,button,input,select,textarea'))) {
+          const marks = markList(container);
+          recordFocus(marks, closest);
+          setRovingTabIndex(marks, closest);
+        } else if (event.target === container) {
+          state.current.hadFocus = true;
+          state.current.lostMark = null;
+        }
+      };
+
+      const onFocusOut = (event: Event) => {
+        const next = (event as FocusEvent).relatedTarget as Node | null;
+        if (next && container.contains(next)) {return;}
+        if (!next && (state.current.pending || (state.current.activeMark && !state.current.activeMark.isConnected))) {return;}
+        const departing = next ? null : state.current.activeMark;
+        state.current.hadFocus = false;
+        state.current.activeMark = null;
+        state.current.lostMark = departing;
+        if (next) {state.current.pending = null;}
+        if (departing) {
+          queueMicrotask(() => {
+            if (state.current.lostMark === departing && departing.isConnected) {
+              state.current.lostMark = null;
+              state.current.pending = null;
+            }
+          });
+        }
+        const marks = markList(container);
+        setRovingTabIndex(marks, preferredMark(marks, state.current.lastKey, state.current.lastOcc));
+      };
+
+      const onKeyDown = (event: Event) => {
+        const keyboard = event as KeyboardEvent;
+        if (!NAV_KEYS.has(keyboard.key) || keyboard.altKey || keyboard.metaKey) {return;}
+        if (keyboard.ctrlKey && keyboard.key !== 'Home' && keyboard.key !== 'End') {return;}
+        const marks = markList(container);
+        if (marks.length === 0) {return;}
+        const raw = keyboard.target instanceof Element ? keyboard.target : null;
+        const closest = raw?.closest<MarkElement>('[data-dv-mark]') ?? null;
+        const mark = closest && container.contains(closest)
+          && (raw === closest || !raw?.closest('a,button,input,select,textarea'))
+          ? closest
+          : null;
+        const scroller = latest.current.scrollRef?.current ?? null;
+        const edge = latest.current.onEdge;
+        if (mark) {
+          const has2d = mark.dataset.dvX !== undefined && mark.dataset.dvY !== undefined;
+          if (isTable && !has2d && (keyboard.key === 'ArrowLeft' || keyboard.key === 'ArrowRight')) {return;}
+          keyboard.preventDefault();
+          const hereCoord = has2d
+            ? { x: Number(mark.dataset.dvX), xEnd: Number(mark.dataset.dvX) + Math.max(1, (mark as HTMLTableCellElement).colSpan || 1) - 1, y: Number(mark.dataset.dvY) }
+            : undefined;
+          if (keyboard.key === 'Home' && (keyboard.ctrlKey || !has2d) && edge?.('home')) {
+            state.current.pending = { ctrlKey: true, from: hereCoord, key: 'Home' };
+            return;
+          }
+          if (keyboard.key === 'End' && (keyboard.ctrlKey || !has2d) && edge?.('end')) {
+            state.current.pending = { ctrlKey: true, from: hereCoord, key: 'End' };
+            return;
+          }
+          const target = nextMark(marks, mark, keyboard.key, keyboard.ctrlKey, isTable);
+          const thead = isTable ? container.querySelector('thead') : null;
+          if (keyboard.key === 'ArrowUp' && !thead?.contains(mark) && (!target || Boolean(thead?.contains(target))) && edge?.('up')) {
+            state.current.pending = { ctrlKey: false, from: hereCoord, key: 'ArrowUp' };
+            return;
+          }
+          if (keyboard.key === 'ArrowDown' && (!target || target === mark) && edge?.('down')) {
+            state.current.pending = { ctrlKey: false, from: hereCoord, key: 'ArrowDown' };
+            return;
+          }
+          if (target && target !== mark) {
+            recordFocus(marks, target);
+            setRovingTabIndex(marks, target);
+            focusElement(target);
+            if (scroller) {revealInScrollFrame(target, container, scroller);}
+          }
+        } else if (keyboard.target === container || keyboard.target === scroller) {
+          keyboard.preventDefault();
+          if (keyboard.key === 'Home' && edge?.('home')) {
+            state.current.pending = { ctrlKey: true, key: 'Home' };
+            return;
+          }
+          if (keyboard.key === 'End' && edge?.('end')) {
+            state.current.pending = { ctrlKey: true, key: 'End' };
+            return;
+          }
+          const target = keyboard.key === 'End' || keyboard.key === 'ArrowLeft' || keyboard.key === 'ArrowUp'
+            ? marks[marks.length - 1]
+            : preferredMark(marks, state.current.lastKey, state.current.lastOcc);
+          if (target) {
+            recordFocus(marks, target);
+            setRovingTabIndex(marks, target);
+            focusElement(target);
+            if (scroller) {revealInScrollFrame(target, container, scroller);}
+          }
+        }
+      };
+
+      if (container.namespaceURI === SVG_NS) {container.setAttribute('tabindex', '-1');}
+      container.addEventListener('focusin', onFocusIn);
+      container.addEventListener('focusout', onFocusOut);
+      listenNode.addEventListener('keydown', onKeyDown);
+      bound.current = {
+        cleanup: () => {
+          container.removeEventListener('focusin', onFocusIn);
+          container.removeEventListener('focusout', onFocusOut);
+          listenNode.removeEventListener('keydown', onKeyDown);
+        },
+        listen: listenNode,
+        node: container,
+      };
+    }
+
+    const marks = markList(container);
+    const isSvg = container.namespaceURI === SVG_NS;
+    const hintText = hint ?? (isTable
+      ? tr('Usa las flechas para moverte entre celdas.', 'Use arrow keys to move between cells.')
+      : tr('Usa las flechas para moverte entre puntos.', 'Use arrow keys to move between points.'));
+    let hintNode = state.current.hintNode?.isConnected ? state.current.hintNode
+      : container.querySelector(`:scope > [data-dv-nav-hint="true"]`);
+    if (!hintNode && isTable && container.previousElementSibling?.matches('[data-dv-nav-hint="true"]')) {
+      hintNode = container.previousElementSibling;
+    }
+
+    if (marks.length > 0) {
+      if (!isTable) {container.setAttribute('role', 'group');}
+      if (labelId) {
+        container.setAttribute('aria-labelledby', labelId);
+      } else if (label) {
+        container.setAttribute('aria-label', label);
+      }
+      if (!hintNode) {
+        if (isSvg) {
+          const created = document.createElementNS(SVG_NS, 'desc');
+          created.dataset.dvNavHint = 'true';
+          container.prepend(created);
+          hintNode = created;
+        } else {
+          const created = document.createElement('span');
+          created.dataset.dvNavHint = 'true';
+          created.className = 'sr-only';
+          if (isTable) {container.before(created);} else {container.prepend(created);}
+          hintNode = created;
+        }
+      }
+      state.current.hintNode = hintNode;
+      hintNode.id = hintId;
+      if (hintNode.textContent !== hintText) {hintNode.textContent = hintText;}
+      container.setAttribute('aria-describedby', descId ? `${descId} ${hintId}` : hintId);
+    } else {
+      if (!isTable) {
+        if (defaultRole) {container.setAttribute('role', defaultRole);}
+        else {container.removeAttribute('role');}
+      }
+      if (labelId) {
+        container.setAttribute('aria-labelledby', descId ? `${labelId} ${descId}` : labelId);
+      }
+      if (hintNode) {
+        hintNode.remove();
+        state.current.hintNode = null;
+      }
+      container.removeAttribute('aria-describedby');
+    }
+
+    const active = document.activeElement;
+    const liveMark = active instanceof Element && container.contains(active) && active.matches('[data-dv-mark]')
+      ? active as MarkElement
+      : null;
+    const recycled = liveMark !== null
+      && liveMark === state.current.activeMark
+      && state.current.lastKey !== null
+      && liveMark.dataset.dvMark !== state.current.lastKey;
+    const removed = Boolean(state.current.lostMark && !state.current.lostMark.isConnected);
+    if (removed) {state.current.lostMark = null;}
+
+    if (state.current.pending && marks.length > 0) {
+      const { ctrlKey, from, key } = state.current.pending;
+      state.current.pending = null;
+      let target: MarkElement | undefined;
+      if (key === 'Home' && ctrlKey) {
+        target = marks[0];
+      } else if (key === 'End' && ctrlKey) {
+        target = marks[marks.length - 1];
+      } else {
+        const origin = (liveMark && !recycled ? liveMark : findByIdentity(marks, state.current.lastKey, state.current.lastOcc)) ?? null;
+        if (origin) {
+          target = nextMark(marks, origin, key, ctrlKey, isTable);
+        } else if (from) {
+          const coords = gridCoords(marks);
+          if (coords) {target = nextInGrid(coords, from, key, ctrlKey, isTable);}
+        }
+      }
+      target ??= isTable ? nearestMark(marks, state.current.lastIndex, state.current.lastCoord, state.current.lastY) : undefined;
+      if (target) {
+        recordFocus(marks, target);
+        setRovingTabIndex(marks, target);
+        focusElement(target);
+        const scroller = latest.current.scrollRef?.current ?? null;
+        if (scroller) {revealInScrollFrame(target, container, scroller);}
+        return;
+      }
+    }
+
+    if (liveMark && !recycled) {
+      recordFocus(marks, liveMark);
+      setRovingTabIndex(marks, liveMark);
+    } else if (recycled || removed || (state.current.hadFocus && (!state.current.activeMark?.isConnected || active === document.body || active === container))) {
+      const equiv = findByIdentity(marks, state.current.lastKey, state.current.lastOcc)
+        ?? (isTable ? nearestMark(marks, state.current.lastIndex, state.current.lastCoord, state.current.lastY) : undefined);
+      if (equiv) {
+        recordFocus(marks, equiv);
+        setRovingTabIndex(marks, equiv);
+        focusElement(equiv);
+      } else {
+        setRovingTabIndex(marks, preferredMark(marks, null, 0));
+        state.current.activeMark = null;
+        parkContainer(container);
+      }
+    } else {
+      setRovingTabIndex(marks, preferredMark(marks, state.current.lastKey, state.current.lastOcc));
+    }
+  });
+
+  React.useEffect(() => () => {
+    bound.current?.cleanup();
+    bound.current = null;
+    state.current.hintNode?.remove();
+    state.current.hintNode = null;
+  }, []);
 }
 
 function frameStyle(typeScale: number): React.CSSProperties {
@@ -153,19 +690,20 @@ export function ChartFrame({
   children,
   ref,
 }: ChartFrameProps): React.ReactElement {
+  const svgRef = React.useRef<SVGSVGElement>(null);
+  useChartMarks(svgRef, { defaultRole: 'img', descId: `${sid}-desc`, hintId: `${sid}-hint`, labelId: `${sid}-title` });
   return (
     <section className={className} ref={ref} style={frameStyle(typeScale)} {...sectionProps}>
       <h3 id={`${sid}-heading`} style={headingStyle(typeScale)}>
-        <span style={headingTitleStyle}>{title}</span>
+        <span style={headingTitleStyle} title={title}>{title}</span>
         {note ? <span className="dv-density-note">{note}</span> : null}
       </h3>
       <svg
+        ref={svgRef}
         width="100%"
         height="100%"
         viewBox={`0 0 ${width} ${height}`}
-        role="img"
         style={chartStyle}
-        aria-labelledby={`${sid}-title ${sid}-desc`}
         {...markTooltip}
       >
         <title id={`${sid}-title`}>{title}</title>
@@ -241,20 +779,35 @@ export function niceMax(value: number): number {
   return Math.ceil(value / step) * step;
 }
 
+const isFiniteNumber = (value: number | undefined): value is number => typeof value === 'number' && Number.isFinite(value);
+
 export function axisScale(
   top: number,
   bottom: number,
   tickCount: number,
   legacyMax?: number,
+  range?: AxisRangeLook,
 ): { max: number; min: number; ticks: number[] } {
-  if (bottom >= 0 && legacyMax !== undefined) {
-    return { max: legacyMax, min: 0, ticks: Array.from({ length: tickCount }, (_, i) => (legacyMax * i) / (tickCount - 1)) };
+  const start = isFiniteNumber(range?.start) ? range.start : undefined;
+  const end = isFiniteNumber(range?.end) && (start === undefined || range.end > start) ? range.end : undefined;
+  const slots = Math.max(1, tickCount - 1);
+  const zero = range?.include_zero !== false;
+  if (zero && start === undefined && end === undefined && bottom >= 0 && legacyMax !== undefined) {
+    return { max: legacyMax, min: 0, ticks: Array.from({ length: tickCount }, (_, i) => (legacyMax * i) / slots) };
   }
-  const hi = Math.max(top, 0);
-  const step = niceStep((hi - bottom) / (tickCount - 1));
-  const min = Math.floor(bottom / step + 1e-6) * step;
-  const max = hi === 0 && bottom === 0 ? step : Math.max(0, Math.ceil(hi / step - 1e-6) * step);
-  return { max, min, ticks: Array.from({ length: Math.round((max - min) / step) + 1 }, (_, i) => Number((min + i * step).toPrecision(15))) };
+  const low = start ?? Math.min(bottom, zero ? 0 : bottom, end ?? Infinity);
+  const high = end ?? Math.max(top, zero ? 0 : top, low);
+  const step = niceStep((high - low) / slots || Math.abs(low) / slots || 1);
+  let min = start ?? Math.floor(low / step + 1e-6) * step;
+  let max = end ?? (Math.ceil(high / step - 1e-6) * step || 0);
+  if (max <= min) {
+    if (end === undefined) {max = min + step;} else {min = max - step;}
+  }
+  const first = Math.ceil(min / step - 1e-6);
+  const count = Math.floor(max / step + 1e-6) - first + 1;
+  const ticks = Array.from({ length: count < 2 ? tickCount : count }, (_, i) =>
+    Number((count < 2 ? min + ((max - min) * i) / slots : (first + i) * step).toPrecision(15)));
+  return { max, min, ticks };
 }
 
 export function isRatioRef(ref: string): boolean {
@@ -263,7 +816,7 @@ export function isRatioRef(ref: string): boolean {
 
 export function formatAxis(value: number, ref: string, fmt?: string | null): string {
   if (!fmt && isRatioRef(ref)) {return `${Math.round(value * 100)}%`;}
-  if (fmt || /(sales|revenue|amount|cost)/i.test(ref)) {return formatAxisValue(value, fmt ?? '$#,##0');}
+  if (fmt || (/(sales|revenue|amount|cost)/i.test(ref) && !/\brank\b/i.test(ref))) {return formatAxisValue(value, fmt ?? '$#,##0');}
   if (Math.abs(value) >= 100_000) {return formatAxisValue(value, '#,##0');}
   return formatScalar(Math.abs(value) >= 100 ? Math.round(value) : value);
 }

@@ -206,6 +206,31 @@ pub fn images_need_version_access(c: Client) needs { Calls } fails { Failed } {
     c.get(path, "")?.is(401, "anonymous image")?
 }
 
+pub fn power_bi_files_are_for_authors(c: Client) needs { Calls } fails { Failed } {
+    let summary = "/api/projects/p1/versions/v1/power-bi"
+    let file = "$summary/file"
+    let told = c.get(summary, "reader")?
+    told.is(200, "summary")?
+    told.equals("{\"file_name\":\"Sales.zip\",\"media_type\":\"application/zip\",\"api_path\":\"$file\",\"next_step\":\"Unzip it and open the .pbip file. In Power BI Desktop, press Refresh to load the data.\",\"notices\":[{\"code\":\"POWER_BI_EXPORT_NOTE\",\"message\":\"2 filters\"}]}")?
+    let download = c.get(file, "reader")?
+    download.is(200, "file")?
+    require(download.text == "PK-content", "file bytes")?
+    require((download.header("content-type") ?? "") == "application/zip", "file type")?
+    require((download.header("x-content-type-options") ?? "") == "nosniff", "file sniffing")?
+    require((download.header("content-disposition") ?? "") == "attachment; filename=\"Sales.zip\"", "file name")?
+    for path in [summary.clone(), file] {
+        World.edit({ mut seen => { seen.revoke_at = seen.grant_reads + 2 } })
+        c.get(path, "reader")?.error(403, "ACCESS_DENIED")?
+        c.get(path.replace("/p1/", "/p2/"), "reader")?.error(403, "ACCESS_DENIED")?
+        c.get(path, "foreign")?.error(403, "ACCESS_DENIED")?
+        c.get(path, "")?.is(401, "anonymous file")?
+        c.get("$path?format=pbit", "reader")?.error(400, "INVALID_POWER_BI_EXPORT")?
+        let refused = c.get(path.replace("/v1/", "/v2/"), "reader")?
+        refused.error(409, "POWER_BI_EXPORT_ROW_SECURITY")?
+        require(dv.service_http.text_of(refused.json(), "detail") == "This dashboard limits rows.", "refusal reason")?
+    }
+}
+
 pub fn a_missing_page_is_not_denied(c: Client) needs { Calls } fails { Failed } {
     c.get("$RUNTIME?page=missing", "reader")?.error(404, "RESOURCE_NOT_FOUND")?
     c.get("/api/versions/hidden/runtime?page=missing", "reader")?.error(403, "ACCESS_DENIED")?
@@ -280,9 +305,19 @@ pub fn history_cursors_are_scoped(c: Client) needs { Calls } fails { Failed } {
 }
 
 pub fn authoring_needs_scope_and_permission(c: Client) needs { Calls } fails { Failed } {
+    let path = "/api/projects/p1/authoring"
+    let full = c.get(path, "reader")?
+    require(full.text.contains("history") && full.text.contains("presentation"), "full authoring response")?
+    for query in ["part=unknown", "part=semantic&part=semantic"] {
+        c.get("$path?$query", "reader")?.error(400, "INVALID_AUTHORING_READ")?
+    }
+    c.get("$path?part=semantic", "reader")?.equals(r#"{"head":{"id":"v2","version_number":2,"checksum":"sum","semantic":{"metrics":[]}}}"#)?
+    World.edit({ mut seen => { seen.revoke_at = seen.grant_reads + 2 } })
+    c.get("$path?part=semantic", "reader")?.error(403, "ACCESS_DENIED")?
     let access = c.get("/api/projects/p1/access", "reader")?
     access.is(200, "project access")?
-    access.equals(r#"{"schema_version":"1.0","project_id":"p1","project_name":"Project","principal":{"id":"user-1","tenant_id":"tenant-alpha","organization_id":"tenant-alpha"},"permissions":["consume","read"]}"#)?
+    access.equals(r#"{"schema_version":"1.0","project_id":"p1","project_name":"Project","principal":{"id":"user-1","tenant_id":"tenant-alpha","organization_id":"tenant-alpha"},"permissions":["consume","read"],"published_version_id":"v1"}"#)?
+    require(!c.get("/api/projects/p2/access", "reader")?.text.contains("published_version_id"), "an unpublished project names no version")?
     for (project, token) in [("p1", "foreign"), ("missing", "reader")] {
         let denied = c.get("/api/projects/$project/access", token)?
         denied.is(403, "project access denied")?
@@ -293,7 +328,11 @@ pub fn authoring_needs_scope_and_permission(c: Client) needs { Calls } fails { F
     c.post(DRAFT.replace("p1", "p2"), "writer", input)?.error(403, "ACCESS_DENIED")?
     c.send("POST", DRAFT, "writer", "{", [])?.error(400, "INVALID_IDEMPOTENCY_KEY")?
     c.post(DRAFT, "writer", input.replace("\"metric\"", "\"unknown\""))?.error(400, "INVALID_AUTHORING_REQUEST")?
+    let reads = World.seen().grant_reads
     c.post(DRAFT, "writer", input)?.is(201, "draft")?
+    require(World.seen().grant_reads == reads + 1, "draft permissions come from one grant read")?
+    World.edit({ mut seen => { seen.revoke_at = seen.grant_reads + 1 } })
+    c.post(DRAFT, "writer", input)?.error(403, "ACCESS_DENIED")?
     require(World.seen().writes == 1, "draft writes")?
 }
 
@@ -313,6 +352,18 @@ pub fn jobs_stay_in_their_project(c: Client) needs { Calls } fails { Failed } {
         let res = c.post("/api/jobs/job-1/cancel", "runner", "{}")?
         require(dv.service_http.text_of(res.json(), "status") == "CANCELLED", "cancelled job")?
     }
+}
+
+pub fn a_moved_import_is_replayed(c: Client) needs { Calls } fails { Failed } {
+    let common = "\"source_name\":\"demo.pbix\",\"source_kind\":\"power_bi\""
+    let moved = "{$common,\"source_key\":\"tenant-alpha/uploads/p1/c6c289e49e9c05b2145860387b73bcb18df43fb09a1e4a4a9713c76c88bb541b/imported.pbix\"}"
+    let shared = "{$common,\"source_key\":\"tenant-alpha/uploads/p1/imported.pbix\"}"
+    c.post(SUBMIT, "runner", moved)?.error(403, "ACCESS_DENIED")?
+    let replayed = c.post(SUBMIT, "runner", moved)?
+    replayed.is(200, "a replay after the import")?
+    require(dv.service_http.text_of(replayed.json(), "version_id") == "import-job-1", "the replayed job names its new version")?
+    c.post(SUBMIT, "runner", shared)?.error(403, "ACCESS_DENIED")?
+    c.post("/api/projects/p1/versions/v2/jobs", "runner", moved)?.error(403, "ACCESS_DENIED")?
 }
 
 pub fn planner_rejections_are_isolated(c: Client) needs { Calls } fails { Failed } {

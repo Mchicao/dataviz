@@ -149,19 +149,15 @@ fn write_parquet(path: &std::path::Path, table: &sources::TypedTable) -> Service
     Ok(())
 }
 
-fn read_parquet_batches(paths: &[std::path::PathBuf]) -> ServiceResult<Vec<RecordBatch>> {
-    let mut batches = Vec::new();
-    for path in paths {
-        let file = File::open(path).map_err(ServiceError::internal)?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-            .map_err(ServiceError::internal)?
-            .build()
-            .map_err(ServiceError::internal)?;
-        for batch in reader {
-            batches.push(batch.map_err(ServiceError::internal)?);
-        }
-    }
-    Ok(batches)
+fn parquet_batches(
+    path: &std::path::Path,
+) -> ServiceResult<impl Iterator<Item = ServiceResult<RecordBatch>>> {
+    let file = File::open(path).map_err(ServiceError::internal)?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(ServiceError::internal)?
+        .build()
+        .map_err(ServiceError::internal)?;
+    Ok(reader.map(|batch| batch.map_err(ServiceError::internal)))
 }
 
 #[async_trait]
@@ -198,23 +194,29 @@ impl sources::SnapshotStorage for Snapshots {
         })
     }
 
-    async fn load(
+    async fn stored_digest(
         &self,
         tenant_id: &str,
         manifest: &sources::DatasetManifest,
-        dataset_name: &str,
         manifest_sha256: &str,
-    ) -> ServiceResult<sources::TypedTable> {
+        schema: &[sources::PhysicalField],
+    ) -> ServiceResult<(String, usize)> {
         let query_manifest = to_query_manifest(manifest);
         let staged = self
             .storage
             .stage(tenant_id, &query_manifest, manifest_sha256, true)
             .await?;
-        let schema = manifest.schema.clone();
-        let name = dataset_name.to_owned();
+        let stored = manifest.schema.clone();
+        let schema = schema.to_vec();
         tokio::task::spawn_blocking(move || {
-            let batches = read_parquet_batches(&staged.paths)?;
-            sources::TypedTable::from_batches(name, schema, batches)
+            let batches = staged.paths.iter().flat_map(|path| {
+                let (reader, error) = match parquet_batches(path) {
+                    Ok(reader) => (Some(reader), None),
+                    Err(error) => (None, Some(Err(error))),
+                };
+                reader.into_iter().flatten().chain(error)
+            });
+            sources::stored_frames_digest(&schema, &stored, batches)
         })
         .await
         .map_err(ServiceError::internal)?

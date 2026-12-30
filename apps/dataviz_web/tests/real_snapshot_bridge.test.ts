@@ -7,13 +7,17 @@ import { renderPlan } from '../src/visuals/base/registry';
 import type { QueryResults, RenderPlan, RuntimeResults } from '../src/runtime/types';
 
 const PLAN_ROOT = resolve(process.cwd(), 'tests/fixtures/real_snapshot_bridge');
-const SNAPSHOTS = ['dimensional_flat', 'hierarchy_legacy', 'hierarchy_v2'] as const;
+const SNAPSHOTS: [string, RegExp[]][] = [
+  ['dimensional_flat', [/"dv-text-box".*Dimensional Hierarchy Example/, /"dv-card".*aria-label="Sales: 42"/]],
+  ['hierarchy_legacy', [/"dv-text-box".*Hierarchy Navigator/, /"dv-card".*aria-label="Selected Employee: 42"/, /"dv-table".*Employees.*North.*South/]],
+  ['hierarchy_v2', [/"dv-text-box".*Hierarchy Navigator v2/, /"dv-slicer".*Employee.*North.*South/, /"dv-card".*aria-label="Spend: 42"/]],
+];
 
-function readPlan(name: string): { body: RenderPlan; metadata: Record<string, unknown> } {
+function readPlan(name: string): RenderPlan {
   const payload = JSON.parse(readFileSync(resolve(PLAN_ROOT, `${name}.json`), 'utf-8')) as {
     body: RenderPlan;
   };
-  return { body: payload.body, metadata: payload.body.metadata ?? {} };
+  return payload.body;
 }
 
 function syntheticResults(plan: RenderPlan): RuntimeResults {
@@ -29,22 +33,10 @@ function syntheticResults(plan: RenderPlan): RuntimeResults {
 }
 
 describe('real Tableau snapshot -> neutral DataVIZ runtime', () => {
-  it.each(SNAPSHOTS)('renders every visual from %s without unsupported fallbacks', (name) => {
-    const { body, metadata } = readPlan(name);
-    const elements = renderPlan(body, syntheticResults(body));
-    const html = elements.map((element) => renderToString(element)).join('\n');
+  it.each(SNAPSHOTS)('draws every visual from %s with its own kind and data', (name, expected) => {
+    const plan = readPlan(name);
+    const drawn = renderPlan(plan, syntheticResults(plan)).map((element) => renderToString(element));
 
-    expect(body.visuals.length).toBeGreaterThan(0);
-    expect(new Set(body.visuals.map((visual) => visual.name)).size).toBe(body.visuals.length);
-    expect(body.interactions?.every((item) =>
-      body.visuals.some((visual) => visual.name === item.source) &&
-      body.visuals.some((visual) => visual.name === item.target),
-    )).toBe(true);
-    expect(html).not.toContain('dv-unsupported');
-    expect(html).not.toContain('Tipo de visual no soportado');
-
-    const sourceCounts = metadata.source_counts as Record<string, number>;
-    expect(sourceCounts.calculations).toBeGreaterThan(0);
-    expect(sourceCounts.worksheets).toBeGreaterThan(0);
+    expect(drawn).toEqual(expected.map((pattern) => expect.stringMatching(pattern)));
   });
 });

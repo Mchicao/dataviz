@@ -13,14 +13,16 @@ use crate::blocking::run_blocking;
 use crate::connections;
 use crate::connections::tableau::DataSourceFilter;
 use crate::dataset::Datasets;
-use crate::errors::{JobFailure, invalid_migration_input, source_security_policy_unsupported};
+use crate::dispatch::JOB_TYPE_TABLEAU_TO_PBIP;
+use crate::errors::{JobFailure, migration_input_error, source_security_policy_unsupported};
 use crate::file_sources;
 use crate::ir_compiler::{items, text};
 use crate::notices::{self, MAX_LISTED_NAMES, listed};
 use crate::paths::stem;
+use crate::pbip_export::{self, ExportOrigin, ExportedVersion};
 use crate::ports::{
-    PbipProjectBuilder, PbipProjectRequest, RuntimeFailure, RuntimeResultsMaterializer,
-    RuntimeResultsRequest, SourceAstCompiler, TableauDatasetMaterializer, TableauPackageReader,
+    PbipProjectBuilder, RuntimeFailure, RuntimeResultsMaterializer, RuntimeResultsRequest,
+    SourceAstCompiler, TableauDatasetMaterializer, TableauPackageReader,
 };
 use crate::powerbi_runtime::{EXTERNAL_SOURCE, data_unavailable, note_row_limits, warning};
 use crate::pyjson::{ASCII_JSON, CONTRACT_JSON, sorted_json};
@@ -151,8 +153,9 @@ impl JobHandler for TableauMigrationHandler {
         .await?;
         source_ast.name_after(&source_name);
         checkpoint.checkpoint(json!({"step": "source_ast"})).await?;
-        let workbook = std::fs::read_to_string(&package.workbook_path)
-            .map_err(|_| invalid_migration_input("The Tableau workbook must be UTF-8 XML."))?;
+        let workbook = std::fs::read_to_string(&package.workbook_path).map_err(|_| {
+            migration_input_error("ENCODING", "The Tableau workbook must be UTF-8 XML.")
+        })?;
         file_sources::attach(&workbook, &package.data_root, &mut source_ast);
         let mut compilation = self
             .dependencies
@@ -221,6 +224,12 @@ impl JobHandler for TableauMigrationHandler {
             &titles,
             &mut runtime_results,
         );
+        report_unformatted(
+            &source_ast,
+            &compilation.semantic_model,
+            &titles,
+            &mut runtime_results,
+        );
         report_omitted_columns(&datasets, &mut runtime_results);
         add_diagnostics(&mut runtime_results, uncounted);
         add_diagnostics(&mut runtime_results, lost);
@@ -267,6 +276,8 @@ impl JobHandler for TableauMigrationHandler {
             "not_generated_row_level_security"
         } else if cells > MAX_EXPORT_CELLS {
             "not_generated_large_data"
+        } else if job.job_type != JOB_TYPE_TABLEAU_TO_PBIP {
+            "not_requested"
         } else {
             "generated"
         };
@@ -279,29 +290,28 @@ impl JobHandler for TableauMigrationHandler {
         );
         let mut project = Vec::new();
         if export_status == "generated" {
-            let built = self
-                .dependencies
-                .projects
-                .build_project(PbipProjectRequest {
-                    semantic_model: &compilation.semantic_model,
-                    datasets: &datasets,
-                    origin: "tableau",
-                    presentation: &compilation.presentation_ir,
-                    interaction: &compilation.interaction_ir,
-                    display_name: &display_name,
-                    relationship_strategy: tableau_relationship_strategy(&source_ast, &datasets),
-                })
-                .await;
-            match built {
-                Ok(files) => {
+            let version = ExportedVersion {
+                semantic_model: &compilation.semantic_model,
+                presentation: &compilation.presentation_ir,
+                interaction: &compilation.interaction_ir,
+                render_plan: &compilation.render_plan,
+                datasets: &datasets,
+                display_name: &display_name,
+            };
+            let origin = ExportOrigin {
+                data: crate::ports::PbipData::Migration,
+                tables: None,
+                name: "tableau",
+                relationship_strategy: tableau_relationship_strategy(&source_ast, &datasets),
+                titles: &titles,
+            };
+            let projects = self.dependencies.projects.as_ref();
+            match pbip_export::build(projects, &version, origin).await {
+                Ok((files, changes)) => {
                     project = files;
-                    report_unexported(
-                        &compilation.semantic_model,
-                        &compilation.presentation_ir,
-                        &mut runtime_results,
-                    );
+                    add_diagnostics(&mut runtime_results, changes);
                 }
-                Err(problem) if problem.code == "INVALID_MIGRATION_INPUT" => {
+                Err(problem) if crate::errors::is_migration_input(&problem.code) => {
                     export_status = "not_generated_unsupported";
                     add_diagnostics(
                         &mut runtime_results,
@@ -345,15 +355,25 @@ impl JobHandler for TableauMigrationHandler {
                 sorted_json(&credential_scan, ASCII_JSON)?,
             ),
         ];
-        let files: Vec<(String, &str)> = neutral
+        let files: Vec<(String, &[u8])> = neutral
             .iter()
-            .map(|(name, content)| (format!("neutral/{name}"), content.as_str()))
+            .map(|(name, content)| (format!("neutral/{name}"), content.as_bytes()))
             .chain(project.iter().map(|file| {
                 (
                     format!("pbip/{}", file.relative_path),
-                    file.content.as_str(),
+                    file.content.as_bytes(),
                 )
             }))
+            .chain(
+                crate::images::exported(
+                    project
+                        .iter()
+                        .map(|file| (file.relative_path.as_str(), file.content.as_str())),
+                    &images,
+                )
+                .into_iter()
+                .map(|(path, bytes)| (format!("pbip/{path}"), bytes)),
+            )
             .collect();
         let keys = stage_artifacts(&self.objects, job, &files).await?;
         checkpoint
@@ -510,7 +530,7 @@ fn report_omitted_columns(datasets: &Datasets, runtime_results: &mut Value) {
             vec![warning(
                 "TABLEAU_FEATURE_NOT_MIGRATED",
                 format!(
-                    "Not migrated from Tableau: binary, spatial or ambiguous columns ({}).",
+                    "Not migrated from Tableau: columns with images, map shapes or repeated names ({}).",
                     listed(&names)
                 ),
             )],
@@ -519,7 +539,7 @@ fn report_omitted_columns(datasets: &Datasets, runtime_results: &mut Value) {
 }
 
 fn report_unmigrated(capability_report: &Value, titles: &FieldTitles, runtime_results: &mut Value) {
-    let mut names_by_reason: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut names_by_reason: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
     for capability in items(capability_report, "capabilities") {
         if text(capability, "status") == "supported"
             || text(capability, "kind") == "source_security_policy"
@@ -527,7 +547,10 @@ fn report_unmigrated(capability_report: &Value, titles: &FieldTitles, runtime_re
             continue;
         }
         let names = names_by_reason
-            .entry(text(capability, "reason"))
+            .entry((
+                text(capability, "reason"),
+                notices::unmigrated_code(text(capability, "kind")),
+            ))
             .or_default();
         let name = titles.reference(text(capability, "name"));
         if !names.contains(&name) {
@@ -538,14 +561,64 @@ fn report_unmigrated(capability_report: &Value, titles: &FieldTitles, runtime_re
         runtime_results,
         names_by_reason
             .into_iter()
-            .map(|(reason, names)| {
+            .map(|((reason, code), names)| {
                 let names: Vec<_> = names.iter().map(String::as_str).collect();
                 warning(
-                    "TABLEAU_FEATURE_NOT_MIGRATED",
+                    code,
                     format!("Not migrated from Tableau: {reason} ({}).", listed(&names)),
                 )
             })
             .collect(),
+    );
+}
+
+fn report_unformatted(
+    source_ast: &SourceAst,
+    semantic_model: &Value,
+    titles: &FieldTitles,
+    runtime_results: &mut Value,
+) {
+    let unformatted: BTreeSet<(&str, &str)> = items(semantic_model, "metrics")
+        .iter()
+        .filter(|metric| text(metric, "format_string").is_empty())
+        .map(|metric| (text(metric, "entity"), text(metric, "name")))
+        .collect();
+    let mut names = BTreeSet::new();
+    let datasources = source_ast.root.children.iter();
+    for datasource in datasources.filter(|node| node.kind == "datasource") {
+        let entity = datasource.name.trim_matches(['[', ']']);
+        for field in &datasource.children {
+            let attribute = |key: &str| {
+                let value = field.attribute(key).and_then(Value::as_str);
+                value.unwrap_or_default()
+            };
+            if attribute("default-format").is_empty()
+                || casefold(attribute("aggregation").trim()).starts_with("count")
+            {
+                continue;
+            }
+            let name = field.name.trim_matches(['[', ']']);
+            if unformatted.contains(&(entity, name))
+                || unformatted.contains(&(entity, format!("{entity}.{name}").as_str()))
+            {
+                names.insert(titles.field(name));
+            }
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    add_diagnostics(
+        runtime_results,
+        vec![warning(
+            "TABLEAU_FEATURE_NOT_MIGRATED",
+            format!(
+                "Not migrated from Tableau: the default format of {} measures ({}).",
+                names.len(),
+                listed(&names)
+            ),
+        )],
     );
 }
 
@@ -558,16 +631,12 @@ fn report_unrecognized(source_ast: &SourceAst, runtime_results: &mut Value) {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .take(MAX_LISTED_NAMES)
         .collect();
     add_diagnostics(
         runtime_results,
         vec![warning(
-            "TABLEAU_FEATURE_NOT_MIGRATED",
-            format!(
-                "Not migrated from Tableau: workbook settings this version does not know ({}).",
-                elements.join(", ")
-            ),
+            notices::SETTINGS_NOT_KEPT,
+            notices::lost_settings(&elements),
         )],
     );
 }
@@ -600,103 +669,157 @@ fn calculated_field_expression<'a>(
     None
 }
 
-fn expression_uses_fixed(
-    expression: &Value,
-    semantic_model: &Value,
-    blended: &BTreeSet<&str>,
-    seen_metrics: &mut BTreeSet<String>,
-    seen_fields: &mut BTreeSet<(String, String)>,
-) -> bool {
-    if text(expression, "kind") == "lod" && text(expression, "name") == "fixed" {
-        return true;
-    }
-    if text(expression, "kind") == "measure_ref" {
-        let name = text(expression, "name");
-        if !blended.contains(name)
-            && let Some(metric) = items(semantic_model, "metrics")
-                .iter()
-                .find(|metric| text(metric, "name") == name)
-            && seen_metrics.insert(name.to_owned())
-        {
-            let found = expression_uses_fixed(
-                &metric["expression"],
-                semantic_model,
-                blended,
-                seen_metrics,
-                seen_fields,
-            );
-            seen_metrics.remove(name);
-            if found {
-                return true;
-            }
-        }
-    }
-    if text(expression, "kind") == "field_ref" {
-        let name = text(expression, "name");
-        if let Some((owner, expr)) =
-            calculated_field_expression(semantic_model, text(expression, "entity"), name)
-            && seen_fields.insert((owner.clone(), name.to_owned()))
-        {
-            let found =
-                expression_uses_fixed(expr, semantic_model, blended, seen_metrics, seen_fields);
-            seen_fields.remove(&(owner, name.to_owned()));
-            if found {
-                return true;
-            }
-        }
-    }
-    items(expression, "children").iter().any(|child| {
-        expression_uses_fixed(child, semantic_model, blended, seen_metrics, seen_fields)
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Calculation {
+    Metric(String),
+    Field(String, String),
+}
+
+fn qualified_field<'a>(semantic_model: &'a Value, name: &str) -> Option<(&'a str, &'a str)> {
+    items(semantic_model, "entities").iter().find_map(|entity| {
+        let owner = text(entity, "name");
+        let field_name = name.strip_prefix(owner)?.strip_prefix('.')?;
+        items(entity, "fields")
+            .iter()
+            .map(|field| text(field, "name"))
+            .find(|field| *field == field_name)
+            .map(|field| (owner, field))
     })
 }
 
-fn visual_uses_fixed(visual: &Value, semantic_model: &Value, blended: &BTreeSet<&str>) -> bool {
-    let mut seen_metrics = BTreeSet::new();
-    let mut seen_fields = BTreeSet::new();
-    for binding in items(visual, "bindings") {
-        let field_name = text(binding, "field_name");
-        if let Some(metric) = items(semantic_model, "metrics")
-            .iter()
-            .find(|metric| text(metric, "name") == field_name)
-        {
-            if blended.contains(field_name) {
-                continue;
-            }
-            seen_metrics.insert(field_name.to_owned());
-            let found = expression_uses_fixed(
-                &metric["expression"],
-                semantic_model,
-                blended,
-                &mut seen_metrics,
-                &mut seen_fields,
-            );
-            seen_metrics.remove(field_name);
-            if found {
-                return true;
-            }
-            continue;
-        }
-        let target = field_name
-            .split_once('.')
-            .and_then(|(entity, field)| calculated_field_expression(semantic_model, entity, field))
-            .or_else(|| calculated_field_expression(semantic_model, "", field_name));
-        if let Some((owner, expr)) = target {
-            let key = (owner, field_name.to_owned());
-            seen_fields.insert(key.clone());
-            let found = expression_uses_fixed(
-                expr,
-                semantic_model,
-                blended,
-                &mut seen_metrics,
-                &mut seen_fields,
-            );
-            seen_fields.remove(&key);
-            if found {
-                return true;
-            }
+struct FixedScan<'a> {
+    semantic_model: &'a Value,
+    blended: &'a BTreeSet<&'a str>,
+    found: BTreeMap<Calculation, bool>,
+    cyclic: BTreeSet<Calculation>,
+    reading: BTreeSet<Calculation>,
+}
+
+impl<'a> FixedScan<'a> {
+    fn new(semantic_model: &'a Value, blended: &'a BTreeSet<&'a str>) -> Self {
+        Self {
+            semantic_model,
+            blended,
+            found: BTreeMap::new(),
+            cyclic: BTreeSet::new(),
+            reading: BTreeSet::new(),
         }
     }
-    false
+
+    fn has_metric(&self, name: &str) -> bool {
+        items(self.semantic_model, "metrics")
+            .iter()
+            .any(|metric| text(metric, "name") == name)
+    }
+
+    fn uses(&mut self, calculation: Calculation) -> Option<bool> {
+        let model = self.semantic_model;
+        if !self.reading.insert(calculation.clone()) {
+            self.cyclic.insert(calculation);
+            return None;
+        }
+        if self.cyclic.contains(&calculation) {
+            self.reading.remove(&calculation);
+            return None;
+        }
+        let cached = self.found.get(&calculation).copied();
+        let found = match cached {
+            Some(found) => Some(found),
+            None => {
+                let expression = match &calculation {
+                    Calculation::Metric(name) => items(model, "metrics")
+                        .iter()
+                        .find(|metric| text(metric, "name") == name)
+                        .map(|metric| &metric["expression"]),
+                    Calculation::Field(owner, name) => {
+                        calculated_field_expression(model, owner, name).map(|(_, found)| found)
+                    }
+                };
+                let found = match expression {
+                    Some(expression) => self.walk(expression),
+                    None => Some(false),
+                };
+                match found {
+                    Some(found) => {
+                        self.found.insert(calculation.clone(), found);
+                    }
+                    None => {
+                        self.cyclic.insert(calculation.clone());
+                    }
+                }
+                found
+            }
+        };
+        self.reading.remove(&calculation);
+        found
+    }
+
+    fn walk(&mut self, expression: &Value) -> Option<bool> {
+        let model = self.semantic_model;
+        if text(expression, "kind") == "lod" && text(expression, "name") == "fixed" {
+            return Some(true);
+        }
+        let kind = text(expression, "kind");
+        let name = text(expression, "name");
+        let mut cyclic = false;
+        if kind == "measure_ref" && !self.blended.contains(name) && self.has_metric(name) {
+            match self.uses(Calculation::Metric(name.to_owned())) {
+                Some(true) => return Some(true),
+                None => cyclic = true,
+                Some(false) => {}
+            }
+        }
+        if kind == "field_ref"
+            && let Some((owner, _)) =
+                calculated_field_expression(model, text(expression, "entity"), name)
+        {
+            match self.uses(Calculation::Field(owner, name.to_owned())) {
+                Some(true) => return Some(true),
+                None => cyclic = true,
+                Some(false) => {}
+            }
+        }
+        for child in items(expression, "children") {
+            match self.walk(child) {
+                Some(true) => return Some(true),
+                None => cyclic = true,
+                Some(false) => {}
+            }
+        }
+        if cyclic { None } else { Some(false) }
+    }
+
+    fn visual(&mut self, visual: &Value) -> bool {
+        let model = self.semantic_model;
+        let mut cyclic = false;
+        for binding in items(visual, "bindings") {
+            let field_name = text(binding, "field_name");
+            let uses = if self.has_metric(field_name) {
+                if self.blended.contains(field_name) {
+                    Some(false)
+                } else {
+                    self.uses(Calculation::Metric(field_name.to_owned()))
+                }
+            } else {
+                let target = qualified_field(model, field_name)
+                    .map(|(owner, field)| (owner.to_owned(), field))
+                    .or_else(|| {
+                        calculated_field_expression(model, "", field_name)
+                            .map(|(owner, _)| (owner, field_name))
+                    });
+                match target {
+                    Some((owner, field)) => self.uses(Calculation::Field(owner, field.to_owned())),
+                    None => Some(false),
+                }
+            };
+            match uses {
+                Some(true) => return true,
+                None => cyclic = true,
+                Some(false) => {}
+            }
+        }
+        cyclic
+    }
 }
 
 fn filter_applies_to_visual(
@@ -737,7 +860,7 @@ fn filter_applies_to_visual(
     })
 }
 
-fn report_unexported(semantic_model: &Value, presentation: &Value, runtime_results: &mut Value) {
+pub(crate) fn unexported(semantic_model: &Value, presentation: &Value) -> Vec<Value> {
     let names: Vec<_> = items(semantic_model, "metrics")
         .iter()
         .filter(|metric| is_blended(&metric["expression"]))
@@ -746,8 +869,10 @@ fn report_unexported(semantic_model: &Value, presentation: &Value, runtime_resul
     let blended: BTreeSet<&str> = names.iter().copied().collect();
     let mut warnings = Vec::new();
     if !names.is_empty() {
-        warnings.push(warning(
-            "TABLEAU_FEATURE_NOT_MIGRATED",
+        warnings.push(crate::pbip_view::export_warning(
+            "blend",
+            names.len(),
+            &names,
             format!(
                 "Not exported to Power BI: {} measures that blend two data sources ({}).",
                 names.len(),
@@ -761,6 +886,7 @@ fn report_unexported(semantic_model: &Value, presentation: &Value, runtime_resul
         .collect();
     if !context_filters.is_empty() {
         let mut affected = Vec::new();
+        let mut scan = FixedScan::new(semantic_model, &blended);
         for (index, page) in items(presentation, "pages").iter().enumerate() {
             let page_index = index + 1;
             for visual in items(page, "visuals") {
@@ -768,7 +894,7 @@ fn report_unexported(semantic_model: &Value, presentation: &Value, runtime_resul
                 if context_filters
                     .iter()
                     .any(|filter| filter_applies_to_visual(filter, page, page_index, visual_id))
-                    && visual_uses_fixed(visual, semantic_model, &blended)
+                    && scan.visual(visual)
                 {
                     let label = text(visual, "title");
                     let shown = if label.is_empty() { visual_id } else { label };
@@ -779,8 +905,8 @@ fn report_unexported(semantic_model: &Value, presentation: &Value, runtime_resul
             }
         }
         if !affected.is_empty() {
-            warnings.push(warning(
-                "TABLEAU_FEATURE_NOT_MIGRATED",
+            warnings.push(crate::pbip_view::export_warning(
+                "context_filter", affected.len(), &affected,
                 format!(
                     "Not exported to Power BI: context filters before FIXED totals on {} visuals ({}).",
                     affected.len(),
@@ -789,7 +915,7 @@ fn report_unexported(semantic_model: &Value, presentation: &Value, runtime_resul
             ));
         }
     }
-    add_diagnostics(runtime_results, warnings);
+    warnings
 }
 
 struct LostFilters {
@@ -900,6 +1026,10 @@ impl ModelNames {
             "field_ref" => self
                 .entity_fields
                 .contains(&(entity.to_owned(), name.to_owned())),
+            "set_membership" => {
+                self.fields.contains(entity)
+                    && (self.parameters.contains(name) || self.measures.contains(name))
+            }
             _ => true,
         };
         is_known
@@ -910,6 +1040,8 @@ impl ModelNames {
 }
 
 const LOST_FIELD: &str = "the data source no longer has a field that this visual uses";
+const AMBIGUOUS_FIELD: &str =
+    "a field this visual uses has the same name in more than one data source";
 
 fn refuse_lost_visuals(
     semantic_model: &Value,
@@ -1056,7 +1188,7 @@ fn detach_unknown_fields(
             continue;
         }
         let count = bindings.len();
-        let mut lost = false;
+        let (mut lost, mut ambiguous) = (false, false);
         bindings.retain(|binding| {
             let name = text(binding, "field_name");
             let known = name.is_empty() || named.contains(name) || uses(name) == 1;
@@ -1064,6 +1196,7 @@ fn detach_unknown_fields(
                 missing.insert(name.to_owned());
                 lost = true;
             }
+            ambiguous |= !known && uses(name) > 1;
             known
         });
         if bindings.len() == count {
@@ -1072,13 +1205,28 @@ fn detach_unknown_fields(
         hidden += usize::from(lost);
         let properties = &mut visual["properties"];
         if properties.get("query_unavailable_reason").is_none() {
-            properties["query_unavailable_reason"] = json!(LOST_FIELD);
+            properties["query_unavailable_reason"] = json!(if ambiguous {
+                AMBIGUOUS_FIELD
+            } else {
+                LOST_FIELD
+            });
         }
     }
     for page in interaction["pages"].as_array_mut().into_iter().flatten() {
         if let Some(filters) = page["filters"].as_array_mut() {
             filters.retain(|filter| {
-                let name = text(filter, "target_field");
+                let target = text(filter, "target_field");
+                let name = match target.strip_prefix("measure:") {
+                    Some(measure) => {
+                        return named.iter().any(|name| {
+                            measure
+                                .strip_suffix(name)
+                                .is_some_and(|owner| owner.ends_with('.'))
+                        });
+                    }
+                    None => dataviz_render_plan::aggregate_filter(target)
+                        .map_or(target, |(_, field)| field),
+                };
                 name.is_empty() || named.contains(name) || uses(name) > 0
             });
         }
@@ -1092,14 +1240,14 @@ fn detach_unknown_fields(
     }
     if hidden > 0 {
         let names: BTreeSet<_> = missing.iter().map(|name| titles.field(name)).collect();
-        let names: Vec<_> = names.into_iter().take(MAX_LISTED_NAMES).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
         add_diagnostics(
             runtime_results,
             vec![warning(
                 "TABLEAU_FEATURE_NOT_MIGRATED",
                 format!(
                     "{hidden} visuals or filters use fields that their data source no longer has ({}).",
-                    names.join(", ")
+                    listed(&names)
                 ),
             )],
         );
@@ -1132,15 +1280,20 @@ fn report_ignored_filters(
         else {
             continue;
         };
-        if let Some(capability) = capability_report["capabilities"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-            .find(|capability| {
-                capability["kind"] == "filter"
-                    && capability["name"] == filter.column.as_str()
-                    && capability["status"] == "supported"
-            })
+        let named = |capability: &Value| {
+            capability["kind"] == "filter" && capability["name"] == filter.column.as_str()
+        };
+        let alone = items(capability_report, "capabilities")
+            .iter()
+            .filter(|capability| named(capability))
+            .count()
+            == 1;
+        if alone
+            && let Some(capability) = capability_report["capabilities"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+                .find(|capability| named(capability) && capability["status"] == "supported")
         {
             capability["status"] = json!("unsupported");
             capability["reason"] = json!(reason);
@@ -1281,10 +1434,48 @@ mod tests {
                 {"kind": "modify", "name": "blend", "entity": "Targets", "children": []}]}},
         ]});
         let mut results = json!({});
-        report_unexported(&model, &json!({}), &mut results);
+        add_diagnostics(&mut results, unexported(&model, &json!({})));
         let message = results["diagnostics"][0]["message"].as_str().unwrap();
         assert!(message.contains("1 measures"), "{message}");
         assert!(message.contains("Attainment"), "{message}");
+    }
+
+    #[test]
+    fn measures_that_lose_their_default_format_are_named() {
+        let field = |name: &str, attributes: Value| SourceNode {
+            kind: "field".into(),
+            ..datasource(name, attributes)
+        };
+        let mut source = datasource("[sales]", json!({}));
+        source.children = vec![
+            field("[Amount]", json!({"default-format": "n#,##0"})),
+            field(
+                "[Hours]",
+                json!({"default-format": "*00:00", "caption": "Worked hours"}),
+            ),
+            field("[Code]", json!({"default-format": "*000"})),
+            field(
+                "[Orders]",
+                json!({"default-format": "n0", "aggregation": "CountD"}),
+            ),
+            field("[Day]", json!({"default-format": "*yyyy"})),
+            field("[Plain]", json!({})),
+        ];
+        let ast = document(vec![source]);
+        let metric = |name: &str, format: &str| json!({"name": name, "entity": "sales", "format_string": format});
+        let model = json!({"metrics": [
+            metric("Amount", "#,##0"), metric("Hours", ""), metric("sales.Code", ""),
+            metric("Orders", ""), metric("Plain", ""),
+        ]});
+        let mut results = json!({});
+        report_unformatted(&ast, &model, &FieldTitles::read(&ast), &mut results);
+        assert_eq!(
+            results["diagnostics"][0]["message"],
+            "Not migrated from Tableau: the default format of 2 measures (Code, Worked hours)."
+        );
+        let mut results = json!({});
+        report_unformatted(&ast, &json!({}), &FieldTitles::read(&ast), &mut results);
+        assert_eq!(results, json!({}));
     }
 
     #[test]
@@ -1303,7 +1494,7 @@ mod tests {
         report_omitted_columns(&datasets, &mut results);
         assert_eq!(
             results["diagnostics"][0]["message"],
-            "Not migrated from Tableau: binary, spatial or ambiguous columns (Photo, Shape)."
+            "Not migrated from Tableau: columns with images, map shapes or repeated names (Photo, Shape)."
         );
     }
 
@@ -1343,7 +1534,7 @@ mod tests {
             ],
         }]});
         let mut results = json!({});
-        report_unexported(&model, &presentation, &mut results);
+        add_diagnostics(&mut results, unexported(&model, &presentation));
         let diagnostics = items(&results, "diagnostics");
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0]["code"], "TABLEAU_FEATURE_NOT_MIGRATED");
@@ -1363,8 +1554,78 @@ mod tests {
             "filters": [{"name": "reg", "context": false, "applies_to": ["visual:v_fixed"]}],
         });
         let mut clean = json!({});
-        report_unexported(&no_ctx, &presentation, &mut clean);
+        add_diagnostics(&mut clean, unexported(&no_ctx, &presentation));
         assert!(items(&clean, "diagnostics").is_empty());
+    }
+
+    #[test]
+    fn fixed_totals_are_found_in_tables_with_dots_in_their_name() {
+        let model = json!({
+            "entities": [{"name": "sales.north", "fields": [
+                {"name": "Fixed", "expression": {"kind": "lod", "name": "fixed", "children": []}},
+                {"name": "Plain"},
+            ]}],
+            "filters": [{"name": "ctx", "context": true, "applies_to": ["report"]}],
+        });
+        let presentation = json!({"pages": [{"visuals": [
+            {"visual_id": "a", "title": "Fixed", "bindings": [{"field_name": "sales.north.Fixed"}]},
+            {"visual_id": "b", "title": "Plain", "bindings": [{"field_name": "sales.north.Plain"}]},
+        ]}]});
+        let mut results = json!({});
+        add_diagnostics(&mut results, unexported(&model, &presentation));
+        assert_eq!(
+            items(&results, "diagnostics")[0]["message"],
+            "Not exported to Power BI: context filters before FIXED totals on 1 visuals (Fixed)."
+        );
+    }
+
+    #[test]
+    fn chained_calculations_are_read_once_when_looking_for_fixed_totals() {
+        let reference = |name: &str| json!({"kind": "measure_ref", "name": name, "children": []});
+        let mut metrics = vec![
+            json!({"name": "C0", "expression": {"kind": "agg", "name": "sum", "children": [
+            {"kind": "field_ref", "entity": "Sales", "name": "Amount", "children": []}]}}),
+        ];
+        for level in 1..=34u32 {
+            metrics.push(json!({"name": format!("C{level}"), "expression": {"kind": "binary", "op": "add", "children": [
+                reference(&format!("C{}", level - 1)), reference(&format!("C{}", level - 1))]}}));
+        }
+        let presentation = json!({"pages": [{"visuals": [{"visual_id": "v_chain", "title": "Chain", "bindings": [
+            {"field_name": "C34"}, {"field_name": "No Fixed"}, {"field_name": "Sales.Total"},
+        ]}]}]});
+        let model = json!({
+            "metrics": metrics,
+            "filters": [{"name": "ctx", "context": true, "applies_to": ["visual:v_chain"]}],
+        });
+        let mut results = json!({});
+        add_diagnostics(&mut results, unexported(&model, &presentation));
+        assert_eq!(results, json!({}));
+    }
+
+    #[test]
+    fn circular_calculations_are_reported_as_fixed_totals() {
+        let model = json!({"metrics": [
+            {"name": "A", "expression": {"kind": "measure_ref", "name": "B", "children": []}},
+            {"name": "B", "expression": {"kind": "binary", "op": "add", "children": [
+                {"kind": "measure_ref", "name": "A", "children": []},
+                {"kind": "field_ref", "entity": "Sales", "name": "Amount", "children": []}]}},
+            {"name": "Total", "expression": {"kind": "agg", "name": "sum", "children": []}},
+        ], "filters": [{"name": "ctx", "context": true, "applies_to": [
+            "visual:v_cycle", "visual:v_cycle_again", "visual:v_plain",
+        ]}]});
+        let presentation = json!({"pages": [{"visuals": [
+            {"visual_id": "v_cycle", "title": "Cycle", "bindings": [{"field_name": "A"}]},
+            {"visual_id": "v_cycle_again", "title": "Cycle again", "bindings": [{"field_name": "A"}]},
+            {"visual_id": "v_plain", "title": "Plain", "bindings": [{"field_name": "Total"}]},
+        ]}]});
+        let mut results = json!({});
+        add_diagnostics(&mut results, unexported(&model, &presentation));
+        let diagnostics = items(&results, "diagnostics");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            text(&diagnostics[0], "message"),
+            "Not exported to Power BI: context filters before FIXED totals on 2 visuals (Cycle, Cycle again)."
+        );
     }
 
     #[test]
@@ -1390,6 +1651,8 @@ mod tests {
         ]}]});
         let mut interaction = json!({"pages": [{"filters": [
             {"target_field": "Removed"}, {"target_field": "Region"},
+            {"target_field": "measure:Sales.Total"}, {"target_field": "measure:Sales.Removed"},
+            {"target_field": "aggregate:avg:Sales.Amount"}, {"target_field": "aggregate:avg:Sales.Removed"},
         ]}]});
         let mut results = json!({});
         detach_unknown_fields(
@@ -1407,8 +1670,20 @@ mod tests {
             assert!(visuals[index]["properties"]["query_unavailable_reason"].is_string());
         }
         assert_eq!(
+            visuals[1]["properties"]["query_unavailable_reason"],
+            LOST_FIELD
+        );
+        assert_eq!(
+            visuals[2]["properties"]["query_unavailable_reason"],
+            AMBIGUOUS_FIELD
+        );
+        assert_eq!(
             interaction["pages"][0]["filters"],
-            json!([{"target_field": "Region"}])
+            json!([
+                {"target_field": "Region"},
+                {"target_field": "measure:Sales.Total"},
+                {"target_field": "aggregate:avg:Sales.Amount"},
+            ])
         );
         let messages = items(&results, "diagnostics");
         assert_eq!(messages.len(), 1);
@@ -1432,8 +1707,10 @@ mod tests {
                 {"name": "Broken", "expression": total("Unconverted")},
                 {"name": "Deep", "expression": measure("Broken")},
             ],
-            "parameters": [],
+            "parameters": [{"name": "Chosen"}],
         });
+        let set =
+            json!({"kind": "set_membership", "name": "Chosen", "entity": "Photo", "children": []});
         let visual = |name: &str, shown: Value, source: &str| {
             json!({"name": name, "query": {"from_datasource": source,
                 "select": [{"alias": "a", "expression": shown}], "group_by": [], "filters": [], "sort_by": []}})
@@ -1444,8 +1721,9 @@ mod tests {
             visual("label", field("Label"), "Sales"),
             visual("deep", measure("Deep"), "Sales"),
             visual("live", field("Photo"), "Elsewhere"),
+            visual("set", set, "Sales"),
         ]});
-        let shown: Vec<_> = ["good", "photo", "label", "deep", "live"]
+        let shown: Vec<_> = ["good", "photo", "label", "deep", "live", "set"]
             .map(|id| json!({"visual_id": id, "properties": {}}))
             .into();
         let mut presentation = json!({"pages": [{"name": "empty"}, {"visuals": shown}]});
@@ -1462,7 +1740,10 @@ mod tests {
             &datasets,
             &FieldTitles::default(),
         );
-        for (index, is_kept) in [true, false, false, false, true].into_iter().enumerate() {
+        for (index, is_kept) in [true, false, false, false, true, false]
+            .into_iter()
+            .enumerate()
+        {
             assert_eq!(plan["visuals"][index]["query"].is_object(), is_kept);
             let reason = &presentation["pages"][1]["visuals"][index]["properties"]["query_unavailable_reason"];
             assert_eq!(reason.is_null(), is_kept);
@@ -1541,6 +1822,69 @@ mod tests {
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0]["code"], "DATA_SOURCE_FILTER_NOT_APPLIED");
         assert!(row_filters(&filters).is_empty());
+    }
+
+    #[test]
+    fn a_filter_column_shared_by_two_capabilities_is_left_supported() {
+        let filter = |datasource: &str| DataSourceFilter {
+            datasource: datasource.into(),
+            label: "Sales".into(),
+            column: "[Day]".into(),
+            rows: Err("a data source filter is too complex".into()),
+        };
+        let filters = [filter("orders"), filter("external")];
+        let mut report = json!({"capabilities": [
+            {"kind": "filter", "name": "[Day]", "status": "supported", "reason": ""},
+            {"kind": "filter", "name": "[Day]", "status": "supported", "reason": ""},
+        ]});
+        let mut results = json!({"visuals": {}});
+        report_ignored_filters(
+            &filters,
+            &materialized(&["orders"]),
+            &mut report,
+            &mut results,
+        );
+        assert_eq!(report["capabilities"][0]["status"], "supported");
+        assert_eq!(report["capabilities"][1]["status"], "supported");
+        assert_eq!(items(&results, "diagnostics").len(), 1);
+    }
+
+    #[test]
+    fn shortened_lists_say_how_many_names_are_left_out() {
+        let settings: Vec<_> = (1..=10).map(|at| format!("setting{at}")).collect();
+        let mut source = document(vec![]);
+        source
+            .root
+            .attributes
+            .insert("unrecognized_elements".into(), json!(settings));
+        let mut results = json!({});
+        report_unrecognized(&source, &mut results);
+        assert_eq!(
+            text(&items(&results, "diagnostics")[0], "message"),
+            "Not kept from Tableau: internal settings of Tableau (10). Compare the sheets with the original and adjust them in the editor."
+        );
+
+        let fields: Vec<_> = (1..=10)
+            .map(|at| json!({"field_name": format!("Gone{at}")}))
+            .collect();
+        let mut model = json!({
+            "entities": [{"name": "Sales", "fields": [{"name": "Region"}]}],
+            "metrics": [{"name": "Total"}],
+        });
+        let mut presentation = json!({"pages": [{"visuals": [{"visual_id": "gone", "bindings": fields, "properties": {}}]}]});
+        let mut interaction = json!({"pages": []});
+        let mut results = json!({});
+        detach_unknown_fields(
+            &mut model,
+            &mut presentation,
+            &mut interaction,
+            &FieldTitles::default(),
+            &mut results,
+        );
+        assert_eq!(
+            text(&items(&results, "diagnostics")[0], "message"),
+            "1 visuals or filters use fields that their data source no longer has (Gone1, Gone10, Gone2, Gone3, Gone4, Gone5, Gone6, Gone7 and 2 more)."
+        );
     }
 
     fn materialized(names: &[&str]) -> Datasets {

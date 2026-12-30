@@ -30,17 +30,19 @@ priv fn source_json(source: Source) -> std.json.Value {
 priv fn page_json(page: Page, blocked: std.BTreeMap<str, str>) -> std.json.Value {
     let visuals: Vec<std.json.Value> = []
     for visual in page.visuals { visuals.push(presentation_visual_json(visual.presentation, blocked.get_cloned(visual.spec.name))) }
+    let properties = object_json([("page_id", text_json(page.page_id))])
+    if page.picture is .Some(picture) { set_member(mut properties, "image", picture.clone()) }
     object_json([
         ("page_id", text_json(page.page_id)),
         ("name", text_json(if page.name.is_empty() { page.page_id } else { page.name })),
         ("display_name", text_json(page.name)),
-        ("is_hidden", bool_json(false)),
+        ("is_hidden", bool_json(page.is_hidden)),
         ("width", float_json(page.width)),
         ("height", float_json(page.height)),
-        ("theme", theme()),
-        ("accessibility", accessibility()),
+        ("theme", theme_with_background(page.background_color)),
+        ("accessibility", accessibility(0)),
         ("visuals", list_json(visuals)),
-        ("properties", object_json([("page_id", text_json(page.page_id))])),
+        ("properties", properties),
     ])
 }
 
@@ -64,7 +66,7 @@ priv fn presentation_json(request: Request, pages: Vec<Page>, blocked: std.BTree
         ("title", text_json(request.doc_name)),
         ("theme", theme()),
         ("pages", list_json(shown)),
-        ("metadata", object_json([("origin", text_json(request.origin)), ("source", source_json(request.source))])),
+        ("metadata", object_json([("origin", text_json(request.origin)), ("source", source_json(request.source)), ("pbi_backgrounds", bool_json(true))])),
     ])
 }
 
@@ -108,9 +110,17 @@ priv fn visual_entry(spec: Spec, visual: PresVisual, query: std.json.Value) -> s
     put_text(mut entry, "page", spec.page)
     put_text(mut entry, "title", spec.title)
     put(mut entry, "geometry", placed_geometry(spec.geometry))
+    if visual.tab_index != 0 { put(mut entry, "tab_order", std.json.Value.from_i64(visual.tab_index)) }
     put(mut entry, "query", query.clone())
     put(mut entry, "forecast", .Null)
-    if spec.format_string is .Some(format) { put_text(mut entry, "format_string", format) }
+    if spec.kind == "text_box" && visual.bindings.len() > 1 {
+        let formats = members()
+        for binding in visual.bindings {
+            if binding.format_string is .Some(format) { put_text(mut formats, "measure:${binding.field_name}", format) }
+        }
+        let values = finish(move formats)
+        if values.len() > 0 { put(mut entry, "role_formats", values) }
+    } else if spec.format_string is .Some(format) { put_text(mut entry, "format_string", format) }
     if spec.kind == "shape" {
         put_text(mut entry, "liveness_policy", "decorative")
         put(mut entry, "shape", at(visual.properties, ["shape"]))
@@ -125,6 +135,12 @@ priv fn visual_entry(spec: Spec, visual: PresVisual, query: std.json.Value) -> s
     let planned = dv.render_plan.analysis_plan(drawn)
     if has(visual.properties, "analysis_target") { set_member(mut planned, "analysis_target", at(visual.properties, ["analysis_target"])) }
     planned
+}
+
+priv fn missing_data(message: str) -> str {
+    if message.contains("opaque expression") { return "Its data is not shown because it uses a formula that could not be converted." }
+    if message.contains("unambiguous entity") || message.contains("active many-to-one path") { return "Its data is not shown because its tables have no single clear relationship." }
+    "Its data is not shown because its query could not be converted."
 }
 
 priv fn plan_visuals(request: Request, pages: Vec<Page>, global_filters: Vec<Cond>, mut state: State) -> Vec<std.json.Value> fails { Fail } {
@@ -145,26 +161,34 @@ priv fn plan_visuals(request: Request, pages: Vec<Page>, global_filters: Vec<Con
             let query = snapshot(request, lookup, visual, entry.spec.page, global_filters, page_filters, unavailable, mut state.work) catch {
                 Fail { class, message } => {
                     if class != "ValueError" { fail Fail { class, message } }
-                    note(mut state, "${entry.spec.name}: executable PBIR query unavailable: $message")
+                    let reason = state.blocked.get_cloned(visual.visual_id) ?? missing_data(message)
+                    note(mut state, "${entry.spec.name}: $reason")
                     .Null
                 }
             }
-            planned.push(visual_entry(entry.spec, visual, query))
+            if query.is_null() && entry.spec.kind == "text_box" && !entry.spec.roles.is_empty() && (at(request.nodes[entry.node_index].raw, ["pbix_style", "calculated_text"]).as_bool() ?? false) {
+                note(mut state, "${entry.spec.name}: $CALCULATED_TEXT")
+            }
+            let drawn = visual_entry(entry.spec, visual, query)
+            if dv.render_plan.loses_totals(drawn) {
+                note(mut state, "${entry.spec.name}: its totals are not shown because the visual filters by a calculated value and they could not be calculated exactly")
+            }
+            planned.push(drawn)
         }
     }
     planned
 }
 
-priv fn report_filters(request: Request, pages: Vec<Page>, subtree: std.BTreeMap<u64, ()>, mut state: State) -> Vec<Cond> fails { Fail } {
+priv fn report_filters(request: Request, tokens: Tokens, pages: Vec<Page>, subtree: std.BTreeMap<u64, ()>, mut state: State) -> Vec<Cond> fails { Fail } {
     let scope = FilterScopeArgs { scope: "workbook", targets: [], interactive: false, inert: false, filter_id: "" }
     let filters: Vec<Cond> = []
     for i in 0..request.nodes.len() {
         if !is_filter(request.nodes[i]) || subtree.contains(i) { continue }
-        if filter_conditions(request.nodes[i], scope, request.tables, mut state)? is .Some(lowered) {
+        if filter_conditions(request.nodes[i], scope, request.tables, tokens, mut state)? is .Some(lowered) {
             for condition in lowered { filters.push(condition.clone()) }
         } else {
             for page in pages {
-                for visual in page.visuals { block(mut state, visual.spec.name, "report filter has no exact query translation") }
+                for visual in page.visuals { block(mut state, visual.spec.name, "Its data is not shown because a filter on the whole report could not be converted.") }
             }
         }
         record_raw(request.nodes[i], i, "", .None, mut state)
@@ -223,14 +247,15 @@ priv fn compile(request: Request, work: Work) -> Output fails { Fail } {
             note(mut state, "source security role ${repr(request.tables, request.nodes[i].name)} requires explicit RLS translation review; it is preserved in SourceAST and not lowered as a report filter")
         }
     }
+    let theme_ctx = report_theme(request.nodes)
     let toggles = read_toggles(request, page_indices, mut state.work)?
     let interactions: Vec<InteractionSpec> = []
     let subtree = std.BTreeMap.new<u64, ()>()
     let pages: Vec<Page> = []
     for page_index in page_indices {
-        pages.push(compile_page(request, index, page_index, page_ids, toggles, mut interactions, mut subtree, mut state)?)
+        pages.push(compile_page(request, index, page_index, page_ids, toggles, theme_ctx, mut interactions, mut subtree, mut state)?)
     }
-    let global_filters = report_filters(request, pages, subtree, mut state)?
+    let global_filters = report_filters(request, index.tokens, pages, subtree, mut state)?
     check_page_names(pages, request.tables)?
     let presentation = presentation_json(request, pages, state.blocked)
     let filter_ids: Vec<str> = []

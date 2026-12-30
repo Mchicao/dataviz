@@ -148,7 +148,7 @@ priv fn step_from(node: std.json.Value, edges: [Relationship], names: Vec<str>, 
     let date_part = r.join_key_mode == "date_part"
     let single = r.cross_filter == "single"
     if date_part && (semi || !single || one || left.len() != 1) { fail unsupported() }
-    Step { parent, child, parent_keys: left, child_keys: right, parent_unique, child_unique, semi, required, date_part, single }
+    Step { parent, child, parent_keys: left, child_keys: right, parent_unique, child_unique, semi, expands: false, required, date_part, single }
 }
 
 priv fn relationship_steps(model: SemanticModel, base: str, edges: [Relationship], refs: [str], mut owners: Vec<str>) -> Vec<Step> fails { dv.service_core.ServiceError } {
@@ -180,7 +180,7 @@ priv fn reads_any(e: Expression, aliases: std.BTreeMap<Slot, str>, owner: str) -
 
 priv fn check_semi(plan: Plan) fails { dv.service_core.ServiceError } {
     for step in plan.steps {
-        if !step.semi { continue }
+        if !step.semi || step.expands { continue }
         let owner = plan.owners[step.child]
         for s in plan.query.select {
             if reads_any(s.expression, plan.aliases, owner) { fail unsupported() }
@@ -194,26 +194,79 @@ priv fn check_semi(plan: Plan) fails { dv.service_core.ServiceError } {
     }
 }
 
-priv fn check_aggregate(plan: Plan, e: Expression, related: std.BTreeSet<str>, mut context: bool) fails { dv.service_core.ServiceError } {
+priv fn is_lookup_leaf(plan: Plan, owner: str) -> bool { is_standalone(plan.steps, index_of(plan.owners, owner) ?? std.u64.MAX) }
+
+priv fn check_aggregate(plan: Plan, e: Expression, related: std.BTreeSet<str>, mut context: bool, mut apart: std.BTreeSet<str>) fails { dv.service_core.ServiceError } {
+    let base = plan.query.from_datasource
+    if e.kind == "agg" && e.children.is_empty() && e.entity != base && related.contains(e.entity) && !is_lookup_leaf(plan, e.entity) {
+        let _ = apart.insert(e.entity.clone())
+    }
     if e.kind == "agg" && !e.children.is_empty() {
         let arg = e.children[0]
         let allowed = e.name is "min" | "max" && position_of(plan.query.group_by, arg).is_some()
         let sources = owners_read(plan.aliases, read_by(e))
         let foreign = false
-        for owner in sources { foreign = foreign || (related.contains(owner) && owner != plan.query.from_datasource) }
+        for owner in sources { foreign = foreign || (related.contains(owner) && owner != base) }
         if !allowed && foreign {
-            if sources.len() != 1 || !is_standalone(plan.steps, index_of(plan.owners, sources[0]) ?? std.u64.MAX) { fail unsupported() }
-            context = true
+            if sources.len() != 1 { fail unsupported() }
+            if is_lookup_leaf(plan, sources[0]) { context = true } else { let _ = apart.insert(sources[0].clone()) }
         }
     }
-    for child in e.children { check_aggregate(plan, child, related, mut context)? }
+    for child in e.children { check_aggregate(plan, child, related, mut context, mut apart)? }
+}
+
+priv fn reads_only(model: SemanticModel, e: Expression, tables: [str], mut reads: bool) -> bool {
+    if e.kind == "field_ref" {
+        reads = true
+        return listed_in(tables, e.entity) && find_field(model, e.entity, e.name).is_some()
+    }
+    if !(e.kind is "literal" | "parameter_ref" | "unary" | "binary" | "func" | "conditional") { return false }
+    for child in e.children {
+        if !reads_only(model, child, tables, mut reads) { return false }
+    }
+    true
+}
+
+priv fn flowing_filters(model: SemanticModel, given: [Predicate], one_way: [str]) -> Vec<Predicate> {
+    let out: Vec<Predicate> = []
+    for p in given {
+        let reads = false
+        let ignored = reads_only(model, p.expression, one_way, mut reads)
+        if !(reads && ignored) { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn ignore_one_way_filters(model: SemanticModel, mut q: QuerySpec) {
+    if !q.facts.is_empty() { return }
+    let flowing = reached_tables(model, q.from_datasource, false, false)
+    let one_way = [name.clone() for name in reached_tables(model, q.from_datasource, false, true) if !listed_in(flowing, name)]
+    if one_way.is_empty() { return }
+    q.filters = flowing_filters(model, q.filters, one_way)
+    q.selections = flowing_filters(model, q.selections, one_way)
 }
 
 priv fn plan_relationships(model: SemanticModel, move q: QuerySpec, now: std.time.Timestamp) -> Plan fails { dv.service_core.ServiceError } {
+    let along = split_along(model, mut q, now)?
+    let plan = plan_across(model, move q, [], [], true, now)?
+    plan.along = along
+    plan
+}
+
+priv fn groups_by(q: QuerySpec, aliases: std.BTreeMap<Slot, str>, owner: str) -> bool {
+    for key in q.group_by {
+        if reads_any(key, aliases, owner) { return true }
+    }
+    false
+}
+
+priv fn plan_across(model: SemanticModel, move q: QuerySpec, bridged: [str], foreign: [str], separable: bool, now: std.time.Timestamp) -> Plan fails { dv.service_core.ServiceError } {
     validate(q)?
     if !q.facts.is_empty() { return plan_facts(model, move q, now)? }
+    let given = q.clone()
+    ignore_one_way_filters(model, mut q)
     q.sort_by_outputs()
-    check_sort_names(q)?
+    check_sort_names(model, q)?
     let base = q.from_datasource.clone()
     let resolver = Resolver { model: model.clone(), parameters: q.parameters.clone(), now, budget: MAX_NODES }
     let keys: Vec<Expression> = []
@@ -237,11 +290,23 @@ priv fn plan_relationships(model: SemanticModel, move q: QuerySpec, now: std.tim
     let edges: Vec<Relationship> = [r.clone() for r in model.relationships if r.active]
     let related = related_names(edges)
     let owners: Vec<str> = [base.clone()]
+    refs = [name.clone() for name in refs if !listed_in(foreign, name)]
     let steps = relationship_steps(model, base, edges, refs, mut owners)?
+    for i in 0..steps.len() { steps[i].expands = steps[i].semi && listed_in(bridged, owners[steps[i].child]) }
     let detached: Vec<u64> = []
+    let reached = reached_tables(model, base, false, false)
     for owner in refs {
-        if listed_in(owners, owner) { continue }
+        if listed_in(owners, owner) && listed_in(reached, owner) { continue }
         if related.contains(owner) || find_entity(model, owner).is_none() { fail unsupported() }
+        if groups_by(q, binding.aliases, owner) && shown_measures(q).is_empty() {
+            fail refused("Grouping by a field of '$owner', which has no relationships, needs a measure.")
+        }
+        detached.push(owners.len())
+        owners.push(owner.clone())
+        context = true
+    }
+    for owner in foreign {
+        if listed_in(owners, owner) { fail unsupported() }
         detached.push(owners.len())
         owners.push(owner.clone())
         context = true
@@ -264,7 +329,15 @@ priv fn plan_relationships(model: SemanticModel, move q: QuerySpec, now: std.tim
         blends: binding.blends.clone(), parts: [], counted: [],
     }
     check_semi(plan)?
-    for item in plan.query.select { check_aggregate(plan, item.expression, related, mut context)? }
+    let apart = std.BTreeSet.new<str>()
+    for item in plan.query.select { check_aggregate(plan, item.expression, related, mut context, mut apart)? }
+    for p in plan.having { check_aggregate(plan, p.expression, related, mut context, mut apart)? }
+    if apart.len() > 0 {
+        if !separable || apart.len() >= MAX_FACTS { fail unsupported() }
+        given.facts = [base]
+        for name in apart.to_vec_cloned() { given.facts.push(name.clone()) }
+        return plan_facts(model, move given, now)?
+    }
     plan.context = context
     plan
 }

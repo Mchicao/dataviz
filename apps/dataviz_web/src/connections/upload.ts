@@ -41,7 +41,8 @@ async function send(fetchImpl: typeof fetch, url: string, signal: AbortSignal, i
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok) {
     const code = record(body) ? [body.error, body.code].find(filled) : undefined;
-    throw new UploadError(code ?? STATUS_CODES[response.status] ?? `HTTP_${response.status}`, response.status);
+    throw new UploadError(code ?? STATUS_CODES[response.status] ?? `HTTP_${response.status}`, response.status,
+      record(body) && filled(body.message) ? body.message : '');
   }
   return body;
 }
@@ -105,6 +106,11 @@ export class UploadApi {
 
   upload(file: File, signal: AbortSignal): Promise<UploadedSource> {
     return sendFile(this.fetchImpl, `${this.base}${this.project}/uploads?${new URLSearchParams({ name: file.name })}`, file, signal);
+  }
+
+  async hasContent(signal: AbortSignal): Promise<boolean> {
+    const body = await this.quick(`${this.project}/authoring/versions?limit=1`, signal);
+    return record(body) && record(body.anchor) && Number(body.anchor.version_number) > 1;
   }
 
   async currentVersion(signal: AbortSignal): Promise<string> {

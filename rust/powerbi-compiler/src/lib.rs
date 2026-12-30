@@ -1,10 +1,12 @@
 mod compile;
 mod filters;
 mod json;
+pub mod pbir_format;
 mod py;
 mod query;
 mod request;
 
+pub use compile::readable_title;
 use py::{Fail, Work};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};

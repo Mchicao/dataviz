@@ -15,6 +15,23 @@ test "measures without a binding format use their own" {
     assert shows(output, "visuals/0/role_formats", "{\"measure:revenue\":\"$$#,##0\",\"measure:margin\":\"0%\"}")?
     let card = compiled(source_of(formatted_with("kpi_card", bind("revenue", "value", "", ""), metrics)))?
     assert shows(card, "visuals/0/format_string", "\"$$#,##0\"")?
+    let buttons = std.text.join([bind("region", "filter_target", "", ""), bind("revenue", "label", "", "")], ",")
+    let slicer = compiled(source_of(formatted_with("slicer_filter", buttons, metrics)))?
+    assert shows(slicer, "visuals/0/format_string", "\"$$#,##0\"")?
+}
+
+priv fn renamed(binding: str, name: str) -> str { binding.replace("{\"binding_id\"", "{\"display_name\":\"$name\",\"binding_id\"") }
+
+test "renamed fields show the name of the visual" {
+    let bindings = std.text.join([
+        renamed(bind("region", "x_axis", "", "@"), "Area"), renamed(bind("revenue", "y_axis", "", "0"), "Total Profit"),
+        renamed(bind("margin", "tooltip", "", "0"), "margin"), renamed(bind("units", "tooltip", "", "0"), " "),
+        bind("amount", "tooltip", "sum", "0"), renamed(bind("amount", "tooltip", "avg", "0"), "Usual amount"),
+    ], ",")
+    let output = compiled(source_of(formatted("table", bindings)))?
+    assert shows(output, "visuals/0/role_labels", "{\"field:region\":\"Area\",\"measure:revenue\":\"Total Profit\",\"field:amount__avg\":\"Usual amount\"}")?
+    let plain = compiled(source_of(formatted("kpi_card", bind("revenue", "value", "", "0"))))?
+    assert at(plain, "visuals/0").get_view("role_labels").is_none()
 }
 
 test "measures with different formats keep their own" {
@@ -46,6 +63,45 @@ test "a measure filter finds its table when the name has dots" {
     assert at(other, "visuals/0/query").is_null()
 }
 
+priv fn grid_sorts(intent: str, total_order: str) -> str fails { Failure } {
+    let bindings = std.text.join([
+        bind("day (month)", "column", "", ""), bind("fiscal year", "row", "", ""), bind("region", "row", "", ""),
+        bind("revenue", "value", "", "").replace("\"sort_order\":null", "\"sort_order\":$total_order"),
+    ], ",")
+    let synthetic = formatted(intent, bindings)
+    let extra = ["{\"name\":\"$name\",\"hidden\":false,\"expression\":null}" for name in ["day (month)", "fiscal year"]]
+    synthetic.entities = entity("sales", "$FIELDS$AMOUNT,${std.text.join(extra, ",")}")
+    let sorts = at(compiled(source_of(synthetic))?, "visuals/0/query/sort_by")
+    let out: Vec<str> = []
+    for i in 0..sorts.len() { out.push("${at(sorts, "$i/expression/name").as_str() ?? ""} ${at(sorts, "$i/direction").as_str() ?? ""}") }
+    std.text.join(out, ", ")
+}
+
+test "date parts of a grid ascend unless the author sorts" {
+    for intent in ["heatmap", "pivot_matrix"] { assert grid_sorts(intent, "null")? == "fiscal year asc, day (month) asc" }
+    assert grid_sorts("table", "null")? == ""
+    assert grid_sorts("heatmap", "\"desc\"")? == "revenue desc"
+}
+
+priv fn table_filter(op: str, operator: str, values: str) -> std.json.Value fails { Failure } {
+    let layer = node("window", "lookup", "", op, "${total()},${node("field_ref", "region", "sales", "", "")}")
+    let bindings = std.text.join([bind("region", "row", "", ""), bind("revenue", "value", "", "")], ",")
+    let synthetic = formatted_with("table", bindings, metric("revenue", "", layer))
+    synthetic.interaction = "{\"pages\":[],\"global_filters\":[{\"filter_id\":\"f\",\"scope\":\"visual\",\"target_visual_ids\":[\"regions\"],\"target_field\":\"measure:sales.revenue\",\"operator\":\"$operator\",\"values\":$values}]}"
+    at(compiled(source_of(synthetic))?, "visuals/0/query")
+}
+
+test "a table calculation filter can choose values" {
+    for (operator, op, values) in [("equals", "eq", "[true]"), ("in", "in", "[1,2]"), ("not_in", "not_in", "[\"Top\"]")] {
+        let found = table_filter("along:1", operator, values)?
+        assert shows(found, "filters/0/op", "\"$op\"")?
+        assert shows(found, "filters/0/values", values)?
+    }
+    assert table_filter("along:1", "in", "[1,null]")?.is_null()
+    assert table_filter("along:1", "greater_than", "[\"Top\"]")?.is_null()
+    assert table_filter("", "in", "[1,2]")?.is_null()
+}
+
 test "a shared measure format is inherited across bindings" {
     assert format_of("line", [
         bind("region", "x_axis", "", ""), bind("revenue", "y_axis", "", "$$#,##0"), bind("cost", "y_axis", "", "$$#,##0"),
@@ -61,7 +117,7 @@ test "ambiguous or unformatted quantities omit the format" {
     assert format_of("combo", [bind("region", "x_axis", "", "@")])? == "<none>"
 }
 
-test "single value kinds carry their format and slicers do not" {
+test "single value kinds carry their format and plain slicers do not" {
     assert format_of("kpi_card", [bind("margin", "label", "", "0.0%"), bind("revenue", "value", "", "$$#,##0")])? == "$$#,##0"
     assert format_of("gauge", [bind("revenue", "value", "", "$$#,##0")])? == "$$#,##0"
     assert format_of("slicer_filter", [bind("revenue", "value", "", "$$#,##0")])? == "<none>"

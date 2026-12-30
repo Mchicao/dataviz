@@ -2,10 +2,12 @@ mod compile;
 mod format;
 mod json;
 mod py;
+mod styles;
 mod tables;
 mod text;
 
 pub use compile::compile;
+pub use format::tableau as tableau_format;
 pub use json::{parse, preflight};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

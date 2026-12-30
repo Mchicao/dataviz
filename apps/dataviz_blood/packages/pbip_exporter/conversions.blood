@@ -1,0 +1,560 @@
+namespace dv.pbip_exporter
+
+priv struct Calendar {
+    unit: str
+    start: Expression
+    end: Expression
+}
+
+priv struct DatePair {
+    start: Expression
+    end: Expression
+}
+
+priv struct FormatPart {
+    start: u64
+    end: u64
+    letter: u8
+}
+
+priv fn is_date_letter(letter: u8) -> bool {
+    letter == 'd' || letter == 'm' || letter == 'y' || letter == 'h' || letter == 's' || letter == 't' || letter == 'a' || letter == 'p'
+        || letter == 'D' || letter == 'M' || letter == 'Y' || letter == 'H' || letter == 'S' || letter == 'T' || letter == 'A' || letter == 'P'
+}
+
+priv fn date_parts(format: str) -> Option<Vec<FormatPart>> {
+    let bytes: [u8] = format
+    let len = bytes.len()
+    let parts: Vec<FormatPart> = []
+    let at: u64 = 0
+    while at < len {
+        let letter = bytes[at]
+        let start = at
+        at += 1
+        if letter == '"' || letter == '\'' || (letter == '[' && at < len && bytes[at] == '$') {
+            let closing = letter
+            if letter == '[' { closing = ']' }
+            while at < len && bytes[at] != closing { at += 1 }
+            if at == len { return .None }
+            at += 1
+        } else if letter == '\\' {
+            at += 1
+        } else if letter == '#' || std.text.is_ascii_digit(letter) {
+            return .None
+        } else if letter >= 128 || std.text.is_ascii_alpha(letter) {
+            if !is_date_letter(letter) { return .None }
+            while at < len && bytes[at] == letter { at += 1 }
+            parts.push(FormatPart { start, end: at, letter })
+        }
+    }
+    .Some(parts)
+}
+
+pub fn power_bi_format(format: str) -> str {
+    let .Some(parts) = date_parts(format) else { return format.clone() }
+    let written = ""
+    let copied: u64 = 0
+    for i in 0..parts.len() {
+        let (start, end) = (parts[i].start, parts[i].end)
+        if parts[i].letter != 'm' { continue }
+        let after_hour = i > 0 && (parts[i - 1].letter == 'h' || parts[i - 1].letter == 'H')
+        let before_second = i + 1 < parts.len() && (parts[i + 1].letter == 's' || parts[i + 1].letter == 'S')
+        let is_half_day = i > 0 && parts[i - 1].end == start && (parts[i - 1].letter == 'a' || parts[i - 1].letter == 'p')
+        if is_half_day || (end - start <= 2 && (after_hour || before_second)) { continue }
+        written = "$written${format[copied..start]}${std.text.repeat("M", end - start)}"
+        copied = end
+    }
+    "$written${format[copied..]}"
+}
+
+priv struct Guarded {
+    depth: u64
+    declared: Vec<str> = []
+    blanks: Vec<str> = []
+}
+
+priv fn same_expression(a: Expression, b: Expression) -> bool {
+    if a.kind != b.kind || a.name != b.name || a.entity != b.entity || a.op != b.op { return false }
+    if a.data_type != b.data_type || a.children.len() != b.children.len() { return false }
+    if compact_json(a.value) != compact_json(b.value) { return false }
+    for i in 0..a.children.len() {
+        if !same_expression(a.children[i], b.children[i]) { return false }
+    }
+    true
+}
+
+priv fn literal_number(expr: Expression) -> Option<i64> {
+    if expr.kind != "literal" { return .None }
+    expr.value.as_i64()
+}
+
+priv fn truncated_source(expr: Expression, unit: str) -> Option<Expression> {
+    if expr.kind != "func" || expr.name != "date_trunc" || expr.children.len() != 2 { return .None }
+    if (expr.children[1].value.as_str() ?? "") != unit { return .None }
+    .Some(expr.children[0].clone())
+}
+
+priv fn part_source(expr: Expression, part: str) -> Option<Expression> {
+    if expr.kind != "func" || expr.name != part || expr.children.len() != 1 { return .None }
+    .Some(expr.children[0].clone())
+}
+
+priv fn part_difference(expr: Expression, part: str) -> Option<DatePair> {
+    if expr.kind != "binary" || expr.op != "sub" || expr.children.len() != 2 { return .None }
+    let .Some(end) = part_source(expr.children[0], part) else { return .None }
+    let .Some(start) = part_source(expr.children[1], part) else { return .None }
+    .Some(DatePair { start, end })
+}
+
+priv fn weekday_source(days: Expression) -> Option<Calendar> {
+    if days.kind != "func" || days.name != "date_diff" || days.children.len() != 2 { return .None }
+    let .Some(start) = truncated_source(days.children[0], "week_sunday") else { return .None }
+    let .Some(end) = truncated_source(days.children[1], "day") else { return .None }
+    if !same_expression(start, end) { return .None }
+    .Some(Calendar { unit: "WEEKDAY", start, end })
+}
+
+priv fn months_or_quarters(scaled: Expression, rest: Expression) -> Option<Calendar> {
+    if scaled.kind != "binary" || scaled.op != "mul" || scaled.children.len() != 2 { return .None }
+    let per_year = literal_number(scaled.children[1]) ?? 0
+    if per_year != 12 && per_year != 4 { return .None }
+    let part = if per_year == 12 { "month" } else { "quarter" }
+    let .Some(years) = part_difference(scaled.children[0], "year") else { return .None }
+    let .Some(parts) = part_difference(rest, part) else { return .None }
+    if !same_expression(years.start, parts.start) || !same_expression(years.end, parts.end) { return .None }
+    .Some(Calendar { unit: if per_year == 12 { "MONTH" } else { "QUARTER" }, start: parts.start.clone(), end: parts.end.clone() })
+}
+
+priv fn calendar_of(expr: Expression) -> Option<Calendar> {
+    if expr.children.len() != 2 { return .None }
+    if expr.kind == "func" && expr.name == "date_diff" {
+        let .Some(start) = truncated_source(expr.children[0], "day") else { return .None }
+        let .Some(end) = truncated_source(expr.children[1], "day") else { return .None }
+        return .Some(Calendar { unit: "DAY", start, end })
+    }
+    if expr.kind != "binary" { return .None }
+    if expr.op == "sub" {
+        let .Some(years) = part_difference(expr, "year") else { return .None }
+        return .Some(Calendar { unit: "YEAR", start: years.start.clone(), end: years.end.clone() })
+    }
+    if expr.op != "add" { return .None }
+    if literal_number(expr.children[1]) == .Some(1) { return weekday_source(expr.children[0]) }
+    months_or_quarters(expr.children[0], expr.children[1])
+}
+
+pub fn is_unavailable(expr: Expression) -> bool { expr.kind == "modify" && expr.name == "unavailable" }
+
+priv fn shared_type(expr: Expression, first: u64) -> str {
+    let found = ""
+    for i in first..expr.children.len() {
+        if is_null_literal(expr.children[i]) || is_unavailable(expr.children[i]) { continue }
+        let kind = value_type(expr.children[i])
+        if kind.is_empty() || (!found.is_empty() && found != kind) { return "" }
+        found = kind
+    }
+    found
+}
+
+priv fn first_type(expr: Expression) -> str { if expr.children.is_empty() { "" } else { value_type(expr.children[0]) } }
+
+priv fn is_date_type(kind: str) -> bool { kind == "date" || kind == "moment" }
+
+priv fn sum_type(expr: Expression) -> str {
+    if expr.children.len() != 2 { return "" }
+    let left = value_type(expr.children[0])
+    let right = value_type(expr.children[1])
+    if left == "number" && right == "number" { return "number" }
+    if expr.op == "sub" && is_date_type(left) && is_date_type(right) { return "number" }
+    if is_date_type(left) && right == "number" { return "moment" }
+    if expr.op == "add" && left == "number" && is_date_type(right) { return "moment" }
+    ""
+}
+
+priv fn function_type(expr: Expression) -> str {
+    match expr.name {
+        "abs" | "round" | "floor" | "ceil" | "length" | "year" | "month" | "day" | "quarter" | "hour" | "minute" | "second"
+        | "date_diff" | "to_integer" => "number",
+        "lower" | "upper" | "substring" | "trim" | "to_string" | "split" | "regexp_extract" | "regexp_replace" => "text",
+        "contains" | "is_blank" => "truth",
+        "parse_datetime" => "moment", "parse_date" | "date_trunc" | "today" => "date",
+        "now" => "moment",
+        "coalesce" => shared_type(expr, 0),
+        "date_add" | "cast" => first_type(expr),
+        _ => "",
+    }
+}
+
+priv fn literal_type(value: std.json.Value) -> str {
+    match value {
+        .Bool { .. } => "truth",
+        .Number { .. } => "number",
+        .Str { .. } => "text",
+        _ => "",
+    }
+}
+
+priv fn value_type(expr: Expression) -> str {
+    let declared = match expr.data_type {
+        "string" => "text",
+        "integer" | "decimal" => "number",
+        "boolean" => "truth",
+        "date" => "date",
+        "datetime" | "timestamp" | "time" => "moment",
+        _ => "",
+    }
+    if !declared.is_empty() { return declared }
+    match expr.kind {
+        "literal" => literal_type(expr.value),
+        "unary" => if expr.op == "neg" { "number" } else { "truth" },
+        "set_membership" => "truth",
+        "binary" => match expr.op {
+            "mul" | "div" | "mod" => "number",
+            "concat" => "text",
+            "add" | "sub" => sum_type(expr),
+            _ => "truth",
+        },
+        "func" => function_type(expr),
+        "agg" => match expr.name {
+            "sum" | "avg" | "median" | "count" | "count_distinct" | "DISTINCTCOUNT" => "number",
+            _ => first_type(expr),
+        },
+        "window" => if expr.name == "sum" || expr.name == "size" { "number" } else { first_type(expr) },
+        "modify" if has_text(["in_scope", "is_filtered", "is_cross_filtered", "among_values"], expr.name) => "truth",
+        "lod" | "modify" => first_type(expr),
+        "declared" => value_type(expr.children[expr.children.len() - 1]),
+        "conditional" => shared_type(expr, 1),
+        _ => "",
+    }
+}
+
+priv fn is_whole(expr: Expression) -> bool {
+    if expr.kind == "literal" { return literal_number(expr).is_some() }
+    if expr.data_type == "integer" { return true }
+    let combines = (expr.kind == "unary" && expr.op == "neg")
+        || (expr.kind == "binary" && (expr.op == "add" || expr.op == "sub" || expr.op == "mul" || expr.op == "mod"))
+    if combines {
+        for child in expr.children {
+            if !is_whole(child) { return false }
+        }
+        return true
+    }
+    if expr.kind != "func" { return false }
+    match expr.name {
+        "to_integer" | "date_diff" | "length" | "year" | "quarter" | "month" | "day" | "hour" | "minute" | "second" => true,
+        _ => false,
+    }
+}
+
+priv fn is_variable(expr: Expression) -> bool {
+    if expr.kind != "bound" || !expr.name.starts_with("__") { return false }
+    for i in 0..expr.name.len() {
+        let c = expr.name.byte(i)
+        let is_part = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !is_part { return false }
+    }
+    true
+}
+
+priv fn Guarded.bind(mut it: Guarded, name: str, expr: Expression, dax: str) -> str {
+    let bound = dax.clone()
+    if expr.kind != "field_ref" && expr.kind != "literal" && !is_variable(expr) {
+        bound = "__$name${it.depth}"
+        it.declared.push("VAR $bound = $dax")
+    }
+    if expr.kind != "literal" || expr.value.is_null() { it.blanks.push("ISBLANK($bound)") }
+    bound
+}
+
+priv fn Guarded.finish(it: Guarded, body: str) -> str {
+    if it.blanks.is_empty() { return "($body)" }
+    let guarded = "IF(${std.text.join(it.blanks, " || ")}, BLANK(), $body)"
+    if it.declared.is_empty() { return guarded }
+    "(${std.text.join(it.declared, " ")} RETURN $guarded)"
+}
+
+priv fn any_blank(expr: Expression, first: u64) -> bool {
+    for i in first..expr.children.len() {
+        if can_be_blank(expr.children[i]) { return true }
+    }
+    false
+}
+
+priv fn function_can_be_blank(expr: Expression) -> bool {
+    match expr.name {
+        "is_blank" | "contains" | "length" | "today" | "now" => false,
+        "split" | "regexp_extract" | "regexp_replace" | "to_integer" => true,
+        "coalesce" => {
+            for child in expr.children {
+                if !can_be_blank(child) { return false }
+            }
+            true
+        }
+        _ => any_blank(expr, 0),
+    }
+}
+
+priv fn aggregate_can_be_blank(expr: Expression) -> bool {
+    if has_text(["count", "count_distinct", "DISTINCTCOUNT"], expr.name) { return false }
+    if expr.children.is_empty() { return true }
+    match expr.children[0].kind {
+        "measure_ref" | "agg" | "lod" | "window" => can_be_blank(expr.children[0]),
+        _ => true,
+    }
+}
+
+priv fn is_filled(expr: Expression) -> bool {
+    if expr.children.len() != 3 { return false }
+    let condition = expr.children[0].clone()
+    condition.kind == "binary" && condition.op == "eq" && condition.children.len() == 2 && is_null_literal(condition.children[1])
+        && is_alike(condition.children[0], expr.children[2])
+}
+
+pub fn can_be_blank(expr: Expression) -> bool {
+    if expr.kind == "binary" && expr.name == BLANK_AS_ZERO {
+        return (expr.op == "add" || expr.op == "sub") && can_be_blank(expr.children[0]) && can_be_blank(expr.children[1])
+    }
+    if is_unavailable(expr) { return false }
+    if expr.kind == DECLARED { return can_be_blank(expr.children[expr.children.len() - 1]) }
+    match expr.kind {
+        "literal" => expr.value.is_null(),
+        "measure_ref" | "bound" => expr.op != NEVER_BLANK,
+        "parameter_ref" | "principal" | "set_membership" => false,
+        "agg" => aggregate_can_be_blank(expr),
+        "lod" | "modify" | "window" => {
+            if expr.kind == "window" && expr.name == "size" { return false }
+            expr.children.is_empty() || can_be_blank(expr.children[0])
+        }
+        "func" => function_can_be_blank(expr),
+        "binary" => match expr.op {
+            "and" | "or" | "eq" | "ne" => false,
+            "div" | "mod" => true,
+            _ => any_blank(expr, 0),
+        },
+        "unary" => expr.op != "not" && any_blank(expr, 0),
+        "conditional" => if is_filled(expr) { can_be_blank(expr.children[1]) } else { any_blank(expr, 1) },
+        _ => true,
+    }
+}
+
+priv fn blank_against(literal: Expression) -> Option<i64> {
+    if literal.kind != "literal" { return .None }
+    if literal.value.as_f64() is .Some(number) {
+        return .Some(if number > 0.0 { -1 } else if number < 0.0 { 1 } else { 0 })
+    }
+    if literal.value.as_str() is .Some(content) { return .Some(if content.is_empty() { 0 } else { -1 }) }
+    if literal.value.as_bool() is .Some(flag) { return .Some(if flag { -1 } else { 0 }) }
+    .None
+}
+
+priv fn blank_order(expr: Expression) -> Option<i64> {
+    if blank_against(expr.children[1]) is .Some(order) { return .Some(order) }
+    if blank_against(expr.children[0]) is .Some(order) { return .Some(0 - order) }
+    .None
+}
+
+priv fn accepts_blank(op: str, blank: Option<i64>) -> bool {
+    if op == "add" || op == "sub" || op == "concat" { return true }
+    if op != "lt" && op != "le" && op != "gt" && op != "ge" { return false }
+    let .Some(order) = blank else { return true }
+    match op {
+        "lt" => order < 0,
+        "le" => order <= 0,
+        "gt" => order > 0,
+        _ => order >= 0,
+    }
+}
+
+priv fn compares_text(expr: Expression) -> bool {
+    let left = value_type(expr.children[0])
+    let right = value_type(expr.children[1])
+    (left == "text" || right == "text") && (left == "text" || left.is_empty()) && (right == "text" || right.is_empty())
+}
+
+priv fn joined_to_dax(expr: Expression, left: str, right: str, depth: u64) -> Option<str> {
+    if expr.op == "mod" {
+        let guarded = Guarded { depth }
+        let a = guarded.bind("dividend", expr.children[0], left)
+        let b = guarded.bind("divisor", expr.children[1], right)
+        return .Some(guarded.finish("IF($b = 0, BLANK(), SIGN($a) * MOD(ABS($a), ABS($b)))"))
+    }
+    if expr.name == BLANK_AS_ZERO { return dv.pbip_dax.binary(expr.op, left, right) }
+    let blank = blank_order(expr)
+    let left_blank = can_be_blank(expr.children[0])
+    let right_blank = can_be_blank(expr.children[1])
+    if expr.op == "eq" || expr.op == "ne" {
+        let same = ""
+        if compares_text(expr) && blank != .Some(0) && expr.data_type != "string" {
+            same = "EXACT($left, $right)"
+        } else if (left_blank || right_blank) && (blank ?? 0) == 0 {
+            same = "($left == $right)"
+        } else {
+            return dv.pbip_dax.binary(expr.op, left, right)
+        }
+        return .Some(if expr.op == "eq" { same } else { "NOT $same" })
+    }
+    if !accepts_blank(expr.op, blank) { return dv.pbip_dax.binary(expr.op, left, right) }
+    let .Some(token) = binary_token(expr.op) else { return .None }
+    let guarded = Guarded { depth }
+    let first = if left_blank { guarded.bind("left", expr.children[0], left) } else { left.clone() }
+    let second = if right_blank { guarded.bind("right", expr.children[1], right) } else { right.clone() }
+    .Some(guarded.finish("$first $token $second"))
+}
+
+priv fn between_to_dax(found: Calendar, first: str, last: str, depth: u64) -> str {
+    let guarded = Guarded { depth }
+    let start = guarded.bind("start", found.start, first)
+    let end = guarded.bind("end", found.end, last)
+    guarded.finish("DATEDIFF($start, $end, ${found.unit})")
+}
+
+priv fn without_equivalent(name: str, mut notes: Notes) -> str {
+    notes.blank("$name no tiene equivalente DAX nativo; se emite BLANK explícito")
+}
+
+priv fn calendar_to_dax(found: Calendar, mut notes: Notes, depth: u64) -> str fails { ExportError } {
+    if value_type(found.start) == "text" || value_type(found.end) == "text" { return without_equivalent("date_diff", mut notes) }
+    let first = translate(found.start, mut notes, depth + 1)?
+    if found.unit == "WEEKDAY" {
+        let guarded = Guarded { depth }
+        let date = guarded.bind("date", found.start, first)
+        return guarded.finish("WEEKDAY($date, 1)")
+    }
+    let last = translate(found.end, mut notes, depth + 1)?
+    between_to_dax(found, first, last, depth)
+}
+
+priv fn date_part_to_dax(function: str, source: Expression, dax: str, depth: u64) -> str {
+    let guarded = Guarded { depth }
+    let date = guarded.bind("date", source, dax)
+    if guarded.blanks.is_empty() { return "$function($date)" }
+    guarded.finish("$function($date)")
+}
+
+priv fn text_to_dax(source: Expression, dax: str, depth: u64) -> str {
+    let guarded = Guarded { depth }
+    let value = guarded.bind("value", source, dax)
+    let text = "FORMAT($value, \"\")"
+    if guarded.blanks.is_empty() { return text }
+    guarded.finish(text)
+}
+
+priv fn calendar_day(date: str) -> str { "DATE(YEAR($date), MONTH($date), DAY($date))" }
+
+priv fn date_trunc_to_dax(source: Expression, dax: str, unit: str, depth: u64) -> Option<str> {
+    let guarded = Guarded { depth }
+    let date = guarded.bind("date", source, dax)
+    let body = match unit {
+        "year" => "DATE(YEAR($date), 1, 1)",
+        "quarter" => "DATE(YEAR($date), (QUARTER($date) - 1) * 3 + 1, 1)",
+        "month" => "DATE(YEAR($date), MONTH($date), 1)",
+        "month_name" => "DATE(2000, MONTH($date), 1)",
+        "week_sunday" => "${calendar_day(date)} - WEEKDAY($date, 1) + 1",
+        "week_monday" => "${calendar_day(date)} - WEEKDAY($date, 2) + 1",
+        "day" => calendar_day(date),
+        _ => return .None,
+    }
+    .Some(guarded.finish(body))
+}
+
+priv fn date_add_to_dax(expr: Expression, args: Vec<str>, depth: u64) -> Option<str> {
+    if expr.children.len() != 3 || args.len() != 3 { return .None }
+    let source_type = value_type(expr.children[0])
+    let count_type = value_type(expr.children[2])
+    if source_type == "text" || source_type == "number" || source_type == "truth" { return .None }
+    if count_type == "text" || count_type == "truth" || is_date_type(count_type) { return .None }
+    let is_date = source_type == "date"
+    let guarded = Guarded { depth }
+    let date = guarded.bind("date", expr.children[0], args[0])
+    let amount = guarded.bind("count", expr.children[2], args[2])
+    if !is_whole(expr.children[2]) { amount = "TRUNC($amount)" }
+    let unit = expr.children[1].value.as_str() ?? ""
+    let body = match unit {
+        "days" => "$date + $amount",
+        "weeks" => "$date + 7 * $amount",
+        "months" if is_date => "EDATE($date, $amount)",
+        "months" => "EDATE(${calendar_day(date)}, $amount) + ($date - ${calendar_day(date)})",
+        "hours" if !is_date => "$date + $amount / 24",
+        "minutes" if !is_date => "$date + $amount / 1440",
+        "seconds" if !is_date => "$date + $amount / 86400",
+        _ => return .None,
+    }
+    .Some(guarded.finish(body))
+}
+
+priv fn date_diff_to_dax(expr: Expression, args: Vec<str>, depth: u64) -> Option<str> {
+    if expr.children.len() != 2 || args.len() != 2 { return .None }
+    let start_type = value_type(expr.children[0])
+    let end_type = value_type(expr.children[1])
+    if !(start_type.is_empty() || is_date_type(start_type)) || !(end_type.is_empty() || is_date_type(end_type)) { return .None }
+    if start_type == "date" && end_type == "date" {
+        let found = Calendar { unit: "DAY", start: expr.children[0].clone(), end: expr.children[1].clone() }
+        return .Some(between_to_dax(found, args[0], args[1], depth))
+    }
+    let guarded = Guarded { depth }
+    let start = guarded.bind("start", expr.children[0], args[0])
+    let end = guarded.bind("end", expr.children[1], args[1])
+    .Some(guarded.finish("INT(ROUND($end - $start, 8))"))
+}
+
+priv fn text_to_integer(dax: str, depth: u64) -> str {
+    let content = "__text$depth"
+    let size = "__size$depth"
+    let dot = "__dot$depth"
+    let whole = "__whole$depth"
+    let rest = "__rest$depth"
+    let digits = "__digits$depth"
+    let residue = digits.clone()
+    for digit in 0..10 { residue = "SUBSTITUTE($residue, \"$digit\", \"\")" }
+    let parts: Vec<str> = [
+        "(VAR $content = TRIM($dax)",
+        "VAR $size = IF(LEFT($content, 1) IN {\"-\", \"+\"}, MID($content, 2, LEN($content)), $content)",
+        "VAR $dot = FIND(\".\", $size & \".\")",
+        "VAR $whole = LEFT($size, $dot - 1)",
+        "VAR $rest = MID($size, $dot + 1, LEN($size) + 1)",
+        "VAR $digits = $whole & $rest",
+        "RETURN IF($digits = \"\" || $residue <> \"\", BLANK(),",
+        "IF(LEFT($content, 1) = \"-\", -1, 1) *",
+        "(VALUE(\"0\" & $whole) + IF(LEFT($rest, 1) >= \"5\", 1, 0))))",
+    ]
+    std.text.join(parts, " ")
+}
+
+priv const WHOLE_DOUBLES: str = "4503599627370496"
+
+priv fn round_to_even(expr: Expression, args: Vec<str>, depth: u64) -> Option<str> {
+    if args.is_empty() || expr.op == "away" { return .None }
+    let digits: i64 = 0
+    if expr.children.len() > 1 {
+        let .Some(given) = literal_number(expr.children[1]) else { return .None }
+        digits = given
+    }
+    if digits < -15 || digits > 15 || (digits >= 0 && expr.children[0].data_type == "integer") { return .None }
+    let guarded = Guarded { depth }
+    let bound = guarded.bind("value", expr.children[0], args[0])
+    let power = "1"
+    let left = if digits < 0 { -digits } else { digits }
+    while left > 0 {
+        power = "${power}0"
+        left -= 1
+    }
+    let scaled = if digits > 0 { "$bound * $power" } else if digits < 0 { "$bound / $power" } else { bound.clone() }
+    let restored = if digits > 0 { " / $power" } else if digits < 0 { " * $power" } else { "" }
+    let scale = "__scaled$depth"
+    let entire = "__whole$depth"
+    let rest = "__rest$depth"
+    let nearest = "($entire + IF($rest > 0.5 || ($rest = 0.5 && MOD($entire, 2) = 1), 1, 0))$restored"
+    .Some(guarded.finish("(VAR $scale = $scaled RETURN IF(ABS($scale) >= $WHOLE_DOUBLES, $bound, VAR $entire = INT($scale) VAR $rest = $scale - $entire RETURN $nearest))"))
+}
+
+priv fn to_integer_to_dax(expr: Expression, args: Vec<str>, mut notes: Notes, depth: u64) -> Option<str> {
+    if expr.children.len() != 1 || args.len() != 1 { return .None }
+    let kind = value_type(expr.children[0])
+    if kind == "text" {
+        notes.approximate("to_integer de texto: la notación exponencial se exporta como BLANK")
+        return .Some(text_to_integer(args[0], depth))
+    }
+    if kind != "number" && kind != "truth" { return .None }
+    let guarded = Guarded { depth }
+    let bound = guarded.bind("value", expr.children[0], args[0])
+    .Some(guarded.finish(if kind == "number" { "TRUNC($bound)" } else { "IF($bound, 1, 0)" }))
+}

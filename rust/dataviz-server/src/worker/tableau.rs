@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use chrono::Datelike;
 use dataviz_ast_render_plan as render_plan;
 use dataviz_pycompat::{casefold, float_repr, scalar_text, strip, truthy};
+use dataviz_semantic_authoring::safety::scan_properties;
 use dataviz_service_core::external_source::RowFilters;
 use dataviz_service_core::{ServiceError, ServiceResult};
 use dataviz_service_hydration as hydration;
@@ -29,7 +30,13 @@ const PRESENTATION_SCHEMA_VERSION: &str = "1.0.0";
 const INTERACTION_SCHEMA_VERSION: &str = "1.1.0";
 const RENDER_PLAN_DESCRIPTION: &str = "SourceAST-derived neutral DataVIZ render plan";
 
-const DASHBOARD_KEYS: &[&str] = &["controls", "hierarchy_navigators", "size"];
+const DASHBOARD_KEYS: &[&str] = &[
+    "controls",
+    "hierarchy_navigators",
+    "size",
+    "style",
+    "title_runs",
+];
 const ZONE_KEYS: &[&str] = &[
     "name",
     "type",
@@ -49,6 +56,9 @@ const ZONE_KEYS: &[&str] = &[
     "dashboard_image",
     "story_points",
     "button",
+    "zone_style",
+    "text_runs",
+    "show-title",
 ];
 const WORKSHEET_KEYS: &[&str] = &[
     "datasources",
@@ -64,12 +74,15 @@ const WORKSHEET_KEYS: &[&str] = &[
     "mark_type",
     "hidden_window",
     "unread_pills",
+    "reference_lines",
     "mixed_detail",
     "disaggregated",
     "measure_values",
     "blended_sources",
     "blend_unavailable",
     "panes",
+    "title_runs",
+    "style",
 ];
 const FORECAST_KEYS: &[&str] = &[
     "enabled",
@@ -92,6 +105,7 @@ const FILTER_KEYS: &[&str] = &[
     "context",
 ];
 const ACTION_KEYS: &[&str] = &[
+    "auto_clear",
     "command",
     "type",
     "target_url",
@@ -370,11 +384,29 @@ fn attrs_map_subset(attrs: &Map<String, Value>, keys: &[&str]) -> ServiceResult<
     tagged(&Value::Object(map))
 }
 
+fn starts_weeks_on_monday(datasource: &SourceNode) -> bool {
+    datasource.children.iter().any(|node| {
+        node.origin_tag == "date-options"
+            && node.attributes.get("start-of-week").is_some_and(|day| {
+                day.as_str()
+                    .is_some_and(|day| day.eq_ignore_ascii_case("monday"))
+            })
+    })
+}
+
 fn attr_or_empty(attrs: &Map<String, Value>, key: &str) -> String {
     match attrs.get(key) {
         Some(value) if truthy(value) => scalar_text(value).unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+fn name_start(parts: &[&str], level: usize) -> usize {
+    let mut start = level - 1;
+    while start > 1 && parts[start].starts_with(' ') {
+        start -= 1;
+    }
+    start
 }
 
 fn logical_field_name(name: &str) -> String {
@@ -387,7 +419,7 @@ fn logical_field_name(name: &str) -> String {
             parts[index].to_lowercase().as_str(),
             "nk" | "ok" | "qk" | "uk"
         ) {
-            return parts[index - 1].to_owned();
+            return parts[name_start(&parts, index)..index].join(":");
         }
     }
     clean.to_owned()
@@ -461,19 +493,32 @@ fn any_of(tests: &[Value]) -> Value {
     })
 }
 
+fn with_children(expression: &Value, children: Vec<Value>) -> Value {
+    let mut out: Map<String, Value> = expression
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| *key != "children")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    out.insert("children".into(), children.into());
+    Value::Object(out)
+}
+
 fn first_match(choice: &Value, tests: &[Value], values: &[Value]) -> Value {
     if let [only] = values {
         return only.clone();
     }
     let (left, right) = tests.split_at(values.len() / 2);
     let (first, rest) = values.split_at(left.len());
-    let mut halved = choice.clone();
-    halved["children"] = json!([
-        any_of(left),
-        first_match(choice, left, first),
-        first_match(choice, right, rest),
-    ]);
-    halved
+    with_children(
+        choice,
+        vec![
+            any_of(left),
+            first_match(choice, left, first),
+            first_match(choice, right, rest),
+        ],
+    )
 }
 
 fn halved(expression: &Value) -> Value {
@@ -491,11 +536,10 @@ fn halved(expression: &Value) -> Value {
         values.push(halved(last));
         return first_match(expression, &tests, &values);
     }
-    let mut expression = expression.clone();
-    for child in expression["children"].as_array_mut().into_iter().flatten() {
-        *child = halved(child);
+    match expression["children"].as_array() {
+        Some(children) => with_children(expression, children.iter().map(halved).collect()),
+        None => expression.clone(),
     }
-    expression
 }
 
 fn within_nesting(expression: &Value) -> Option<Value> {
@@ -506,8 +550,13 @@ fn within_nesting(expression: &Value) -> Option<Value> {
 }
 
 fn parse_formula(formula: &str, sources: &[&str]) -> Option<Value> {
+    parse_localized_formula(formula, sources, "")
+}
+
+fn parse_localized_formula(formula: &str, sources: &[&str], locale: &str) -> Option<Value> {
     let mut req = json!({
         "protocol": tableau_formula::PROTOCOL,
+        "locale": locale,
         "formula": formula,
     });
     if !sources.is_empty() {
@@ -742,21 +791,21 @@ fn build_semantic_request(ast: &SourceAst) -> ServiceResult<Value> {
             } else {
                 tagged(&Value::Null)?
             };
-            let (supported, failed, proof) = if child.kind == "calculation" {
+            let (supported, proof) = if child.kind == "calculation" {
                 let formula = attr_or_empty(&child.attributes, "formula");
                 let parsed = blend::parse(child, &ds.name, &sources);
-                if formula.is_empty() || parsed.is_some() {
-                    match calculation_expression(child, parsed)? {
-                        Some(expr) => (true, false, expr),
-                        None => (true, true, Value::Null),
-                    }
+                let expression = if formula.is_empty() || parsed.is_some() {
+                    calculation_expression(child, parsed)?
                 } else {
-                    (false, false, Value::Null)
-                }
+                    None
+                };
+                (expression.is_some(), expression.unwrap_or(Value::Null))
             } else {
-                (true, false, Value::Null)
+                (true, Value::Null)
             };
-            children.push(json!({
+            let format =
+                render_plan::tableau_format(&attr_or_empty(&child.attributes, "default-format"));
+            let mut item = json!({
                 "index": index,
                 "kind": child.kind,
                 "name": child.name,
@@ -770,9 +819,13 @@ fn build_semantic_request(ast: &SourceAst) -> ServiceResult<Value> {
                 "raw_set": raw_set,
                 "default": default_value,
                 "supported": supported,
-                "failed": failed,
+                "failed": false,
                 "proof": proof,
-            }));
+            });
+            if let Some(format) = format {
+                item["format_string"] = format.into();
+            }
+            children.push(item);
         }
         datasources.push(json!({
             "name": ds.name,
@@ -829,7 +882,7 @@ fn datasource_for_reference(
         let non_empty: Vec<String> = deps
             .iter()
             .filter_map(scalar_text)
-            .filter(|s| !strip(s).is_empty())
+            .filter(|s| !strip(s).is_empty() && s != "Parameters")
             .collect();
         if non_empty.len() == 1 {
             return non_empty[0].clone();
@@ -916,6 +969,10 @@ fn top_n_value(node: &SourceNode) -> ServiceResult<Value> {
     let Some(spec) = node.attributes.get("top_n").and_then(Value::as_object) else {
         return Ok(Value::Null);
     };
+    let units = attr_or_empty(spec, "units").to_lowercase();
+    if !matches!(units.as_str(), "" | "records") {
+        return Ok(Value::Null);
+    }
     let limit = match spec.get("count") {
         Some(Value::String(text)) => match strip(text).parse::<i128>() {
             Ok(v) if v > 0 => v,
@@ -946,20 +1003,9 @@ fn top_n_value(node: &SourceNode) -> ServiceResult<Value> {
     let Some(parsed) = parse_formula(expr_text, &[]) else {
         return Ok(Value::Null);
     };
-    let raw_direction = attr_or_empty(spec, "direction").to_lowercase();
-    let direction = match raw_direction.as_str() {
-        "asc" => "asc",
-        "desc" => "desc",
-        _ => {
-            let end = attr_or_empty(spec, "end");
-            let end = if end.is_empty() { "top" } else { end.as_str() };
-            if end.to_lowercase() == "bottom" {
-                "asc"
-            } else {
-                "desc"
-            }
-        }
-    };
+    let is_ascending = attr_or_empty(spec, "direction").to_lowercase() == "asc"
+        || attr_or_empty(spec, "end").to_lowercase() == "bottom";
+    let direction = if is_ascending { "asc" } else { "desc" };
     Ok(json!({
         "expression": tag_expression(&parsed)?,
         "direction": direction,
@@ -1208,9 +1254,13 @@ fn build_render_plan_request(ast: &SourceAst, semantic_model: &Value) -> Service
                 }));
             }
         }
+        let mut attributes = ds.attributes.clone();
+        if starts_weeks_on_monday(ds) {
+            attributes.insert("week_start".into(), json!("monday"));
+        }
         datasources_json.push(json!({
             "name": ds.name,
-            "attributes": attrs_subset(ds, &["caption", "drill_paths"])?,
+            "attributes": attrs_map_subset(&attributes, &["caption", "drill_paths", "week_start", "color_encodings"])?,
             "fields": fields,
         }));
     }
@@ -1225,6 +1275,11 @@ fn build_render_plan_request(ast: &SourceAst, semantic_model: &Value) -> Service
         .collect();
     let mut calculations_json = Vec::with_capacity(calculations.len());
     for node in &calculations {
+        let owner = owners.get(&std::ptr::from_ref(*node)).copied();
+        let mut attributes = node.attributes.clone();
+        if let Some(owner) = owner {
+            attributes.insert("owner".into(), json!(owner));
+        }
         let grouped = node
             .attributes
             .get("group_mapping")
@@ -1233,7 +1288,6 @@ fn build_render_plan_request(ast: &SourceAst, semantic_model: &Value) -> Service
             Value::Null
         } else {
             let formula = attr_or_empty(&node.attributes, "formula");
-            let owner = owners.get(&std::ptr::from_ref(*node)).copied();
             if formula.is_empty() {
                 json!({
                     "supported": false,
@@ -1247,13 +1301,13 @@ fn build_render_plan_request(ast: &SourceAst, semantic_model: &Value) -> Service
             } else {
                 json!({
                     "supported": false,
-                    "reason": "Formula is outside the executable neutral grammar",
+                    "reason": "calculated fields whose formula has no exact equivalent",
                 })
             }
         };
         calculations_json.push(json!({
             "name": node.name,
-            "attributes": attrs_subset(node, &["formula", "datatype"])?,
+            "attributes": attrs_map_subset(&attributes, &["formula", "datatype", "owner"])?,
             "grouped": grouped,
             "classification": classification,
         }));
@@ -1305,7 +1359,7 @@ fn build_render_plan_request(ast: &SourceAst, semantic_model: &Value) -> Service
             "attributes": attrs_map_subset(&attributes, ACTION_KEYS)?,
         }));
     }
-    Ok(json!({
+    let mut request = json!({
         "protocol": render_plan::PROTOCOL,
         "origin": "tableau",
         "today": today,
@@ -1324,7 +1378,15 @@ fn build_render_plan_request(ast: &SourceAst, semantic_model: &Value) -> Service
         "parameters": parameters_json,
         "filters": filters_json,
         "actions": actions_json,
-    }))
+    });
+    let styled = ["style", "palettes"];
+    if styled
+        .iter()
+        .any(|key| ast.root.attributes.contains_key(*key))
+    {
+        request["workbook_style"] = attrs_subset(&ast.root, &styled)?;
+    }
+    Ok(request)
 }
 
 fn binding_expression(
@@ -1520,6 +1582,24 @@ fn default_theme() -> Value {
     })
 }
 
+fn safe_properties(raw: &Value) -> Map<String, Value> {
+    raw["properties"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| scan_properties(&json!({ *key: value }), "Visual").is_ok())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+fn styled_theme(raw: &Value) -> Value {
+    let mut theme = default_theme();
+    for (key, value) in raw["style"].as_object().into_iter().flatten() {
+        theme[key] = value.clone();
+    }
+    theme
+}
+
 fn default_accessibility() -> Value {
     json!({
         "alt_text": "",
@@ -1618,8 +1698,10 @@ fn reconstruct_compilation(
             if !blended_sources.is_empty() {
                 obj.insert("blended_sources".into(), json!(blended_sources));
             }
-            if let Some(image) = raw.get("image") {
-                obj.insert("image".into(), image.clone());
+            for key in ["image", "shape", "properties"] {
+                if let Some(value) = raw.get(key) {
+                    obj.insert(key.into(), value.clone());
+                }
             }
             if let Some(domain) = raw["data_roles"]["filter_target"]
                 .as_str()
@@ -1796,7 +1878,7 @@ fn reconstruct_compilation(
                 "height": raw_geom.get("height").cloned().unwrap_or_else(|| json!(0.0)),
                 "z_index": raw_geom.get("z_index").cloned().unwrap_or_else(|| json!(0)),
                 "layout_mode": raw_geom.get("layout_mode").cloned().unwrap_or_else(|| json!("tiled")),
-                "padding": [0.0, 0.0, 0.0, 0.0],
+                "padding": raw_geom.get("padding").cloned().unwrap_or_else(|| json!([0.0, 0.0, 0.0, 0.0])),
             });
             let raw_bindings = raw_visual
                 .get("bindings")
@@ -1848,7 +1930,7 @@ fn reconstruct_compilation(
                     "sort_order": sort_order,
                 }));
             }
-            let mut properties = json!({});
+            let mut properties = Value::Object(safe_properties(raw_visual));
             if let Some(image) = visual_by_name
                 .get(visual_id)
                 .and_then(|spec| spec.get("image"))
@@ -1867,12 +1949,10 @@ fn reconstruct_compilation(
                     properties[property] = value.clone();
                 }
             }
-            let style: Map<String, Value> = DRAWN_KEYS
-                .iter()
-                .filter_map(|(_, key)| Some(((*key).to_owned(), drawn.get(*key)?.clone())))
-                .collect();
-            if !style.is_empty() {
-                properties["display_style"] = Value::Object(style);
+            for (_, key) in DRAWN_KEYS {
+                if let Some(value) = drawn.get(key) {
+                    properties["display_style"][key] = value.clone();
+                }
             }
             let intent = if raw_visual["intent"] == "custom_visual" && drawn["kind"] == "table" {
                 json!("table")
@@ -1889,7 +1969,7 @@ fn reconstruct_compilation(
                 "subtitle": "",
                 "geometry": geometry,
                 "bindings": bindings,
-                "style": default_theme(),
+                "style": styled_theme(raw_visual),
                 "accessibility": default_accessibility(),
                 "is_visible": visual_by_name.get(visual_id).is_none_or(|spec| spec["geometry"]["visibility"] != "hidden"),
                 "properties": properties,
@@ -1905,7 +1985,7 @@ fn reconstruct_compilation(
             "theme": default_theme(),
             "accessibility": default_accessibility(),
             "visuals": page_visuals,
-            "properties": {},
+            "properties": safe_properties(raw_page),
         }));
     }
     let presentation_ir = json!({
@@ -2075,10 +2155,20 @@ impl TableauDatasetMaterializer for Native {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use arrow_array::{
+        ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    };
+    use dataviz_service_core::Principal;
+    use dataviz_service_migration::dataset::{DatasetColumn, Datasets, MaterializedDataset};
     use dataviz_service_migration::render_plan::derive_render_plan;
     use dataviz_service_migration::tableau_import::{import_package, open_tableau_package};
+    use dataviz_service_query as q;
 
     use super::*;
+    use crate::local_tables::LocalTables;
 
     const WORKBOOK: &str = "<workbook><datasources><datasource name='ds'>
           <column name='[Region]' datatype='string' role='dimension' type='nominal'/>
@@ -2329,7 +2419,7 @@ mod tests {
         let report = output.capability_report["capabilities"].to_string();
         assert!(report.contains("by a field that is not in the view"));
         assert!(report.contains("without adding it up"));
-        assert!(!report.contains("outside the executable neutral grammar"));
+        assert!(!report.contains("has no exact equivalent"));
     }
 
     async fn compiled(workbook: &str) -> SourceAstCompilation {
@@ -2339,6 +2429,171 @@ mod tests {
         let package = open_tableau_package(&path, None).unwrap();
         let ast = import_package(&package, folder.path()).unwrap();
         Native.compile_source_ast(&ast).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_calculation_without_a_formula_only_loses_itself() {
+        let blank = "<column name='[Blank]' datatype='real' role='measure' type='quantitative'>
+            <calculation class='tableau' formula=''/></column></datasource></datasources>";
+        let output = compiled(&WORKBOOK.replace("</datasource></datasources>", blank)).await;
+        let metrics = output.semantic_model["metrics"].as_array().unwrap();
+        let names: Vec<_> = metrics.iter().map(|metric| &metric["name"]).collect();
+        assert_eq!(names, ["Sales", "Double"]);
+        let report = output.capability_report["capabilities"].to_string();
+        assert!(report.contains("Empty Tableau calculation cannot be executed"));
+        assert!(named(&output.render_plan, "Highest")["query"].is_object());
+    }
+
+    #[tokio::test]
+    async fn blended_panes_follow_the_measure_that_replaces_their_pill() {
+        let used = "<datasources><datasource name='Sales'/><datasource name='Targets'/></datasources>
+            <datasource-dependencies datasource='Targets'>
+            <column-instance column='[Region]' derivation='None' name='[none:Region:nk]' type='nominal'/>
+            <column-instance column='[Goal]' derivation='Sum' name='[sum:Goal:qk]' type='quantitative'/>
+            </datasource-dependencies><datasource-dependencies datasource='Sales'/>";
+        let sheets = format!(
+            "<worksheet name='Dual'><table><view>{used}</view>
+             <style><style-rule element='axis'><encoding attr='space' class='0' field='[Sales].[sum:Amount:qk]' field-type='quantitative' fold='true' scope='rows' type='space'/></style-rule></style>
+             <panes><pane><mark class='Automatic'/></pane>
+             <pane id='1' y-axis-name='[Targets].[sum:Goal:qk]'><mark class='Line'/></pane>
+             <pane id='2' y-axis-name='[Sales].[sum:Amount:qk]'><mark class='Bar'/></pane></panes>
+             <rows>([Targets].[sum:Goal:qk] + [Sales].[sum:Amount:qk])</rows><cols>[Sales].[none:Region:nk]</cols></table></worksheet>
+             <worksheet name='Bullet'><table><view>{used}</view>
+             <panes><pane><mark class='Automatic'/><encodings><lod column='[Targets].[sum:Goal:qk]'/></encodings>
+             <reference-line axis-column='[Sales].[sum:Amount:qk]' value-column='[Targets].[sum:Goal:qk]'/></pane></panes>
+             <rows>[Sales].[none:Region:nk]</rows><cols>[Sales].[sum:Amount:qk]</cols></table></worksheet></worksheets>"
+        );
+        let amount = "<column name='[Amount]' datatype='real' role='measure' type='quantitative'/>";
+        let own_goal = format!("{amount}{}", amount.replace("Amount", "Goal"));
+        let workbook = blended_workbook()
+            .replace("</worksheets>", &sheets)
+            .replace(amount, &own_goal);
+        let output = compiled(&workbook).await;
+        let dual = named(&output.render_plan, "Dual");
+        assert_eq!(dual["kind"], "combo", "{dual}");
+        assert_eq!(dual["data_roles"]["y_axis"], "measure:Amount");
+        assert_eq!(
+            dual["data_roles"]["comparison_metric"],
+            "measure:Goal (Targets)"
+        );
+        let bullet = named(&output.render_plan, "Bullet");
+        assert_eq!(bullet["kind"], "bullet", "{bullet}");
+        assert_eq!(bullet["data_roles"]["y_axis"], "measure:Amount");
+        assert_eq!(
+            bullet["data_roles"]["target_metric"],
+            "measure:Goal (Targets)"
+        );
+    }
+
+    #[test]
+    fn blended_sheets_read_names_with_colons_whole() {
+        for colon in [": ", ":"] {
+            let workbook = blended_workbook()
+                .replace("Region", &format!("Sales{colon}Region"))
+                .replace("Goal", &format!("Goal{colon}Plan"))
+                .replace("Attainment", &format!("Goal{colon}Attainment"));
+            let by_region =
+                format!("<rows>[Sales].[none:Sales{colon}Region:nk]</rows><cols>[Sales].[usr:Goal");
+            assert!(workbook.contains(&by_region));
+            let by_product = "<rows>[Sales].[none:Product:nk]</rows><cols>[Sales].[usr:Goal";
+            let apart = workbook.replace(&by_region, by_product);
+            for (workbook, expected) in [(&workbook, None), (&apart, Some("link"))] {
+                let folder = tempfile::tempdir().unwrap();
+                let path = folder.path().join("book.twb");
+                std::fs::write(&path, workbook).unwrap();
+                let package = open_tableau_package(&path, None).unwrap();
+                let ast = import_package(&package, folder.path()).unwrap();
+                let request = build_semantic_request(&ast).unwrap();
+                let answer = invoke_explained(&request, source_semantic::execute).unwrap();
+                let mut model = decode_semantic_model(&answer["model"]).unwrap();
+                blend::link_calculations(&ast, &mut model);
+                let lowered = blend::lower_sheets(&ast, &mut model).unwrap();
+                let sheet = |name: &str| {
+                    let page = |node: &&SourceNode| node.kind == "page" && node.name == name;
+                    &lowered.root.children.iter().find(page).unwrap().attributes
+                };
+                let goal = format!("usr:Goal{}Plan (Targets):qk", colon.replace(':', " "));
+                assert_eq!(sheet("Blended")["columns"], json!([goal]));
+                assert_eq!(sheet("Blended").get("blend_unavailable"), None);
+                assert_eq!(sheet("Mixed")["blended_sources"], json!(["Targets"]));
+                let reason = sheet("Mixed").get("blend_unavailable");
+                assert_eq!(reason.and_then(Value::as_str), expected);
+            }
+        }
+        for (name, expected) in [
+            ("[ds].[none:Goal: Plan:nk]", "Goal: Plan"),
+            ("[Goal: Plan]", "Goal: Plan"),
+            ("[ds].[pcto:sum:Sales:qk]", "Sales"),
+        ] {
+            assert_eq!(logical_field_name(name), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn top_filters_reach_the_stored_plan_only_when_they_count_members() {
+        let view = "<datasource-dependencies datasource='ds'/></view>";
+        for (units, is_applied) in [("records", true), ("percent", false)] {
+            let filter = format!(
+                "<datasource-dependencies datasource='ds'/>
+                 <filter class='categorical' column='[ds].[none:Region:nk]'>
+                 <groupfilter count='3' end='top' function='end' units='{units}'>
+                 <groupfilter direction='DESC' expression='SUM([Sales])' function='order'>
+                 <groupfilter function='level-members' level='[none:Region:nk]'/>
+                 </groupfilter></groupfilter></filter></view>"
+            );
+            let output = compiled(&WORKBOOK.replace(view, &filter)).await;
+            let stored = derive_render_plan(
+                &output.semantic_model,
+                &output.presentation_ir,
+                &output.interaction_ir,
+            )
+            .unwrap();
+            for plan in [&output.render_plan, &stored] {
+                let filters = named(plan, "Highest")["query"]["filters"].to_string();
+                assert_eq!(filters.contains("rank_desc"), is_applied, "{filters}");
+            }
+            let report = output.capability_report["capabilities"].to_string();
+            let is_reported = report.contains("cannot be ranked exactly");
+            assert_eq!(is_reported, !is_applied, "{report}");
+        }
+    }
+
+    #[tokio::test]
+    async fn relative_weeks_follow_the_first_day_of_the_datasource() {
+        let view = "<datasource-dependencies datasource='ds'/></view>";
+        let filter = "<datasource-dependencies datasource='ds'/>
+            <filter class='relative-date' column='[ds].[none:Day:qk]' first-period='0'
+              last-period='0' period-type='week'/></view>";
+        for (options, unit) in [
+            ("", "calendar_week"),
+            (
+                "<date-options start-of-week='monday'/>",
+                "calendar_week_monday",
+            ),
+        ] {
+            let day = format!(
+                "{options}<column name='[Day]' datatype='date' role='dimension' type='ordinal'/>
+                 </datasource></datasources>"
+            );
+            let workbook = WORKBOOK
+                .replace(view, filter)
+                .replace("</datasource></datasources>", &day);
+            let output = compiled(&workbook).await;
+            let stored = derive_render_plan(
+                &output.semantic_model,
+                &output.presentation_ir,
+                &output.interaction_ir,
+            )
+            .unwrap();
+            for plan in [&output.render_plan, &stored] {
+                let filters = named(plan, "Highest")["query"]["filters"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(filters.len(), 1);
+                assert_eq!(filters[0]["op"], "relative_date");
+                assert_eq!(filters[0]["values"], json!(["periods", 0, unit, 0]));
+            }
+        }
     }
 
     #[test]
@@ -2361,6 +2616,7 @@ mod tests {
                 "binary" if expression["op"] == "or" => {
                     json!(chosen(&children[0], pick) == true || chosen(&children[1], pick) == true)
                 }
+                "binary" if expression["op"] == "and" => chosen(&children[1], pick),
                 "binary" => json!(children[1]["value"] == pick),
                 "field_ref" => expression["name"].clone(),
                 _ => expression["value"].clone(),
@@ -2370,6 +2626,225 @@ mod tests {
             assert_eq!(chosen(&long, pick), format!("Value {pick}"));
         }
         assert_eq!(chosen(&long, 200), 0);
+    }
+
+    fn stored_table(
+        folder: &std::path::Path,
+        name: &str,
+        columns: Vec<(&str, &str, ArrayRef)>,
+    ) -> (Datasets, LocalTables) {
+        let parquet_path = folder.join("table.parquet");
+        let schema = columns.iter().map(|(name, data_type, _)| DatasetColumn {
+            name: (*name).into(),
+            data_type: (*data_type).into(),
+            nullable: true,
+        });
+        let schema = schema.collect();
+        let batch = RecordBatch::try_from_iter_with_nullable(
+            columns
+                .into_iter()
+                .map(|(name, _, values)| (name, values, true)),
+        )
+        .unwrap();
+        let file = std::fs::File::create(&parquet_path).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let sources = Datasets::from([(
+            name.to_owned(),
+            MaterializedDataset {
+                name: name.into(),
+                parquet_path,
+                schema,
+                row_count: batch.num_rows() as _,
+                aliases: Default::default(),
+                omitted_columns: Vec::new(),
+            },
+        )]);
+        let executor =
+            q::DuckDBQueryExecutor::new(q::DuckDBLimits::default(), folder.join("queries"));
+        let options = q::SnapshotOptions {
+            staging_directory: folder.join("staging"),
+            ..Default::default()
+        };
+        let tables = LocalTables::new(Arc::new(executor.unwrap()), options).unwrap();
+        (sources, tables)
+    }
+
+    #[tokio::test]
+    async fn clock_parts_group_across_dates() {
+        let folder = tempfile::tempdir().unwrap();
+        let stamps = [
+            "2025-01-01T08:07:59",
+            "2025-01-02T08:12:03",
+            "2025-01-03T19:07:03",
+        ]
+        .map(|stamp| {
+            let stamp: chrono::NaiveDateTime = stamp.parse().unwrap();
+            stamp.and_utc().timestamp_micros()
+        });
+        let (sources, tables) = stored_table(
+            folder.path(),
+            "ds",
+            vec![
+                (
+                    "Stamp",
+                    "timestamp",
+                    Arc::new(TimestampMicrosecondArray::from(stamps.to_vec())),
+                ),
+                ("Sales", "int64", Arc::new(Int64Array::from(vec![2, 3, 6]))),
+            ],
+        );
+        let sheets = [("hr", "hour"), ("mi", "minute"), ("sc", "second")].map(|(prefix, part)| {
+            format!(
+                "<worksheet name='{part}'><table>
+                <view><datasource-dependencies datasource='ds'/></view>
+                <rows>[ds].[{prefix}:Stamp:ok]</rows><cols>[ds].[sum:Sales:qk]</cols>
+                </table></worksheet>"
+            )
+        });
+        let output = compiled(&format!(
+            "<workbook><datasources><datasource name='ds'>
+            <column name='[Stamp]' datatype='datetime' role='dimension' type='ordinal'/>
+            <column name='[Sales]' datatype='integer' role='measure' type='quantitative'/>
+            </datasource></datasources><worksheets>{}</worksheets></workbook>",
+            sheets.concat()
+        ))
+        .await;
+        for (part, expected) in [
+            ("hour", [(8, 5), (19, 6)]),
+            ("minute", [(7, 8), (12, 3)]),
+            ("second", [(3, 9), (59, 2)]),
+        ] {
+            let query = &named(&output.render_plan, part)["query"];
+            let answer = tables
+                .query(&output.semantic_model, &sources, query)
+                .await
+                .unwrap()
+                .encode()
+                .unwrap();
+            let clock = format!("Stamp ({part})");
+            let found: BTreeSet<_> = answer["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row[&clock].as_i64().unwrap(),
+                        row["Sales"].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(found, BTreeSet::from(expected), "{part}");
+        }
+    }
+
+    #[tokio::test]
+    async fn conditions_on_empty_cells_agree_in_both_engines() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sources, tables) = stored_table(
+            folder.path(),
+            "table",
+            vec![
+                ("n", "int64", Arc::new(Int64Array::from(vec![1, 2, 3]))),
+                (
+                    "region",
+                    "string",
+                    Arc::new(StringArray::from(vec![None, Some("East"), Some("West")])),
+                ),
+                (
+                    "score",
+                    "int64",
+                    Arc::new(Int64Array::from(vec![None, Some(1), Some(9)])),
+                ),
+                (
+                    "paid",
+                    "boolean",
+                    Arc::new(BooleanArray::from(vec![None, Some(true), Some(false)])),
+                ),
+            ],
+        );
+        let semantic = json!({"entities": [{"name": "table", "fields": [
+            {"name": "n"}, {"name": "region"}, {"name": "score"}, {"name": "paid"}]}]});
+        let model: q::SemanticModel = serde_json::from_value(semantic.clone()).unwrap();
+        let rows = q::decode_dataset(
+            &json!({"columns": ["n", "region", "score", "paid"], "rows": [
+                {"n": 1, "region": null, "score": null, "paid": null},
+                {"n": 2, "region": "East", "score": 1, "paid": true},
+                {"n": 3, "region": "West", "score": 9, "paid": false}]}),
+            "table",
+        )
+        .unwrap();
+        let reader = Principal {
+            id: "reader".into(),
+            tenant_id: "tenant".into(),
+            issuer: "local".into(),
+            audiences: Default::default(),
+            scopes: Default::default(),
+            roles: Default::default(),
+            email: None,
+            expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+        };
+        for (formula, expected) in [
+            ("IF [region] <> 'East' THEN 1 ELSE 0 END", json!([0, 0, 1])),
+            ("IF NOT ([score] > 5) THEN 1 ELSE 0 END", json!([0, 1, 0])),
+            ("IF [score] < 5 THEN 1 ELSE 0 END", json!([0, 1, 0])),
+            ("IF [score] = NULL THEN 1 ELSE 0 END", json!([0, 0, 0])),
+            ("IF [region] = [region] THEN 1 ELSE 0 END", json!([0, 1, 1])),
+            (
+                "CASE [region] WHEN NULL THEN 1 WHEN 'East' THEN 2 ELSE 3 END",
+                json!([3, 2, 3]),
+            ),
+            (
+                "NOT [region] IN ('East', 'North')",
+                json!([null, false, true]),
+            ),
+            ("[region] <> 'East'", json!([null, false, true])),
+            (
+                "ISNULL([region]) OR [region] <> 'East'",
+                json!([true, false, true]),
+            ),
+            (
+                "IFNULL([region] = 'East', FALSE)",
+                json!([false, true, false]),
+            ),
+            (
+                "IIF([score] > 5 AND [region] = 'West', 'a', 'b')",
+                json!([null, "b", "a"]),
+            ),
+            (
+                "IIF([score] > 5 AND [region] = 'West', 'a', 'b', 'c')",
+                json!(["c", "b", "a"]),
+            ),
+            (
+                "IIF([score] > 5 OR NOT [paid], 'a', 'b', 'c')",
+                json!(["c", "b", "a"]),
+            ),
+        ] {
+            let number = json!({"kind": "field_ref", "name": "n"});
+            let query = json!({
+                "from_datasource": "table",
+                "select": [
+                    {"expression": number},
+                    {"expression": parse_formula(formula, &[]).unwrap(), "alias": "found"}
+                ],
+                "sort_by": [{"expression": number, "direction": "asc"}],
+            });
+            let stored = tables.query(&semantic, &sources, &query).await.unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let spec: q::QuerySpec = serde_json::from_value(query).unwrap();
+            let direct = q::execute_in_memory(&spec, &model, &rows, &reader, 10, deadline).unwrap();
+            for (engine, answer) in [("snapshot", stored), ("memory", direct)] {
+                let answer = answer.encode().unwrap();
+                let found: Vec<Value> = answer["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["found"].clone())
+                    .collect();
+                assert_eq!(json!(found), expected, "{engine}: {formula}");
+            }
+        }
     }
 
     const TARGET_REGION: &str = "<datasource name='Targets'>
@@ -2422,6 +2897,114 @@ mod tests {
         assert!(report.contains("share no usable field"), "{report}");
     }
 
+    #[test]
+    fn a_sheet_with_parameters_still_names_its_source() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("book.twb");
+        std::fs::write(&path, WORKBOOK).unwrap();
+        let package = open_tableau_package(&path, None).unwrap();
+        let ast = import_package(&package, folder.path()).unwrap();
+        let find = |name: &str| ast.root.children.iter().find(|node| node.name == name);
+        let mut sheet = find("Lowest").unwrap().clone();
+        sheet
+            .attributes
+            .insert("datasources".into(), json!(["ds", "Parameters"]));
+        let source = find("ds").unwrap();
+        let mut other = source.clone();
+        other.name = "other".into();
+        let owner = datasource_for_reference(&[source, &other], &[&sheet], "Lowest");
+        assert_eq!(owner, "ds");
+    }
+
+    #[test]
+    fn year_and_include_keep_their_input_expressions() {
+        let field = json!({"kind":"field_ref","name":"Day"});
+        let body = json!({"kind":"lod","name":"include","children":[field]});
+        let metrics = HashMap::from([("Value".into(), json!({"expression":body}))]);
+        let year = binding_expression(field.clone(), Some("year"), &metrics).unwrap();
+        assert_eq!(year["kind"], "func");
+        assert_eq!(year["name"], "year");
+        assert_eq!(year["children"], json!([field]));
+        let measure = json!({"kind":"measure_ref","name":"Value"});
+        let total = binding_expression(measure, Some("sum"), &metrics).unwrap();
+        assert_eq!(total["kind"], "agg");
+        assert_eq!(total["name"], "sum");
+        assert_eq!(total["children"], json!([body]));
+    }
+
+    #[test]
+    fn membership_zones_add_a_control_for_the_set_target() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("book.twb");
+        let xml = WORKBOOK.replace(
+            "</zones>",
+            "<zone id='3' type-v2='setmembership' param='[ds].[Chosen]'/></zones>",
+        );
+        std::fs::write(&path, xml).unwrap();
+        let package = open_tableau_package(&path, None).unwrap();
+        let ast = import_package(&package, folder.path()).unwrap();
+        let find = |name: &str| {
+            ast.root
+                .children
+                .iter()
+                .find(|node| node.name == name)
+                .unwrap()
+        };
+        let targets = HashMap::from([(("ds".into(), "Chosen".into()), "Region".into())]);
+        let attrs = dashboard_attributes(find("Main"), &[find("ds")], &[], &targets).unwrap();
+        let plain = untag(&attrs).unwrap();
+        assert!(
+            plain["controls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|control| control["field"] == "Region"
+                    && control["set_parameter"] == "Chosen"
+                    && control["datasource"] == "ds")
+        );
+    }
+
+    #[test]
+    fn calculations_name_the_source_that_owns_them() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("book.twb");
+        std::fs::write(&path, WORKBOOK).unwrap();
+        let package = open_tableau_package(&path, None).unwrap();
+        let ast = import_package(&package, folder.path()).unwrap();
+        let request = build_render_plan_request(&ast, &json!({})).unwrap();
+        let attributes = request["calculations"][0]["attributes"][1]
+            .as_array()
+            .unwrap();
+        assert!(attributes.contains(&json!([["string", "owner"], ["string", "ds"]])));
+    }
+
+    #[tokio::test]
+    async fn measures_keep_their_default_format_in_the_stored_model() {
+        let workbook = WORKBOOK
+            .replace(
+                "<column name='[Sales]'",
+                "<column default-format='c&quot;$&quot;#,##0' name='[Sales]'",
+            )
+            .replace(
+                "<column name='[Double]'",
+                "<column default-format='*00000' name='[Double]'",
+            );
+        let output = compiled(&workbook).await;
+        let formats: Vec<_> = output.semantic_model["metrics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|metric| (metric["name"].as_str(), metric["format_string"].as_str()))
+            .collect();
+        assert_eq!(
+            formats,
+            [
+                (Some("Sales"), Some("\"$\"#,##0")),
+                (Some("Double"), Some(""))
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn sheets_keep_their_numbers_and_buttons_in_the_stored_plan() {
         let folder = tempfile::tempdir().unwrap();
@@ -2454,8 +3037,10 @@ mod tests {
         assert_eq!(highest[0]["name"], "max");
         assert!(highest[0].to_string().contains("\"value\":2"));
         assert_eq!(measures("Listed").len(), 2);
-        let filters = named(&output.render_plan, "Main::Lowest")["query"]["filters"].to_string();
-        assert!(filters.contains("Sales (range or empty)"), "{filters}");
+        let filter = &named(&output.render_plan, "Main::Lowest")["query"]["filters"][0];
+        assert_eq!(filter["expression"]["name"], "Sales (range or empty)");
+        assert_eq!(filter["op"], "eq");
+        assert_eq!(filter["values"], json!([true]));
         for plan in [&output.render_plan, &stored] {
             let rule = plan["interactions"]
                 .as_array()
@@ -2467,6 +3052,60 @@ mod tests {
             let button = named(plan, rule["source"].as_str().unwrap());
             assert_eq!(button["title"], "See more");
             assert!(button["query"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn reference_lines_reach_the_stored_presentation() {
+        let view = "<datasource-dependencies datasource='ds'/></view>";
+        let line = "<panes><pane><mark class='Bar'/><reference-line axis-column='[ds].[max:Double:qk]' formula='average' id='refline0' label-type='automatic' scope='per-table' value-column='[ds].[max:Double:qk]'/></pane></panes>";
+        let output = compiled(&WORKBOOK.replace(view, &format!("{view}{line}"))).await;
+        let mut pages = output.presentation_ir["pages"].as_array().unwrap().iter();
+        let page = pages.find(|page| page["name"] == "Highest").unwrap();
+        let lines = &page["visuals"][0]["properties"]["reference_lines"];
+        assert_eq!(lines.as_array().unwrap().len(), 1, "{lines}");
+        assert_eq!(lines[0]["compute"], "average");
+        assert_eq!(lines[0]["scope"], "table");
+    }
+
+    #[tokio::test]
+    async fn authored_looks_reach_the_stored_plan() {
+        let output = compiled(&WORKBOOK.replace("</zones>", "<zone id='3' type-v2='title' x='0' y='90000' w='100000' h='10000'><formatted-text><run bold='true' fontsize='18'>Overview</run></formatted-text><zone-style><format attr='background-color' value='#dfedeb'/><format attr='padding' value='6'/></zone-style></zone><zone id='4' type-v2='text' x='0' y='80000' w='1000' h='1000'><formatted-text><run bold='true'>Select a region from the list</run></formatted-text></zone></zones>")).await;
+        let page = output.presentation_ir["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|page| page["name"] == "Main")
+            .unwrap();
+        let shown = |id: &str| {
+            page["visuals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|visual| visual["visual_id"] == id)
+                .unwrap()
+        };
+        let title = shown("Main::title_2");
+        let look = json!({"background_color": "#DFEDEB", "bold": true, "font_size_pt": 18.0});
+        assert_eq!(title["title"], "Overview");
+        assert_eq!(title["properties"]["display_style"], look);
+        assert_eq!(title["geometry"]["padding"], json!([6.0, 6.0, 6.0, 6.0]));
+        assert_eq!(title["style"]["background_color"], "#DFEDEB");
+        assert_eq!(title["style"]["primary_color"], "#111827");
+        let note = &shown("Main::text_3")["properties"];
+        assert!(note.get("paragraphs").is_none());
+        assert_eq!(note["display_style"], json!({"bold": true}));
+        let plain = shown("Main::Lowest");
+        assert_eq!(plain["style"], default_theme());
+        assert_eq!(plain["properties"], json!({}));
+        let stored = derive_render_plan(
+            &output.semantic_model,
+            &output.presentation_ir,
+            &output.interaction_ir,
+        )
+        .unwrap();
+        for plan in [&output.render_plan, &stored] {
+            assert_eq!(named(plan, "Main::title_2")["properties"], look);
         }
     }
 }

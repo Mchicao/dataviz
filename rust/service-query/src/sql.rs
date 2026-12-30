@@ -64,7 +64,10 @@ pub(crate) fn arguments(
             && child.kind == "literal"
             && matches!(
                 (e.name.as_str(), i),
-                ("date_trunc" | "date_add" | "round", 1) | ("split" | "regexp_extract", 2)
+                (
+                    "parse_date" | "parse_datetime" | "date_trunc" | "date_add" | "round",
+                    1
+                ) | ("split" | "regexp_extract", 2)
             )
     };
     e.children
@@ -147,6 +150,33 @@ fn written_moment(x: &str) -> String {
     )
 }
 
+fn parsed_moment(x: &str, mode: &str) -> ServiceResult<String> {
+    let mut cases = Vec::new();
+    for pattern in dataviz_relative_date::written::patterns(mode) {
+        let format = pattern.format;
+        let input = format.replace("%-", "%");
+        let parsed = format!("try_strptime(v,'{input}')");
+        let order = if mode == "auto" && pattern.separator == "/" {
+            format!("(day({parsed})>12 OR day({parsed})=month({parsed})) AND ")
+        } else {
+            String::new()
+        };
+        cases.push(format!("WHEN {order}{parsed} >= DATE '1900-03-01' AND year({parsed}) <= 9999 AND lower(strftime({parsed},'{format}'))=lower(v) THEN {parsed}"));
+    }
+    if cases.is_empty() {
+        return Err(unsupported());
+    }
+    let x = if mode.starts_with("auto") {
+        format!("trim({x},' ')")
+    } else {
+        x.to_owned()
+    };
+    Ok(format!(
+        "list_extract(list_transform([{x}],lambda v: CASE {} END),1)",
+        cases.join(" ")
+    ))
+}
+
 pub(crate) struct Sql<'a> {
     pub fields: &'a BTreeMap<String, PhysicalField>,
     pub params: &'a mut Bindings,
@@ -202,7 +232,8 @@ impl Sql<'_> {
                 "is_blank" | "contains" | "is_listed" => Some(T::Boolean),
                 "day" | "month" | "quarter" | "year" | "length" | "to_integer" | "date_diff"
                 | "floor" | "ceil" => Some(T::Int64),
-                "date_trunc" => Some(T::Date),
+                "parse_date" | "date_trunc" => Some(T::Date),
+                "parse_datetime" => Some(T::Timestamp),
                 "lower" | "upper" | "trim" | "substring" | "split" | "to_string"
                 | "regexp_replace" | "regexp_extract" => Some(T::String),
                 _ => None,
@@ -327,6 +358,30 @@ impl Sql<'_> {
                 .and_then(|v| v.value.as_i64())
         };
         Ok(match (e.name.as_str(), args) {
+            ("parse_date" | "parse_datetime", [x, _]) => {
+                let mode = text(1).ok_or_else(unsupported)?;
+                let value = match self.kind(&given[0]) {
+                    Some(T::Timestamp)
+                        if e.name == "parse_datetime"
+                            && matches!(mode, "auto" | "auto_mdy" | "auto_dmy") =>
+                    {
+                        return Ok(x.clone());
+                    }
+                    Some(T::Date | T::Timestamp)
+                        if matches!(mode, "auto" | "auto_mdy" | "auto_dmy") =>
+                    {
+                        x.clone()
+                    }
+                    Some(T::String) => parsed_moment(x, mode)?,
+                    _ => return Err(unsupported()),
+                };
+                let target = if e.name == "parse_date" {
+                    "DATE"
+                } else {
+                    "TIMESTAMP"
+                };
+                format!("CAST({value} AS {target})")
+            }
             ("cast", [x]) => x.clone(),
             ("lower" | "upper", [x]) if self.is_text(&given[0]) => mapped_text(x, &e.name)?,
             ("trim", [x]) if self.is_text(&given[0]) => trimmed(x),
@@ -725,7 +780,10 @@ impl Sql<'_> {
                     let valid = match parse_iso_datetime(s) {
                         Some(dataviz_query_runtime::scalar::DateTimeKind::Fixed(_)) => aware,
                         Some(_) => !aware,
-                        None => !aware && parse_wire_date(s).is_some(),
+                        None => {
+                            parse_wire_date(s).is_some()
+                                && (!aware || matches!(op, "gte" | "ge" | "lt"))
+                        }
                     };
                     if !valid {
                         return Err(unsupported());
@@ -884,7 +942,7 @@ pub(crate) fn selection(
         order(sql.query, names, tie)?
     ))
 }
-fn sorted_column(key: &SortKey, names: &[String]) -> ServiceResult<usize> {
+pub(crate) fn sorted_column(key: &SortKey, names: &[String]) -> ServiceResult<usize> {
     if !matches!(key.expression.kind.as_str(), "field_ref" | "measure_ref") {
         return Err(unsupported());
     }
@@ -913,14 +971,31 @@ fn order(q: &QuerySpec, names: &[String], tie: Option<&str>) -> ServiceResult<St
         format!(" ORDER BY {}", keys.join(","))
     })
 }
+pub(crate) struct Statement {
+    pub sql: String,
+    pub names: Vec<String>,
+    pub uses_lookups: bool,
+}
 pub(crate) fn compile(
     plan: &Plan,
     model: &SemanticModel,
     source: &mut Source,
     b: &mut Bindings,
-) -> ServiceResult<(String, Vec<String>)> {
-    let names = output(&plan.query)?;
-    let rewritten = if plan.context {
+    lookups: bool,
+) -> ServiceResult<Statement> {
+    let mut names = output(&plan.query)?;
+    let kinds = plan.along.as_ref().map(|_| {
+        let sql = Sql {
+            params: &mut *b,
+            fields: &source.fields,
+            query: &plan.query,
+        };
+        let select = plan.query.select.iter();
+        select
+            .map(|item| sql.kind(&item.expression))
+            .collect::<Vec<_>>()
+    });
+    let rewritten = if plan.context || !lookups {
         None
     } else {
         crate::mapped::Mapped::rewrite(plan, source, b)?
@@ -996,9 +1071,21 @@ pub(crate) fn compile(
             &plan.query.omitted_when_blank(),
         )?
     };
+    let statement = if let (Some(along), Some(kinds)) = (&plan.along, kinds) {
+        let (layers, shown) = along.compile(&statement, kinds, &plan.query, b)?;
+        names = along.names().to_vec();
+        source.ctes.push(layers);
+        shown
+    } else {
+        statement
+    };
     let statement = format!("WITH {} {statement}", source.ctes.join(","));
     bounded(&statement)?;
-    Ok((statement, names))
+    Ok(Statement {
+        sql: statement,
+        names,
+        uses_lookups: rewritten.is_some(),
+    })
 }
 pub(crate) fn bounded(statement: &str) -> ServiceResult<()> {
     if statement.len() > MAX_STATEMENT_BYTES {

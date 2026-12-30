@@ -25,10 +25,12 @@ test('scales the entire stacked chart column at narrow widths, including without
   fireEvent.click(screen.getByRole('button', { name: 'Aumentar zoom' }));
   expect(content.style.width).toBe('343px');
   expect(content.style.transform).toBe('scale(2)');
+  expect(content.style.getPropertyValue('--dv-canvas-scale')).toBe('2');
   expect(size.style.width).toBe('686px');
   expect(size.style.height).toBe('2770px');
   fireEvent.click(screen.getByRole('button', { name: 'Ajustar al espacio disponible' }));
   expect(slider.value).toBe('100');
+  expect(content.style.getPropertyValue('--dv-canvas-scale')).toBe('1');
   expect(size.style.width).toBe('343px');
   expect(size.style.height).toBe('1385px');
 });
@@ -89,5 +91,7 @@ test('fits the natural canvas, supports the Studio zoom range, and refits after 
   expect(slider.value).toBe('40');
   fireEvent.click(screen.getByRole('button', { name: 'Ajustar al espacio disponible' }));
   expect(slider.value).toBe('80');
-  expect(document.querySelector<HTMLElement>('.dv-viewer-zoom-content')!.style.transform).toBe('scale(0.8)');
+  const content = document.querySelector<HTMLElement>('.dv-viewer-zoom-content')!;
+  expect(content.style.transform).toBe('scale(0.8)');
+  expect(content.style.getPropertyValue('--dv-canvas-scale')).toBe('0.8');
 });

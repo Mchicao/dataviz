@@ -95,17 +95,29 @@ priv fn attach_model(stem: str, mut report: ImportedReport, decoded: PbixModelOu
     report.scan = combined_scan(report.scan, verified.report)
 }
 
+priv fn load_report_and_model(
+    path: str, options: PbixImportOptions,
+) -> (ImportedReport, Option<(Vec<u8>, DecodeBudget)>) needs { std.sys.Clock, std.sys.Fs } fails { PbixModelError } {
+    let data = load_archive(path)?
+    let report = import_layout_bytes(path, data.view_of(), options, true)?
+    if !(report.ast.metadata.get_view("data_model_member_present") is .Some(.Bool { value: true })) {
+        return (report, .None)
+    }
+    let budget = DecodeBudget.new(options.limits)?
+    let raw = read_data_model(data.view_of(), mut budget)?
+    (report, .Some((raw, budget)))
+}
+
 pub fn import_pbix_with_security_sync(path: str, options: PbixImportOptions, staging_dir: Option<str>) -> PbixImportOutput
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PbixModelError } {
     let info = std.sys.Fs.stat(path) catch { _ => fail invalid_path() }
     if !(info.kind is .File) || !is_pbix_path(path) { fail invalid_path() }
-    let data = load_archive(path)?
-    let report = import_layout_bytes(path, data.view_of(), options, true)?
-    if !(report.ast.metadata.get_view("data_model_member_present") is .Some(.Bool { value: true })) {
+    let (report, model) = load_report_and_model(path, options)?
+    let .Some((raw, budget)) = model else {
         note_visual_calculations(mut report.ast.metadata, bind_embedded_report(mut report.ast.root, .None))
         return PbixImportOutput { ast: report.ast, scan: report.scan, hydration: PbixModelHydration.empty() }
     }
-    let decoded = decode_pbix_model(data.view_of(), options.limits, staging_dir)?
+    let decoded = decode_data_model(move raw, options.limits, staging_dir, mut budget)?
     attach_model(path_stem(path), mut report, decoded) catch {
         problem => {
             decoded.hydration.release()

@@ -1,4 +1,4 @@
-import type { LocalDataset } from '../../src/authoring/csv';
+import type { LocalDataset } from '../../src/authoring/dataset';
 import { semanticModelForDataset } from '../../src/authoring/csv';
 import { createVisual } from '../../src/authoring/seed';
 import type { Expression } from '../../src/authoring/types';

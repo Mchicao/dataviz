@@ -52,9 +52,7 @@ export function createVisual(
   const value = 'measure:Sales';
   const roles: Record<string, string> = kind === 'shape' ? {} : compact
     ? { value }
-    : kind === 'table'
-      ? { category: 'field:Region', value }
-      : { category: 'field:Region', value };
+    : { category: 'field:Region', value };
   return {
     data_roles: overrides.data_roles ?? roles,
     format_settings: overrides.format_settings ?? {

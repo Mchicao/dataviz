@@ -126,4 +126,36 @@ priv fn external_sources_keep_their_secrets() needs { sql.Db, std.sys.Random, st
     expect(dv.store_platform.complete_job(seed.tenant, held.job.id, held.lease_token, json("{\"warnings\":[{\"code\":\"W1\"},\"two\"]}")?)?, "the import ends")?
     let warnings = dv.store_platform.migration_warnings(seed.tenant, "owner", seed.project)?
     expect(warnings.len() == 2 && warnings[0].encode() == "{\"code\":\"W1\"}", "the import warnings are listed")?
+    grant_role(seed, "author", "editor")?
+    expect(dv.store_platform.migration_review_count(seed.tenant, "author", seed.project)? == 4, "an editor learns how much is left to review")?
+    refused(try dv.store_platform.migration_review_count(seed.tenant, "editor", seed.project), 403, "Access denied")?
+    refused(try dv.store_platform.migration_review_count(other.tenant, "owner", seed.project), 403, "Access denied")?
+}
+
+priv fn external_sources_are_loaded_only_with_their_data() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_role(seed, "owner", "owner")?
+    let sources: Vec<dv.store_platform.EntitySource> = [source("Sales", "db")]
+    dv.store.tenant(seed.tenant, |mut tx: dv.store.Tenant| {
+        dv.store_platform.replace_external_sources(tx, seed.tenant, seed.project, sources)?
+    })?
+    let loaded_version = "${seed.project}-v2"
+    empty_version(seed, loaded_version, 2)?
+    let snapshot = prepared(seed.tenant, "Sales")?
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO dataset_snapshots(tenant_id,manifest_sha256,manifest_key,manifest,logical_content_sha256,total_rows,physical_bytes) VALUES ($$1,$$2,$$3,$$4,$$2,2,10)",
+        [sql.text(seed.tenant), sql.text(snapshot.manifest_sha256), sql.text(snapshot.manifest_key), sql.text(snapshot.manifest.to_value().encode())],
+    )?
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO version_dataset_bindings(tenant_id,version_id,datasource,manifest_sha256,dataset_name) VALUES ($$1,$$2,'Sales',$$3,'Data Sales')",
+        [sql.text(seed.tenant), sql.text(loaded_version), sql.text(snapshot.manifest_sha256)],
+    )?
+    let _ = change(seed.tenant, "UPDATE external_sources SET loaded_at=now() WHERE tenant_id=$$1", [sql.text(seed.tenant)])?
+    let loaded = dv.store_platform.external_sources(seed.tenant, "owner", seed.project)?
+    expect(loaded[0].loaded_at.is_some() && loaded[0].loaded_rows == .Some(2), "the draft has the loaded rows")?
+    empty_version(seed, "${seed.project}-v3", 3)?
+    let missing = dv.store_platform.external_sources(seed.tenant, "owner", seed.project)?
+    expect(missing[0].loaded_at is .None && missing[0].loaded_rows is .None, "a draft without the data is not loaded")?
 }

@@ -15,6 +15,7 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_STRING: usize = 16_384;
 pub const MAX_FILES: usize = 4_096;
 pub const MAX_ITEMS: usize = 8_192;
+const MAX_ESCAPE_BYTES: usize = 10;
 
 #[derive(Debug)]
 pub enum OracleError {
@@ -268,7 +269,7 @@ fn validate_request(request: &Value) -> Result<()> {
         let val = v
             .as_str()
             .ok_or_else(|| OracleError::Internal("repr_escapes val".into()))?;
-        if val.len() > MAX_STRING {
+        if val.len() > MAX_ESCAPE_BYTES {
             return Err(OracleError::Budget("repr_escapes val bound".into()));
         }
     }
@@ -335,8 +336,11 @@ fn validate_request(request: &Value) -> Result<()> {
         }
     }
     for metric in items(model, "metrics", MAX_ITEMS)? {
-        keys(metric, &["name"], &[])?;
+        keys(metric, &["name"], &["entity"])?;
         text(metric, "name")?;
+        if metric.get("entity").is_some() {
+            text(metric, "entity")?;
+        }
     }
     for rel in items(model, "relationships", MAX_ITEMS)? {
         keys(rel, &["name", "from_entity", "to_entity"], &[])?;
@@ -426,8 +430,13 @@ fn validate_request(request: &Value) -> Result<()> {
                     finite_f64(geom, gkey)?;
                 }
                 for binding in items(visual, "bindings", MAX_ITEMS)? {
-                    keys(binding, &["field_name"], &[])?;
+                    keys(binding, &["field_name"], &["role", "entity"])?;
                     text(binding, "field_name")?;
+                    for key in ["role", "entity"] {
+                        if binding.get(key).is_some() {
+                            text(binding, key)?;
+                        }
+                    }
                 }
             }
         }

@@ -253,7 +253,9 @@ impl DataVizMcpService {
         } else {
             None
         };
-        let state = self.fetch_authoring_state(&project_id, token).await?;
+        let state = self
+            .fetch_authoring_state(&project_id, token, &[("part", "semantic")])
+            .await?;
         let head = require_head(&state)?;
         let head_id = head
             .get("id")

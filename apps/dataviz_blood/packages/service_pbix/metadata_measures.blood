@@ -60,13 +60,31 @@ priv fn measure_record(rows: bsqlite.RowSet, row: u64, name: str) -> MeasureReco
     }
 }
 
+priv fn spread_reason(mut index: MeasureIndex, dependents: std.BTreeMap<str, Vec<str>>, roots: Vec<str>, reason: str) {
+    let queue = roots.clone()
+    let at: u64 = 0
+    while at < queue.len() {
+        let names = dependents.get_cloned(queue[at]) ?? []
+        at += 1
+        for name in names {
+            if index.invalid.contains(name) { continue }
+            index.invalid.insert(name.clone(), reason.clone())
+            queue.push(name.clone())
+        }
+    }
+}
+
 priv fn mark_dependents(mut index: MeasureIndex, columns: std.BTreeSet<(str, str)>) {
-    let queue = index.invalid.keys_cloned()
+    let broken: Vec<str> = []
+    let grouped: Vec<str> = []
+    for (name, reason) in index.invalid.entries_cloned() {
+        if reason == CALCULATION_GROUP { grouped.push(name.clone()) } else { broken.push(name.clone()) }
+    }
     let dependents = std.BTreeMap.new<str, Vec<str>>()
     for (name, expression) in index.expressions.entries_cloned() {
         let .Some(references) = scan_dax_measure_references(expression, index.names, columns, .None) else {
             index.invalid.insert(name.clone(), DEPENDENCY_ERROR.clone())
-            queue.push(name.clone())
+            broken.push(name.clone())
             continue
         }
         for target in references.to_vec_cloned() {
@@ -75,16 +93,8 @@ priv fn mark_dependents(mut index: MeasureIndex, columns: std.BTreeSet<(str, str
             dependents.insert(target.clone(), listed)
         }
     }
-    let at: u64 = 0
-    while at < queue.len() {
-        let names = dependents.remove(queue[at]) ?? []
-        at += 1
-        for name in names {
-            if index.invalid.contains(name) { continue }
-            index.invalid.insert(name.clone(), DEPENDENCY_ERROR.clone())
-            queue.push(name.clone())
-        }
-    }
+    spread_reason(mut index, dependents, broken, DEPENDENCY_ERROR)
+    spread_reason(mut index, dependents, grouped, CALCULATION_GROUP)
 }
 
 priv fn touches(references: Option<std.BTreeSet<str>>, invalid_names: std.BTreeMap<str, str>) -> bool {
@@ -112,6 +122,7 @@ priv fn read_measures(mut db: bsqlite.Database, mut tables: Vec<TableRecord>, by
         names: std.BTreeSet.new<str>(), locations: std.BTreeMap.new<str, (u64, u64)>(),
         expressions: std.BTreeMap.new<str, str>(), invalid: std.BTreeMap.new<str, str>(),
     }
+    let items: Option<dv.service_migration.CalculationItems> = if groups.is_empty() { .None } else { .Some(calculation_items(mut db)?) }
     let rows = query_rows(mut db, "SELECT TableID,Name,Expression,FormatString,IsHidden,State FROM Measure ORDER BY ID", [])?
     for row in 0..rows.len() {
         let table_id = cell_integer(rows, row, 0)? ?? fail sql_error()
@@ -121,6 +132,7 @@ priv fn read_measures(mut db: bsqlite.Database, mut tables: Vec<TableRecord>, by
         if index.names.contains(folded) || columns.contains((dv.pycompat.casefold(tables[at].name), folded.clone())) { fail invalid("duplicate_name") }
         index.names.insert(folded.clone())
         let measure = measure_record(rows, row, name)?
+        if measure.invalid_reason.is_none() && items is .Some(known) && known.inlined(measure.expression) is .Some(inlined) { measure.expression = inlined.clone() }
         if measure.invalid_reason.is_none() && !groups.is_empty() && dax_references_table(measure.expression, groups) {
             measure.expression = invalid_measure_expression(CALCULATION_GROUP)?
             measure.invalid_reason = .Some(CALCULATION_GROUP.clone())
@@ -135,12 +147,11 @@ priv fn read_measures(mut db: bsqlite.Database, mut tables: Vec<TableRecord>, by
     }
     if index.invalid.is_empty() { return }
     mark_dependents(mut index, columns)
-    let marker = invalid_measure_expression(DEPENDENCY_ERROR)?
     for name in index.expressions.keys_cloned() {
-        if !index.invalid.contains(name) { continue }
+        let .Some(reason) = index.invalid.get_cloned(name) else { continue }
         let .Some((table, position)) = index.locations.get_cloned(name) else { continue }
-        tables[table].measures[position].expression = marker.clone()
-        tables[table].measures[position].invalid_reason = .Some(DEPENDENCY_ERROR.clone())
+        tables[table].measures[position].expression = invalid_measure_expression(reason)?
+        tables[table].measures[position].invalid_reason = .Some(reason)
     }
     check_calculated_columns(tables, index, columns)?
 }

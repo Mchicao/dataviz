@@ -1,7 +1,7 @@
 import React from 'react';
 import type { VisualProps } from './types';
 import { cardStyle, cardTitleStyle, cardValueStyle } from './CardVisual';
-import { roleColumn, roleLabel, tr } from './chartPrimitives';
+import { roleColumn, roleLabel, tr, useChartMarks, visualSid } from './chartPrimitives';
 import { formatScalar, roleFormat } from './data';
 import { MUTED_OPACITY, familyRoles, isField, markSelection, textOf } from './markPrimitives';
 import { displayTitle } from './title';
@@ -16,10 +16,14 @@ export const RowCards: React.FC<VisualProps> = (props) => {
   const values = familyRoles(visual, ['value']).map((role) => ({ column: roleColumn(role), role }));
   const count = Math.max(0, ...names.map((column) => column.length));
   const selection = markSelection(props);
+  const gridRef = React.useRef<HTMLDivElement>(null);
+  const sid = visualSid(visual.name);
+  const interactive = Boolean(props.onDataSelect && nameRoles[0]?.ref.startsWith('field:') && count > 0);
+  useChartMarks(gridRef, { hintId: `${sid}-hint`, label: title });
   return (
-    <section aria-label={title} className="dv-row-cards" style={{ ...cardStyle, display: 'flex', flexDirection: 'column', gap: 4, overflow: 'auto', padding: 8 }} tabIndex={count > 1 ? 0 : undefined}>
-      {title && <h3 style={{ ...cardTitleStyle, flex: '0 0 auto', margin: 0 }}>{title}</h3>}
-      <div style={{ display: 'grid', flex: '1 0 auto', gap: '6px 12px', gridTemplateColumns: 'repeat(auto-fit, minmax(96px, 1fr))' }}>
+    <section aria-label={title} className="dv-row-cards" style={{ ...cardStyle, display: 'flex', flexDirection: 'column', gap: 4, overflow: 'auto', padding: 8 }} tabIndex={count > 1 && !interactive ? 0 : undefined}>
+      {title && <h3 style={{ ...cardTitleStyle, flex: '0 0 auto', margin: 0 }} title={title}>{title}</h3>}
+      <div ref={gridRef} style={{ display: 'grid', flex: '1 0 auto', gap: '6px 12px', gridTemplateColumns: 'repeat(auto-fit, minmax(96px, 1fr))' }}>
         {Array.from({ length: Math.min(count, MAX_CARDS) }, (_, row) => {
           const name = names.map((column) => textOf(column[row])).join(' · ');
           const { style, ...attrs } = selection.attrs(nameRoles[0], row, name) as { style?: React.CSSProperties };

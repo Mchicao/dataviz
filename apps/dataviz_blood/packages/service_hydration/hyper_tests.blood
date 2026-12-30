@@ -74,11 +74,6 @@ priv layer FakeHyper(table_count: u64, rows: i64, fault: str): HyperEngine, Engi
     fn open_handles() -> i64 { state.with(|mut held: EngineLog| -> i64 { held.open }) }
 }
 
-test "Hyper types become M types" {
-    let expected = [("TIMESTAMP", "type datetime"), ("DATE", "type date"), ("BOOLEAN", "type logical"), ("BIGINT", "Int64.Type"), ("NUMERIC(18, 2)", "type number"), ("TEXT", "type text"), ("INTERVAL", "type text"), ("TIME", "type text")]
-    for (name, m_type) in expected { assert hyper_type_to_m(name) == m_type }
-}
-
 test "column bindings need two bracketed names" {
     let parsed = parse_hyper_bindings(text_map([("col", "[Tab]]le].[Col]]Name]"), ("ñ", "[Año].[ñandú]")]))?
     assert parsed.get_cloned("col") == .Some(ColumnReference { table: "Tab]le", field: "Col]Name" })
@@ -91,17 +86,17 @@ test "column bindings need two bracketed names" {
 
 test "relationships become lookup keys" {
     let bindings = parse_hyper_bindings(text_map([("Invoice", "[Lines_A].[id]"), ("Ref", "[Flags_B].[id]")]))?
-    let lookups = parse_hyper_lookup_keys(json(GRAPH)?, "Lines_A", bindings)
+    let lookups = lookup_keys(relationships(json(GRAPH)?, bindings), "Lines_A")
     assert lookups.len() == 1 && lookups.get_cloned("Flags_B") == .Some(LookupKeys { left: "Invoice", right: "Ref" })
-    let flipped = parse_hyper_lookup_keys(json(GRAPH)?, "Flags_B", bindings)
+    let flipped = lookup_keys(relationships(json(GRAPH)?, bindings), "Flags_B")
     assert flipped.get_cloned("Lines_A") == .Some(LookupKeys { left: "Ref", right: "Invoice" })
     let skipped = [
         GRAPH.replace("\"op\":\"=\"", "\"op\":\"<\""),
         GRAPH.replace("[Ref]", "[Gone]"),
         GRAPH.replace("\"object-id\":\"Flags_B\"", "\"object-id\":\"Lines_A\""),
     ]
-    for text in skipped { assert parse_hyper_lookup_keys(json(text)?, "Lines_A", bindings).is_empty() }
-    assert parse_hyper_lookup_keys(json(GRAPH)?, "Third", bindings).is_empty()
+    for text in skipped { assert lookup_keys(relationships(json(text)?, bindings), "Lines_A").is_empty() }
+    assert lookup_keys(relationships(json(GRAPH)?, bindings), "Third").is_empty()
 }
 
 test "a federation becomes a quoted join" {
@@ -114,15 +109,6 @@ test "a federation becomes a quoted join" {
     let refused = try hyper_relation_sql(.Some(json(long)?), tables, text_map([("Orders", "t0"), ("Returns", "t1")]))
     assert refused is .Err(PackagedDataError { message, .. }) && message == "Invalid SQL column: invalid name: Name exceeds identifier limit (1025 > 1024)"
     assert (try HyperTable.new("Extract", "")).is_err()
-}
-
-test "the M expression reads, types and derives columns" {
-    provide { std.sys.MemFs } {
-        let derived = DerivedColumns { years: text_map([("Order Date Year", "Order Date")]), months: text_map([("Order Date Month", "Order Date")]) }
-        let text = generate_csv_m_expression("/data \"quoted\".csv", text_map([("Order Date", "type date"), ("Sales", "type number")]), derived)
-        assert text == "let\n    Source = Csv.Document(File.Contents(\"/data \"\"quoted\"\".csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    PromotedHeaders = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),\n    TypedColumns = Table.TransformColumnTypes(PromotedHeaders, {{\"Order Date\", type date}, {\"Sales\", type number}}, \"en-US\"),\n    DerivedYear1 = Table.AddColumn(TypedColumns, \"Order Date Year\", each Date.Year([#\"Order Date\"]), Int64.Type),\n    DerivedMonth1 = Table.AddColumn(DerivedYear1, \"Order Date Month\", each Date.StartOfMonth(Date.From([#\"Order Date\"])), type date)\nin\n    DerivedMonth1"
-        assert generate_csv_m_expression("/a.csv", text_map([]), DerivedColumns.none()).ends_with("[PromoteAllScalars=true])\nin\n    PromotedHeaders")
-    }
 }
 
 priv fn load_of(bindings: std.BTreeMap<str, str>, graph: Option<std.json.Value>, spill_above: u64) -> HyperLoad {
@@ -272,7 +258,9 @@ test "limits and engine failures keep the Rust messages" {
         std.sys.Fs.make_dir_all("/tmp")?
         let session = HyperSession.start("/hyperd")?
         let load = load_of(text_map([]), .None, 1000)
-        assert refusal(try load_hyper_rows(session, load)) == "Failed to query Hyper extract: server error: boom"
+        let failed = try load_hyper_rows(session, load)
+        assert failed is .Err(engine) && engine.kind == PackagedErrorKind.HyperEngine && engine.message == "Failed to query Hyper extract: server error: boom"
+        assert packaged("Failed to map a field").kind == PackagedErrorKind.Other
         load.max_cells = .Some(3)
         assert refusal(try load_hyper_rows(session, load)) == "Datasource 'Sales' exceeds the cell limit"
         load.max_rows = 1
@@ -296,53 +284,11 @@ test "a value that cannot be stored is refused without a step name" {
     for message in ["Unsupported Hyper column value: Cast error: overflow", "Arrow schema mismatch: Invalid argument error: length"] {
         provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(1, 2, message) } {
             std.sys.Fs.make_dir_all("/tmp")?
-            std.sys.Fs.write("/x.hyper", [1])?
             let session = HyperSession.start("/hyperd")?
             assert refusal(try load_hyper_rows(session, load_of(text_map([]), .None, 1000))) == message
             session.shutdown()?
-            let exported = try export_hyper_table("/hyperd", "/x.hyper", "/out/a.csv", .None)
-            assert exported is .Err(problem) && problem.message == message && problem.code == "PACKAGED_DATA_ERROR"
             assert EngineTrace.open_handles() == 0
         }
-    }
-}
-
-test "a table exports to CSV by its preferred name" {
-    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(3, 2, "") } {
-        std.sys.Fs.make_dir_all("/tmp")?
-        std.sys.Fs.write("/x.hyper", [1])?
-        let done = export_hyper_table("/hyperd", "/x.hyper", "/out/a.csv", .Some("[lines]"))?
-        assert std.sys.Fs.read_text("/out/a.csv")? == "id,\"name \"\"q\"\"\"\n1,\"a,b\"\n2,\n"
-        assert done.column_types.get_cloned("id") == .Some("Int64.Type")
-        let refused = try export_hyper_table("/hyperd", "/x.hyper", "/out/a.csv", .Some("Nope"))
-        assert refused is .Err(problem) && problem.message == "No se pudo asociar la tabla 'Nope' con Hyper. Disponibles: Lines_A, Flags_B, Other" && problem.status == 400
-        assert EngineTrace.open_handles() == 0
-        assert (try export_hyper_table("/hyperd", "/gone.hyper", "/out/a.csv", .None)) is .Err(missing) && missing.message == "Hyper file not found: No such file or directory (os error 2)"
-    }
-}
-
-test "a staged export publishes the CSV and its pointer" {
-    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(1, 2, "") } {
-        std.sys.Fs.make_dir_all("/tmp")?
-        std.sys.Fs.make_dir_all("/out")?
-        std.sys.Fs.write("/out/a.csv", std.slice.to_vec<u8>("old"))?
-        let done = export_staged("/hyperd", "/x.hyper", "/out/a.csv", .None)?
-        let body = "id,\"name \"\"q\"\"\"\n1,\"a,b\"\n2,\n"
-        assert done.path == "/out/a.csv" && std.sys.Fs.read_text("/out/a.csv")? == body
-        let pointer = json(std.sys.Fs.read_text("/out/a.hyper-export.json")?)?
-        let id = view_text(pointer, "generation_id") ?? ""
-        assert view_text(pointer, "csv_path") == .Some(".hyper-export-generations/$id/a.csv")
-        let digest = std.crypto.sha256(body)
-        assert view_text(pointer, "csv_sha256") == .Some(hex_text(digest[0..32]))
-        assert std.sys.Fs.read_text("/out/a.hyper-export.json")?.starts_with("{\n  \"generation_id\": \"")
-        let manifest = std.sys.Fs.read_text("/out/.hyper-export-generations/$id/a.hyper-export.json")?
-        assert manifest.starts_with("{\n  \"column_types\": {\n    \"id\": \"Int64.Type\",")
-        assert std.sys.Fs.list("/out")?.len() == 3 && std.sys.Fs.list("/out/.hyper-export-generations")?.len() == 1
-    }
-    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(1, 2, "server error: boom") } {
-        std.sys.Fs.make_dir_all("/tmp")?
-        assert (try export_staged("/hyperd", "/x.hyper", "/out/a.csv", .None)).is_err()
-        assert std.sys.Fs.list("/out/.hyper-export-generations")?.is_empty()
     }
 }
 
@@ -355,13 +301,18 @@ test "without an engine the start is refused" {
     }
 }
 
-priv fn edge(first: str, second: str) -> Relationship { Relationship { first: first.clone(), second: second.clone(), keys: .None } }
+priv fn edge(first: str, second: str) -> Relationship { Relationship { first: first.clone(), second: second.clone(), keys: .None, unique: (false, false) } }
 
 test "the table that every relationship touches is the root" {
     assert relationship_root([edge("Map", "Orders"), edge("Orders", "People")], "Map") == "Orders"
     assert relationship_root([edge("Dim", "Fact")], "Fact") == "Fact"
     assert relationship_root([edge("Dim", "Fact")], "Dim") == "Dim"
     assert relationship_root([edge("Dim", "Fact")], "Other") == "Dim"
+    for (unique, root) in [((true, false), "Fact"), ((true, true), "Dim")] {
+        let marked = edge("Dim", "Fact")
+        marked.unique = unique
+        assert relationship_root([marked], "Dim") == root
+    }
     assert relationship_root([edge("A", "B"), edge("B", "C"), edge("C", "D")], "A") == "A"
     assert relationship_root([], "A") == "A"
 }

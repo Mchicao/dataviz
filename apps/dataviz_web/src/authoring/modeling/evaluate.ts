@@ -1,4 +1,4 @@
-import type { LocalDataset } from '../csv';
+import type { LocalDataset } from '../dataset';
 import type { Expression, SemanticModel } from '../types';
 import type { Scalar } from '../../runtime/types';
 import { LocalEvaluationError } from './localEvaluationError';

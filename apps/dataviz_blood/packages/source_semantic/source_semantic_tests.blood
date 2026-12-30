@@ -76,6 +76,9 @@ test "sets keep the rule that picks their members" {
         group("filter", all),
         group("except", "${group("filter", all)},$one"),
         group("except", all),
+        group("intersect", "$one,$one"),
+        group("range", ""),
+        group("union", "$all,$one"),
     ] {
         let value = membership(computed)?
         assert at(value, "model/entities/0/fields/1/expression/kind")?.encode() == "\"set_membership\""
@@ -149,7 +152,7 @@ test "tagged scalars keep their encodings" {
     assert default_outcome("[1,null]") == "scalar tag"
     assert default_outcome("[\"mapping\",[[[\"string\",\"a\"],[\"null\",null]],[[\"string\",\"\\u0061\"],[\"null\",null]]]]")
         == "duplicate scalar key"
-    assert default_outcome("[\"tuple\",[${"[\"null\",null],".repeat(4096)}[\"null\",null]]]") == "scalar collection bound"
+    assert default_outcome("[\"tuple\",[${"[\"null\",null],".repeat(4096)}[\"null\",null]]]") == "ok"
     assert default_outcome("${"[\"tuple\",[".repeat(48)}[\"null\",null]${"]]".repeat(48)}") == "ok"
     assert default_outcome("${"[\"tuple\",[".repeat(49)}[\"null\",null]${"]]".repeat(49)}") == "scalar depth"
 }
@@ -167,6 +170,9 @@ test "expressions follow the contract of their kind" {
     let leaf = reference("a")
     assert proof_outcome(leaf) == "ok"
     assert proof_outcome(proof("unary", "", "not", NULL_SCALAR, leaf)) == "ok"
+    for part in ["hour", "minute", "second"] { assert proof_outcome(proof("func", part, "", NULL_SCALAR, leaf)) == "ok" }
+    let moment = proof("literal", "", "", "[\"string\",\"2024-01-02 03:04:05\"]", "")
+    assert proof_outcome(moment.replace("\"data_type\":\"unknown\"", "\"data_type\":\"timestamp\"")) == "ok"
     assert proof_outcome(proof("unary", "", "abs", NULL_SCALAR, leaf)) == "expression contract"
     assert proof_outcome(proof("binary", "", "add", NULL_SCALAR, leaf)) == "expression contract"
     assert proof_outcome(proof("func", "eval", "", NULL_SCALAR, "")) == "expression contract"
@@ -182,6 +188,175 @@ test "expressions follow the contract of their kind" {
     let head = "{\"kind\":\"unary\",\"name\":\"\",\"value\":[\"null\",null],\"data_type\":\"unknown\",\"entity\":\"\",\"op\":\"neg\",\"distinct\":false,\"children\":["
     assert proof_outcome("${head.repeat(48)}$leaf${"]}".repeat(48)}") == "ok"
     assert proof_outcome("${head.repeat(49)}$leaf${"]}".repeat(49)}") == "expression depth"
+}
+
+priv fn measure(index: u64, name: str) -> str {
+    child(index, "field", name).replace("\"role\":\"dimension\"", "\"role\":\"measure\"")
+}
+
+priv fn calculated(index: u64, name: str, formula: str) -> str {
+    child(index, "calculation", name).replace("\"role\":\"dimension\"", "\"role\":\"measure\"").replace("\"proof\":null", "\"proof\":$formula")
+}
+
+priv fn total(name: str, body: str) -> str { proof("agg", name, "", NULL_SCALAR, body) }
+
+priv fn joined(op: str, left: str, right: str) -> str { proof("binary", "", op, NULL_SCALAR, "$left,$right") }
+
+priv fn source_text(name: str, children: Vec<str>) -> str { "{\"name\":\"$name\",\"children\":[${std.text.join(children, ",")}]}" }
+
+priv fn compiled(sources: Vec<str>) -> std.json.Value fails { std.json.Bad, NotFound } {
+    let input = "{\"protocol\":\"dataviz.source_semantic.v1\",\"name\":\"Book\",\"datasources\":[${std.text.join(sources, ",")}]}"
+    at(std.json.Value.parse(answer(input))?, "model")?
+}
+
+priv fn drawn(expression: std.json.Value) -> str fails { NotFound } {
+    let kind = expression.get("kind")?.as_str() ?? ""
+    let name = expression.get("name")?.as_str() ?? ""
+    if kind == "measure_ref" { return "[$name]" }
+    if kind == "literal" { return at(expression, "value/1")?.as_str() ?? "" }
+    let own = if kind == "binary" { expression.get("op")?.as_str() ?? "" } else { name }
+    let children = expression.get("children")?
+    let parts: Vec<str> = []
+    for i in 0..children.len() { parts.push(drawn(children.at(i)?)?) }
+    if parts.is_empty() { own } else { "$own(${std.text.join(parts, ",")})" }
+}
+
+priv fn formula_of(items: std.json.Value, name: str) -> str fails { NotFound } {
+    for i in 0..items.len() {
+        let item = items.at(i)?
+        if (item.get("name")?.as_str() ?? "") == name { return drawn(item.get("expression")?)? }
+    }
+    "missing"
+}
+
+priv fn number(value: u64) -> str { proof("literal", "", "", "[\"integer\",\"$value\"]", "") }
+
+priv fn fixed(body: str) -> str { proof("lod", "fixed", "", NULL_SCALAR, "$body,${reference("Region")}") }
+
+test "a calculation over a total is not added up again" {
+    let average = calculated(9, "[Average]", reference("Sales")).replace("\"aggregation\":\"sum\"", "\"aggregation\":\"avg\"")
+    let model = compiled([source_text("[ds]", [
+        calculated(1, "[Chain]", joined("mul", reference("More"), number(2))),
+        calculated(2, "[More]", joined("add", reference("Total"), number(1))),
+        calculated(3, "[Total]", total("sum", reference("Sales"))),
+        measure(4, "[Sales]"),
+        calculated(5, "[Orders]", total("count_distinct", reference("Order"))),
+        calculated(6, "[Ratio]", joined("div", reference("Total"), reference("Orders"))),
+        calculated(7, "[Twice]", joined("mul", reference("Ratio"), number(2))),
+        calculated(8, "[Row]", joined("mul", reference("Sales"), number(2))),
+        average,
+        calculated(10, "[Half]", joined("div", reference("Average"), number(2))),
+        calculated(11, "[Left]", joined("add", reference("Right"), number(1))),
+        calculated(12, "[Right]", joined("add", reference("Left"), number(1))),
+        calculated(13, "[Fixed]", fixed(total("sum", reference("Sales")))),
+        calculated(14, "[Above]", joined("mul", reference("Fixed"), number(2))),
+    ])])?
+    let metrics = model.get("metrics")?
+    assert formula_of(metrics, "Chain")? == "mul([More],2)"
+    assert formula_of(metrics, "More")? == "add([Total],1)"
+    assert formula_of(metrics, "Total")? == "sum([Sales])"
+    assert formula_of(metrics, "Ratio")? == "div([Total],[Orders])"
+    assert formula_of(metrics, "Twice")? == "mul([Ratio],2)"
+    assert formula_of(metrics, "Row")? == "sum(mul([Sales],2))"
+    assert formula_of(metrics, "Average")? == "avg([Sales])"
+    assert formula_of(metrics, "Half")? == "sum(div([Average],2))"
+    assert formula_of(metrics, "Left")? == "sum(add([Right],1))"
+    assert formula_of(metrics, "Right")? == "sum(add([Left],1))"
+    assert formula_of(metrics, "Above")? == "sum(mul([Fixed],2))"
+}
+
+priv fn with_format(source: str, aggregation: str, format: str) -> str {
+    source.replace("\"aggregation\":\"sum\"", "\"aggregation\":\"$aggregation\",\"format_string\":$format")
+}
+
+test "measures keep the format of their values but not on their count" {
+    let model = compiled([source_text("[ds]", [
+        with_format(measure(1, "[Sales]"), "sum", r##""\"$\"#,##0""##),
+        with_format(measure(2, "[Code]"), "count", "\"#,##0.00\""),
+        with_format(measure(3, "[Customer]"), "countd", "\"0.0%\""),
+        with_format(calculated(4, "[Orders]", total("count", reference("Sales"))), "sum", "\"#,##0\""),
+        measure(5, "[Profit]"),
+    ])])?
+    let metrics = model.get("metrics")?
+    let formats: Vec<str> = []
+    for i in 0..metrics.len() { formats.push(metrics.at(i)?.get("format_string")?.as_str() ?? "missing") }
+    assert formats == ["\"$$\"#,##0", "", "", "#,##0", ""]
+    assert outcome(request([with_format(measure(1, "[Sales]"), "sum", "2")])) == "string required"
+}
+
+test "an unknown default aggregation never becomes a sum" {
+    let known = "\"aggregation\":\"sum\""
+    let unknown = "\"aggregation\":\"stdev\""
+    let model = compiled([source_text("[ds]", [
+        measure(1, "[Score]").replace(known, unknown),
+        calculated(2, "[Double]", joined("mul", reference("Score"), number(2))).replace(known, unknown),
+        calculated(3, "[Best]", total("max", reference("Double"))),
+        calculated(4, "[Total]", total("sum", reference("Score"))),
+        calculated(5, "[More]", joined("add", reference("Total"), number(1))).replace(known, unknown),
+    ])])?
+    let metrics = model.get("metrics")?
+    assert metrics.len() == 3
+    assert formula_of(metrics, "Best")? == "max(Double)"
+    assert formula_of(metrics, "Total")? == "sum(Score)"
+    assert formula_of(metrics, "More")? == "add([Total],1)"
+    assert drawn(at(model, "entities/0/fields/1/expression")?)? == "mul(Score,2)"
+}
+
+test "a total inside a level of detail is written out" {
+    let model = compiled([source_text("[ds]", [
+        measure(1, "[Sales]"),
+        calculated(2, "[Total]", total("sum", reference("Sales"))),
+        calculated(3, "[Orders]", total("count_distinct", reference("Order"))),
+        calculated(4, "[Ratio]", joined("div", reference("Total"), reference("Orders"))),
+        child(5, "calculation", "[PerRegion]").replace("\"proof\":null", "\"proof\":${fixed(reference("Total"))}"),
+        calculated(6, "[Mean]", total("avg", fixed(reference("Ratio")))),
+        calculated(7, "[Loop]", joined("add", reference("Loops"), fixed(reference("Loops")))),
+        calculated(8, "[Loops]", joined("add", reference("Loop"), reference("Total"))),
+    ])])?
+    let metrics = model.get("metrics")?
+    assert formula_of(metrics, "Mean")? == "avg(fixed(div(sum([Sales]),count_distinct(Order)),Region))"
+    assert formula_of(metrics, "Loop")? == "missing"
+    assert formula_of(metrics, "Loops")? == "add([Loop],[Total])"
+    assert drawn(at(model, "entities/0/fields/1/expression")?)? == "fixed(sum([Sales]),Region)"
+}
+
+test "a set or group that is too long only loses itself" {
+    for count in [4096u64, 4097u64] {
+        let entries: Vec<str> = ["[\"string\",\"$i\"]" for i in 0..count]
+        let pairs: Vec<str> = ["[[\"string\",\"$i\"],[\"string\",\"All\"]]" for i in 0..count]
+        let set = child(2, "parameter", "[Chosen]")
+            .replace("\"is_set\":false", "\"is_set\":true")
+            .replace("\"target\":\"\"", "\"target\":\"Region\"")
+            .replace("\"members\":[\"null\",null]", "\"members\":[\"tuple\",[${std.text.join(entries, ",")}]]")
+        let flag = child(3, "calculation", "[Flag]").replace("\"proof\":null", "\"proof\":${reference("Chosen")}")
+        let mapping = proof("lookup_map", "Region", "", "[\"mapping\",[${std.text.join(pairs, ",")}]]", "")
+        let grouped = child(4, "calculation", "[Group]").replace("\"proof\":null", "\"proof\":$mapping")
+        let model = compiled([source_text("[ds]", [child(1, "field", "[Region]"), set, flag, grouped])])?
+        assert at(model, "entities/0/fields/1/expression/kind")?.encode() == "\"set_membership\""
+        let value = at(model, "entities/0/fields/1/expression/value")?.encode()
+        assert at(model, "parameters/0/default_value")?.encode() == value
+        assert (value == NULL_SCALAR) == (count == 4097)
+        assert at(model, "entities/0/fields")?.len() == (if count == 4096 { 3 } else { 2 })
+    }
+}
+
+test "a name of the own source never reads a measure of another" {
+    let unread = child(5, "calculation", "[Rank]").replace("\"supported\":true", "\"supported\":false")
+    let model = compiled([
+        source_text("[a]", [
+            child(1, "field", "[Score]"),
+            calculated(2, "[Best]", total("max", reference("Score"))),
+            unread,
+            calculated(6, "[Top]", total("max", reference("Rank"))),
+            calculated(7, "[Other]", total("max", reference("Only"))),
+        ]),
+        source_text("[b]", [measure(3, "[Score]"), measure(4, "[Rank]"), measure(8, "[Only]")]),
+    ])?
+    let metrics = model.get("metrics")?
+    assert formula_of(metrics, "Best")? == "max(Score)"
+    assert formula_of(metrics, "Top")? == "max(Rank)"
+    assert formula_of(metrics, "Other")? == "max([Only])"
+    assert formula_of(metrics, "Score")? == "sum(Score)"
 }
 
 test "failed and missing calculations" {
@@ -207,7 +382,8 @@ test "expressions keep the key order of their source" {
 test "metric names, aggregations and types" {
     assert aggregation(" Average ") == "avg"
     assert aggregation("\u{a0}COUNTD") == "count_distinct"
-    assert aggregation("\u{1f}count") == "sum"
+    assert aggregation("\u{1f}count") == ""
+    assert aggregation(" SUM ") == "sum"
     assert datatype("Double") == "decimal"
     assert datatype("time") == "unknown"
     let used = std.BTreeMap.new<str, str>()

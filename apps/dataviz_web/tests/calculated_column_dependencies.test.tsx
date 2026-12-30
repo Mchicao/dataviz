@@ -2,7 +2,10 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { CalculatedColumnForm } from '../src/authoring/modeling/CalculatedColumnForm';
 import { parseRowFormula, retypeCalculatedColumns } from '../src/authoring/modeling/expression';
-import { createVisual, materialize, parseLocalCsv, previewResultsFor, semanticModelForDataset } from '../src/authoring';
+import { createVisual } from '../src/authoring/seed';
+import { materialize } from '../src/authoring/operations';
+import { parseLocalCsv, semanticModelForDataset } from '../src/authoring/csv';
+import { previewResultsFor } from '../src/authoring/preview';
 import { updateEntity } from '../src/authoring/operations';
 import type { Operation } from '../src/authoring/types';
 

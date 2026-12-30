@@ -60,7 +60,7 @@ pub use dataviz_custom_visual::FIELD_ROLES;
 const CONTAINER_KINDS: &[&str] = &["floating", "tiled", "fixed", "responsive"];
 const DEFAULT_PALETTE: &[&str] = &["#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6"];
 
-const GEOMETRY_KEYS: &[&str] = &[
+pub const GEOMETRY_KEYS: &[&str] = &[
     "x",
     "y",
     "width",
@@ -69,14 +69,14 @@ const GEOMETRY_KEYS: &[&str] = &[
     "layout_mode",
     "padding",
 ];
-const ACCESSIBILITY_KEYS: &[&str] = &[
+pub const ACCESSIBILITY_KEYS: &[&str] = &[
     "alt_text",
     "aria_label",
     "tab_index",
     "screen_reader_summary",
     "high_contrast_aware",
 ];
-const THEME_KEYS: &[&str] = &[
+pub const THEME_KEYS: &[&str] = &[
     "font_family",
     "font_size_pt",
     "primary_color",
@@ -89,7 +89,7 @@ const THEME_KEYS: &[&str] = &[
     "border_radius_px",
     "shadow_enabled",
 ];
-const BINDING_KEYS: &[&str] = &[
+pub const BINDING_KEYS: &[&str] = &[
     "binding_id",
     "field_name",
     "role",
@@ -98,7 +98,7 @@ const BINDING_KEYS: &[&str] = &[
     "display_name",
     "sort_order",
 ];
-const VISUAL_KEYS: &[&str] = &[
+pub const VISUAL_KEYS: &[&str] = &[
     "visual_id",
     "intent",
     "title",
@@ -110,7 +110,7 @@ const VISUAL_KEYS: &[&str] = &[
     "is_visible",
     "properties",
 ];
-const PAGE_KEYS: &[&str] = &[
+pub const PAGE_KEYS: &[&str] = &[
     "page_id",
     "name",
     "display_name",
@@ -122,7 +122,7 @@ const PAGE_KEYS: &[&str] = &[
     "visuals",
     "properties",
 ];
-const DOCUMENT_KEYS: &[&str] = &[
+pub const DOCUMENT_KEYS: &[&str] = &[
     "schema_version",
     "doc_id",
     "title",
@@ -536,6 +536,15 @@ pub fn materialize_presentation(
     operations: &[PresentationOperation],
     budget: &Budget,
 ) -> Result<Value, EngineError> {
+    apply_presentation(document, &mut operations.to_vec(), budget, None)
+}
+
+pub(crate) fn apply_presentation(
+    document: &Value,
+    operations: &mut [PresentationOperation],
+    budget: &Budget,
+    metrics: Option<&HashSet<&str>>,
+) -> Result<Value, EngineError> {
     if operations.len() > budget.max_operations {
         return Err(EngineError::bounds(
             "operations",
@@ -549,7 +558,7 @@ pub fn materialize_presentation(
     for operation in operations {
         match &operation.target {
             PresentationTarget::Page => {
-                let mut payload = operation.payload.clone();
+                let payload = &mut operation.payload;
                 if operation.kind == OpKind::Update
                     && let (Some(previous), Some(replacement)) =
                         (pages.get(&operation.name), payload.as_mut())
@@ -564,7 +573,7 @@ pub fn materialize_presentation(
                     if let Some(visuals) = replacement["visuals"].as_array_mut() {
                         for visual in visuals {
                             if let Some(previous) = old_visuals.get(id_of(visual, "visual_id")) {
-                                preserve_query_guard(previous, visual);
+                                update_visual(previous, visual, metrics);
                             }
                         }
                     }
@@ -591,12 +600,12 @@ pub fn materialize_presentation(
                 let mut page = page.clone();
                 let base_visuals = page["visuals"].as_array().map_or(&[][..], Vec::as_slice);
                 let mut visuals = Keyed::new(base_visuals, "visual_id");
-                let mut payload = operation.payload.clone();
+                let payload = &mut operation.payload;
                 if operation.kind == OpKind::Update
                     && let (Some(previous), Some(replacement)) =
                         (visuals.get(&operation.name), payload.as_mut())
                 {
-                    preserve_query_guard(previous, replacement);
+                    update_visual(previous, replacement, metrics);
                 }
                 apply_identity(
                     &mut visuals,
@@ -617,12 +626,107 @@ pub fn materialize_presentation(
     Ok(result)
 }
 
-fn preserve_query_guard(previous: &Value, replacement: &mut Value) {
+fn repairs_field(previous: &Value, replacement: &Value) -> bool {
+    if !matches!(
+        previous["properties"]["query_unavailable_reason"].as_str(),
+        Some(
+            "the data source no longer has a field that this visual uses"
+                | "a field this visual uses has the same name in more than one data source"
+        )
+    ) {
+        return false;
+    }
+    let fields: HashSet<_> = previous["bindings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| id_of(item, "field_name"))
+        .collect();
+    replacement["bindings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|item| !fields.contains(id_of(item, "field_name")))
+}
+
+fn update_visual(previous: &Value, replacement: &mut Value, metrics: Option<&HashSet<&str>>) {
     let key = "query_unavailable_reason";
     if let Some(reason) = previous["properties"].get(key)
+        && !repairs_field(previous, replacement)
         && let Some(properties) = replacement["properties"].as_object_mut()
-        && !properties.contains_key(key)
     {
         properties.insert(key.to_owned(), reason.clone());
+    }
+    let Some(metrics) = metrics else { return };
+    if previous["intent"] != replacement["intent"] || previous["intent"] == "custom_visual" {
+        return;
+    }
+    let (Some(old), Some(new)) = (
+        previous["bindings"].as_array(),
+        replacement["bindings"].as_array_mut(),
+    ) else {
+        return;
+    };
+    if old.len() != new.len()
+        || old
+            .iter()
+            .zip(&*new)
+            .any(|(a, b)| a["binding_id"] != b["binding_id"] || a["role"] != b["role"])
+    {
+        return;
+    }
+    let mut changes = old.iter().zip(&*new).enumerate().filter(|(_, (a, b))| {
+        a["field_name"] != b["field_name"]
+            && match id_of(a, "role") {
+                "value" => true,
+                "x_axis" | "y_axis" => {
+                    !a["aggregation"].is_null() || metrics.contains(id_of(a, "field_name"))
+                }
+                _ => false,
+            }
+    });
+    let Some((main, (source, target))) = changes.next() else {
+        return;
+    };
+    if changes.next().is_some()
+        || id_of(target, "field_name").len() > 1024
+        || !(target["aggregation"].is_null() || target["aggregation"].is_string())
+        || id_of(target, "aggregation").len() > 64
+    {
+        return;
+    }
+    let (from, to) = (id_of(source, "field_name"), target["field_name"].clone());
+    let aggregation = target["aggregation"].clone();
+    for (index, (before, binding)) in old.iter().zip(new).enumerate() {
+        let repeated = matches!(
+            id_of(before, "role"),
+            "label" | "color" | "size" | "tooltip"
+        ) && binding["field_name"] == from
+            && binding["aggregation"] == source["aggregation"];
+        if before["field_name"] != from
+            || before["aggregation"] != source["aggregation"]
+            || !(index == main || repeated)
+        {
+            continue;
+        }
+        binding["field_name"] = to.clone();
+        binding["aggregation"] = aggregation.clone();
+        if binding["display_name"] == before["display_name"] {
+            binding["display_name"] = to.clone();
+        }
+        if binding["format_string"] == before["format_string"] {
+            binding["format_string"] = Value::Null;
+        }
+    }
+    let hidden = format!("measure:{from}");
+    if let Some(columns) = replacement["properties"]
+        .get_mut("sort_by_columns")
+        .and_then(Value::as_object_mut)
+    {
+        for (id, field) in columns {
+            if *field == hidden && previous["properties"]["sort_by_columns"][id] == hidden {
+                *field = string(format!("measure:{}", to.as_str().unwrap_or_default()));
+            }
+        }
     }
 }

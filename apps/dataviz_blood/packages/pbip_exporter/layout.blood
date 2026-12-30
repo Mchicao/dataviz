@@ -1,0 +1,187 @@
+namespace dv.pbip_exporter
+
+priv const LONG_FORMULA: u64 = 120
+priv const LINE: u64 = 100
+priv const NARROW_LINE: u64 = 40
+priv const SHORT_ARGUMENTS: u64 = 40
+priv const INDENT: str = "    "
+
+priv struct Layout {
+    text: str
+    tokens: Vec<dv.pbip_dax.Token>
+    out: str = ""
+}
+
+priv fn Layout.is_symbol(it: Layout, at: u64, name: str) -> bool { dv.pbip_dax.is_token(it.tokens, at, .Symbol, name) }
+
+priv fn Layout.is_word(it: Layout, at: u64, name: str) -> bool { dv.pbip_dax.is_token(it.tokens, at, .Word, name) }
+
+priv fn Layout.step(it: Layout, at: u64) -> i64 {
+    if it.is_symbol(at, "(") || it.is_symbol(at, "{") { return 1 }
+    if it.is_symbol(at, ")") || it.is_symbol(at, "}") { return -1 }
+    0
+}
+
+priv fn Layout.source(it: Layout, start: u64, end: u64) -> str {
+    if start >= end { return "" }
+    it.text[it.tokens[start].start..it.tokens[end - 1].end].clone()
+}
+
+priv fn Layout.fits(it: Layout, start: u64, end: u64, limit: u64) -> bool {
+    std.text.char_count(it.source(start, end)) <= limit
+}
+
+priv fn Layout.is_line(it: Layout, start: u64, end: u64, indent: u64) -> bool {
+    let used = indent * INDENT.len()
+    it.fits(start, end, if used + NARROW_LINE > LINE { NARROW_LINE } else { LINE - used })
+}
+
+priv fn Layout.line(mut it: Layout, indent: u64) {
+    it.out.push("\n")
+    for _ in 0..indent { it.out.push(INDENT) }
+}
+
+priv fn Layout.keep(mut it: Layout, start: u64, end: u64) { it.out.push(it.source(start, end)) }
+
+priv fn Layout.close(it: Layout, open: u64, end: u64) -> u64 {
+    let depth: i64 = 0
+    for at in open..end {
+        depth += it.step(at)
+        if depth == 0 { return at }
+    }
+    end
+}
+
+priv fn Layout.outer_symbols(it: Layout, start: u64, end: u64, name: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let depth: i64 = 0
+    for at in start..end {
+        if depth == 0 && it.is_symbol(at, name) { found.push(at) }
+        depth += it.step(at)
+    }
+    found
+}
+
+priv fn Layout.outer_joins(it: Layout, start: u64, end: u64, operator: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for at in it.outer_symbols(start, end, operator) {
+        if at > start && it.is_symbol(at - 1, operator) && it.tokens[at - 1].end == it.tokens[at].start { found.push(at) }
+    }
+    found
+}
+
+priv fn Layout.outer_words(it: Layout, start: u64, end: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let depth: i64 = 0
+    for at in start..end {
+        if depth == 0 && (it.is_word(at, "var") || it.is_word(at, "return")) { found.push(at) }
+        depth += it.step(at)
+    }
+    found
+}
+
+priv fn Layout.is_wrapped(it: Layout, start: u64, end: u64, may_declare: bool) -> bool {
+    end - start > 2 && it.is_symbol(start, "(") && it.close(start, end) == end - 1
+        && (may_declare || !it.is_word(start + 1, "var"))
+        && it.outer_symbols(start + 1, end - 1, ",").is_empty()
+}
+
+priv fn Layout.write_whole(mut it: Layout, start: u64, end: u64, indent: u64, may_declare: bool) {
+    if start < end && !it.is_line(start, end, indent) && it.is_wrapped(start, end, may_declare) {
+        it.write(start + 1, end - 1, indent)
+    } else {
+        it.write(start, end, indent)
+    }
+}
+
+priv fn Layout.write(mut it: Layout, start: u64, end: u64, indent: u64) {
+    if it.is_line(start, end, indent) {
+        it.keep(start, end)
+        return
+    }
+    if it.is_word(start, "var") {
+        it.declarations(start, end, indent)
+        return
+    }
+    for operator in ["|", "&"] {
+        let joins = it.outer_joins(start, end, operator)
+        if joins.is_empty() { continue }
+        let from = start
+        for join in joins {
+            it.write(from, join - 1, indent)
+            it.line(indent)
+            it.keep(join - 1, join + 1)
+            it.out.push(" ")
+            from = join + 1
+        }
+        it.write(from, end, indent)
+        return
+    }
+    it.calls(start, end, indent)
+}
+
+priv fn Layout.declarations(mut it: Layout, start: u64, end: u64, indent: u64) {
+    let words = it.outer_words(start, end)
+    for i in 0..words.len() {
+        let from = words[i]
+        let until = if i + 1 < words.len() { words[i + 1] } else { end }
+        if i > 0 { it.line(indent) }
+        if it.is_word(from, "return") {
+            it.keep(from, from + 1)
+            it.line(indent + 1)
+            it.write_whole(from + 1, end, indent + 1, true)
+            return
+        }
+        if it.is_line(from, until, indent) {
+            it.keep(from, until)
+        } else {
+            it.keep(from, from + 3)
+            it.line(indent + 1)
+            it.write_whole(from + 3, until, indent + 1, false)
+        }
+    }
+}
+
+priv fn Layout.calls(mut it: Layout, start: u64, end: u64, indent: u64) {
+    let from = it.tokens[start].start
+    let last = it.tokens[end - 1].end
+    let at = start
+    while at < end {
+        if !it.is_symbol(at, "(") {
+            at += 1
+            continue
+        }
+        let close = it.close(at, end)
+        if close < end && !it.fits(at + 1, close, SHORT_ARGUMENTS) {
+            it.out.push(it.text[from..it.tokens[at].end].clone())
+            let commas = it.outer_symbols(at + 1, close, ",")
+            commas.push(close)
+            let argument = at + 1
+            for comma in commas {
+                it.line(indent + 1)
+                it.write_whole(argument, comma, indent + 1, true)
+                if comma < close { it.out.push(",") }
+                argument = comma + 1
+            }
+            it.line(indent)
+            from = it.tokens[close].start
+        }
+        at = close + 1
+    }
+    it.out.push(it.text[from..last].clone())
+}
+
+pub fn laid_out(dax: str) -> str {
+    if std.text.char_count(dax) <= LONG_FORMULA { return dax.clone() }
+    let .Some(tokens) = dv.pbip_dax.tokenize(dax) else { return dax.clone() }
+    if tokens.is_empty() { return dax.clone() }
+    let it = Layout { text: dax.clone(), tokens: tokens.clone() }
+    let start: u64 = 0
+    let end = tokens.len()
+    if it.is_wrapped(start, end, true) {
+        start += 1
+        end -= 1
+    }
+    if it.is_word(start, "var") { it.declarations(start, end, 0) } else { it.write(start, end, 0) }
+    it.out.clone()
+}

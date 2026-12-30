@@ -214,6 +214,7 @@ impl HttpTabularStore for TabularStoreAdapter {
             retyped: Vec::new(),
             preparation: None,
             finalizer: None,
+            scheduled: false,
         };
         to_json(self.service.bind_model_csv(request, entity, body).await?)
     }
@@ -307,7 +308,6 @@ impl HttpTabularStore for TabularStoreAdapter {
             PreparationResponse::Preview(preview) => {
                 Ok(PreparationResult::Success(to_json(preview)?))
             }
-            PreparationResponse::Recipe(recipe) => Ok(PreparationResult::Success(to_json(recipe)?)),
             PreparationResponse::Commit(commit) => {
                 let guard: Arc<dyn AuthorizeGuard> =
                     Arc::new(ImportGuardBridge { inner: authorize });

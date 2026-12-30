@@ -1,0 +1,45 @@
+namespace dv.powerbi_compiler
+
+priv fn cell_test_properties(native: str, bindings: str, field: str, input: str, hide: str) -> std.json.Value fails { Fail } {
+    let colors = r##"{"colors":{"minimum":"#ff1122","maximum":"#223344"}}"##
+    let gradient = r#"{"min":{"color":{"Literal":{"Value":"'minColor'"}}},"max":{"color":{"Literal":{"Value":"'maxColor'"}}},"nullColoringStrategy":{"strategy":{"Literal":{"Value":"'asZero'"}}}}"#
+    let rule = "{\"Input\":$input,\"FillRule\":{\"linearGradient2\":$gradient}}"
+    let back = "{\"solid\":{\"color\":{\"expr\":{\"FillRule\":$rule}}}}"
+    let scale = "{\"selector\":{\"metadata\":\"q\",\"data\":[{\"dataViewWildcard\":{\"matchingOption\":1}}]},\"properties\":{\"backColor\":$back}}"
+    let bars = object_json([("positiveColor", pbir_solid_color("#aabbcc")), ("negativeColor", pbir_solid_color("minColor")), ("reverseDirection", pbir_bool_literal(true)), ("hideText", pbir_literal_expr(hide)), ("totalMatchingOption", pbir_integer_literal(1))])
+    let encoded = bars.encode()
+    let column = "{\"selector\":{\"metadata\":\"q\"},\"properties\":{\"dataBars\":$encoded}}"
+    let scales = if native == "pivotTable" {
+        let totals = scale.replace("\"matchingOption\":1", "\"matchingOption\":2").replace("minColor", "#334455")
+        "$totals,$scale"
+    } else { scale.clone() }
+    let format = "{\"fields\":{\"q\":$field},\"objects\":{\"columnFormatting\":[$column],\"values\":[$scales]}}"
+    let output = sorted_answer_with(native, bindings, "", ",\"pbix_theme\":$colors,\"pbix_format\":$format")?
+    let page = items_of(at(output, ["presentation", "pages"]))[0].clone()
+    at(items_of(at(page, ["visuals"]))[0], ["properties"])
+}
+
+test "cell formats combine theme gradients and bars for the bound measure" {
+    let field = r#"{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Total"}}"#
+    let selected = r#"{"SelectRef":{"ExpressionName":"q"}}"#
+    let expected = read(r##"{"measure:Total":{"bars":{"positive":"#aabbcc","negative":"#FF1122","reverse":true},"scale":{"min":"#FF1122","max":"#223344","null_as_zero":true}}}"##)?
+    for (native, input) in [("tableEx", selected), ("pivotTable", field.clone())] {
+        let bindings = if native == "pivotTable" { "Rows=Kind Columns=Name Values=Other Values=Total" } else { "Values=Total" }
+        let properties = cell_test_properties(native, bindings, field, input, "false")?
+        if native == "pivotTable" { assert at(properties, ["native_formatting"]).len() == 3 }
+        assert equal(at(properties, ["display_style", "cell_formats"]), expected)
+    }
+    let other = cell_test_properties("tableEx", "Values=Total", field, field.replace("Total", "Other"), "true")?
+    assert at(other, ["native_formatting"]).len() == 2
+    assert at(other, ["display_style", "cell_formats"]).is_null()
+}
+
+test "cell formats require the exact aggregation and a single binding" {
+    let field = r#"{"Aggregation":{"Expression":{"Column":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Day"}},"Function":0}}"#
+    let matched = cell_test_properties("tableEx", "Values=sum:Day", field, field, "false")?
+    assert at(matched, ["display_style", "cell_formats", "field:Day"]).len() == 2
+    for bindings in ["Values=avg:Day", "Values=sum:Day Values=avg:Day"] {
+        let mismatch = cell_test_properties("tableEx", bindings, field, field, "false")?
+        assert at(mismatch, ["display_style", "cell_formats"]).is_null()
+    }
+}

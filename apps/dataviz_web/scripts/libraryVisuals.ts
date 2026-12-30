@@ -9,9 +9,15 @@ export function libraryVisuals(): Plugin {
     enforce: 'pre',
     async transform(code, id) {
       const visuals = id.endsWith('/visuals/base/deferredVisuals.tsx');
-      if (!visuals && !id.endsWith('/src/app.tsx')) {return;}
+      const runtime = id.endsWith('/src/runtime/deferred.ts');
+      if (!runtime && !visuals && !id.endsWith('/src/app.tsx')) {return;}
       const imports = [...code.matchAll(/import\('([^']+)'\)/g)]
-        .filter(([, path]) => visuals || ['./report/bookmarks', './visuals/advanced/BookmarkManager', './visuals/advanced/HierarchyNavigatorVisual'].includes(path));
+        .filter(([, path]) => visuals || (runtime ? ['./query', '../visuals/advanced/analysisClient'].includes(path) : [
+          './interactions/markRules', './report/bookmarkSession', './report/toggledFocus', './report/ReportNavigator',
+          './visuals/advanced/BookmarkManager', './visuals/advanced/HierarchyNavigatorVisual', './visuals/advanced/PageTooltip',
+        ].includes(path)));
+      const external = runtime ? ['./queryRuntime', '../../runtime/queryRuntime']
+        : visuals ? ['react', './mapViewState', './imageClient'] : ['react', '../base/registry'];
       const renderers = await Promise.all(imports.map(async ([expression, path]) => {
         const result = await build({
           configFile: false,
@@ -22,13 +28,13 @@ export function libraryVisuals(): Plugin {
             copyPublicDir: false,
             lib: { entry: resolve(dirname(id), path), formats: ['iife'], name: 'renderer' },
             rolldownOptions: {
-              external: ['react', './mapViewState'],
+              external,
               output: {
                 comments: false,
                 exports: 'named',
                 globals: (dependency) => {
                   if (dependency === 'react') {return 'React';}
-                  if (basename(dependency) === 'mapViewState') {return 'mapState';}
+                  if (['mapViewState', 'imageClient', 'registry', 'queryRuntime'].includes(basename(dependency))) {return 'shared';}
                   throw new Error(`Unexpected renderer dependency: ${dependency}`);
                 },
                 entryFileNames: 'visuals/[name]-[hash].js',
@@ -48,15 +54,20 @@ export function libraryVisuals(): Plugin {
           throw new Error(`Expected stylesheet sources for ${basename(path)}`);
         }
         this.emitFile({ type: 'asset', fileName: chunk.fileName,
-          source: `export default function(React,mapState){${chunk.code}\nreturn renderer}` });
+          source: `export default function(React,shared){${chunk.code}\nreturn renderer}` });
         return { expression, file: chunk.fileName, styles };
       }));
       const source = renderers.reduce((text, { expression, file }) =>
         text.replace(expression, `loadRenderer('./${file}')`), code);
       const styles = [...new Set(renderers.flatMap((renderer) => renderer.styles))]
         .map((style) => `import ${JSON.stringify(`./${relative(dirname(id), style).replaceAll('\\', '/')}`)};`);
-      return `${styles.join('')}${visuals ? "import * as mapState from '../advanced/mapViewState';" : ''}
-        const loadRenderer = async (url) => (await import(url)).default(React${visuals ? ', mapState' : ''});
+      if (runtime) {
+        return `import * as shared from './queryRuntime';
+          const loadRenderer = async (url) => (await import(url)).default(undefined, shared);
+          ${source}`;
+      }
+      return `${styles.join('')}${visuals ? "import { MapViewStateContext } from '../advanced/mapViewState'; import { ImageClientContext } from './imageClient';" : ''}
+        const loadRenderer = async (url) => (await import(url)).default(React, ${visuals ? '{ MapViewStateContext, ImageClientContext }' : '{ renderPlan: defaultRenderer.renderPlan }'});
         ${source}`;
     },
   };

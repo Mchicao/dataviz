@@ -119,7 +119,7 @@ priv fn central_member(data: [u8], at: u64) -> (ZipMember, u64) fails { dv.servi
     if next > data.len { fail .Invalid }
     let flags = std.bytes.load_u16_le(data, at + 8)
     let raw = member_name(data[name_at..extra_at], data[extra_at..comment_at])?
-    let name = std.text.from_utf8_slice(raw.view_of()) catch { _ => cp437_text(raw.view_of()) }
+    let name = std.text.from_utf8_slice(raw.view_of()) catch { std.Malformed { .. } => cp437_text(raw.view_of()) }
     let member = ZipMember {
         raw_name: raw,
         entry: dv.service_migration.ArchiveEntry {
@@ -304,6 +304,14 @@ priv fn held_index(cached: std.sync.Mutex<Option<ZipIndex>>, archive: str) -> Zi
 
 priv fn invalid_package() -> dv.service_core.ServiceError { dv.service_migration.invalid_migration_input("Invalid or unsafe Tableau package.") }
 
+priv fn package_error(error: dv.service_migration.ArchiveError) -> dv.service_core.ServiceError {
+    match error {
+        .Io => invalid_package(),
+        .TooLarge => dv.service_migration.migration_input_error("TOO_LARGE", "The Tableau package exceeds import limits."),
+        _ => dv.service_migration.migration_input_error("ARCHIVE", "Invalid or unsafe Tableau package."),
+    }
+}
+
 priv fn package_entry(member: ZipMember) -> std.json.Value {
     object([
         ("filename", quoted(member.entry.name)),
@@ -321,10 +329,10 @@ priv fn make_directory(path: str) needs { std.sys.Fs } fails { dv.service_core.S
 pub layer TableauPackageReader.Live: dv.service_migration.TableauPackageReader needs { std.Log, std.sys.Fs } {
     fn extract_twb_from_twbx(source: str, destination: str) -> str fails { dv.service_core.ServiceError } {
         let info = std.sys.Fs.stat(source) catch { problem => fail internal(problem.kind.message()) }
-        let index = read_index(source, PACKAGE_MEMBERS, std.u64.MAX) catch { _ => fail invalid_package() }
+        let index = read_index(source, PACKAGE_MEMBERS, std.u64.MAX) catch { error => fail package_error(error) }
         let entries: Vec<std.json.Value> = []
         for member in index.members {
-            check_member(member) catch { _ => fail invalid_package() }
+            check_member(member) catch { error => fail package_error(error) }
             entries.push(package_entry(member))
         }
         let request = object([
@@ -347,7 +355,7 @@ pub layer TableauPackageReader.Live: dv.service_migration.TableauPackageReader n
                 continue
             }
             make_directory(std.path.parent(target) catch { _ => fail invalid_package() })?
-            let _ = extract_member(index, at, target, PACKAGE_BYTES) catch { _ => fail invalid_package() }
+            let _ = extract_member(index, at, target, PACKAGE_BYTES) catch { error => fail package_error(error) }
         }
         std.path.join(destination, text_field(plan, "twb_relative_path") ?? fail invalid_package())
     }

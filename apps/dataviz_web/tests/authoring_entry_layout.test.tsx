@@ -4,16 +4,11 @@ import React from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import {
-  AuthoringEntry,
-  VisualAuthoringEditor,
-  addVisual,
-  applyOps,
-  createAuthoringDocument,
-  createVisual,
-  getHeadVersion,
-  materializeVisuals,
-} from '../src/authoring';
+import AuthoringEntry from '../src/authoring/AuthoringEntry';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { addVisual, materializeVisuals } from '../src/authoring/visualOperations';
+import { applyOps, getHeadVersion } from '../src/authoring/versioning';
+import { createAuthoringDocument, createVisual } from '../src/authoring/seed';
 import { ALL_AUTHORING_PERMISSIONS, parseAuthoringPermissions } from '../src/authoring/permissions';
 
 beforeEach(() => { window.localStorage.setItem('dataviz-demo-lang', 'es'); });

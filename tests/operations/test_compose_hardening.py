@@ -64,14 +64,14 @@ STACKS = {
         env_example=Path("deploy/compose/.env.example"),
         dockerfile=Path("deploy/g2a/Dockerfile.server"),
         services=frozenset(
-            {"dataviz-service", "dataviz-worker", "migrate", "minio", "minio-init", "postgres"}
+            {"dataviz-service", "dataviz-worker", "db-grants", "migrate", "minio", "minio-init", "postgres"}
         ),
-        one_shot=frozenset({"migrate", "minio-init"}),
+        one_shot=frozenset({"db-grants", "migrate", "minio-init"}),
         no_new_privileges=frozenset(
-            {"dataviz-service", "dataviz-worker", "migrate", "minio", "minio-init", "postgres"}
+            {"dataviz-service", "dataviz-worker", "db-grants", "migrate", "minio", "minio-init", "postgres"}
         ),
         cap_drop_all=frozenset(
-            {"dataviz-service", "dataviz-worker", "migrate", "minio", "postgres"}
+            {"dataviz-service", "dataviz-worker", "db-grants", "migrate", "minio", "postgres"}
         ),
         read_only=frozenset({"dataviz-service", "dataviz-worker", "migrate"}),
     ),
@@ -297,6 +297,33 @@ def test_backend_services_run_the_native_image(stack: str) -> None:
     assert any(line.startswith("USER ") and line != "USER root" for line in instructions)
 
 
+def test_compose_runs_with_a_restricted_runtime_role() -> None:
+    folder = ROOT / "deploy/compose"
+    document = _parse((folder / "compose.yaml").read_text(encoding="utf-8"))
+    example = (folder / ".env.example").read_text(encoding="utf-8")
+    documented = dict(re.findall(r"^# secrets/(\w+) -> (.+)$", example, re.MULTILINE))
+    assert documented.keys() == document["secrets"].keys()
+    assert documented["admin_database_url"].startswith("postgresql://dataviz_admin:")
+    assert documented["database_url"].startswith("postgresql://dataviz_runtime:")
+
+    roles = (folder / "db-init/01-databases.sh").read_text(encoding="utf-8")
+    for role in ("dataviz_admin", "dataviz_runtime"):
+        assert re.search(
+            rf"CREATE ROLE {role} LOGIN PASSWORD :'\w+'\s+"
+            "NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;",
+            roles,
+        )
+
+    services = document["services"]
+    assert "./db-init:/docker-entrypoint-initdb.d:ro" in services["postgres"]["volumes"]
+    finished = {"condition": "service_completed_successfully"}
+    assert services["db-grants"]["depends_on"]["migrate"] == finished
+    for name in ("dataviz-service", "dataviz-worker"):
+        assert services[name]["depends_on"]["db-grants"] == finished
+        assert "database_url" in services[name]["secrets"]
+        assert "admin_database_url" not in services[name]["secrets"]
+
+
 def test_g2a_web_is_non_root_hardened_and_aligned_on_port_8080() -> None:
     dockerfile = (ROOT / "deploy/g2a/Dockerfile.web").read_text(encoding="utf-8")
     dockerfile_lines = [line.strip() for line in dockerfile.splitlines()]
@@ -344,6 +371,7 @@ def test_g2a_web_is_non_root_hardened_and_aligned_on_port_8080() -> None:
                 "limit_conn connections 100;",
                 "limit_conn uploads 4;",
                 "client_max_body_size 1g;",
+                "proxy_http_version 1.1;",
                 "proxy_request_buffering off;",
             ):
                 assert directive in block

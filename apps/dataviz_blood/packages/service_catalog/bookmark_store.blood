@@ -1,6 +1,7 @@
 namespace dv.service_catalog
 
-priv const BOOKMARK_COLUMNS: str = "id, tenant_id, project_id, version_id, owner_principal_id, name, description, visibility, shared_with, state, created_at, updated_at"
+priv const BOOKMARK_COLUMNS: str = "id, tenant_id, project_id, version_id, owner_principal_id, name, description, visibility, shared_with, state, created_at, updated_at, NULL::boolean AS version_has_row_security"
+priv const BOOKMARK_READ_COLUMNS: str = "id, tenant_id, project_id, version_id, owner_principal_id, name, description, visibility, shared_with, state, created_at, updated_at, (SELECT v.semantic_model -> 'rls_intents' IS DISTINCT FROM '[]'::jsonb FROM versions v WHERE v.tenant_id = $$1::text AND v.id = $$3::text) AS version_has_row_security"
 
 @derive(sql.Row)
 priv struct BookmarkRow {
@@ -16,11 +17,13 @@ priv struct BookmarkRow {
     state: str
     created_at: dv.service_core.Moment
     updated_at: dv.service_core.Moment
+    version_has_row_security: Option<bool>
 }
 
 @derive(sql.Row)
-priv struct PrincipalRow {
+priv struct ReadableRow {
     principal_id: str
+    project_id: str
 }
 
 pub fn bookmark_owner_lock_key(tenant_id: str, version_id: str, owner_principal_id: str) -> i64 {
@@ -37,8 +40,8 @@ priv fn bookmark_from(row: BookmarkRow) -> BookmarkRecord fails { dv.service_cor
     BookmarkRecord {
         id: row.id.clone(), tenant_id: row.tenant_id.clone(), project_id: row.project_id.clone(), version_id: row.version_id.clone(),
         owner_principal_id: row.owner_principal_id.clone(), name: row.name.clone(), description: row.description.clone(), visibility,
-        shared_with: shared, state: if stored.is_object() { stored } else { std.json.object().finish() }, created_at: row.created_at,
-        updated_at: row.updated_at,
+        shared_with: shared, state: if stored.is_object() { stored } else { std.json.object().finish() },
+        version_has_row_security: row.version_has_row_security, created_at: row.created_at, updated_at: row.updated_at,
     }
 }
 
@@ -47,32 +50,32 @@ priv fn optional_bookmark(row: Option<BookmarkRow>) -> Option<BookmarkRecord> fa
     .Some(bookmark_from(found)?)
 }
 
-priv fn readable_project(tx: dv.store.Tenant, tenant_id: str, principal_id: str, version_id: str) -> Option<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+priv fn readable_by(tx: dv.store.Tenant, tenant_id: str, principals: [str], version_id: str) -> Vec<ReadableRow> needs { sql.Db } fails { dv.service_core.ServiceError } {
     let drafts: Vec<str> = []
     for permission in dv.store_platform.draft_permissions() { drafts.push(permission.text()) }
-    tx.scalar<str>(
-        "SELECT v.project_id FROM versions v JOIN tenants t ON t.id = v.tenant_id WHERE v.tenant_id = $$1::text AND v.id = $$2::text AND t.status = 'active' AND (EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = v.tenant_id AND principal_id = $$3::text AND ((scope = 'organization' AND resource_id = v.tenant_id) OR (scope = 'project' AND resource_id = v.project_id) OR (scope = 'version' AND resource_id = v.id)) AND role = ANY($$4::text[])) OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = v.tenant_id AND principal_id = $$3::text AND ((scope = 'organization' AND resource_id = v.tenant_id) OR (scope = 'project' AND resource_id = v.project_id) OR (scope = 'version' AND resource_id = v.id)) AND permission = $$5::text)) AND (EXISTS (SELECT 1 FROM publication_records r WHERE r.tenant_id = v.tenant_id AND r.project_id = v.project_id AND r.target_version = v.version_number) OR EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = v.tenant_id AND principal_id = $$3::text AND ((scope = 'version' AND resource_id = v.id AND role = ANY($$4::text[])) OR (((scope = 'organization' AND resource_id = v.tenant_id) OR (scope = 'project' AND resource_id = v.project_id) OR (scope = 'version' AND resource_id = v.id)) AND role = ANY($$6::text[])))) OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = v.tenant_id AND principal_id = $$3::text AND ((scope = 'version' AND resource_id = v.id AND permission = $$5::text) OR (((scope = 'organization' AND resource_id = v.tenant_id) OR (scope = 'project' AND resource_id = v.project_id) OR (scope = 'version' AND resource_id = v.id)) AND permission = ANY($$7::text[])))))",
+    tx.all<ReadableRow>(
+        "SELECT p.principal_id, v.project_id FROM versions v JOIN tenants t ON t.id = v.tenant_id CROSS JOIN unnest($$3::text[]) AS p(principal_id) WHERE v.tenant_id = $$1::text AND v.id = $$2::text AND t.status = 'active' AND (EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = v.tenant_id AND principal_id = p.principal_id AND ((scope = 'organization' AND resource_id = v.tenant_id) OR (scope = 'project' AND resource_id = v.project_id) OR (scope = 'version' AND resource_id = v.id)) AND role = ANY($$4::text[])) OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = v.tenant_id AND principal_id = p.principal_id AND ((scope = 'organization' AND resource_id = v.tenant_id) OR (scope = 'project' AND resource_id = v.project_id) OR (scope = 'version' AND resource_id = v.id)) AND permission = $$5::text)) AND (EXISTS (SELECT 1 FROM publication_records r WHERE r.tenant_id = v.tenant_id AND r.project_id = v.project_id AND r.target_version = v.version_number) OR EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = v.tenant_id AND principal_id = p.principal_id AND ((scope = 'version' AND resource_id = v.id AND role = ANY($$4::text[])) OR (((scope = 'organization' AND resource_id = v.tenant_id) OR (scope = 'project' AND resource_id = v.project_id) OR (scope = 'version' AND resource_id = v.id)) AND role = ANY($$6::text[])))) OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = v.tenant_id AND principal_id = p.principal_id AND ((scope = 'version' AND resource_id = v.id AND permission = $$5::text) OR (((scope = 'organization' AND resource_id = v.tenant_id) OR (scope = 'project' AND resource_id = v.project_id) OR (scope = 'version' AND resource_id = v.id)) AND permission = ANY($$7::text[])))))",
         [
-            sql.text(tenant_id), sql.text(version_id), sql.text(principal_id), dv.store_platform.text_array(roles_with_permission(.Read)),
+            sql.text(tenant_id), sql.text(version_id), dv.store_platform.text_array(principals), dv.store_platform.text_array(roles_with_permission(.Read)),
             sql.text(dv.service_core.Permission.Read.text()), dv.store_platform.text_array(dv.store_platform.roles_granting(drafts)),
             dv.store_platform.text_array(drafts),
         ],
     )?
 }
 
+priv fn readable_project(tx: dv.store.Tenant, tenant_id: str, principal_id: str, version_id: str) -> Option<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = readable_by(tx, tenant_id, [principal_id.clone()], version_id)?
+    if rows.is_empty() { return .None }
+    .Some(rows[0].project_id.clone())
+}
+
 priv fn require_readable(tx: dv.store.Tenant, tenant_id: str, principal_id: str, version_id: str) -> str needs { sql.Db } fails { dv.service_core.ServiceError } {
     readable_project(tx, tenant_id, principal_id, version_id)? ?? fail dv.service_core.ServiceError.access_denied()
 }
 
-priv fn require_recipients(tx: dv.store.Tenant, tenant_id: str, project_id: str, version_id: str, recipients: [str]) needs { sql.Db } fails { dv.service_core.ServiceError } {
+priv fn require_recipients(tx: dv.store.Tenant, tenant_id: str, version_id: str, recipients: [str]) needs { sql.Db } fails { dv.service_core.ServiceError } {
     if recipients.len == 0 { return }
-    let rows = tx.all<PrincipalRow>(
-        "SELECT r.principal_id FROM unnest($$1::text[]) AS r(principal_id) WHERE EXISTS ( SELECT 1 FROM role_assignments ra WHERE ra.tenant_id = $$2::text AND ra.principal_id = r.principal_id AND ((ra.scope = 'organization' AND ra.resource_id = $$2::text) OR (ra.scope = 'project' AND ra.resource_id = $$3::text) OR (ra.scope = 'version' AND ra.resource_id = $$4::text)) AND ra.role = ANY($$5::text[]) ) OR EXISTS ( SELECT 1 FROM permission_assignments pa WHERE pa.tenant_id = $$2::text AND pa.principal_id = r.principal_id AND ((pa.scope = 'organization' AND pa.resource_id = $$2::text) OR (pa.scope = 'project' AND pa.resource_id = $$3::text) OR (pa.scope = 'version' AND pa.resource_id = $$4::text)) AND pa.permission = $$6::text )",
-        [
-            dv.store_platform.text_array(recipients), sql.text(tenant_id), sql.text(project_id), sql.text(version_id),
-            dv.store_platform.text_array(roles_with_permission(.Read)), sql.text(dv.service_core.Permission.Read.text()),
-        ],
-    )?
+    let rows = readable_by(tx, tenant_id, recipients, version_id)?
     let authorized: Vec<str> = []
     for row in rows { authorized.push(row.principal_id.clone()) }
     if dv.store_platform.sorted_unique(authorized).len() != dv.store_platform.sorted_unique(recipients).len() {
@@ -83,9 +86,9 @@ priv fn require_recipients(tx: dv.store.Tenant, tenant_id: str, project_id: str,
 priv fn list_in(tx: dv.store.Tenant, tenant_id: str, version_id: str, principal_id: str, include_shared: bool, limit: i64) -> Vec<BookmarkRow> needs { sql.Db } fails { dv.service_core.ServiceError } {
     let project_id = require_readable(tx, tenant_id, principal_id, version_id)?
     let statement = if include_shared {
-        "SELECT $BOOKMARK_COLUMNS FROM version_bookmarks WHERE tenant_id = $$1::text AND project_id = $$2::text AND version_id = $$3::text AND (owner_principal_id = $$4::text OR visibility = 'version' OR (visibility = 'shared' AND shared_with @> ARRAY[$$4::text]::text[])) ORDER BY updated_at DESC, id DESC LIMIT $$5::bigint"
+        "SELECT $BOOKMARK_READ_COLUMNS FROM version_bookmarks WHERE tenant_id = $$1::text AND project_id = $$2::text AND version_id = $$3::text AND (owner_principal_id = $$4::text OR visibility = 'version' OR (visibility = 'shared' AND shared_with @> ARRAY[$$4::text]::text[])) ORDER BY updated_at DESC, id DESC LIMIT $$5::bigint"
     } else {
-        "SELECT $BOOKMARK_COLUMNS FROM version_bookmarks WHERE tenant_id = $$1::text AND project_id = $$2::text AND version_id = $$3::text AND owner_principal_id = $$4::text ORDER BY updated_at DESC, id DESC LIMIT $$5::bigint"
+        "SELECT $BOOKMARK_READ_COLUMNS FROM version_bookmarks WHERE tenant_id = $$1::text AND project_id = $$2::text AND version_id = $$3::text AND owner_principal_id = $$4::text ORDER BY updated_at DESC, id DESC LIMIT $$5::bigint"
     }
     tx.all<BookmarkRow>(statement, [sql.text(tenant_id), sql.text(project_id), sql.text(version_id), sql.text(principal_id), sql.int(limit)])?
 }
@@ -93,7 +96,7 @@ priv fn list_in(tx: dv.store.Tenant, tenant_id: str, version_id: str, principal_
 priv fn get_in(tx: dv.store.Tenant, tenant_id: str, version_id: str, bookmark_id: str, principal_id: str) -> Option<BookmarkRow> needs { sql.Db } fails { dv.service_core.ServiceError } {
     let project_id = require_readable(tx, tenant_id, principal_id, version_id)?
     tx.first<BookmarkRow>(
-        "SELECT $BOOKMARK_COLUMNS FROM version_bookmarks WHERE tenant_id = $$1::text AND project_id = $$2::text AND version_id = $$3::text AND id = $$4::text AND (owner_principal_id = $$5::text OR visibility = 'version' OR (visibility = 'shared' AND shared_with @> ARRAY[$$5::text]::text[]))",
+        "SELECT $BOOKMARK_READ_COLUMNS FROM version_bookmarks WHERE tenant_id = $$1::text AND project_id = $$2::text AND version_id = $$3::text AND id = $$4::text AND (owner_principal_id = $$5::text OR visibility = 'version' OR (visibility = 'shared' AND shared_with @> ARRAY[$$5::text]::text[]))",
         [sql.text(tenant_id), sql.text(project_id), sql.text(version_id), sql.text(bookmark_id), sql.text(principal_id)],
     )?
 }
@@ -101,7 +104,7 @@ priv fn get_in(tx: dv.store.Tenant, tenant_id: str, version_id: str, bookmark_id
 priv fn create_in(tx: dv.store.Tenant, tenant_id: str, params: BookmarkCreate, recipients: [str]) -> BookmarkRecord needs { sql.Db } fails { dv.service_core.ServiceError } {
     let project_id = require_readable(tx, tenant_id, params.owner_principal_id, params.version_id)?
     if params.project_id is .Some(wanted) && wanted != project_id { fail dv.service_core.ServiceError.access_denied() }
-    if params.visibility == .Shared { require_recipients(tx, tenant_id, project_id, params.version_id, recipients)? }
+    if params.visibility == .Shared { require_recipients(tx, tenant_id, params.version_id, recipients)? }
     let key = bookmark_owner_lock_key(tenant_id, params.version_id, params.owner_principal_id)
     let _ = tx.exec("SELECT pg_advisory_xact_lock($$1::bigint)", [sql.int(key)])?
     let total = tx.scalar<i64>(
@@ -137,7 +140,7 @@ priv fn update_in(tx: dv.store.Tenant, tenant_id: str, params: BookmarkUpdate) -
     )?
     let .Some(existing) = optional_bookmark(found)? else { return .None }
     let sharing = next_sharing(existing, params)?
-    if sharing.changed && sharing.visibility == .Shared { require_recipients(tx, tenant_id, project_id, params.version_id, sharing.recipients)? }
+    if sharing.changed && sharing.visibility == .Shared { require_recipients(tx, tenant_id, params.version_id, sharing.recipients)? }
     let next = updated_record(existing, params, sharing)
     let updated = tx.first<BookmarkRow>(
         "UPDATE version_bookmarks SET name = $$1::text, description = $$2::text, visibility = $$3::text, shared_with = $$4::text[], state = $$5::jsonb, updated_at = $$6::timestamptz WHERE tenant_id = $$7::text AND project_id = $$8::text AND version_id = $$9::text AND id = $$10::text AND owner_principal_id = $$11::text RETURNING $BOOKMARK_COLUMNS",

@@ -1,0 +1,318 @@
+namespace dv.pbip_exporter
+
+priv const PANEL_MODEL: str = r#"{"schema_version":"2.0.0","name":"m","metrics":[{"name":"Sales","expression":{"kind":"agg","name":"sum"}},{"name":"Gain","expression":{"kind":"agg","name":"sum"}}],"filters":[{"name":"f","target":{"kind":"field_ref","name":"Item"},"operator":"in","values":["a"],"applies_to":["visual:V"]}]}"#
+priv const PANEL_ACTIONS: str = r#"{"schema_version":"1.1.0","global_filters":[{"filter_id":"f","target_field":"Item","operator":"in","target_visual_ids":["v"]}],"pages":[{"page_id":"p","filters":[{"filter_id":"f","target_field":"Item","operator":"in","target_visual_ids":["v"]}],"cross_filters":[{"rule_id":"out","source_visual_id":"v","target_visual_ids":["w"]},{"rule_id":"in","source_visual_id":"w","target_visual_ids":["v"]}],"navigations":[{"parameters":{"show":["v"],"hide":["w"]}}]}]}"#
+priv const AXIS_MODEL: str = r#"{"schema_version":"2.0.0","name":"m","entities":[{"name":"T","fields":[{"name":"Item","data_type":"string"},{"name":"When","data_type":"date"},{"name":"When (month)","data_type":"integer","expression":{"kind":"func","name":"month","children":[{"kind":"field_ref","name":"When"}]}},{"name":"Amount","data_type":"decimal"},{"name":"Profit","data_type":"decimal"}]}],"metrics":[{"name":"Sales","entity":"T","data_type":"decimal","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Amount"}]}},{"name":"Gain","entity":"T","data_type":"decimal","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Profit"}]}},{"name":"Price","entity":"T","data_type":"decimal","format_string":"$#,##0","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Amount"}]}},{"name":"Short","entity":"T","data_type":"decimal","format_string":"$#,##0,\"K\"","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Amount"}]}},{"name":"Large","entity":"T","data_type":"decimal","format_string":"$#,##0,,\"M\"","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Amount"}]}},{"name":"Shared","entity":"T","data_type":"decimal","expression":{"kind":"lod","name":"exclude","children":[{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Amount"}]},{"kind":"field_ref","name":"When (month)"}]}},{"name":"Running","entity":"T","data_type":"decimal","expression":{"kind":"window","name":"lookup","op":"along:1","children":[{"kind":"window","name":"lookup","op":"sum:*:0","children":[{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Amount"}]}]},{"kind":"field_ref","name":"When (month)"}]}}]}"#
+priv const AXIS_DATA: str = r#"{"T":{"name":"T","columns":["Item","When","Amount","Profit"],"rows":[["a","2024-01-01",5.0,-1.5],["b","2024-02-01",7.5,2.5]]}}"#
+
+priv fn panel_view(properties: str) -> Presentation {
+    let bound: Vec<str> = []
+    let roles: Vec<(str, str)> = [("x_axis", "Item"), ("y_axis", "Sales"), ("y_axis_2", "Gain"), ("label", "Gain")]
+    for (role, field) in roles { bound.push("{\"binding_id\":\"v::${role}_0\",\"field_name\":\"$field\",\"role\":\"$role\"}") }
+    let geometry = r#"{"x":10.0,"y":20.0,"width":400.0,"height":326.0}"#
+    let chart = "{\"visual_id\":\"v\",\"intent\":\"line\",\"title\":\"Both\",\"geometry\":$geometry,\"properties\":$properties,\"bindings\":[${std.text.join(bound, ",")}]}"
+    build_presentation(parsed("{\"schema_version\":\"1.0.0\",\"metadata\":{\"origin\":\"tableau\"},\"pages\":[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[$chart,{\"visual_id\":\"w\",\"intent\":\"table\"}]}]}"))
+}
+
+priv fn panel_export() -> Export {
+    let none: Vec<Dataset> = []
+    new_export(build_model(parsed(PANEL_MODEL)), none, std.BTreeMap.new<str, str>())
+}
+
+priv fn panel_fields(visual: Visual) -> Vec<str> { ["${binding.binding_id}=${binding.field_name}" for binding in visual.bindings] }
+
+test "measures with their own axis share the area of the original" {
+    let x = panel_export()
+    let view = panel_view(r#"{"panel_marks":{"y_axis_2":"column"}}"#)
+    let splits = x.split_panels(mut view)
+    let visuals = view.pages[0].visuals.clone()
+    assert [visual.visual_id.clone() for visual in visuals] == ["v", "v::panel_2", "w"]
+    assert visuals[0].intent == "line"
+    assert visuals[1].intent == "column"
+    assert panel_fields(visuals[0]) == ["v::x_axis_0=Item", "v::y_axis_0=Sales"]
+    assert panel_fields(visuals[1]) == ["v::panel_2::x_axis_0=Item", "v::panel_2::y_axis_2_0=Gain", "v::panel_2::label_0=Gain"]
+    assert visuals[0].geometry.y == 20.0
+    assert visuals[0].geometry.height == 176.0
+    assert visuals[1].geometry.y == 196.0
+    assert visuals[1].geometry.height == 150.0
+    assert visuals[1].geometry.width == 400.0
+    assert at_path(visuals[1].properties, "display_style/show_title").as_bool() == .Some(false)
+    assert at_path(visuals[1].properties, "axes/value/title").as_str() == .Some("Gain")
+    assert x.model.filters[0].applies_to == ["visual:V", "visual:v::panel_2"]
+    let notes: Vec<Approximation> = [approximation("label", "v::panel_2", ""), approximation("label", "w", "")]
+    name_panel_sources(mut notes, splits)
+    assert notes[0].source == "v"
+    assert notes[1].source == "w"
+}
+
+test "a panel never takes the name of another visual" {
+    let x = panel_export()
+    let view = panel_view("{}")
+    view.pages[0].visuals[1].visual_id = "V::panel_2"
+    let splits = x.split_panels(mut view)
+    assert splits[0].added == ["v::panel_2_"]
+}
+
+test "panels keep the categories a table calculation leaves blank" {
+    for op in ["", "along:difference"] {
+        let model = PANEL_MODEL.replace(r#""name":"Gain","expression":{"kind":"agg","name":"sum"}"#, "\"name\":\"Gain\",\"expression\":{\"kind\":\"window\",\"op\":\"$op\"}")
+        let none: Vec<Dataset> = []
+        let x = new_export(build_model(parsed(model)), none, std.BTreeMap.new<str, str>())
+        let view = panel_view("{}")
+        let _ = x.split_panels(mut view)
+        for index in 0..2 { assert has_flag(view.pages[0].visuals[index].properties, EVERY_CATEGORY) != op.is_empty() }
+    }
+}
+
+test "charts with one axis stay whole" {
+    let x = panel_export()
+    let view = panel_view(r#"{"shared_axis":["y_axis","y_axis_2"]}"#)
+    assert x.split_panels(mut view).is_empty()
+    assert view.pages[0].visuals.len() == 2
+}
+
+test "actions reach every panel" {
+    let x = panel_export()
+    let view = panel_view("{}")
+    let splits = x.split_panels(mut view)
+    let actions: Vec<Interaction> = [build_interaction(parsed(PANEL_ACTIONS))]
+    follow_panels(mut actions, splits)
+    let both: Vec<str> = ["v", "v::panel_2"]
+    let page = actions[0].pages[0].clone()
+    assert actions[0].global_filters[0].target_visual_ids == both
+    assert page.filters[0].target_visual_ids == both
+    let parameters = any_value(page.navigations[0], "parameters")
+    assert [id.as_str() ?? "" for id in values(parameters, "show")] == both
+    assert [id.as_str() ?? "" for id in values(parameters, "hide")] == ["w"]
+    assert [rule.source_visual_id.clone() for rule in page.cross_filters] == ["v", "w", "v::panel_2"]
+    assert page.cross_filters[1].target_visual_ids == both
+    assert page.cross_filters[2].target_visual_ids == ["w"]
+}
+
+priv fn axis_project(origin: str, intent: str, category: str, value: str, properties: str) -> std.json.Value {
+    bound_project(origin, intent, [("x_axis", category.clone()), ("y_axis", value.clone())], properties)
+}
+
+priv fn bound_project(origin: str, intent: str, fields: Vec<(str, str)>, properties: str) -> std.json.Value {
+    let bindings: Vec<str> = []
+    for (role, field) in fields { bindings.push("{\"binding_id\":\"v::${role}_0\",\"field_name\":\"$field\",\"role\":\"$role\"}") }
+    let visual = "{\"visual_id\":\"v\",\"intent\":\"$intent\",\"bindings\":[${std.text.join(bindings, ",")}],\"properties\":$properties}"
+    let view = "{\"schema_version\":\"1.0.0\",\"metadata\":{\"origin\":\"$origin\"},\"pages\":[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[$visual]}]}"
+    any_value(project_output(AXIS_MODEL, AXIS_DATA, ",\"presentation\":$view"), "project")
+}
+
+priv fn exported_start(project: std.json.Value) -> str {
+    let contents = visual_contents(project)
+    if contents.len() != 1 { return "missing" }
+    at_path(parsed(contents[0]), "visual/objects/valueAxis/first/properties/start/expr/Literal/Value").as_str() ?? ""
+}
+
+test "lines from tableau start at zero without hiding values" {
+    let cases: Vec<(str, str, str, str, str, bool)> = [
+        ("tableau", "line", "Sales", "{}", "0D", false),
+        ("power_bi", "line", "Sales", "{}", "", false),
+        ("tableau", "column", "Sales", "{}", "", false),
+        ("tableau", "line", "Sales", r#"{"axis_ranges":{"y_axis":{"include_zero":false}}}"#, "", false),
+        ("tableau", "line", "Gain", "{}", "", true),
+        ("tableau", "line", "Gain", r#"{"axis_ranges":{"y_axis":{"start":-10.0,"end":20.0}}}"#, "-10D", false),
+    ]
+    for (origin, intent, value, properties, start, is_told) in cases {
+        let project = axis_project(origin, intent, "Item", value, properties)
+        assert exported_start(project) == start
+        assert told_by(project, "axis_start").is_empty() != is_told
+    }
+}
+
+test "labels with a format are not shortened" {
+    let shown = r#"{"display_style":{"show_data_labels":true}}"#
+    let hidden = r#"{"display_style":{"show_data_labels":false}}"#
+    let cases: Vec<(str, str, str, str)> = [
+        ("tableau", "Price", shown.clone(), "1D"),
+        ("tableau", "Sales", shown.clone(), ""),
+        ("tableau", "Price", hidden, ""),
+        ("power_bi", "Price", shown, ""),
+    ]
+    for (origin, value, properties, units) in cases {
+        let contents = visual_contents(axis_project(origin, "line", "Item", value, properties))
+        assert contents.len() == 1
+        assert (at_path(parsed(contents[0]), "visual/objects/labels/first/properties/labelDisplayUnits/expr/Literal/Value").as_str() ?? "") == units
+    }
+    let bindings = r#"{"binding_id":"v::x_axis_0","field_name":"Item","role":"x_axis"},{"binding_id":"v::y_axis_0","field_name":"Price","role":"y_axis"},{"binding_id":"v::label_0","field_name":"Price","role":"label"}"#
+    let view = "{\"schema_version\":\"1.0.0\",\"metadata\":{\"origin\":\"tableau\"},\"pages\":[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[{\"visual_id\":\"v\",\"intent\":\"line\",\"bindings\":[$bindings]}]}]}"
+    let named = visual_contents(any_value(project_output(AXIS_MODEL, AXIS_DATA, ",\"presentation\":$view"), "project"))
+    assert named.len() == 1
+    assert at_path(parsed(named[0]), "visual/objects/labels/first/properties/labelDisplayUnits/expr/Literal/Value").as_str() == .Some("1D")
+}
+
+priv fn drawn_axis(project: std.json.Value) -> std.json.Value {
+    let contents = visual_contents(project)
+    if contents.len() == 1 { at_path(parsed(contents[0]), "visual") } else { .Null }
+}
+
+priv fn axis_literal(project: std.json.Value, card: str, property: str) -> str {
+    literal_at(drawn_axis(project), "objects/$card/first/properties/$property")
+}
+
+test "an axis shortened by its format is not shortened again" {
+    let places: Vec<(str, str, str, str, str)> = [
+        ("line", "y_axis", "valueAxis", "labelDisplayUnits", "labelPrecision"),
+        ("combo", "comparison_metric", "valueAxis", "secLabelDisplayUnits", "secLabelPrecision"),
+        ("line", "comparison_metric", "y2Axis", "secLabelDisplayUnits", "secLabelPrecision"),
+    ]
+    for (value, units, decimals) in [("Short", "1D", ""), ("Large", "1D", "1L"), ("Price", "", "")] {
+        for (intent, role, card, scale, digits) in places {
+            let fields: Vec<(str, str)> = [("x_axis", "Item")]
+            if role != "y_axis" { fields.push(("y_axis", "Sales")) }
+            fields.push((role.clone(), value.clone()))
+            let project = bound_project("tableau", intent, fields, "{}")
+            assert axis_literal(project, card, scale) == units
+            assert axis_literal(project, card, digits) == decimals
+        }
+    }
+}
+
+test "the number format of an axis is kept or told" {
+    let millions = r#"$#,##0.00,,\"M\""#
+    let labels = r#"{"show_data_labels":true}"#
+    let cases: Vec<(str, str, str, str, str, str, bool)> = [
+        ("Price", millions, "{}", "1000000D", "2L", "", false),
+        ("Sales", "0.0%", "{}", "1D", "1L", "0.0%", false),
+        ("Sales", "0.0%", labels, "", "", "", true),
+        ("Price", "0.0%", "{}", "", "", "", true),
+        ("Price", "", "{}", "", "", "", true),
+    ]
+    for (value, format, style, units, decimals, own, is_told) in cases {
+        let project = axis_project("tableau", "column", "Item", value, "{\"axis_ranges\":{\"y_axis\":{\"format\":\"$format\"}},\"display_style\":$style}")
+        assert axis_literal(project, "valueAxis", "labelDisplayUnits") == units
+        assert axis_literal(project, "valueAxis", "labelPrecision") == decimals
+        assert text(at_path(drawn_axis(project), "query/queryState/Y/projections/first"), "format", "") == own
+        assert told_by(project, "axis_format").is_empty() != is_told
+    }
+}
+
+test "only bound axes report missing value settings" {
+    for (role, warned) in [("y_axis", true), ("y_axis_2", false)] {
+        let project = axis_project("tableau", "line", "Item", "Sales", "{\"axis_ranges\":{\"$role\":{\"missing\":\"zero\"}}}")
+        assert told_by(project, "missing_values").is_empty() != warned
+    }
+}
+
+test "number formats of axes are read like power bi reads them" {
+    let quoted = r##""$"#,##0"##
+    let cases: Vec<(str, Option<str>, i64, i64, bool)> = [
+        (r##""$"#,##0,,"M""##, .None, 1, 1, false),
+        (r##""$"#,##0.00,,"M""##, .None, 1, -1, false),
+        (r##"#,##0,"K""##, .None, 1, -1, false),
+        (quoted.clone(), .None, 0, -1, false),
+        ("", .None, 0, -1, false),
+        (quoted.clone(), .Some(r##""$"#,##0.00,,"M""##), 1000000, 2, false),
+        (quoted.clone(), .Some(r##""$"#,##0,"K""##), 1000, -1, false),
+        ("0.00%", .Some("0%"), 1, 0, false),
+        (r##"#,##0,"K""##, .Some(r##"#,##0.0,"K""##), 1, 1, false),
+        (quoted.clone(), .Some("#,##0"), 0, -1, true),
+        (r##"#,##0,"K""##, .Some("#,##0"), 0, -1, true),
+        ("#,##0", .Some("#,##0,"), 0, -1, true),
+        ("#,##0", .Some(r##"#,##0,,,"B""##), 0, -1, true),
+        ("#,##0", .Some(""), 0, -1, true),
+        ("#,##0", .Some("0.##"), 0, -1, true),
+    ]
+    for (own, declared, units, decimals, is_lost) in cases {
+        let found = axis_number(own, declared, false)
+        assert found.units == units && found.decimals == decimals && found.is_lost == is_lost
+    }
+    assert axis_number("", .Some("0.0%"), false) == AxisNumber { units: 1, decimals: 1, format: "0.0%" }
+    assert axis_number("", .Some("0.0%"), true).is_lost
+}
+
+test "an average without a format is labelled with three decimals" {
+    for (value, compute, decimals) in [("Sales", "average", "3L"), ("Sales", "max", ""), ("Price", "average", "")] {
+        let lines = "{\"reference_lines\":[{\"compute\":\"$compute\",\"axis\":\"value\",\"scope\":\"table\",\"show_label\":true,\"measure\":\"measure:v\",\"axis_measure\":\"measure:v\"}]}"
+        let project = axis_project("tableau", "column", "Item", value, lines)
+        assert axis_literal(project, "referenceLine", "dataLabelDecimalPoints") == decimals
+        assert axis_literal(project, "referenceLine", "show") == "true"
+    }
+}
+
+test "a constant line below zero stays in sight" {
+    for (value, start) in [("-5.0", "-5D"), ("3.0", "0D")] {
+        let lines = "{\"reference_lines\":[{\"compute\":\"constant\",\"value\":$value,\"axis\":\"value\",\"axis_measure\":\"measure:Sales\"}]}"
+        assert exported_start(axis_project("tableau", "line", "Item", "Sales", lines)) == start
+    }
+}
+
+test "a reference line stays with the panel that draws its measure" {
+    let x = panel_export()
+    let view = panel_view(r#"{"reference_lines":[{"compute":"average","axis_measure":"measure:Gain"},{"compute":"average","axis_measure":"measure:Sales"},{"compute":"constant","value":5.0}]}"#)
+    place_lines(mut view)
+    for index in 2..4 { view.pages[0].visuals[0].bindings[index].field_name = "Gain 2" }
+    for index in 0..x.model.metrics.len() {
+        if x.model.metrics[index].name == "Gain" { x.model.metrics[index].name = "Gain 2" }
+    }
+    let _ = x.split_panels(mut view)
+    let kept = [[text(line, "axis_measure", "") for line in values(visual.properties, "reference_lines")] for visual in view.pages[0].visuals]
+    assert kept[0] == ["measure:Sales", ""]
+    assert kept[1] == ["measure:Gain"]
+    assert view.pages[0].visuals[1].bindings[1].role == "y_axis"
+}
+
+test "the scale of a format sits before its decimal point" {
+    let cases: Vec<(str, str)> = [
+        (r##""$"#,##0,"K";("$"#,##0,"K")"##, r##""$"#,##0,."K";("$"#,##0,."K")"##),
+        (r##"#,##0.00,,"M""##, r##"#,##0,,.00"M""##),
+        ("#,##0,.0", "#,##0,.0"),
+        ("#,##0,", "#,##0,"),
+        ("#,##0.0,", "#,##0,.0"),
+        (r##""a, 0,b"#,##0"##, r##""a, 0,b"#,##0"##),
+    ]
+    for (source, expected) in cases { assert scaled_format(source) == expected }
+}
+
+test "months are shown by name in the order of the calendar" {
+    for value in ["Sales", "Running"] {
+        let project = axis_project("tableau", "line", "When (month)", value, "{}")
+        assert told_by(project, "month_names").is_empty()
+        let shown = at_path(drawn_axis(project), "query/queryState/Category/projections/first")
+        assert text(at_path(shown, "field/Column"), "Property", "") == "When (month name)"
+        assert text(shown, "displayName", "") == "When (month)"
+        assert axis_literal(project, "categoryAxis", "axisType") == "'Categorical'"
+        let table = trip_text(project, "/tables/T.tmdl")
+        assert table.contains("column 'When (month name)'") && table.contains("DATE(2000, MONTH('T'[When]), 1)") && table.contains("formatString: MMMM")
+        if value == "Running" {
+            let measure = table.split("measure 'Running'")[1].clone()
+            assert measure.contains("ORDERBY('T'[When (month name)]") && !measure.contains("'T'[When (month)]")
+        }
+    }
+}
+
+test "month numbers and missing labels are told" {
+    for (value, properties) in [("Shared", "{}"), ("Sales", r##"{"category_colors":{"1":"#FF0000"}}"##)] {
+        let months = axis_project("tableau", "line", "When (month)", value, properties)
+        assert told_by(months, "month_names") == ["v"]
+        assert told_by(months, "labels").is_empty()
+        assert text(at_path(drawn_axis(months), "query/queryState/Category/projections/first/field/Column"), "Property", "") == "When (month)"
+    }
+    assert told_by(axis_project("power_bi", "line", "When (month)", "Sales", "{}"), "month_names").is_empty()
+    let items = axis_project("tableau", "line", "Item", "Sales", r#"{"partial_labels":true}"#)
+    assert told_by(items, "month_names").is_empty()
+    assert told_by(items, "labels") == ["v"]
+}
+
+test "a line for each row becomes small multiples" {
+    let fields: Vec<(str, str)> = [("x_axis", "When"), ("y_axis", "Item"), ("y_axis_2", "Gain"), ("y_axis_3", "Sales")]
+    let look = r#"{"row_values":["y_axis_2"],"axis_ranges":{"y_axis_3":{"independent":true,"show":false}}}"#
+    for intent in ["line", "column"] {
+        let project = bound_project("tableau", intent, fields, look)
+        for (bucket, name) in [("Category", "When"), ("Rows", "Item"), ("Y", "Sales"), ("Tooltips", "Gain")] {
+            let shown = values(at_path(drawn_axis(project), "query/queryState/$bucket"), "projections")
+            assert [text(item, "nativeQueryRef", "") for item in shown] == [name.clone()]
+        }
+        for (card, property, value) in [
+            ("smallMultiplesLayout", "rowCount", "2L"), ("smallMultiplesLayout", "columnCount", "1L"),
+            ("valueAxis", "sharedAxis", "false"), ("valueAxis", "scaleToFit", "true"), ("valueAxis", "show", "false"),
+        ] { assert axis_literal(project, card, property) == value }
+        assert told_by(project, "row_values") == ["v"]
+        assert told_by(project, "row_order").is_empty()
+    }
+    let whole = axis_project("tableau", "line", "When", "Sales", "{}")
+    assert at_path(drawn_axis(whole), "objects/smallMultiplesLayout").is_null()
+}

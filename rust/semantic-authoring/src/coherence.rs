@@ -8,6 +8,90 @@ use dataviz_custom_visual::{Error, parse_spec};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+pub fn deleted_slicers(before: &Value, after: &Value) -> HashSet<String> {
+    let mut removed: HashSet<_> = list(before, "pages")
+        .iter()
+        .flat_map(|page| list(page, "visuals"))
+        .filter(|v| v["intent"] == "slicer_filter")
+        .map(|v| text(v, "visual_id").to_owned())
+        .collect();
+    for visual in list(after, "pages")
+        .iter()
+        .flat_map(|page| list(page, "visuals"))
+    {
+        removed.remove(text(visual, "visual_id"));
+    }
+    removed
+}
+
+pub fn prune_slicer_conditions(interaction: &mut Value, removed: &HashSet<String>) {
+    if removed.is_empty() {
+        return;
+    }
+    let keep = |item: &Value| {
+        let id = text(item, "filter_id");
+        item["is_interactive_slicer"] != true
+            || !(removed.contains(id)
+                || id.rsplit_once("::").is_some_and(|(owner, n)| {
+                    !n.is_empty()
+                        && n.bytes().all(|b| b.is_ascii_digit())
+                        && removed.contains(owner)
+                }))
+    };
+    if let Some(filters) = interaction["global_filters"].as_array_mut() {
+        filters.retain(keep);
+    }
+    for page in interaction["pages"].as_array_mut().into_iter().flatten() {
+        if let Some(filters) = page["filters"].as_array_mut() {
+            filters.retain(keep);
+        }
+    }
+}
+
+fn filter_targets(report: &Value) -> HashSet<String> {
+    let mut targets = HashSet::new();
+    for page in list(report, "pages") {
+        targets.insert(format!("page:{}", text(page, "page_id").to_lowercase()));
+        for visual in list(page, "visuals") {
+            targets.insert(format!(
+                "visual:{}",
+                text(visual, "visual_id").to_lowercase()
+            ));
+        }
+    }
+    targets
+}
+
+pub fn prune_deleted_scopes(model: &mut SemanticModel, before: &Value, after: &Value) {
+    let filters = &mut model.sections[Target::Filter.index()];
+    if filters.is_empty() {
+        return;
+    }
+    let mut deleted = filter_targets(before);
+    for key in filter_targets(after) {
+        deleted.remove(&key);
+    }
+    if deleted.is_empty() {
+        return;
+    }
+    filters.retain_mut(|filter| {
+        let Some(scopes) = filter["applies_to"].as_array_mut() else {
+            return true;
+        };
+        if scopes.is_empty() {
+            return true;
+        }
+        scopes.retain(|scope| {
+            let token = scope.as_str().unwrap_or_default().trim().to_lowercase();
+            let Some((prefix, id)) = token.split_once(':') else {
+                return true;
+            };
+            !deleted.contains(&format!("{prefix}:{}", id.trim()))
+        });
+        !scopes.is_empty()
+    });
+}
+
 enum Failure {
     Value(String),
     Type(String),
@@ -167,6 +251,9 @@ fn check_page_links(presentation: &Value, interaction: &Value) -> Checked<()> {
         }
         for navigation in list(page, "navigations") {
             let target = &navigation["target_page_id"];
+            if navigation["kind"] == "bookmark" && target.is_string() {
+                continue;
+            }
             if page_reference_missing(target, &pages)? {
                 return Err(Failure::Value(format!(
                     "Navigation {} references nonexistent target_page_id {}",

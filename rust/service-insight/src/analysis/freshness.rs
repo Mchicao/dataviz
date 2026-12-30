@@ -203,47 +203,24 @@ impl ArtifactSourceObservations {
     ) -> ServiceResult<Option<SourceObservation>> {
         let resource = ResourceRef::version(&principal.tenant_id, project_id, version_id);
         let base = Self::base_name(datasource);
-        let latest = self
+        let Some(latest) = self
             .artifacts
             .latest(principal, &resource, &format!("{base}-"))
-            .await?;
-        let target_name = latest.as_deref().unwrap_or(base.as_str());
-        let raw = match self.artifacts.get(principal, &resource, target_name).await {
-            Ok(bytes) => bytes,
-            Err(err) if err.status == 404 && latest.is_none() => return Ok(None),
-            Err(err) => return Err(err),
+            .await?
+        else {
+            return Ok(None);
         };
+        let raw = self.artifacts.get(principal, &resource, &latest).await?;
         let observation: SourceObservation = serde_json::from_slice(&raw)
             .map_err(|_| ServiceError::bad_request("Stored source observation is invalid."))?;
         observation.validate()?;
-        if observation.version_id != version_id || observation.datasource != datasource {
+        if observation.version_id != version_id
+            || observation.datasource != datasource
+            || latest != format!("{base}-{}", observation.order_key())
+        {
             return Err(ServiceError::bad_request(
                 "Atestación ajena a la versión o al datasource.",
             ));
-        }
-        if let Some(latest_name) = latest.as_deref() {
-            let expected_name = format!("{base}-{}", observation.order_key());
-            if latest_name != expected_name {
-                return Err(ServiceError::bad_request(
-                    "Atestación ajena a la versión o al datasource.",
-                ));
-            }
-            let legacy_raw = match self.artifacts.get(principal, &resource, &base).await {
-                Ok(bytes) => bytes,
-                Err(err) if err.status == 404 => return Ok(Some(observation)),
-                Err(err) => return Err(err),
-            };
-            let legacy: SourceObservation = serde_json::from_slice(&legacy_raw)
-                .map_err(|_| ServiceError::bad_request("Stored source observation is invalid."))?;
-            legacy.validate()?;
-            if legacy.version_id != version_id || legacy.datasource != datasource {
-                return Err(ServiceError::bad_request(
-                    "Atestación ajena a la versión o al datasource.",
-                ));
-            }
-            if observation.checked_at <= legacy.checked_at {
-                return Ok(Some(legacy));
-            }
         }
         Ok(Some(observation))
     }

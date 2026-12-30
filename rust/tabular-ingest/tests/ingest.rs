@@ -1,16 +1,13 @@
+mod support;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use dataviz_tabular_ingest::{
-    ErrorKind, Limits, MAX_IMPORT_BYTES, MAX_REQUEST_BYTES, preview_csv_bytes, process_bytes,
+    CellValue, ErrorKind, Limits, MAX_IMPORT_BYTES, PhysicalField, PhysicalType, preview_csv_bytes,
     read_csv_bytes, validate_schema_value,
 };
 use serde_json::{Value, json};
-
-fn run_json(req: &Value) -> Value {
-    let bytes = serde_json::to_vec(req).unwrap();
-    let out = process_bytes(&bytes);
-    serde_json::from_slice(&out).unwrap()
-}
+use support::run_json;
 
 fn read_req(body: &[u8], schema: Value, limits: Value) -> Value {
     json!({
@@ -270,17 +267,179 @@ fn budgets_and_unsupported_types_fail_closed_without_truncation() {
 
     let unsupported_schema = json!([{"name": "x", "physical_type": "float64", "nullable": true}]);
     assert_eq!(
-        run_json(&read_req(b"x\n1.5\n", unsupported_schema, json!({})))["status"],
-        "unsupported"
+        validate_schema_value(&unsupported_schema, 128)
+            .unwrap_err()
+            .code,
+        "schema_invalid"
     );
-
-    let huge = vec![b' '; MAX_REQUEST_BYTES + 1];
-    let huge_out: Value = serde_json::from_slice(&process_bytes(&huge)).unwrap();
-    assert_eq!(huge_out["status"], "budget");
-
-    let malformed: Value = serde_json::from_slice(&process_bytes(b"{")).unwrap();
-    assert_eq!(malformed["status"], "invalid");
 
     let too_big_csv = vec![b'a'; MAX_IMPORT_BYTES + 1];
     assert!(read_csv_bytes(&too_big_csv, &[], &Limits::default()).is_err());
+}
+
+fn string_field(name: &str) -> PhysicalField {
+    PhysicalField {
+        name: name.to_string(),
+        physical_type: PhysicalType::String,
+        nullable: true,
+        precision: None,
+        scale: None,
+    }
+}
+
+fn decimal_field(name: &str, precision: u8, scale: u8) -> PhysicalField {
+    PhysicalField {
+        name: name.to_string(),
+        physical_type: PhysicalType::Decimal,
+        nullable: false,
+        precision: Some(precision),
+        scale: Some(scale),
+    }
+}
+
+#[test]
+fn unterminated_quotes_are_rejected_while_valid_quoted_edges_succeed() {
+    let limits = Limits::default();
+    let two_cols = [string_field("id"), string_field("label")];
+    let one_col = [string_field("label")];
+
+    for (body, schema) in [
+        (
+            b"id,label\n1,\"open\n2,second\n".as_slice(),
+            two_cols.as_slice(),
+        ),
+        (b"label\n\"open\n".as_slice(), one_col.as_slice()),
+        (b"label\n\"".as_slice(), one_col.as_slice()),
+        (b"label\n\"\"\"".as_slice(), one_col.as_slice()),
+    ] {
+        let preview_err = preview_csv_bytes(body, &limits).unwrap_err();
+        assert_eq!(preview_err.kind, ErrorKind::Invalid);
+        assert_eq!(preview_err.code, "csv_malformed");
+
+        let read_err = read_csv_bytes(body, schema, &limits).unwrap_err();
+        assert_eq!(read_err.kind, ErrorKind::Invalid);
+        assert_eq!(read_err.code, "csv_malformed");
+    }
+
+    let header_err = preview_csv_bytes(b"\"unterm\n1\n", &limits).unwrap_err();
+    assert_eq!(header_err.kind, ErrorKind::Invalid);
+    assert_eq!(header_err.code, "csv_header_invalid");
+
+    let tight_cell = Limits {
+        max_cell_bytes: 4,
+        ..Limits::default()
+    };
+    let preview_budget = preview_csv_bytes(b"id,label\n1,\"abcdef\n", &tight_cell).unwrap_err();
+    assert_eq!(preview_budget.kind, ErrorKind::Budget);
+    assert_eq!(preview_budget.code, "cell_budget");
+    let read_budget =
+        read_csv_bytes(b"id,label\n1,\"abcdef\n", &two_cols, &tight_cell).unwrap_err();
+    assert_eq!(read_budget.kind, ErrorKind::Budget);
+    assert_eq!(read_budget.code, "cell_budget");
+
+    let closed_eof = b"id,label\n1,\"closed\"";
+    assert_eq!(preview_csv_bytes(closed_eof, &limits).unwrap().row_count, 1);
+    let closed_read = read_csv_bytes(closed_eof, &two_cols, &limits).unwrap();
+    assert_eq!(
+        closed_read.rows,
+        vec![vec![
+            CellValue::String("1".to_string()),
+            CellValue::String("closed".to_string()),
+        ]]
+    );
+
+    let quoted_newlines = b"id,label\n1,\"line1\nline2\"\n2,\"line3\n\"\"q\"\"\"";
+    assert_eq!(
+        preview_csv_bytes(quoted_newlines, &limits)
+            .unwrap()
+            .row_count,
+        2
+    );
+    let newlines_read = read_csv_bytes(quoted_newlines, &two_cols, &limits).unwrap();
+    assert_eq!(
+        newlines_read.rows,
+        vec![
+            vec![
+                CellValue::String("1".to_string()),
+                CellValue::String("line1\nline2".to_string()),
+            ],
+            vec![
+                CellValue::String("2".to_string()),
+                CellValue::String("line3\n\"q\"".to_string()),
+            ],
+        ]
+    );
+
+    let empty_quoted = read_csv_bytes(b"label\n\"\"", &one_col, &limits).unwrap();
+    assert_eq!(
+        empty_quoted.rows,
+        vec![vec![CellValue::String(String::new())]]
+    );
+
+    let escaped_quote = read_csv_bytes(b"label\n\"\"\"\"", &one_col, &limits).unwrap();
+    assert_eq!(
+        escaped_quote.rows,
+        vec![vec![CellValue::String("\"".to_string())]]
+    );
+
+    let relaxed_data_quote = read_csv_bytes(b"id,label\n\"ab\"cd,2\n", &two_cols, &limits).unwrap();
+    assert_eq!(
+        relaxed_data_quote.rows,
+        vec![vec![
+            CellValue::String("abcd".to_string()),
+            CellValue::String("2".to_string()),
+        ]]
+    );
+}
+
+#[test]
+fn decimal_max_i32_exponent_returns_coercion_error_without_overflow() {
+    let limits = Limits::default();
+    let scaled = [decimal_field("amount", 10, 2)];
+    let unscaled = [decimal_field("amount", 10, 0)];
+
+    for (body, schema) in [
+        (b"amount\n1e2147483647\n".as_slice(), scaled.as_slice()),
+        (b"amount\n10e2147483646\n".as_slice(), scaled.as_slice()),
+        (b"amount\n1e2147483647\n".as_slice(), unscaled.as_slice()),
+    ] {
+        let err = read_csv_bytes(body, schema, &limits).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.code, "csv_coercion_error");
+    }
+
+    let zero = read_csv_bytes(b"amount\n0e2147483647\n", &scaled, &limits).unwrap();
+    assert_eq!(
+        zero.rows,
+        vec![vec![CellValue::Decimal("0.00".to_string())]]
+    );
+}
+
+#[test]
+fn read_csv_rejects_malformed_header_quotes_and_keeps_valid_headers() {
+    let limits = Limits::default();
+    let ab = [string_field("ab")];
+    let err = read_csv_bytes(b"\"a\"b\n1\n", &ab, &limits).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Invalid);
+    assert_eq!(err.code, "csv_header_invalid");
+
+    let unterm = [string_field("unterm")];
+    let err = read_csv_bytes(b"\"unterm\n1\n", &unterm, &limits).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Invalid);
+    assert_eq!(err.code, "csv_header_invalid");
+
+    let valid_schema = [string_field("a \"q\""), string_field("b")];
+    let valid = read_csv_bytes(
+        b"\xef\xbb\xbf\"a \"\"q\"\"\",\"b\"\r\n1,2\r\n",
+        &valid_schema,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(
+        valid.rows,
+        vec![vec![
+            CellValue::String("1".to_string()),
+            CellValue::String("2".to_string()),
+        ]]
+    );
 }

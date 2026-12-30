@@ -103,13 +103,32 @@ impl Context {
             State => {
                 let r = self.resource();
                 self.authorize_delivery(&r).await.map_err(hide_missing)?;
+                let part = self.param("part");
+                if let Some(part) = part {
+                    self.query_keys(&["part"], HISTORY_ERROR)?;
+                    if part != "semantic" {
+                        return Err(invalid(HISTORY_ERROR));
+                    }
+                }
                 let published_only = self.published_only().await?;
-                let state = self
+                let mut state = self
                     .app
                     .store
                     .get_authoring_state_summary(&self.p.tenant_id, self.project(), published_only)
                     .await
                     .map_err(hide_missing)?;
+                if part.is_some() {
+                    let mut head = state.get_mut("head").map(Value::take).unwrap_or_default();
+                    if let Some(fields) = head.as_object_mut() {
+                        fields.retain(|key, _| {
+                            matches!(
+                                key.as_str(),
+                                "id" | "version_number" | "checksum" | "semantic"
+                            )
+                        });
+                    }
+                    state = Value::Object([("head".to_owned(), head)].into_iter().collect());
+                }
                 let res = ok(state).await?;
                 self.authorize_delivery(&r).await.map_err(hide_missing)?;
                 Ok(res)
@@ -296,22 +315,21 @@ impl Context {
         {
             return Err(invalid("EMPTY_AUTHORING_REQUEST"));
         }
-        self.authorize(if rollback {
+        let required = if rollback {
             Permission::Revert
         } else {
             Permission::Author
-        })
-        .await?;
-        let security = self
+        };
+        let permissions = self
             .app
             .authorization
-            .is_authorized(&self.p, Permission::ManageSecurity, &self.resource())
-            .await?
-            || self
-                .app
-                .authorization
-                .is_authorized(&self.p, Permission::ManageRls, &self.resource())
-                .await?;
+            .effective_permissions(&self.p, &self.resource())
+            .await?;
+        if !permissions.contains(&required) {
+            return Err(ServiceError::access_denied());
+        }
+        let security = permissions.contains(&Permission::ManageSecurity)
+            || permissions.contains(&Permission::ManageRls);
         let write = AuthoringWrite {
             principal: &self.p,
             project_id: self.project(),

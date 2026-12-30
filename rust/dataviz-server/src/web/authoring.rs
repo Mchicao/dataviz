@@ -144,6 +144,23 @@ impl mcp::McpStore for Runtime {
         serde_json::to_value(head).map_err(ServiceError::internal)
     }
 
+    async fn get_authoring_history_summaries(
+        &self,
+        tenant: &str,
+        principal: &str,
+        project: &str,
+    ) -> ServiceResult<Value> {
+        let drafts = self
+            .store
+            .can_read_drafts(tenant, principal, project)
+            .await?;
+        let summaries = self
+            .store
+            .get_authoring_history_summaries(tenant, project, None, !drafts)
+            .await?;
+        serde_json::to_value(summaries).map_err(ServiceError::internal)
+    }
+
     async fn get_version(&self, tenant: &str, version: &str) -> ServiceResult<Version> {
         self.store.get_version(tenant, version).await
     }

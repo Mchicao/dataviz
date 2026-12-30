@@ -1,7 +1,8 @@
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::NaiveDate;
@@ -38,7 +39,34 @@ pub struct PbipFile {
     pub content: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct PbipNote {
+    pub category: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PbipProject {
+    pub files: Vec<PbipFile>,
+    pub notes: Vec<PbipNote>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PbipData {
+    Migration,
+    Summary,
+    Download,
+}
+
+pub trait TableFiles: Send {
+    fn create(&mut self, path: &str) -> io::Result<&mut dyn io::Write>;
+}
+
+pub type SharedTables = Arc<Mutex<dyn TableFiles>>;
+
 pub struct PbipProjectRequest<'a> {
+    pub data: PbipData,
+    pub tables: Option<SharedTables>,
     pub semantic_model: &'a Value,
     pub datasets: &'a Datasets,
     pub origin: &'a str,
@@ -79,7 +107,7 @@ pub trait TableauDatasetMaterializer: Send + Sync {
 
 #[async_trait]
 pub trait PbipProjectBuilder: Send + Sync {
-    async fn build_project(&self, request: PbipProjectRequest<'_>) -> ServiceResult<Vec<PbipFile>>;
+    async fn build_project(&self, request: PbipProjectRequest<'_>) -> ServiceResult<PbipProject>;
 }
 
 #[derive(Debug, Clone)]
@@ -234,8 +262,21 @@ pub enum PbixImportFailure {
     Service(ServiceError),
 }
 
+#[derive(Debug)]
+pub struct TemplateReport {
+    pub report: SourceNode,
+    pub visual_calculations: Vec<String>,
+}
+
 #[async_trait]
 pub trait PbixImporter: Send + Sync {
+    fn read_template_report(
+        &self,
+        source: &Path,
+        archive: ArchiveLimits,
+        model: Option<&SourceNode>,
+    ) -> ServiceResult<Option<TemplateReport>>;
+
     async fn import_pbix_with_security(
         &self,
         source: &Path,

@@ -1,0 +1,173 @@
+namespace dv.pbip_exporter
+
+priv fn reads_missing(expr: Expression, default_entity: str, missing: Names) -> bool {
+    let owner = if expr.entity.is_empty() { default_entity.clone() } else { expr.entity.clone() }
+    if expr.kind == "field_ref" && missing.seen.contains(pair_key(owner, expr.name)) { return true }
+    if expr.kind == "lookup_map" && missing.seen.contains(pair_key(default_entity, expr.name)) { return true }
+    if expr.kind == "set_membership" && expr.value.is_array() && missing.seen.contains(pair_key(default_entity, expr.entity)) { return true }
+    if expr.kind == "window" && expr.value.get_view("order_fields") is .Some(.List(order)) {
+        for i in 0..order.len() {
+            if order.get(i).as_str() is .Some(field) && missing.seen.contains(pair_key(owner, field)) { return true }
+        }
+    }
+    for child in expr.children {
+        if reads_missing(child, default_entity, missing) { return true }
+    }
+    false
+}
+
+priv fn uses_missing(entity: str, fields: Vec<str>, missing: Names) -> bool {
+    for field in fields {
+        if missing.seen.contains(pair_key(entity, field)) { return true }
+    }
+    false
+}
+
+priv fn blank_note(name: str) -> Approximation { approximation("formula_blank", name, "exported with a blank in its formula") }
+
+priv fn missing_columns(model: SemanticModel, datasets: Vec<Dataset>, mut notes: Vec<Approximation>) -> Names {
+    let missing = Names.new()
+    for entity in model.entities {
+        let .Some(slot) = dataset_slot(datasets, entity.name) else { continue }
+        let present = Names.new()
+        for column in datasets[slot].columns { let _ = present.claim(column) }
+        for field in entity.fields {
+            if !field.expression.is_empty() || present.seen.contains(field.name) { continue }
+            let _ = missing.claim(pair_key(entity.name, field.name))
+            let detail = "physical field ${entity.name}.${field.name} omitted: not present in materialized dataset"
+            notes.push(approximation("tmdl_table", entity.name, detail))
+        }
+    }
+    missing
+}
+
+priv const INVALID_MEASURE: str = "ERROR(\"pbix_invalid_measure:"
+priv const MISSING_MEASURE: str = "This visual was not exported because DataVIZ cannot read its main measure, for example when it uses a calculation group. Add the measure again in Power BI."
+
+priv fn is_invalid_measure(expr: Expression) -> bool {
+    expr.kind == "opaque" && dv.pycompat.strip(expr.value.as_str() ?? "").starts_with(INVALID_MEASURE)
+}
+
+pub fn invalid_measures(model: SemanticModel) -> Vec<str> { [metric.name.clone() for metric in model.metrics if is_invalid_measure(metric.expression)] }
+
+priv fn loses_its_value(visual: Visual, invalid: Vec<str>, metrics: Names) -> bool {
+    if has_text(["table", "matrix", "pivot_matrix", "slicer", "slicer_filter"], visual.intent) { return false }
+    let found = false
+    for binding in visual.bindings {
+        if has_text(["target_metric", "comparison_metric", "min", "max", "tooltip"], role_family(binding.role)) { continue }
+        if binding.aggregation.is_none() && !metrics.seen.contains(binding.field_name) { continue }
+        if !has_text(invalid, binding.field_name) { return false }
+        found = true
+    }
+    found
+}
+
+pub fn explain_lost_values(mut view: Presentation, invalid: Vec<str>, metrics: Names) {
+    if invalid.is_empty() { return }
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            let visual = view.pages[p].visuals[v].clone()
+            if is_unreadable(visual) || !loses_its_value(visual, invalid, metrics) { continue }
+            view.pages[p].visuals[v].properties = with_entry(visual.properties, "query_unavailable_reason", string_value(MISSING_MEASURE))
+        }
+    }
+}
+
+priv fn is_refused(expr: Expression, entity: str) -> bool {
+    if is_invalid_measure(expr) { return true }
+    (try expression_to_dax(expr, entity)) is .Err(problem) && problem.is_value_error
+}
+
+pub fn blank_unwritten_formulas(mut model: SemanticModel) -> Vec<Approximation> {
+    let notes: Vec<Approximation> = []
+    let blank = Expression { kind: "literal" }
+    for i in 0..model.entities.len() {
+        let entity = model.entities[i].name.clone()
+        for at in 0..model.entities[i].fields.len() {
+            let field = model.entities[i].fields[at].clone()
+            if field.expression.is_empty() || !is_refused(field.expression[0], entity) { continue }
+            model.entities[i].fields[at].expression = [blank.clone()]
+            notes.push(blank_note(field.name))
+        }
+    }
+    for i in 0..model.metrics.len() {
+        if !is_refused(model.metrics[i].expression, model.metrics[i].entity) { continue }
+        model.metrics[i].expression = blank.clone()
+        notes.push(blank_note(model.metrics[i].name))
+    }
+    notes
+}
+
+pub fn anchor_measure_tables(mut model: SemanticModel, mut datasets: Vec<Dataset>) {
+    for i in 0..model.entities.len() {
+        let name = model.entities[i].name.clone()
+        if !model.entities[i].fields.is_empty() || dataset_slot(datasets, name).is_some() { continue }
+        let anchor = anchor_entity(name).fields[0].clone()
+        anchor.hidden = true
+        datasets.push(Dataset { key: name.clone(), name: name.clone(), columns: [anchor.name.clone()], rows: [] })
+        model.entities[i].fields = [anchor]
+    }
+}
+
+pub fn drop_broken_references(mut model: SemanticModel) -> Vec<Approximation> {
+    let notes: Vec<Approximation> = []
+    let known = KnownNames.new(model)
+    let blank = Expression { kind: "literal" }
+    for i in 0..model.entities.len() {
+        let entity = model.entities[i].name.clone()
+        for at in 0..model.entities[i].fields.len() {
+            let field = model.entities[i].fields[at].clone()
+            if field.expression.is_empty() || !known.is_broken(field.expression[0], entity) { continue }
+            model.entities[i].fields[at].expression = [blank.clone()]
+            notes.push(blank_note(field.name))
+        }
+    }
+    for i in 0..model.metrics.len() {
+        if !known.is_broken(model.metrics[i].expression, "") { continue }
+        model.metrics[i].expression = blank.clone()
+        notes.push(blank_note(model.metrics[i].name))
+    }
+    notes
+}
+
+pub fn drop_missing_columns(mut model: SemanticModel, datasets: Vec<Dataset>) -> Vec<Approximation> {
+    let notes: Vec<Approximation> = []
+    let missing = missing_columns(model, datasets, mut notes)
+    if missing.seen.len() == 0 { return notes }
+    let blank = Expression { kind: "literal" }
+    for i in 0..model.entities.len() {
+        let entity = model.entities[i].clone()
+        let fields = [field.clone() for field in entity.fields if !missing.seen.contains(pair_key(entity.name, field.name))]
+        for at in 0..fields.len() {
+            if fields[at].expression.is_empty() || !reads_missing(fields[at].expression[0], entity.name, missing) { continue }
+            fields[at].expression = [blank.clone()]
+            notes.push(blank_note(fields[at].name))
+        }
+        model.entities[i].fields = move fields
+    }
+    for i in 0..model.metrics.len() {
+        let entity = if model.metrics[i].entity.is_empty() { model.entities[0].name.clone() } else { model.metrics[i].entity.clone() }
+        if !reads_missing(model.metrics[i].expression, entity, missing) { continue }
+        model.metrics[i].expression = blank.clone()
+        notes.push(blank_note(model.metrics[i].name))
+    }
+    let relationships: Vec<Relationship> = []
+    for rel in model.relationships {
+        if uses_missing(rel.from_entity, rel.from_fields, missing) || uses_missing(rel.to_entity, rel.to_fields, missing) {
+            notes.push(approximation("relationship", "${rel.from_entity} - ${rel.to_entity}", "relación ${dv.pycompat.repr(rel.name)} usa una columna sin datos: no emitida"))
+        } else {
+            relationships.push(rel.clone())
+        }
+    }
+    model.relationships = move relationships
+    let filters: Vec<Filter> = []
+    for filter in model.filters {
+        if reads_missing(filter.target, "", missing) {
+            notes.push(approximation("filter", if filter.name.is_empty() { "unnamed_filter" } else { filter.name }, "target field has no data; filter not emitted to PBIR"))
+        } else {
+            filters.push(filter.clone())
+        }
+    }
+    model.filters = move filters
+    notes
+}

@@ -101,17 +101,19 @@ priv fn project(
 }
 
 priv fn ranking_filter(
-    request: Request, lookup: Lookup, condition: Cond, projections: Vec<Projection>, mut read: std.BTreeMap<str, ()>, mut work: Work,
+    request: Request, lookup: Lookup, condition: Cond, projections: Vec<Projection>, scope: dv.render_plan.FilterScope, mut read: std.BTreeMap<str, ()>, mut work: Work,
 ) -> std.json.Value fails { Fail } {
     let .Some(ranking) = dv.render_plan.ranking_args(condition.scope, condition.values) else { fail value_error("unsupported visual ranking filter") }
     let column = resolve_field(request, lookup, condition.target_field, mut read, mut work)?
     let projected = false
     for projection in projections { if projection.expression == column { projected = true } }
-    if !projected || (ranking.aggregate.is_none() && !metric_owned_by(request, lookup, ranking.name, ranking.owner)) {
+    if ranking.aggregate.is_none() && (!projected || !metric_owned_by(request, lookup, ranking.name, ranking.owner)) {
         fail value_error("unresolved visual ranking target")
     }
     let metric = if ranking.aggregate is .Some(found) {
-        aggregate_of(resolve_field(request, lookup, found.field, mut read, mut work)?, found.function)
+        let field = resolve_field(request, lookup, found.field, mut read, mut work)?
+        if !projected && !scope.ranks_hidden(found.function, field.entity) { fail value_error("unresolved visual ranking target") }
+        aggregate_of(field, found.function)
     } else {
         resolve(request, lookup, ranking.name, mut read, mut work)?
     }
@@ -168,7 +170,7 @@ priv fn add_filter(
     tick(mut work)?
     if condition.inert || !applies_to(condition, visual_id)? { return }
     if condition.operator == "top_n" {
-        filters.push(ranking_filter(request, lookup, condition, projections, mut read, mut work)?)
+        filters.push(ranking_filter(request, lookup, condition, projections, scope, mut read, mut work)?)
     } else if condition_filter(request, lookup, condition, scope, mut read, mut sources, mut work)? is .Some(filter) {
         filters.push(filter.clone())
     }
@@ -183,6 +185,15 @@ priv fn snapshot(
     let combo = dv.render_plan.ComboRoles.empty()
     let projections = project(request, lookup, visual, mut read, mut sort_by, mut combo, mut work)?
     if projections.is_empty() { return .Null }
+    if read.is_empty() && projections.len() == 1 && projections[0].expression.kind == "measure_ref" {
+        if lookup.metrics.get_cloned(projections[0].expression.name) is .Some(index) {
+            let expr = request.model.metrics[index].expr
+            if request.model.arena[expr].kind == "modify" && request.model.arena[expr].name == "selected_value" && request.model.arena[expr].kids.len() == 2 {
+                let key = arena_item(request.model, request.model.arena[expr].kids[0])
+                if key.kind == "field_ref" && !key.entity.is_empty() { dependencies(request, lookup, key, mut read, mut work)? }
+            }
+        }
+    }
     let sources = read.clone()
     let scope = dv.render_plan.FilterScope.for_visual(sources, request.model.filter_reach)
     let filters: Vec<std.json.Value> = []
@@ -252,14 +263,21 @@ priv fn other_source(
             dependencies(request, lookup, Item { kind: "field_ref", name: e.name, entity: e.entity, arena: .None }, mut groups, mut work)?
         }
     }
+    let used = std.BTreeMap.new<str, ()>()
+    for projection in projections {
+        let e = projection.expression.clone()
+        if e.kind == "measure_ref" { dependencies(request, lookup, Item { kind: e.kind, name: e.name, entity: e.entity, arena: .None }, mut used, mut work)? }
+    }
+    let apart = dv.render_plan.disconnected(groups, used, request.model.filter_reach)
     let reason = dv.render_plan.NO_SINGLE_ENTITY
     if flags.contains(true) {
-        match (try dv.render_plan.query_facts(read, groups, request.model.lookups)) {
+        let related: Option<std.json.Value> = if dv.render_plan.needs_a_measure(filters) { .Some(request.model.related_lookups.clone()) } else { .None }
+        match (try dv.render_plan.query_facts(read, groups, apart, request.model.lookups, request.model.bridged_lookups, related)) {
             .Ok(facts) => return QuerySource { table: facts[0].clone(), facts: facts.clone(), constant: false },
             .Err(problem) => reason = problem.message.clone(),
         }
     }
-    if dv.render_plan.related_source(sources, read, groups, request.model.lookups, request.model.related_lookups) is .Some(table) {
+    if dv.render_plan.related_source(sources, read, groups, apart, request.model.lookups, request.model.related_lookups) is .Some(table) {
         return QuerySource { table: table.clone(), facts: [], constant: false }
     }
     if read.is_empty() && !flags.contains(true) && dv.render_plan.reads_rows_only(filters) && constant_table(request, lookup, projections) is .Some(table) {
@@ -303,5 +321,7 @@ priv fn query_json(
         ("selections", list_json([])),
     ]
     if !origin.facts.is_empty() { entries.push(("facts", list_json([text_json(fact) for fact in origin.facts]))) }
-    dv.render_plan.initial_window(object_json(entries), at(visual.properties, ["data_reduction"]))
+    let query = object_json(entries)
+    if !dv.render_plan.is_hidden_ranking_exact(query) { fail value_error(dv.render_plan.HIDDEN_RANKING) }
+    dv.render_plan.initial_window(query, at(visual.properties, ["data_reduction"]))
 }

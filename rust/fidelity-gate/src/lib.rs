@@ -675,7 +675,7 @@ pub fn assess_request(request: &Value) -> Result<Value> {
             reason: reason.to_owned(),
             source_ref: text(item, "source_ref")?.to_owned(),
             severity: severity.to_owned(),
-            waiver_id: text(item, "waiver_id")?.to_owned(),
+            waiver_id: dataviz_pycompat::strip(text(item, "waiver_id")?).to_owned(),
         });
     }
 

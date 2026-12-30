@@ -216,24 +216,28 @@ impl Context {
             .ok_or_else(|| unavailable("MOTION_UNAVAILABLE"))?;
         let principal: Principal = self.p.clone();
         let id = id.to_owned();
-        let mut jobs = app.motion_jobs.lock().await;
-        if jobs.contains(&id) {
-            return Err(invalid(BAD));
-        }
-        worker.claim(&id, &principal).await?;
-        jobs.insert(id.clone());
-        drop(jobs);
         tokio::spawn(async move {
-            if let Ok(_permit) = app.motion_slots.acquire().await
-                && worker.execute(&id, true, &principal, &id).await.is_err()
-            {
-                tracing::info!("motion_execution_stopped");
+            let mut jobs = app.motion_jobs.lock().await;
+            if jobs.contains(&id) {
+                return Err(invalid(BAD));
             }
-            if worker.release_claim(&id, &principal).await.is_err() {
-                tracing::warn!("motion_claim_release_failed");
-            }
-            app.motion_jobs.lock().await.remove(&id);
-        });
-        Ok(())
+            worker.claim(&id, &principal).await?;
+            jobs.insert(id.clone());
+            drop(jobs);
+            tokio::spawn(async move {
+                if let Ok(_permit) = app.motion_slots.acquire().await
+                    && worker.execute(&id, true, &principal, &id).await.is_err()
+                {
+                    tracing::info!("motion_execution_stopped");
+                }
+                if worker.release_claim(&id, &principal).await.is_err() {
+                    tracing::warn!("motion_claim_release_failed");
+                }
+                app.motion_jobs.lock().await.remove(&id);
+            });
+            Ok(())
+        })
+        .await
+        .map_err(ServiceError::internal)?
     }
 }

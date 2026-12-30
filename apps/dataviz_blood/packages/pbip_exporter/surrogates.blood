@@ -72,6 +72,22 @@ pub fn Evaluation.split(e: Evaluation, expr: Expression, row: Vec<std.json.Value
     .Some(split_part(source, delimiter, position))
 }
 
+priv fn is_truth(value: std.json.Value) -> bool { value.is_null() || value.as_bool().is_some() }
+
+priv fn joined_truth(op: str, a: std.json.Value, b: std.json.Value) -> Option<std.json.Value> {
+    if !is_truth(a) || !is_truth(b) { return .None }
+    let decisive = op == "or"
+    if a.as_bool() == .Some(decisive) || b.as_bool() == .Some(decisive) { return .Some(bool_value(decisive)) }
+    if a.is_null() || b.is_null() { return .Some(.Null) }
+    .Some(bool_value(!decisive))
+}
+
+priv fn Evaluation.negated(e: Evaluation, expr: Expression, row: Vec<std.json.Value>, mut active: Vec<str>, depth: u64) -> Option<std.json.Value> {
+    let .Some(found) = e.child(expr, 0, row, mut active, depth) else { return .None }
+    if !is_truth(found) { return .None }
+    .Some(bool_value(found.as_bool() != .Some(true)))
+}
+
 priv fn Evaluation.binary(e: Evaluation, expr: Expression, row: Vec<std.json.Value>, mut active: Vec<str>, depth: u64) -> Option<std.json.Value> {
     let left = e.child(expr, 0, row, mut active, depth)
     let right = e.child(expr, 1, row, mut active, depth)
@@ -82,6 +98,7 @@ priv fn Evaluation.binary(e: Evaluation, expr: Expression, row: Vec<std.json.Val
     }
     if expr.op == "eq" { return .Some(bool_value(same_scalar(a, b))) }
     if expr.op == "ne" { return .Some(bool_value(!same_scalar(a, b))) }
+    if expr.op == "and" || expr.op == "or" { return joined_truth(expr.op, a, b) }
     .None
 }
 
@@ -93,65 +110,43 @@ priv fn Evaluation.value(e: Evaluation, expr: Expression, row: Vec<std.json.Valu
         "parameter_ref" => e.parameters.get_cloned(expr.name),
         "func" if expr.name == "split" && expr.children.len() >= 3 => e.split(expr, row, mut active, depth),
         "binary" if expr.children.len() == 2 => e.binary(expr, row, mut active, depth),
+        "unary" if expr.op == "not" && expr.children.len() == 1 => e.negated(expr, row, mut active, depth),
         "conditional" if expr.children.len() == 3 => {
-            let .Some(.Bool(chosen)) = e.child(expr, 0, row, mut active, depth) else { return .None }
-            e.child(expr, if chosen { 1 } else { 2 }, row, mut active, depth)
+            let .Some(condition) = e.child(expr, 0, row, mut active, depth) else { return .None }
+            if !is_truth(condition) { return .None }
+            e.child(expr, if condition.as_bool() == .Some(true) { 1 } else { 2 }, row, mut active, depth)
         }
         _ => .None,
     }
 }
 
-priv struct Buckets {
-    slots: std.BTreeMap<str, u64>
-    variants: Vec<Vec<str>> = []
-    known: std.BTreeMap<str, ()>
-}
-
-priv fn Buckets.of(values: Vec<std.json.Value>) -> Buckets {
-    let b = Buckets { slots: std.BTreeMap.new<str, u64>(), known: std.BTreeMap.new<str, ()>() }
-    for value in values {
-        let .Str(content) = value else { continue }
-        if b.known.contains(content) { continue }
-        b.known.insert(content.clone(), ())
+priv fn case_replacements(values: Vec<std.json.Value>) -> Vec<(u64, str)> {
+    let slots = std.BTreeMap.new<str, u64>()
+    let variants: Vec<Vec<u64>> = []
+    for i in 0..values.len() {
+        let .Str(content) = values[i] else { continue }
         let folded = dv.pycompat.casefold(content)
-        if b.slots.get_cloned(folded) is .Some(slot) {
-            b.variants[slot].push(content.clone())
+        if slots.get_cloned(folded) is .Some(slot) {
+            variants[slot].push(i)
         } else {
-            b.slots.insert(folded, b.variants.len())
-            b.variants.push([content.clone()])
+            slots.insert(folded, variants.len())
+            variants.push([i])
         }
     }
-    b
-}
-
-priv fn Buckets.replacements(b: Buckets) -> std.BTreeMap<str, str> {
-    let out = std.BTreeMap.new<str, str>()
-    for items in b.variants {
-        if items.len() < 2 { continue }
+    let out: Vec<(u64, str)> = []
+    for places in variants {
         let reserved = Names.new()
-        for i in 1..items.len() {
-            let candidate = "${items[i]}$CASE_SURROGATE_MARKER"
+        for i in 1..places.len() {
+            let candidate = "${values[places[i]].as_str() ?? ""}$CASE_SURROGATE_MARKER"
             let folded = dv.pycompat.casefold(candidate)
-            while b.slots.contains(folded) || !reserved.claim(folded) {
+            while slots.contains(folded) || !reserved.claim(folded) {
                 candidate = "$candidate$CASE_SURROGATE_MARKER"
                 folded = dv.pycompat.casefold(candidate)
             }
-            out.insert(items[i].clone(), candidate)
+            out.push((places[i], candidate))
         }
     }
     out
-}
-
-pub fn surrogate_values(values: Vec<std.json.Value>) -> Option<Vec<std.json.Value>> {
-    let replacements = Buckets.of(values).replacements()
-    if replacements.len() == 0 { return .None }
-    let out: Vec<std.json.Value> = []
-    for value in values {
-        let replaced: Option<str> = .None
-        if value is .Str(content) { replaced = replacements.get_cloned(content) }
-        if replaced is .Some(text) { out.push(string_value(text)) } else { out.push(value.clone()) }
-    }
-    .Some(out)
 }
 
 priv fn surrogate_name(entity: str, field: str) -> str { "__bridge_case_${sha256_text("$entity\u{0}$field")[0..12]}" }
@@ -169,20 +164,59 @@ priv fn column_slots(columns: Vec<str>) -> std.BTreeMap<str, u64> {
     out
 }
 
-priv fn field_values(mut e: Evaluation, dataset: Dataset, field: Field) -> Option<Vec<std.json.Value>> {
-    let out: Vec<std.json.Value> = []
-    e.columns = column_slots(dataset.columns)
+priv fn each_value(e: Evaluation, dataset: Dataset, field: Field, body: |std.json.Value| -> () from { body }) -> bool needs { TableRows } {
     if field.expression.is_empty() {
-        let .Some(slot) = e.columns.get_cloned(field.name) else { return .None }
-        for row in dataset.rows { out.push(if slot < row.len() { row[slot].clone() } else { .Null }) }
-        return .Some(out)
+        let .Some(slot) = e.columns.get_cloned(field.name) else { return false }
+        dataset.each_row([slot], { row, at =>
+            body(dataset.cell(row, slot, at))
+            true
+        }) catch { ExportError { } => return false }
+        return true
     }
-    for row in dataset.rows {
+    let is_read = true
+    dataset.each_row([], { row, _ =>
         let active: Vec<str> = []
-        let .Some(value) = e.value(field.expression[0], row, mut active, 0) else { return .None }
-        out.push(value)
-    }
-    .Some(out)
+        match e.value(field.expression[0], row, mut active, 0) {
+            .Some(value) => body(value),
+            .None => is_read = false,
+        }
+        is_read
+    }) catch { ExportError { } => return false }
+    is_read
+}
+
+priv fn has_case_variants(e: Evaluation, dataset: Dataset, field: Field) -> bool needs { TableRows } {
+    let seen = Set.new<u64>()
+    let folds = Set.new<u64>()
+    let found = false
+    let is_read = each_value(e, dataset, field, { value =>
+        if !found && value is .Str(content) && seen.insert(std.hash.xxh64(std.bytes.of_str(content), 0)) {
+            found = !folds.insert(std.hash.xxh64(std.bytes.of_str(dv.pycompat.casefold(content)), 0))
+        }
+    })
+    is_read && found
+}
+
+pub fn case_surrogates(e: Evaluation, dataset: Dataset, field: Field) -> Option<Derived> needs { TableRows } {
+    if !has_case_variants(e, dataset, field) { return .None }
+    let known = std.BTreeMap.new<str, u32>()
+    let derived = Derived { values: [], places: [] }
+    let is_read = each_value(e, dataset, field, { value =>
+        let key = compact_json(value)
+        let place = derived.values.len().to_u32()
+        if known.get_cloned(key) is .Some(found) {
+            place = found
+        } else {
+            known.insert(key, place)
+            derived.values.push(value.clone())
+        }
+        derived.places.push(place)
+    })
+    if !is_read { return .None }
+    let replaced = case_replacements(derived.values)
+    if replaced.is_empty() { return .None }
+    for (place, text) in replaced { derived.values[place] = string_value(text) }
+    .Some(derived)
 }
 
 priv fn bound_fields(presentation: Presentation) -> Names {
@@ -209,11 +243,11 @@ priv fn evaluation(entity: Entity, parameters: Vec<Parameter>) -> Evaluation {
     e
 }
 
-priv fn add_surrogate(mut p: Prepared, at: u64, slot: u64, field: Field, values: Vec<std.json.Value>) {
+priv fn add_surrogate(mut p: Prepared, at: u64, slot: u64, field: Field, move derived: Derived) {
     let entity = p.model.entities[at].name.clone()
     let helper = surrogate_name(entity, field.name)
     if has_text(p.datasets[slot].columns, helper) { return }
-    for i in 0..values.len() { p.datasets[slot].rows[i].push(values[i].clone()) }
+    p.datasets[slot].derived.push(derived)
     p.datasets[slot].columns.push(helper.clone())
     p.model.entities[at].fields.push(Field {
         name: helper.clone(), data_type: "string", hidden: true, description: "case_sensitive_surrogate_for:${field.name}",
@@ -226,7 +260,7 @@ priv fn add_surrogate(mut p: Prepared, at: u64, slot: u64, field: Field, values:
     ))
 }
 
-pub fn prepare_surrogates(model: SemanticModel, move datasets: Vec<Dataset>, presentation: Vec<Presentation>) -> Prepared {
+pub fn prepare_surrogates(model: SemanticModel, move datasets: Vec<Dataset>, presentation: Vec<Presentation>) -> Prepared needs { TableRows } {
     let p = Prepared { model: model.clone(), datasets, surrogates: std.BTreeMap.new<str, str>(), notes: [] }
     if presentation.is_empty() { return p }
     let bound = bound_fields(presentation[0])
@@ -234,10 +268,11 @@ pub fn prepare_surrogates(model: SemanticModel, move datasets: Vec<Dataset>, pre
         let .Some(slot) = dataset_slot(p.datasets, model.entities[at].name) else { continue }
         let e = evaluation(model.entities[at], model.parameters)
         for field in model.entities[at].fields {
-            if field.data_type != "string" || !bound.seen.contains(field.name) { continue }
-            let .Some(values) = field_values(mut e, p.datasets[slot], field) else { continue }
-            let .Some(replaced) = surrogate_values(values) else { continue }
-            add_surrogate(mut p, at, slot, field, replaced)
+            let qualified = "${model.entities[at].name}.${field.name}"
+            if field.data_type != "string" || !(bound.seen.contains(field.name) || bound.seen.contains(qualified)) { continue }
+            e.columns = column_slots(p.datasets[slot].columns)
+            let .Some(derived) = case_surrogates(e, p.datasets[slot], field) else { continue }
+            add_surrogate(mut p, at, slot, field, move derived)
         }
     }
     p

@@ -39,6 +39,7 @@ const FILTERS: [&str; 8] = [
 #[derive(Clone)]
 pub(crate) struct Part {
     plan: Plan,
+    foreign: bool,
     columns: Vec<usize>,
 }
 
@@ -54,19 +55,25 @@ struct Reach {
     filters: BTreeSet<String>,
 }
 
-fn reached(model: &SemanticModel, fact: &str, lookups: bool) -> BTreeSet<String> {
+pub(super) fn reached(
+    model: &SemanticModel,
+    fact: &str,
+    lookups: bool,
+    two_way: bool,
+) -> BTreeSet<String> {
     let mut found = BTreeSet::from([fact.to_owned()]);
     let mut pending = vec![fact.to_owned()];
     while let Some(entity) = pending.pop() {
         for edge in model.relationships.iter().filter(|edge| edge.active) {
             let one_source = matches!(edge.cardinality.as_str(), "one_to_one" | "one_to_many");
             let one_target = matches!(edge.cardinality.as_str(), "one_to_one" | "many_to_one");
-            let both = edge.cross_filter == "both" || one_source == one_target;
+            let both =
+                edge.direction() == "both" || (two_way && edge.cardinality == "many_to_many");
             for (from, to, allowed, unique) in [
                 (
                     &edge.from_entity,
                     &edge.to_entity,
-                    both || one_target,
+                    both || one_target || !one_source,
                     one_target,
                 ),
                 (
@@ -185,6 +192,32 @@ impl Splitter<'_> {
             .position(|(fact, reach)| read.contains(fact) && covers(reach))
             .or_else(|| facts.clone().position(|(_, reach)| covers(reach)))
     }
+    fn sums_another_fact(
+        &mut self,
+        e: &Expression,
+        owner: &str,
+        fact: usize,
+        depth: usize,
+    ) -> ServiceResult<bool> {
+        self.spend(depth)?;
+        if e.kind == "measure_ref" {
+            let metric = self.metric(&e.name)?;
+            let owner = owned(&metric.entity, owner);
+            return self.sums_another_fact(&metric.expression, owner, fact, depth + 1);
+        }
+        if e.kind == "agg" {
+            let read = self.reads(e, owner)?;
+            return Ok(self
+                .home(&read)
+                .is_some_and(|home| home != fact && read.contains(&self.query.facts[home])));
+        }
+        for child in &e.children {
+            if self.sums_another_fact(child, owner, fact, depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn qualified(&mut self, e: &Expression, owner: &str, fact: usize) -> ServiceResult<Expression> {
         if owner == self.query.facts[fact] {
             return Ok(e.clone());
@@ -297,7 +330,9 @@ impl Splitter<'_> {
                 (depth, false),
             );
         }
-        if let Some(fact) = self.home(&read) {
+        if let Some(fact) = self.home(&read)
+            && !self.sums_another_fact(e, owner, fact, depth)?
+        {
             return self.part(e, owner, fact, wraps);
         }
         let name = e.name.as_str();
@@ -339,6 +374,17 @@ fn owned<'a>(entity: &'a str, owner: &'a str) -> &'a str {
 fn group(index: usize) -> Expression {
     Expression::field(&format!("__group_{index}"))
 }
+fn changes_filters(e: &Expression) -> bool {
+    let mut found = false;
+    e.walk(&mut |e| {
+        found |= match e.kind.as_str() {
+            "modify" => !COMBINATIONS.contains(&e.name.as_str()),
+            "lod" | "window" => true,
+            _ => false,
+        }
+    });
+    found
+}
 fn literal(value: Value) -> Expression {
     Expression {
         kind: "literal".into(),
@@ -373,7 +419,7 @@ fn present(measures: &[Expression]) -> Option<Predicate> {
 
 pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Plan> {
     q.sort_by_outputs();
-    q.check_sort_names()?;
+    q.check_sort_names(model)?;
     let base = q.from_datasource.clone();
     if q.facts.iter().any(|fact| model.entity(fact).is_none()) {
         return Err(unsupported());
@@ -402,22 +448,68 @@ pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
             .facts
             .iter()
             .map(|fact| Reach {
-                lookups: reached(model, fact, true),
-                filters: reached(model, fact, false),
+                lookups: reached(model, fact, true, false),
+                filters: reached(model, fact, false, false),
             })
             .collect(),
         alone,
         columns: Vec::new(),
         budget: MAX_NODES,
     };
+    let unreached = |entity: &str, fact: &str| {
+        refused(&format!(
+            "grouping by a field of '{entity}' needs one active many-to-one path from '{fact}'"
+        ))
+    };
+    let mut bridged = vec![BTreeSet::new(); q.facts.len()];
+    let mut foreign = vec![BTreeSet::new(); q.facts.len()];
     for key in &q.group_by {
         let read = splitter.reads(key, &base)?;
-        for (fact, reach) in q.facts.iter().zip(&splitter.reach) {
-            if let Some(entity) = read.difference(&reach.lookups).next() {
-                return Err(refused(&format!(
-                    "grouping by a field of '{entity}' needs one active many-to-one path from '{fact}'"
-                )));
+        for (index, (fact, reach)) in q.facts.iter().zip(&splitter.reach).enumerate() {
+            let missing = read.difference(&reach.lookups);
+            for entity in missing.filter(|entity| !splitter.alone.contains(*entity)) {
+                let is_column = key.kind == "field_ref"
+                    && model
+                        .field(entity, &key.name)
+                        .is_some_and(|field| field.expression.is_none());
+                let known = if is_column && model.is_bridged(fact, entity) {
+                    &mut bridged
+                } else if is_column && !reach.filters.contains(entity) {
+                    &mut foreign
+                } else {
+                    return Err(unreached(entity, fact));
+                };
+                known[index].insert(entity.clone());
             }
+        }
+    }
+    let missing = q
+        .facts
+        .iter()
+        .zip(&foreign)
+        .find_map(|(fact, tables)| Some((fact, tables.first()?)));
+    if let Some((fact, entity)) = missing {
+        let mut limited = false;
+        for p in q.filters.iter().filter(|p| p.op == "is_not_null") {
+            if !matches!(p.expression.kind.as_str(), "measure_ref" | "agg") {
+                continue;
+            }
+            let read = splitter.reads(&p.expression, &base)?;
+            let resolved = resolve(
+                &p.expression,
+                &base,
+                model,
+                &q.parameters,
+                &mut splitter.budget,
+                (1, false),
+            )?;
+            limited |= !changes_filters(&resolved)
+                && splitter.home(&read).is_some_and(|index| {
+                    read.contains(&q.facts[index]) && foreign[index].is_empty()
+                });
+        }
+        if !limited {
+            return Err(unreached(entity, fact));
         }
     }
     let key_of = |e: &Expression| q.group_by.iter().position(|key| same(key, e, &base));
@@ -492,6 +584,9 @@ pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
         for index in &own {
             splitter.collect(&columns[*index].expression, name, &mut read, 1)?;
         }
+        for key in &q.group_by {
+            splitter.collect(key, &base, &mut read, 1)?;
+        }
         let mut filters = Vec::new();
         for (p, over) in &rows {
             let tied: BTreeSet<_> = over.difference(&splitter.alone).cloned().collect();
@@ -528,7 +623,7 @@ pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
             }))
             .map(|(expression, alias)| SelectItem { expression, alias })
             .collect();
-        let mut plan = super::plan(
+        let mut plan = super::plan_across(
             model,
             QuerySpec {
                 from_datasource: name.clone(),
@@ -538,7 +633,16 @@ pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
                 parameters: q.parameters.clone(),
                 ..Default::default()
             },
+            &bridged[fact],
+            &foreign[fact],
+            false,
         )?;
+        let mut selected = plan.query.select.iter();
+        if !bridged[fact].is_empty() && selected.any(|item| changes_filters(&item.expression)) {
+            return Err(refused(&format!(
+                "A measure of '{name}' that changes filters cannot be grouped exactly across a shared table."
+            )));
+        }
         plan.context = true;
         plan.views = plan
             .owners
@@ -553,7 +657,11 @@ pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
                     })
             })
             .collect();
-        parts.push(Part { plan, columns: own });
+        parts.push(Part {
+            plan,
+            foreign: !foreign[fact].is_empty(),
+            columns: own,
+        });
     }
     if parts.is_empty() {
         return Err(refused(
@@ -586,6 +694,7 @@ pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
         blends: Vec::new(),
         parts,
         counted,
+        along: None,
         query: QuerySpec {
             select,
             filters: Vec::new(),
@@ -636,6 +745,7 @@ pub(crate) fn compile(
     let mut ctes = Vec::new();
     let mut evaluated = Vec::new();
     let mut unions = Vec::new();
+    let mut disconnected = false;
     let mut columns: Vec<String> = (0..groups)
         .map(|index| format!("m.k{index} AS \"__group_{index}\""))
         .collect();
@@ -681,11 +791,25 @@ pub(crate) fn compile(
                     listed("")
                 ),
             );
-            ctes.push(format!(
-                "groups_{index} AS (WITH {rows},{driving} SELECT {} FROM __groups)",
-                listed("")
-            ));
-            unions.push(format!("SELECT {} FROM groups_{index}", listed("")));
+            if !part.foreign {
+                disconnected |= part.plan.query.group_by.iter().any(|key| {
+                    key.fields().iter().any(|field| {
+                        part.plan
+                            .owner(field)
+                            .is_some_and(|i| part.plan.detached.contains(&i))
+                    })
+                });
+                let read = if part.plan.detached.is_empty() {
+                    rows
+                } else {
+                    read.ctes[..at].join(",")
+                };
+                ctes.push(format!(
+                    "groups_{index} AS (WITH {read},{driving} SELECT {} FROM __groups)",
+                    listed("")
+                ));
+                unions.push(format!("SELECT {} FROM groups_{index}", listed("")));
+            }
         }
         evaluated.push(format!(
             "part_{index} AS (WITH {} {statement})",
@@ -709,15 +833,25 @@ pub(crate) fn compile(
             joins += &format!(" CROSS JOIN part_{index} p{index}");
         }
     }
-    ctes.push(if groups > 0 {
+    let merged = if groups > 0 {
         let keys = listed("");
+        let union = unions.join(" UNION ");
+        let source = if disconnected && unions.len() > 1 {
+            use crate::context::{MAX_COMBINATIONS, TOO_MANY_COMBINATIONS};
+            ctes.push(format!("__combined AS MATERIALIZED ({union})"));
+            format!(
+                "__combined WHERE (SELECT CASE WHEN count(*)>{MAX_COMBINATIONS} THEN error('{TOO_MANY_COMBINATIONS}') ELSE TRUE END FROM __combined)"
+            )
+        } else {
+            format!("({union})")
+        };
         format!(
-            "__merged AS (SELECT {keys},row_number() OVER (ORDER BY {keys}) AS __snapshot_row FROM ({}))",
-            unions.join(" UNION ")
+            "__merged AS (SELECT {keys},row_number() OVER (ORDER BY {keys}) AS __snapshot_row FROM {source})"
         )
     } else {
         "__merged AS (SELECT 0 AS __snapshot_row)".into()
-    });
+    };
+    ctes.push(merged);
     ctes.append(&mut evaluated);
     ctes.push(format!(
         "__secured AS (SELECT {},m.__snapshot_row FROM __merged m{joins})",

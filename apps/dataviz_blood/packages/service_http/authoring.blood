@@ -102,11 +102,23 @@ pub fn Context.authoring(context: Context) -> Response needs { Backend, RequestB
 pub fn Context.authoring_state(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
     let resource = context.resource()
     context.authorize_delivery(resource) catch { problem => fail hide_missing(problem) }
+    let part = context.param("part")
+    if part is .Some(requested) {
+        context.query_keys(["part"], HISTORY_ERROR)?
+        if requested != "semantic" { fail invalid(HISTORY_ERROR) }
+    }
     let published = context.published_only()?
     let state = RuntimeStore.get_authoring_state_summary(context.p.tenant_id, context.project(), published) catch {
         problem => fail hide_missing(problem),
     }
-    let response = ok(state)?
+    let response = if part.is_some() {
+        let head = member(state, "head")
+        let selected = Record.new()
+        for key in ["id", "version_number", "checksum", "semantic"] {
+            if has(head, key) { selected.put(key, member(head, key)) }
+        }
+        ok(single("head", if head.is_object() { selected.finish() } else { head.clone() }))?
+    } else { ok(state)? }
     context.authorize_delivery(resource) catch { problem => fail hide_missing(problem) }
     response
 }
@@ -131,10 +143,10 @@ pub fn Context.write_draft(context: Context) -> Response needs { Backend, Reques
     if !rollback && operations.semantic_ops.is_empty() && operations.presentation_ops.is_empty() && operations.interaction_ops.is_empty() {
         fail invalid("EMPTY_AUTHORING_REQUEST")
     }
-    context.authorize(if rollback { dv.service_core.Permission.Revert } else { dv.service_core.Permission.Author })?
-    let resource = context.resource()
-    let security = context.authorizer.is_authorized(context.p, .ManageSecurity, resource)?
-        || context.authorizer.is_authorized(context.p, .ManageRls, resource)?
+    let required = if rollback { dv.service_core.Permission.Revert } else { dv.service_core.Permission.Author }
+    let permissions = context.authorizer.effective_permissions(context.p, context.resource())?
+    if !permissions.contains(required) { fail dv.service_core.ServiceError.access_denied() }
+    let security = permissions.contains(dv.service_core.Permission.ManageSecurity) || permissions.contains(dv.service_core.Permission.ManageRls)
     let write = AuthoringWrite {
         principal: context.p.clone(),
         project_id: context.project(),

@@ -1,0 +1,69 @@
+namespace dv.service_migration
+
+priv fn export_model() -> std.json.Value {
+    document_of(r#"{"entities":[{"name":"orders","fields":[{"name":"id"}]},{"name":"people","fields":[{"name":"id"}]},{"name":"Only measures","fields":[]}],"metrics":[{"name":"Calculation_7","description":"Margin","expression":{"kind":"literal"}}],"rls_intents":[]}"#)
+}
+
+priv fn stored_tables(names: [str], table: StoredTable) -> std.BTreeMap<str, StoredTable> {
+    let out = std.BTreeMap.new<str, StoredTable>()
+    for name in names { out.insert(name.clone(), table) }
+    out
+}
+
+priv fn export_problem(model: std.json.Value, tables: std.BTreeMap<str, StoredTable>) -> dv.service_core.ServiceError {
+    if (try check_export(model, tables)) is .Err(problem) { problem.clone() } else { unexpected() }
+}
+
+test "a version that cannot be exported says why" {
+    let model = export_model()
+    let both = ["orders", "people"]
+    check_export(model, stored_tables(both, StoredTable { rows: 2500000, columns: 2, bytes: 10 }))?
+    for table in [
+        StoredTable { rows: 2500001, columns: 1, bytes: 10 },
+        StoredTable { rows: 5000, columns: 1001, bytes: 10 },
+        StoredTable { rows: 1, columns: 1, bytes: 134217729 },
+    ] {
+        assert export_problem(model, stored_tables(both, table)).code == "POWER_BI_EXPORT_TOO_LARGE"
+    }
+    let partial = stored_tables(["orders"], StoredTable { rows: 1, columns: 1, bytes: 10 })
+    let missing = export_problem(model, partial)
+    assert missing.code == "POWER_BI_EXPORT_DATA_NOT_LOADED" && missing.status == 409 && !missing.correlated
+    assert missing.message == "Load the data of these tables first: people."
+    let limited = with_member(model, "rls_intents", document_of(r#"[{"name":"owner_only"}]"#))
+    assert export_problem(limited, partial).code == "POWER_BI_EXPORT_ROW_SECURITY"
+}
+
+priv layer PbipProjectBuilder.Exporting: PbipProjectBuilder {
+    fn build_project(request: PbipProjectRequest) -> PbipProject fails { dv.service_core.ServiceError } {
+        if request.display_name != "Sales" || request.origin != "unknown" { fail unexpected() }
+        PbipProject {
+            files: [PbipFile { relative_path: "Sales.pbip", content: "{}" }],
+            notes: [PbipNote { category: "formula_blank", source: "Calculation_7" }],
+        }
+    }
+}
+
+priv fn sales_version() -> ExportedVersion {
+    ExportedVersion {
+        semantic_model: export_model(), presentation: empty_object(), interaction: empty_object(), render_plan: empty_object(),
+        datasets: std.BTreeMap.new<str, MaterializedDataset>(), display_name: "Sales",
+    }
+}
+
+test "the download lists what the import and the export changed" {
+    let diagnostics = list_items(document_of(r#"[{"code":"VISUAL_ROWS_LIMITED","message":"rows"},{"code":"TABLEAU_FEATURE_NOT_MIGRATED","message":"Not migrated: a story."},{"code":"EXTERNAL_DATA_REQUIRED","message":"connect"}]"#))
+    provide { PbipProjectBuilder.Exporting } {
+        let built = export_version(sales_version(), diagnostics, false)?
+        assert built.files.len() == 1 && built.files[0].relative_path == "Sales.pbip"
+        assert built.notices.encode() == r#"[{"code":"POWER_BI_EXPORT_NOTE","message":"Not exported to Power BI: part of the formula of 1 calculated fields, left blank (Margin).","params":{"kind":"formula_blank","count":1,"names":["Margin"],"more":0}},{"code":"TABLEAU_FEATURE_NOT_MIGRATED","message":"Not migrated: a story."}]"#
+    }
+    provide { PbipProjectBuilder.Refusing("INVALID_MIGRATION_INPUT") } {
+        assert (try export_version(sales_version(), [], true)) is .Err(problem) && problem.code == "POWER_BI_EXPORT_UNSUPPORTED" && problem.message.ends_with("exported to Power BI.")
+    }
+    provide { PbipProjectBuilder.Refusing("MIGRATION_INPUT_UNSUPPORTED") } {
+        assert (try export_version(sales_version(), [], true)) is .Err(problem) && problem.code == "POWER_BI_EXPORT_UNSUPPORTED" && problem.message.ends_with("exported to Power BI: refused.")
+    }
+    provide { PbipProjectBuilder.Refusing("INTERNAL_ERROR") } {
+        assert (try export_version(sales_version(), [], true)) is .Err(problem) && problem.code == "INTERNAL_ERROR"
+    }
+}

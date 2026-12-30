@@ -2,7 +2,7 @@ import type { INavigator } from 'oidc-client-ts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseAuthBootstrap } from '../src/auth/config';
 import type { OidcAuthConfig } from '../src/auth/config';
-import { createAuthController, workspaceIdentity } from '../src/auth/controller';
+import { createAuthController } from '../src/auth/controller';
 import type { AuthController, AuthSessionEvent } from '../src/auth/controller';
 import { AuthenticationRequiredError } from '../src/auth/authorizedFetch';
 import { AuthorizationOriginError } from '../src/auth/errors';
@@ -213,9 +213,8 @@ describe('authorization code + PKCE sign-in', () => {
     expect(exchange?.has('client_secret')).toBe(false);
 
     const snapshot = ctx.controller.getSnapshot();
-    expect(snapshot.status).toBe('authenticated');
-    const identity = workspaceIdentity(snapshot);
-    expect(identity).toMatchObject({ kind: 'oidc', subject: ctx.provider.subject, issuer: AUTHORITY, email: ctx.provider.email, emailVerifiedClaim: false });
+    const identity = snapshot.status === 'authenticated' ? snapshot.identity : null;
+    expect(identity).toMatchObject({ subject: ctx.provider.subject, issuer: AUTHORITY, email: ctx.provider.email, emailVerifiedClaim: false });
     expect(identity).not.toHaveProperty('tenantId');
     expect(identity).not.toHaveProperty('roles');
     expect(ctx.events).toEqual([{ type: 'signed-in', epoch: snapshot.epoch }]);
@@ -442,7 +441,7 @@ describe('isolated modes', () => {
     const controller = createAuthController(parseAuthBootstrap({ mode: 'local-demo' }, APP));
     controllers.push(controller);
     await controller.signIn('/app');
-    expect(workspaceIdentity(controller.getSnapshot())).toEqual({ kind: 'local-demo', sessionEpoch: 0 });
+    expect(controller.getSnapshot()).toEqual({ status: 'local-demo', epoch: 0 });
     await expect(controller.getAccessToken()).resolves.toBeNull();
     await controller.fetch('/api/workspaces', { headers: { Authorization: 'Bearer smuggled' } });
     expect(provider.apiCalls).toEqual([{ url: `${APP}/api/workspaces`, authorization: null }]);

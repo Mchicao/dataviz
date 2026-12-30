@@ -6,7 +6,6 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::time::Instant;
 
-const DEFAULT_MAX_CANONICAL_BYTES: usize = 128 * 1024 * 1024;
 const NUMBER_SENTINEL_KEY: &str = "$serde_json::private::Number";
 
 pub struct StrictJson(pub Value);
@@ -243,17 +242,6 @@ pub fn is_float_token(token: &str) -> bool {
     token.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'))
 }
 
-pub fn python_repr_f64(value: f64) -> String {
-    let value = if value.is_finite() {
-        value
-    } else if value < 0.0 {
-        -0.0
-    } else {
-        0.0
-    };
-    dataviz_pycompat::float_repr(value)
-}
-
 trait CanonicalSink {
     fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), ProjectionError>;
 }
@@ -384,13 +372,10 @@ fn check_step(
 fn stream_canonical_value<S: CanonicalSink>(
     sink: &mut S,
     root: &Value,
-    spaced: bool,
     deadline: Instant,
     work_units: &mut usize,
     max_work_units: usize,
 ) -> Result<(), ProjectionError> {
-    let item_sep: &[u8] = if spaced { b", " } else { b"," };
-    let kv_sep: &[u8] = if spaced { b": " } else { b":" };
     let mut stack = vec![CanonicalFrame::Value(root)];
 
     while let Some(frame) = stack.pop() {
@@ -415,7 +400,7 @@ fn stream_canonical_value<S: CanonicalSink>(
                                     "non-finite float token is rejected",
                                 ));
                             }
-                            sink.push_bytes(python_repr_f64(parsed).as_bytes())?;
+                            sink.push_bytes(dataviz_pycompat::float_repr(parsed).as_bytes())?;
                         } else {
                             sink.push_bytes(token.as_bytes())?;
                         }
@@ -450,7 +435,7 @@ fn stream_canonical_value<S: CanonicalSink>(
                     sink.push_bytes(b"]")?;
                 } else {
                     if index > 0 {
-                        sink.push_bytes(item_sep)?;
+                        sink.push_bytes(b",")?;
                     }
                     let next_item = &items[index];
                     stack.push(CanonicalFrame::Array {
@@ -466,10 +451,10 @@ fn stream_canonical_value<S: CanonicalSink>(
                 } else {
                     let (key, val) = entries[index];
                     if index > 0 {
-                        sink.push_bytes(item_sep)?;
+                        sink.push_bytes(b",")?;
                     }
                     write_json_string_to_sink(sink, key)?;
-                    sink.push_bytes(kv_sep)?;
+                    sink.push_bytes(b":")?;
                     stack.push(CanonicalFrame::Object {
                         entries,
                         index: index + 1,
@@ -485,39 +470,14 @@ fn stream_canonical_value<S: CanonicalSink>(
 
 pub fn canonical_sha256_bounded(
     value: &Value,
-    spaced: bool,
     deadline: Instant,
     work_units: &mut usize,
     max_work_units: usize,
     max_bytes: usize,
 ) -> Result<String, ProjectionError> {
     let mut sink = Sha256Sink::new(max_bytes);
-    stream_canonical_value(
-        &mut sink,
-        value,
-        spaced,
-        deadline,
-        work_units,
-        max_work_units,
-    )?;
+    stream_canonical_value(&mut sink, value, deadline, work_units, max_work_units)?;
     Ok(sink.finalize_hex())
-}
-
-pub fn canonical_sha256(
-    value: &Value,
-    spaced: bool,
-    deadline: Instant,
-    work_units: &mut usize,
-    max_work_units: usize,
-) -> Result<String, ProjectionError> {
-    canonical_sha256_bounded(
-        value,
-        spaced,
-        deadline,
-        work_units,
-        max_work_units,
-        DEFAULT_MAX_CANONICAL_BYTES,
-    )
 }
 
 pub fn canonical_pg_three_ir_sha256(
@@ -532,32 +492,17 @@ pub fn canonical_pg_three_ir_sha256(
     check_step(deadline, work_units, max_work_units)?;
     let mut sink = Sha256Sink::new(max_bytes);
     sink.push_bytes(b"{\"interaction\":")?;
-    stream_canonical_value(
-        &mut sink,
-        interaction,
-        false,
-        deadline,
-        work_units,
-        max_work_units,
-    )?;
+    stream_canonical_value(&mut sink, interaction, deadline, work_units, max_work_units)?;
     sink.push_bytes(b",\"presentation\":")?;
     stream_canonical_value(
         &mut sink,
         presentation,
-        false,
         deadline,
         work_units,
         max_work_units,
     )?;
     sink.push_bytes(b",\"semantic\":")?;
-    stream_canonical_value(
-        &mut sink,
-        semantic,
-        false,
-        deadline,
-        work_units,
-        max_work_units,
-    )?;
+    stream_canonical_value(&mut sink, semantic, deadline, work_units, max_work_units)?;
     sink.push_bytes(b"}")?;
     Ok(sink.finalize_hex())
 }
@@ -595,14 +540,7 @@ pub fn canonical_entity_and_fields_sha256(
                     primary: &mut entity_sink,
                     secondary: &mut field_sink,
                 };
-                stream_canonical_value(
-                    &mut dual,
-                    field_val,
-                    false,
-                    deadline,
-                    work_units,
-                    max_work_units,
-                )?;
+                stream_canonical_value(&mut dual, field_val, deadline, work_units, max_work_units)?;
                 field_hashes.push(field_sink.finalize_hex());
             }
             entity_sink.push_bytes(b"]")?;
@@ -610,7 +548,6 @@ pub fn canonical_entity_and_fields_sha256(
             stream_canonical_value(
                 &mut entity_sink,
                 value,
-                false,
                 deadline,
                 work_units,
                 max_work_units,

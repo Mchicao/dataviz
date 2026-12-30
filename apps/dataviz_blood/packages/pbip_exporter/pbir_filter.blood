@@ -4,6 +4,7 @@ pub struct FilterTarget {
     pub kind: str
     pub entity: str
     pub property: str
+    pub is_moment: bool = false
 }
 
 pub struct FilterRequest {
@@ -32,16 +33,37 @@ priv fn literal_token(value: std.json.Value) -> str fails { ExportError } {
     }
 }
 
-pub fn filter_literal(value: std.json.Value) -> std.json.Value fails { ExportError } {
-    object_value([("Literal", object_value([("Value", string_value(literal_token(value)?))]))])
+priv fn moment_token(content: str) -> str fails { ExportError } {
+    let is_day = content.len() == 10
+    if !is_day && content.len() != 19 { fail value_error("invalid date literal") }
+    for i in 0..content.len() {
+        let c = content.byte(i)
+        let is_known = match i {
+            4 | 7 => c == '-',
+            10 => c == ' ' || c == 'T',
+            13 | 16 => c == ':',
+            _ => std.text.is_ascii_digit(c),
+        }
+        if !is_known { fail value_error("invalid date literal") }
+    }
+    "datetime'${content[..10]}T${if is_day { "00:00:00" } else { content[11..].clone() }}'"
 }
 
-priv fn target_field(target: FilterTarget, aliased: bool) -> std.json.Value {
-    let source = if aliased { ("Source", string_value("f")) } else { ("Entity", string_value(target.entity)) }
-    object_value([(if target.kind == "measure" { "Measure" } else { "Column" }, object_value([
+priv fn filter_literal(target: FilterTarget, value: std.json.Value) -> std.json.Value fails { ExportError } {
+    let token = if target.is_moment && value is .Str(content) { moment_token(content)? } else { literal_token(value)? }
+    object_value([("Literal", object_value([("Value", string_value(token))]))])
+}
+
+priv fn target_field(target: FilterTarget, alias: str) -> std.json.Value {
+    let source = if alias.is_empty() { ("Entity", string_value(target.entity)) } else { ("Source", string_value(alias)) }
+    let field = object_value([(if target.kind == "measure" { "Measure" } else { "Column" }, object_value([
         ("Expression", object_value([("SourceRef", object_value([source]))])),
         ("Property", string_value(target.property)),
     ]))])
+    if aggregate_function(target.kind) is .Some(code) {
+        return object_value([("Aggregation", object_value([("Expression", field.clone()), ("Function", int_value(code.0))]))])
+    }
+    field
 }
 
 priv fn operator_name(operator: str) -> str {
@@ -66,9 +88,9 @@ priv fn comparison(kind: i64, left: std.json.Value, right: std.json.Value) -> st
     ]))])
 }
 
-priv fn membership(left: std.json.Value, values: Vec<std.json.Value>) -> std.json.Value fails { ExportError } {
+priv fn membership(target: FilterTarget, left: std.json.Value, values: Vec<std.json.Value>) -> std.json.Value fails { ExportError } {
     let encoded: Vec<std.json.Value> = []
-    for value in values { encoded.push(list_value([filter_literal(value)?])) }
+    for value in values { encoded.push(list_value([filter_literal(target, value)?])) }
     object_value([("In", object_value([("Expressions", list_value([left.clone()])), ("Values", list_value(encoded))]))])
 }
 
@@ -79,49 +101,171 @@ priv fn unsupported_reason(op: str, count: u64) -> str {
         "in" | "not_in" => if count == 0 { "filter has no selected values" } else { "" },
         "between" => if count != 2 { "operator 'between' requires exactly two values" } else { "" },
         "gt" | "gte" | "lt" | "lte" | "contains" | "not_contains" | "starts_with" | "not_starts_with" => if count != 1 { single } else { "" },
-        "is_null" | "is_not_null" => "",
+        "is_null" | "is_not_null" | "relative_date" => "",
         "ends_with" | "not_ends_with" => "PBIR SemanticQuery 1.3.0 has no EndsWith expression",
         "top_n" => "TopN requires an order-by expression not present in the neutral FilterCondition",
         _ => "operator ${dv.pycompat.repr(op)} has no verified PBIR mapping",
     }
 }
 
-priv fn condition(op: str, left: std.json.Value, values: Vec<std.json.Value>) -> std.json.Value fails { ExportError } {
+priv fn condition(op: str, target: FilterTarget, values: Vec<std.json.Value>) -> std.json.Value fails { ExportError } {
+    let left = target_field(target, "f")
     match op {
-        "eq" | "in" => membership(left, values)?,
-        "ne" | "not_in" => negated(membership(left, values)?, true),
+        "eq" | "in" => membership(target, left, values)?,
+        "ne" | "not_in" => negated(membership(target, left, values)?, true),
         "between" => object_value([("Between", object_value([
             ("Expression", left.clone()),
-            ("LowerBound", filter_literal(values[0])?),
-            ("UpperBound", filter_literal(values[1])?),
+            ("LowerBound", filter_literal(target, values[0])?),
+            ("UpperBound", filter_literal(target, values[1])?),
         ]))]),
-        "gt" => comparison(1, left, filter_literal(values[0])?),
-        "gte" => comparison(2, left, filter_literal(values[0])?),
-        "lt" => comparison(3, left, filter_literal(values[0])?),
-        "lte" => comparison(4, left, filter_literal(values[0])?),
-        "is_null" | "is_not_null" => negated(comparison(0, left, filter_literal(.Null)?), op == "is_not_null"),
+        "gt" => comparison(1, left, filter_literal(target, values[0])?),
+        "gte" => comparison(2, left, filter_literal(target, values[0])?),
+        "lt" => comparison(3, left, filter_literal(target, values[0])?),
+        "lte" => comparison(4, left, filter_literal(target, values[0])?),
+        "is_null" | "is_not_null" => negated(comparison(0, left, filter_literal(target, .Null)?), op == "is_not_null"),
         _ => {
             let key = if op.contains("starts_with") { "StartsWith" } else { "Contains" }
-            let predicate = object_value([(key, object_value([("Left", left.clone()), ("Right", filter_literal(values[0])?)]))])
+            let predicate = object_value([(key, object_value([("Left", left.clone()), ("Right", filter_literal(target, values[0])?)]))])
             negated(predicate, op.starts_with("not_"))
         }
     }
+}
+
+priv fn date_bound(span: i64, steps: Vec<(i64, i64)>) -> std.json.Value {
+    let expr = object_value([("Now", object_value([]))])
+    for step in steps {
+        expr = object_value([("DateAdd", object_value([
+            ("Expression", expr.clone()), ("Amount", int_value(step.0)), ("TimeUnit", int_value(step.1)),
+        ]))])
+    }
+    object_value([("DateSpan", object_value([("Expression", expr), ("TimeUnit", int_value(span))]))])
+}
+
+priv fn relative_condition(target: FilterTarget, values: Vec<std.json.Value>) -> FilterOutcome {
+    if target.kind != "column" { return FilterOutcome { reason: "PBIR RelativeDate requires a date column" } }
+    let invalid = FilterOutcome { reason: "invalid relative_date values" }
+    if values.len() != 4 { return invalid }
+    let direction = values[0].as_str() ?? ""
+    let .Some(amount) = values[1].as_i64() else { return invalid }
+    let unit = values[2].as_str() ?? ""
+    let end: dv.relative_date.End = if values[3].as_bool() is .Some(include) {
+        dv.relative_date.End.IncludeToday(include)
+    } else {
+        let .Some(last) = values[3].as_i64() else { return invalid }
+        dv.relative_date.End.LastPeriod(last)
+    }
+    if (try dv.relative_date.parse_range(direction, amount, unit, end)).is_err() { return invalid }
+    let step: i64 = match unit {
+        "day" => 0,
+        "week" | "calendar_week" => 1,
+        "month" | "calendar_month" => 2,
+        "year" | "calendar_year" => 3,
+        "calendar_week_monday" => return FilterOutcome { reason: "PBIR RelativeDate cannot specify a Monday week start" },
+        _ => return FilterOutcome { reason: "PBIR RelativeDate has no calendar quarter unit" },
+    }
+    let span = if unit.starts_with("calendar_") { step } else { 0 }
+    let mode = direction.clone()
+    let count = amount
+    let today = values[3].as_bool() ?? false
+    if end is .LastPeriod(last) {
+        if amount == 0 && last == 0 {
+            mode = "this"
+        } else if last == -1 {
+            mode = "last"
+            count = -amount
+        } else if amount == 1 {
+            mode = "next"
+            count = last
+        } else if step == 0 && last == 0 {
+            mode = "last"
+            count = 1 - amount
+            today = true
+        } else if step == 0 && amount == 0 {
+            mode = "next"
+            count = last + 1
+            today = true
+        } else { return FilterOutcome { reason: "PBIR RelativeDate requires this period or consecutive periods immediately before or after it" } }
+    }
+    if count > dv.relative_date.MAX_COUNT { return FilterOutcome { reason: "PBIR RelativeDate exceeds the supported 1000-period range" } }
+    let low: Vec<(i64, i64)> = []
+    let high: Vec<(i64, i64)> = []
+    if mode == "last" {
+        if today { low.push((1, 0)) } else { high.push((-1, span)) }
+        low.push((-count, step))
+    } else if mode == "next" {
+        if !today { low.push((1, span)) }
+        if !today && span == 0 { high.push((1, 0)) }
+        high.push((count, step))
+        if span == 0 { high.push((-1, 0)) }
+    }
+    FilterOutcome { container: .Some(object_value([("Between", object_value([
+        ("Expression", target_field(target, "f")), ("LowerBound", date_bound(span, low)), ("UpperBound", date_bound(span, high)),
+    ]))])) }
+}
+
+priv fn entity_source(alias: str, entity: str) -> std.json.Value {
+    object_value([("Name", string_value(alias)), ("Entity", string_value(entity)), ("Type", int_value(0))])
+}
+
+pub fn ranking_filter(request: FilterRequest, target: FilterTarget, count: u64, ranked: FilterTarget) -> std.json.Value {
+    let sources: Vec<std.json.Value> = [entity_source("f", target.entity)]
+    let alias = if ranked.entity == target.entity { "f" } else { "m" }
+    if ranked.entity != target.entity { sources.push(entity_source("m", ranked.entity)) }
+    let order = object_value([("Direction", int_value(2)), ("Expression", target_field(ranked, alias))])
+    let query = object_value([
+        ("Version", int_value(2)), ("From", list_value(sources)),
+        ("Select", list_value([with_entry(target_field(target, "f"), "Name", string_value("field"))])),
+        ("OrderBy", list_value([order])), ("Top", std.json.Value.from_u64(count)),
+    ])
+    let subquery = object_value([
+        ("Name", string_value("subquery")), ("Expression", object_value([("Subquery", object_value([("Query", query)]))])), ("Type", int_value(2)),
+    ])
+    let chosen = object_value([("In", object_value([
+        ("Expressions", list_value([target_field(target, "f")])),
+        ("Table", object_value([("SourceRef", object_value([("Source", string_value("subquery"))]))])),
+    ]))])
+    let digest = joined_digest([request.stable_key.clone(), target.entity.clone(), target.property.clone(), "top_n"])
+    object_value([
+        ("name", string_value("Filter${digest[0..24]}")),
+        ("displayName", string_value(request.display_name)),
+        ("field", target_field(target, "")),
+        ("type", string_value("TopN")),
+        ("filter", object_value([
+            ("Version", int_value(2)), ("From", list_value([subquery, entity_source("f", target.entity)])),
+            ("Where", list_value([object_value([("Condition", chosen)])])),
+        ])),
+        ("howCreated", string_value("User")),
+    ])
 }
 
 pub fn filter_container(request: FilterRequest, target: FilterTarget) -> FilterOutcome fails { ExportError } {
     let op = operator_name(request.operator)
     let reason = unsupported_reason(op, request.values.len())
     if !reason.is_empty() { return FilterOutcome { reason } }
-    let categorical = op == "eq" || op == "in" || op == "ne" || op == "not_in"
-    let where_clause = object_value([("Condition", condition(op, target_field(target, true), request.values)?)])
-    let source = object_value([("Name", string_value("f")), ("Entity", string_value(target.entity)), ("Type", int_value(0))])
-    let digest = joined_digest([request.stable_key.clone(), target.entity.clone(), target.property.clone(), op])
+    let is_compared = target.kind != "column" && (op == "eq" || op == "ne" || op == "in" || op == "not_in")
+    if is_compared && request.values.len() > 2 { return FilterOutcome { reason: "a PBIR filter on a measure chooses at most two values" } }
+    let categorical = !is_compared && (op == "eq" || op == "in" || op == "ne" || op == "not_in")
+    let predicate = if op == "relative_date" {
+        let result = relative_condition(target, request.values)
+        let .Some(found) = result.container else { return FilterOutcome { reason: result.reason.clone() } }
+        found.clone()
+    } else if is_compared {
+        let chosen = comparison(0, target_field(target, "f"), filter_literal(target, request.values[0])?)
+        if request.values.len() == 2 {
+            let other = comparison(0, target_field(target, "f"), filter_literal(target, request.values[1])?)
+            chosen = object_value([("Or", object_value([("Left", chosen.clone()), ("Right", other)]))])
+        }
+        negated(chosen, op == "ne" || op == "not_in")
+    } else { condition(op, target, request.values)? }
+    let where_clause = object_value([("Condition", predicate)])
+    let source = entity_source("f", target.entity)
+    let digest = joined_digest([request.stable_key.clone(), target.entity.clone(), target.property.clone(), op.clone()])
     FilterOutcome {
         container: .Some(object_value([
             ("name", string_value("Filter${digest[0..24]}")),
             ("displayName", string_value(if request.display_name.is_empty() { target.property } else { request.display_name })),
-            ("field", target_field(target, false)),
-            ("type", string_value(if categorical { "Categorical" } else { "Advanced" })),
+            ("field", target_field(target, "")),
+            ("type", string_value(if categorical { "Categorical" } else if op == "relative_date" { "RelativeDate" } else { "Advanced" })),
             ("filter", object_value([
                 ("Version", int_value(2)), ("From", list_value([source])), ("Where", list_value([where_clause])),
             ])),

@@ -36,10 +36,11 @@ const ALLOWED_FILTER_KEYS: [&str; 9] = [
     "target_visual_ids",
     "is_interactive_slicer",
 ];
-const ALLOWED_SELECTION_KEYS: [&str; 7] = [
+const ALLOWED_SELECTION_KEYS: [&str; 8] = [
     "selection_id",
     "source_visual_id",
     "target_field",
+    "target_entity",
     "selected_values",
     "behavior",
     "mode",
@@ -391,6 +392,18 @@ fn validate_selections(raw: Option<&Value>) -> ServiceResult<Value> {
             Value::String(source_visual_id),
         );
         clean_sel.insert("target_field".to_owned(), Value::String(target_field));
+        if let Some(target_entity) = entry.get("target_entity") {
+            clean_sel.insert(
+                "target_entity".to_owned(),
+                Value::String(clean_state_string(
+                    Some(target_entity),
+                    0,
+                    200,
+                    true,
+                    false,
+                )?),
+            );
+        }
         clean_sel.insert(
             "selected_values".to_owned(),
             Value::Array(selected_values.clone()),

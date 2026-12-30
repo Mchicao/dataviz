@@ -22,10 +22,10 @@ const job = (status: string, extra = {}) => ({ id: 'job-1', status, error_code: 
 interface Call { method: string; path: string; key: string | null; body: unknown; signal: AbortSignal | null | undefined }
 type Reply = Response | Promise<Response>;
 
-function service(routes: Record<string, ((call: Call) => Reply)[]> = {}, permissions = ['author', 'manage_connections']) {
+function service(routes: Record<string, ((call: Call) => Reply)[]> = {}, permissions = ['author', 'manage_connections'], person = 'p', locale: 'en' | 'es' = 'en') {
   const calls: Call[] = [];
   const defaults: Record<string, () => Reply> = {
-    'GET /access': () => reply({ schema_version: '1.0', project_id: 'project', permissions, principal: { id: 'p', tenant_id: 't', organization_id: 'o' } }),
+    'GET /access': () => reply({ schema_version: '1.0', project_id: 'project', permissions, principal: { id: person, tenant_id: 't', organization_id: 'o' } }),
     'POST /uploads?name=sales.twbx': () => reply(source, 201),
     'GET /authoring/versions?limit=1': () => reply({ anchor: { id: 'v1', version_number: 1 } }),
     'POST /versions/v1/jobs': () => reply(job('PENDING'), 201),
@@ -43,7 +43,7 @@ function service(routes: Record<string, ((call: Call) => Reply)[]> = {}, permiss
     return planned ? planned(call) : defaults[route]?.() ?? reply({ error: 'UNEXPECTED' }, 500);
   });
   const controller = { fetch: fetchImpl, getAccessToken: async () => 'token' } as unknown as AuthController;
-  const view = render(<ProjectPage controller={controller} apiBase="https://api.test" projectId="project" review={false} locale="en" epoch={1} />);
+  const view = render(<ProjectPage controller={controller} apiBase="https://api.test" projectId="project" review={false} locale={locale} epoch={1} />);
   const sent = (route: string) => calls.filter((call) => `${call.method} ${call.path}` === route);
   return { calls, sent, view };
 }
@@ -64,9 +64,21 @@ async function openWith(file = report()) {
 }
 
 beforeEach(() => { editor.opened = []; vi.useFakeTimers({ shouldAdvanceTime: true }); });
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); sessionStorage.clear(); });
 
 describe('dashboard import', () => {
+  it('explains a rejected package in Spanish without appending the English message', async () => {
+    service({ 'GET /api/jobs/job-1': [() => reply(job('FAILED', {
+      error_code: 'MIGRATION_INPUT_TOO_MANY_FILES', error_message: 'Too many files.',
+    }))] }, undefined, undefined, 'es');
+    fireEvent.click(await screen.findByRole('button', { name: 'Importar dashboard' }));
+    fireEvent.change(await screen.findByLabelText('Archivo de Tableau o Power BI'), { target: { files: [report()] } });
+    fireEvent.click(button('Importar'));
+    await tick(1500);
+    expect((await screen.findByRole('alert')).textContent).toBe('El paquete contiene demasiados archivos. Quita los archivos innecesarios y vuelve a empaquetarlo.');
+    expect(button('Importar').disabled).toBe(true);
+  });
+
   it('uploads the raw file once, follows the migration and opens the draft without publishing', async () => {
     const { calls, sent } = service({
       'GET /api/jobs/job-1': [() => reply(job('RUNNING'))],
@@ -101,6 +113,33 @@ describe('dashboard import', () => {
     await waitFor(() => expect(editor.opened).toEqual([false, true]));
     expect(screen.queryByRole('dialog')).toBeNull();
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('region', { name: 'Editor' })));
+  });
+
+  const sources = (extra = {}) => reply({ base_version: 2, base_checksum: 'a'.repeat(64), status: 'ready', max_import_bytes: 1024, sources: [], ...extra });
+
+  it.each([
+    [() => sources({ migration_review: 3 }), /The import left 3 items to review before sharing\. A project owner can see them/],
+    [() => sources({ migration_review: 1 }), /The import left 1 item to review before sharing/],
+    [() => reply({ error: 'DATABASE_BUSY' }, 503), /Could not check whether the import left items to review/],
+  ])('tells an editor who can see what the import left to review', async (answer, text) => {
+    const { sent } = service({ 'GET /tabular-sources': [answer] }, ['author']);
+    await openWith();
+    fireEvent.click(button('Import'));
+    await tick(1500);
+    await screen.findByRole('heading', { name: 'Draft ready' });
+    await expect(screen.findByText(text)).resolves.toBeTruthy();
+    expect(sent('GET /data-sources')).toHaveLength(0);
+  });
+
+  it('does not invent items to review', async () => {
+    const { sent } = service({ 'GET /tabular-sources': [() => sources()] }, ['author']);
+    await openWith();
+    fireEvent.click(button('Import'));
+    await tick(1500);
+    await screen.findByRole('heading', { name: 'Draft ready' });
+    await waitFor(() => expect(sent('GET /tabular-sources')).toHaveLength(1));
+    await tick(50);
+    expect(screen.queryByText(/items? to review/)).toBeNull();
   });
 
   it('hides the action from people who cannot edit', async () => {
@@ -182,17 +221,24 @@ describe('dashboard import', () => {
     ['POST /uploads?name=sales.twbx', () => reply({ error: 'UPLOAD_CONTENT_INVALID' }, 400), 'The content does not match the file type', false],
     ['POST /uploads?name=sales.twbx', () => new Response('<html>', { status: 413 }), 'The file is larger than 1 GB', false],
     ['POST /versions/v1/jobs', () => reply({ error: 'IDEMPOTENCY_CONFLICT' }, 409), 'already has content and was not replaced', true],
-    ['GET /api/jobs/job-1', () => reply(job('FAILED', { error_code: 'INVALID_MIGRATION_INPUT', error_message: 'No dashboards were found.' })), 'No dashboards were found.', false],
+    ['GET /api/jobs/job-1', () => reply(job('FAILED', { error_code: 'INVALID_MIGRATION_INPUT', error_message: 'No dashboards were found.' })), 'The content of the file could not be migrated.', false],
     ['GET /api/jobs/job-1', () => reply(job('FAILED', { error_code: 'IMPORT_PROCESS_FAILED' })), 'stopped before finishing', true],
     ['GET /api/jobs/job-1', () => reply(job('FAILED', { error_code: 'IMPORT_TIMED_OUT' })), 'longer than the allowed time', true],
     ['GET /api/jobs/job-1', () => reply(job('FAILED', { error_code: 'IMPORT_SANDBOX_UNAVAILABLE' })), 'cannot isolate uploaded files', true],
-    ['GET /api/jobs/job-1', () => reply(job('FAILED', { error_code: 'NEW_CODE' })), 'The import did not complete (NEW_CODE).', true],
+    ['GET /api/jobs/job-1', () => reply(job('FAILED', { error_code: 'TABULAR_BUDGET_EXCEEDED', error_message: 'The table is larger than a data source can be.' })), 'larger than one import allows', false],
+    ['GET /api/jobs/job-1', () => reply(job('FAILED', { error_code: 'DATABASE_BUSY' })), 'service is busy right now', true],
+    ['POST /uploads?name=sales.twbx', () => new Response('<html>Bad gateway</html>', { status: 502 }), 'service is unavailable right now', true],
+    ['GET /api/jobs/job-1', () => reply(job('FAILED', { error_code: 'NEW_CODE', error_message: 'Check the source.' })), 'Check the source.', true],
+    ['GET /api/jobs/job-1', () => reply(job('FAILED', { error_code: 'NEW_CODE' })), 'The import did not complete.', true],
+    ['GET /api/jobs/job-1', () => reply(job('FAILED', { error_code: 'MIGRATION_INPUT_PROJECT' })), 'one complete PBIP or PbixProj project', false],
   ])('explains a failure of %s and uses a new key afterwards', async (route, failure, text, retryable) => {
     const { sent } = service({ [route]: [failure] });
     const { input } = await openWith();
     fireEvent.click(button('Import'));
     await tick(1500);
-    expect((await screen.findByRole('alert')).textContent).toContain(text);
+    const alert = (await screen.findByRole('alert')).textContent;
+    expect(alert).toContain(text);
+    expect(alert).not.toMatch(/NEW_CODE|No dashboards were found/);
     if (retryable) {
       fireEvent.click(button('Retry'));
     } else {
@@ -224,5 +270,91 @@ describe('dashboard import', () => {
       expect(connectionCopy('en').upload.errors[code]).toBeTruthy();
       expect(connectionCopy('es').upload.errors[code]).toBeTruthy();
     }
+  });
+
+  const leaveRunning = async () => {
+    const running = Array.from({ length: 9 }, () => () => reply(job('RUNNING')));
+    const { view } = service({ 'GET /api/jobs/job-1': running });
+    await openWith();
+    fireEvent.click(button('Import'));
+    await screen.findByText(/Migrating the dashboard/);
+    view.unmount();
+  };
+
+  it('finds a running import again after leaving the page and shows its result once', async () => {
+    await leaveRunning();
+    const back = service({ 'GET /api/jobs/job-1': [() => reply(job('RUNNING'))] });
+    await expect(screen.findByText(/Migrating the dashboard/)).resolves.toBeTruthy();
+    expect(screen.getByText('sales.twbx')).toBeTruthy();
+    await tick(2000);
+    await screen.findByRole('heading', { name: 'Draft ready' });
+    expect(screen.getByText(/sales\.twbx was saved as a draft/)).toBeTruthy();
+    expect(back.calls.some((call) => call.method === 'POST')).toBe(false);
+    back.view.unmount();
+    const later = service();
+    await screen.findByText('editor');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(later.sent('GET /api/jobs/job-1')).toHaveLength(0);
+  });
+
+  it('keeps a running import to the person who started it', async () => {
+    await leaveRunning();
+    const { sent } = service({}, ['author'], 'someone-else');
+    await screen.findByText('editor');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(sent('GET /api/jobs/job-1')).toHaveLength(0);
+  });
+
+  it.each([[403, 'ACCESS_DENIED'], [404, 'RESOURCE_NOT_FOUND']])('forgets an import that the service no longer knows (%s)', async (status, error) => {
+    await leaveRunning();
+    const { view } = service({ 'GET /api/jobs/job-1': [() => reply({ error }, status)] });
+    await expect(screen.findByText(/This import can no longer be checked/)).resolves.toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByLabelText<HTMLInputElement>('Tableau or Power BI file').disabled).toBe(false);
+    view.unmount();
+    service();
+    await screen.findByText('editor');
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('shows why an import failed while the page was closed, and lets the person choose a file', async () => {
+    await leaveRunning();
+    service({ 'GET /api/jobs/job-1': [() => reply(job('FAILED', { error_code: 'IMPORT_TIMED_OUT' }))] });
+    expect((await screen.findByRole('alert')).textContent).toContain('longer than the allowed time');
+    expect(button('Import').disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('Tableau or Power BI file'), { target: { files: [report()] } });
+    fireEvent.click(button('Import'));
+    await tick(1500);
+    await screen.findByRole('heading', { name: 'Draft ready' });
+  });
+
+  it('keeps an import whose check needs a new session, and checks it again', async () => {
+    await leaveRunning();
+    service({ 'GET /api/jobs/job-1': [() => reply({ error: 'OIDC_TOKEN_INVALID' }, 401)] });
+    expect((await screen.findByRole('alert')).textContent).toContain('Your session expired');
+    fireEvent.click(button('Retry'));
+    await tick(100);
+    await screen.findByRole('heading', { name: 'Draft ready' });
+  });
+
+  it('says before the upload that a project already has content', async () => {
+    const { calls } = service({ 'GET /authoring/versions?limit=1': [() => reply({ anchor: { id: 'v3', version_number: 3 } })] });
+    fireEvent.click(await screen.findByRole('button', { name: 'Import dashboard' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('already has content and was not replaced');
+    expect(screen.getByRole('link', { name: 'Go to projects' }).getAttribute('href')).toBe('/app');
+    expect(screen.getByLabelText<HTMLInputElement>('Tableau or Power BI file').disabled).toBe(true);
+    fireEvent.drop(screen.getByRole('dialog'), { dataTransfer: { files: [report()] } });
+    expect(button('Import').disabled).toBe(true);
+    expect(calls.some((call) => call.method === 'POST')).toBe(false);
+  });
+
+  it('allows the import when the content check fails', async () => {
+    service({ 'GET /authoring/versions?limit=1': [() => reply({ error: 'DATABASE_BUSY' }, 503)] });
+    await openWith();
+    await tick(100);
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.click(button('Import'));
+    await tick(1500);
+    await screen.findByRole('heading', { name: 'Draft ready' });
   });
 });

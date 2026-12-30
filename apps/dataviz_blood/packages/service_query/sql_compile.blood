@@ -3,6 +3,7 @@ namespace dv.service_query
 priv struct Statement {
     sql: str
     names: Vec<str>
+    uses_lookups: bool
 }
 
 priv const MAX_STATEMENT_BYTES: u64 = 8388608
@@ -24,6 +25,10 @@ priv fn output_names(q: QuerySpec) -> Vec<str> fails { dv.service_core.ServiceEr
 
 priv fn omitted_when_blank(q: QuerySpec) -> Vec<u64> {
     if !q.omit_blank_rows || q.group_by.is_empty() { return [] }
+    shown_measures(q)
+}
+
+priv fn shown_measures(q: QuerySpec) -> Vec<u64> {
     [i for i in 0..q.select.len() if !item_name(q.select[i]).starts_with("__sort_") && key_position(q, q.select[i].expression).is_none()]
 }
 
@@ -106,13 +111,17 @@ priv fn plain_statement(q: QuerySpec, table: str, sql: Sql, mut b: Bindings, nam
     selection(sql, q, names, projections, "$data AS __snapshot_data$grouping", tie, measures)?
 }
 
-priv fn compile_statement(plan: Plan, model: SemanticModel, mut source: Source, mut b: Bindings) -> Statement fails { dv.service_core.ServiceError } {
+priv fn compile_statement(plan: Plan, model: SemanticModel, mut source: Source, mut b: Bindings, lookups: bool) -> Statement fails { dv.service_core.ServiceError } {
     let names = output_names(plan.query)?
+    let uses_lookups = false
+    let given = sql_scope(source.fields, plan.query)
+    let kinds: Vec<Option<PhysicalType>> = [kind_of(given, item.expression) for item in plan.query.select if plan.along.is_some()]
     let body = if plan.context {
         let sql = sql_scope(source.fields, plan.query)
         context_statement(plan, model, sql, mut b, mut source.ctes, names)?
     } else {
-        let mapped = rewrite_mapped(plan, mut source, mut b)?
+        let mapped: Option<QuerySpec> = if lookups { rewrite_mapped(plan, mut source, mut b)? } else { .None }
+        uses_lookups = mapped.is_some()
         let table = if mapped.is_some() { "__mapped" } else { "__secured" }
         let q = mapped ?? plan.query.clone()
         let measures = omitted_when_blank(plan.query)
@@ -122,7 +131,11 @@ priv fn compile_statement(plan: Plan, model: SemanticModel, mut source: Source, 
             plain_statement(q, table, sql_scope(source.fields, q), mut b, names, measures)?
         }
     }
+    if plan.along is .Some(along) {
+        body = along_statement(along, body, kinds, plan.query, mut source.ctes, mut b)?
+        names = along.names.clone()
+    }
     let sql = "WITH ${joined(source.ctes, ",")} $body"
     if sql.len() > MAX_STATEMENT_BYTES { fail too_large("Query compiler output exceeds byte budget.") }
-    Statement { sql, names }
+    Statement { sql, names, uses_lookups }
 }

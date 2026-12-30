@@ -3,6 +3,9 @@ namespace dv.service_migration
 pub const DATA_ROLE_PREFIX: str = "data_role:"
 pub const ASSIGNED_ROLE_PREFIX: str = "data_role_assigned:"
 priv const MAX_POLICY_NODES: u64 = 4096
+pub const MAX_POLICY_WORK: u64 = 1048576
+pub const POLICY_WORK: str = "the policy needs more work than this version allows"
+priv const UNLIMITED_WORK: u64 = 18446744073709551615
 
 @derive(Copy, Eq)
 priv enum Dialect {
@@ -39,9 +42,37 @@ priv fn user_literal(raw: str) -> Predicate {
     if name.contains("@") { binary("eq", call_of("lower", .Identity), .Text(std.text.lower(name))) } else { .Role(name) }
 }
 
-priv fn all_of(items: Vec<Predicate>) -> Predicate { combine(items, "and", true) }
+priv fn charge(mut work: u64, cost: u64) -> bool {
+    work = std.u64.saturating_sub(work, cost)
+    work > 0
+}
 
-priv fn any_of(items: Vec<Predicate>) -> Predicate { combine(items, "or", false) }
+priv fn nodes(item: Predicate) -> u64 {
+    let inner: u64 = match item {
+        .Not(inner) => nodes(inner[0]),
+        .Binary { op: _, sides } => nodes_in(sides),
+        .Call { name: _, args } => nodes_in(args),
+        .When { conditions, values, fallback } => nodes_in(conditions) + nodes_in(values) + nodes(fallback[0]),
+        _ => 0,
+    }
+    1 + inner
+}
+
+priv fn nodes_in(items: Vec<Predicate>) -> u64 {
+    let total: u64 = 0
+    for item in items { total += nodes(item) }
+    total
+}
+
+priv fn all_of(items: Vec<Predicate>) -> Predicate {
+    let work = UNLIMITED_WORK
+    combine(items, "and", true, mut work)
+}
+
+priv fn any_of(items: Vec<Predicate>) -> Predicate {
+    let work = UNLIMITED_WORK
+    combine(items, "or", false, mut work)
+}
 
 priv fn holds(items: Vec<Predicate>, wanted: Predicate) -> bool {
     for item in items {
@@ -50,10 +81,11 @@ priv fn holds(items: Vec<Predicate>, wanted: Predicate) -> bool {
     false
 }
 
-priv fn combine(items: Vec<Predicate>, op: str, neutral: bool) -> Predicate {
+priv fn combine(items: Vec<Predicate>, op: str, neutral: bool, mut work: u64) -> Predicate {
+    if !charge(mut work, nodes_in(items)) { return .Bool(neutral) }
     let kept: Vec<Predicate> = []
     for item in items {
-        let value = truth(item)
+        let value = truth(item, mut work)
         if value is .Bool(flag) {
             if flag == neutral { continue }
             return .Bool(flag)
@@ -73,32 +105,39 @@ priv fn combine(items: Vec<Predicate>, op: str, neutral: bool) -> Predicate {
 }
 
 priv fn negate(item: Predicate) -> Predicate {
-    match truth(item) {
+    let work = UNLIMITED_WORK
+    negate_within(item, mut work)
+}
+
+priv fn negate_within(item: Predicate, mut work: u64) -> Predicate {
+    match truth(item, mut work) {
         .Bool(value) => .Bool(!value),
         .Not(inner) => inner[0].clone(),
         other => .Not([other.clone()]),
     }
 }
 
-priv fn truth(item: Predicate) -> Predicate {
+priv fn truth(item: Predicate, mut work: u64) -> Predicate {
     match item {
         .Null => .Bool(false),
         .When { conditions, values, fallback } => {
+            if work == 0 { return .Bool(false) }
             let reached: Vec<Predicate> = []
             let options: Vec<Predicate> = []
             for i in 0..conditions.len() {
-                let condition = truth(conditions[i])
-                let value = truth(values[i])
+                let condition = truth(conditions[i], mut work)
+                let value = truth(values[i], mut work)
                 let grants = is_literal_bool(value, true)
+                if !charge(mut work, nodes(condition) + nodes(value) + nodes_in(reached)) { return .Bool(false) }
                 let path = reached.clone()
                 path.push(condition.clone())
                 path.push(value)
-                options.push(all_of(path))
-                if !grants { reached.push(negate(condition)) }
+                options.push(combine(path, "and", true, mut work))
+                if !grants { reached.push(negate_within(condition, mut work)) }
             }
-            reached.push(truth(fallback[0]))
-            options.push(all_of(reached))
-            any_of(options)
+            reached.push(truth(fallback[0], mut work))
+            options.push(combine(reached, "and", true, mut work))
+            combine(options, "or", false, mut work)
         }
         _ => item.clone(),
     }
@@ -171,16 +210,17 @@ priv fn any_mentions_identity(items: Vec<Predicate>) -> bool {
     false
 }
 
-priv fn compare_branches(op: str, item: Predicate, other: Predicate, dialect: Dialect) -> Predicate fails { Unsupported } {
-    let .When { conditions, values, fallback } = item else { return compare(op, item, other, dialect)? }
+priv fn compare_branches(op: str, item: Predicate, other: Predicate, dialect: Dialect, mut work: u64) -> Predicate fails { Unsupported } {
+    let .When { conditions, values, fallback } = item else { return compare_within(op, item, other, dialect, mut work)? }
+    if !charge(mut work, std.u64.saturating_mul(values.len(), nodes(other))) { fail unsupported(POLICY_WORK) }
     let compared: Vec<Predicate> = []
-    for value in values { compared.push(compare(op, value, other, dialect)?) }
-    let last = compare(op, fallback[0], other, dialect)?
-    truth(.When { conditions: conditions.clone(), values: compared, fallback: [last] })
+    for value in values { compared.push(compare_within(op, value, other, dialect, mut work)?) }
+    let last = compare_within(op, fallback[0], other, dialect, mut work)?
+    truth(.When { conditions: conditions.clone(), values: compared, fallback: [last] }, mut work)
 }
 
-priv fn against_flag(op: str, item: Predicate, expected: bool) -> Predicate {
-    if expected == (op == "eq") { truth(item) } else { negate(item) }
+priv fn against_flag(op: str, item: Predicate, expected: bool, mut work: u64) -> Predicate {
+    if expected == (op == "eq") { truth(item, mut work) } else { negate_within(item, mut work) }
 }
 
 priv fn folded_side(item: Predicate, folded: bool) -> Predicate {
@@ -194,14 +234,19 @@ priv fn folded_side(item: Predicate, folded: bool) -> Predicate {
 priv fn is_conditional(item: Predicate) -> bool { item is .When { conditions: _, values: _, fallback: _ } }
 
 priv fn compare(op: str, left: Predicate, right: Predicate, dialect: Dialect) -> Predicate fails { Unsupported } {
+    let work = UNLIMITED_WORK
+    compare_within(op, left, right, dialect, mut work)?
+}
+
+priv fn compare_within(op: str, left: Predicate, right: Predicate, dialect: Dialect, mut work: u64) -> Predicate fails { Unsupported } {
     if is_conditional(left) || is_conditional(right) {
         if !is_equality(op) { fail unsupported("conditional values can only be compared for equality") }
-        return if is_conditional(left) { compare_branches(op, left, right, dialect)? } else { compare_branches(op, right, left, dialect)? }
+        return if is_conditional(left) { compare_branches(op, left, right, dialect, mut work)? } else { compare_branches(op, right, left, dialect, mut work)? }
     }
     if left is .Null || right is .Null { return .Bool(false) }
     if is_equality(op) {
-        if left is .Bool(expected) && is_boolean(right) { return against_flag(op, right, expected) }
-        if right is .Bool(expected) && is_boolean(left) { return against_flag(op, left, expected) }
+        if left is .Bool(expected) && is_boolean(right) { return against_flag(op, right, expected, mut work) }
+        if right is .Bool(expected) && is_boolean(left) { return against_flag(op, left, expected, mut work) }
         if left is .Text(a) && right is .Text(b) {
             let same = if dialect == Dialect.Tableau { a == b } else { std.text.lower(a) == std.text.lower(b) }
             return .Bool(same == (op == "eq"))
@@ -209,7 +254,7 @@ priv fn compare(op: str, left: Predicate, right: Predicate, dialect: Dialect) ->
         let user: Option<Predicate> = .None
         if left is .Identity && right is .Text(name) { user = .Some(user_literal(name)) }
         if right is .Identity && left is .Text(name) { user = .Some(user_literal(name)) }
-        if user is .Some(found) { return if op == "eq" { found.clone() } else { negate(found) } }
+        if user is .Some(found) { return if op == "eq" { found.clone() } else { negate_within(found, mut work) } }
     }
     let a = kind_of(left)
     let b = kind_of(right)
@@ -249,7 +294,8 @@ priv fn excluding_roles(item: Predicate, grants: bool, mut found: std.BTreeSet<s
 }
 
 priv fn once_excluded_roles_have_members(raw: Predicate) -> Predicate {
-    let item = truth(raw)
+    let work = UNLIMITED_WORK
+    let item = truth(raw, mut work)
     let found = std.BTreeSet.new<str>()
     excluding_roles(item, true, mut found)
     let out: Vec<Predicate> = []
@@ -259,7 +305,8 @@ priv fn once_excluded_roles_have_members(raw: Predicate) -> Predicate {
 }
 
 priv fn to_expression(raw: Predicate) -> std.json.Value fails { Unsupported } {
-    let item = truth(raw)
+    let work = UNLIMITED_WORK
+    let item = truth(raw, mut work)
     if !is_boolean(item) { fail unsupported("the policy does not return true or false") }
     let budget = MAX_POLICY_NODES
     render_policy(item, mut budget)?

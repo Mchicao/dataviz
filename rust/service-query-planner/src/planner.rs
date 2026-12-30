@@ -258,11 +258,16 @@ fn check_fields(request: &PlanRequest) -> Result<Option<String>, &'static str> {
 
 fn enforce_limit(limit: Option<u64>, policy: &Policy) -> (Option<u64>, Option<String>) {
     match (limit, policy.default_limit, policy.max_limit) {
+        (None, Some(default), Some(max)) if default > max => (
+            Some(max),
+            Some(format!("limit clamped: {default} -> {max}")),
+        ),
         (None, Some(default), _) => (
             Some(default),
             Some(format!("default_limit applied: {default}")),
         ),
-        (None, None, _) => (None, None),
+        (None, None, Some(max)) => (Some(max), Some(format!("max_limit applied: {max}"))),
+        (None, None, None) => (None, None),
         (Some(value), _, Some(max)) if value > max => {
             (Some(max), Some(format!("limit clamped: {value} -> {max}")))
         }

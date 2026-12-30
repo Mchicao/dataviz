@@ -15,7 +15,7 @@ from typing import Any
 
 import psycopg2
 from psycopg2 import sql
-from psycopg2.extensions import parse_dsn
+from psycopg2.extensions import make_dsn, parse_dsn
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -69,16 +69,8 @@ def _migration_digest_matches(
 ) -> bool:
     return digest == expected or (digest is not None and digest in legacy)
 
-TABLES = (
-    "tenants",
-    "role_assignments",
-    "permission_assignments",
-    "projects",
-    "versions",
-    "enterprise_documents",
-    "enterprise_document_chunks",
-    "enterprise_source_bindings",
-)
+
+HISTORY = "schema_migrations"
 PG_ENV = {
     "host": "PGHOST",
     "hostaddr": "PGHOSTADDR",
@@ -92,6 +84,10 @@ PG_ENV = {
     "sslcert": "PGSSLCERT",
     "sslkey": "PGSSLKEY",
 }
+
+
+class PostgresTransportError(ValueError):
+    pass
 
 
 def _parameters(dsn: str) -> dict[str, str]:
@@ -114,6 +110,19 @@ def _parameters(dsn: str) -> dict[str, str]:
     if not params["host"].startswith("/"):
         addresses = socket.getaddrinfo(params["host"], int(params["port"]), type=socket.SOCK_STREAM)
         params["hostaddr"] = addresses[0][4][0]
+    endpoint = {k: params[k] for k in ("host", "hostaddr", "sslmode") if k in params}
+    check = subprocess.run(
+        [str(_dataviz_tools_binary()), "check-postgres"],
+        input=make_dsn(**endpoint),
+        env=_environment({}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    if check.returncode:
+        raise PostgresTransportError(check.stderr.strip())
     return params
 
 
@@ -140,6 +149,21 @@ def check_target(cursor, expected: str) -> None:
         raise ValueError("Restore requires an empty, idle, non-template database")
 
 
+def _tables(cursor) -> dict[str, str | None]:
+    cursor.execute("""
+        SELECT c.relname::text, a.attname::text
+        FROM pg_catalog.pg_class c
+        LEFT JOIN pg_catalog.pg_attribute a
+          ON a.attrelid=c.oid AND NOT a.attisdropped
+         AND a.attname=CASE c.relname WHEN 'tenants' THEN 'id' ELSE 'tenant_id' END
+         AND c.relrowsecurity AND c.relforcerowsecurity
+         AND EXISTS (SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid=c.oid)
+        WHERE c.relnamespace='public'::regnamespace AND c.relkind IN ('r','p')
+        ORDER BY c.relname
+    """)
+    return dict(cursor.fetchall())
+
+
 def _inventory(connection) -> dict[str, Any]:
     with connection.cursor() as cursor:
         cursor.execute("SET LOCAL TIME ZONE 'UTC'")
@@ -158,9 +182,10 @@ def _inventory(connection) -> dict[str, Any]:
             )
         ):
             raise ValueError("Unexpected migration history")
+        tables = _tables(cursor)
     counts = {}
     digests = {}
-    for table in ("schema_migrations", *TABLES):
+    for table in tables:
         digest = hashlib.sha256()
         count = 0
         with connection.cursor(name="drill_rows") as rows:
@@ -180,6 +205,11 @@ def _inventory(connection) -> dict[str, Any]:
 
 
 def _isolation(cursor) -> dict[str, int]:
+    keys = _tables(cursor)
+    keys.pop(HISTORY, None)
+    exposed = [table for table, key in keys.items() if key is None]
+    if not keys or exposed:
+        raise ValueError(f"Tables without forced tenant isolation: {exposed}")
     cursor.execute("""
         SELECT t.id FROM public.tenants t
         WHERE EXISTS (SELECT FROM public.projects WHERE tenant_id=t.id)
@@ -194,36 +224,37 @@ def _isolation(cursor) -> dict[str, int]:
     other = cursor.fetchone()
     if not other:
         raise ValueError("A second tenant is required")
+    tenants = (populated[0], other[0])
+    stored = {}
+    for table, key in keys.items():
+        for tenant in tenants:
+            cursor.execute(
+                sql.SQL("SELECT count(*) FROM public.{table} WHERE {key}=%s").format(
+                    key=sql.Identifier(key), table=sql.Identifier(table)
+                ),
+                (tenant,),
+            )
+            stored[table, tenant] = cursor.fetchone()[0]
     cursor.execute("SET LOCAL row_security = on")
     cursor.execute("SET LOCAL ROLE pg_read_all_data")
     cursor.execute("SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user")
     if cursor.fetchone() != (False, False):
         raise ValueError("Probe role must enforce RLS")
     leaks = {}
-    for table in TABLES:
-        key = sql.Identifier("id" if table == "tenants" else "tenant_id")
+    for table, key in keys.items():
         leaks[table] = 0
-        for tenant in (populated[0], other[0]):
+        for tenant in tenants:
             cursor.execute("SELECT set_config('app.tenant_id',%s,true)", (tenant,))
             cursor.execute(
                 sql.SQL("""
                 SELECT count(*) FILTER (WHERE {key}=%s),count(*) FILTER (WHERE {key}<>%s)
                 FROM public.{table}
-            """).format(key=key, table=sql.Identifier(table)),
+            """).format(key=sql.Identifier(key), table=sql.Identifier(table)),
                 (tenant, tenant),
             )
             own, foreign = cursor.fetchone()
-            if not own and (
-                table == "tenants"
-                or tenant == populated[0]
-                and table
-                in {
-                    "projects",
-                    "role_assignments",
-                    "enterprise_document_chunks",
-                }
-            ):
-                raise ValueError("Missing positive RLS control")
+            if own != stored[table, tenant]:
+                raise ValueError("Rows visible to a tenant differ from its stored rows")
             leaks[table] += foreign
     return leaks
 
@@ -321,6 +352,8 @@ def run_drill(
     except (psycopg2.Error, OSError, ValueError, subprocess.SubprocessError) as exc:
         report["failed_stage"] = stage
         report["error"] = type(exc).__name__
+        if isinstance(exc, PostgresTransportError):
+            report["hint"] = str(exc)
         if isinstance(exc, psycopg2.Error):
             report["sqlstate"] = exc.pgcode
     report["duration_ms"] = (perf_counter() - started) * 1000
@@ -330,8 +363,8 @@ def run_drill(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Dump a trusted DRILL_SOURCE_DSN and restore into an empty DRILL_TARGET_DSN. "
-        "Both require explicit host, database and user. Use an administrative role for "
-        "inventory and SET ROLE pg_read_all_data for the isolation probe."
+        "Both require explicit host, database and user, and sslmode=verify-full for external hosts. "
+        "Use an administrative role for inventory and SET ROLE pg_read_all_data for the isolation probe."
     )
     parser.add_argument("--dump", type=Path, required=True, help="New custom-format archive path")
     args = parser.parse_args(argv)

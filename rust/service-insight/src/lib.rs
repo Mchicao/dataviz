@@ -37,6 +37,6 @@ pub use knowledge::{
     PostgresDocumentRepository, PostgresKnowledgeRegistry, PostgresRefreshScheduler, PreparedQuery,
     PreparedRefreshCommit, PrivateDocumentInput, ProjectionInput, RankedHit, RefreshJobCompletion,
     RefreshSchedule, SaveRefreshScheduleRequest, SemanticEntity, SemanticEntityType,
-    SemanticProjectionResult, chunk_document, fuse_rrf, prepare_query, private_source,
+    SemanticProjectionResult, chunk_document, prepare_query, private_source,
     publication_version_checksum, rank_and_snippet, resolve_postgres_projection_plan,
 };

@@ -1,4 +1,3 @@
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use dataviz_pycompat::{scalar_text, strip, truthy};
@@ -7,8 +6,10 @@ use serde_json::{Map, Value, json};
 
 use crate::analyzers::sanitize_artifact_path;
 use crate::archive::{ArchiveLimits, ArchiveReader};
+use crate::calculation_items::{CalculationGroup, CalculationItems};
 use crate::dataset::file_identity;
 use crate::paths::{path_name, stem};
+use crate::ports::PbixImporter;
 use crate::source_ast::{AstResult, POWER_BI, Provenance, SourceAst, SourceNode, stable_node_id};
 
 type Object = Map<String, Value>;
@@ -17,6 +18,7 @@ const INVALID_MEMBER: &str = "Power BI model member has an unexpected shape";
 
 pub fn import_pbit(
     reader: &dyn ArchiveReader,
+    pbix: &dyn PbixImporter,
     source: &Path,
     workspace_root: &Path,
     limits: ArchiveLimits,
@@ -25,39 +27,44 @@ pub fn import_pbit(
     let directory = reader
         .directory(source, u64::MAX, u64::MAX)
         .map_err(unreadable)?;
-    let mut schema = None;
-    let mut layout = None;
-    for (index, entry) in directory.files() {
-        let slot = match entry.name.replace('\\', "/").to_lowercase().as_str() {
-            "datamodelschema" => &mut schema,
-            "report/layout" => &mut layout,
-            _ => continue,
-        };
-        if slot.replace(index).is_some() {
-            return Err(ServiceError::internal(
-                "PBIT archive contains duplicate member",
-            ));
-        }
+    let mut schemas = directory
+        .files()
+        .filter(|(_, entry)| entry.name.eq_ignore_ascii_case("DataModelSchema"))
+        .map(|(index, _)| index);
+    let schema = schemas.next();
+    if schemas.next().is_some() {
+        return Err(ServiceError::internal(
+            "PBIT archive contains duplicate member",
+        ));
     }
     let file_name = path_name(source);
     let name = stem(&file_name);
-    let mut remaining = limits.max_expanded_bytes;
     let mut children = Vec::new();
-    let mut read_text = |index: usize, member: &str| {
-        let raw = reader.read(source, index, remaining).map_err(unreadable)?;
-        let (text, _) = decode_member(&raw, member).map_err(ServiceError::internal)?;
-        remaining = remaining
-            .checked_sub(raw.len().max(text.len()) as u64)
-            .ok_or_else(|| ServiceError::internal("PBIT archive exceeds expanded size budget"))?;
-        Ok::<_, ServiceError>(text)
-    };
+    let mut metadata = object(json!({"source_name": name}));
     if let Some(index) = schema {
-        let text = read_text(index, "DataModelSchema")?;
-        children.push(schema_node(&text, name).map_err(ServiceError::internal)?);
+        let raw = reader
+            .read(source, index, limits.max_expanded_bytes)
+            .map_err(unreadable)?;
+        let (text, _) = decode_member(&raw, "DataModelSchema").map_err(ServiceError::internal)?;
+        if raw.len().max(text.len()) as u64 > limits.max_expanded_bytes {
+            return Err(ServiceError::internal(
+                "PBIT archive exceeds expanded size budget",
+            ));
+        }
+        let (model, groups) = schema_node(&text, name).map_err(ServiceError::internal)?;
+        if !groups.is_empty() {
+            metadata.insert("calculation_groups".into(), groups.into());
+        }
+        children.push(model);
     }
-    if let Some(index) = layout {
-        let text = read_text(index, "Report/Layout")?;
-        children.push(layout_node(&text, name).map_err(ServiceError::internal)?);
+    if let Some(found) = pbix.read_template_report(source, limits, children.first())? {
+        if !found.visual_calculations.is_empty() {
+            metadata.insert(
+                "visual_calculations".into(),
+                found.visual_calculations.into(),
+            );
+        }
+        children.push(found.report);
     }
     let artifact_path = sanitize_artifact_path(source, workspace_root)
         .map_err(|_| ServiceError::internal("artifact path could not be sanitized"))?;
@@ -74,7 +81,7 @@ pub fn import_pbit(
         origin_kind: POWER_BI.into(),
         root,
         provenance: Some(Provenance::new(artifact_path, artifact_hash, POWER_BI)),
-        metadata: object(json!({"source_name": name})),
+        metadata,
     })
 }
 
@@ -131,14 +138,102 @@ fn text_or_empty(value: Option<&Value>) -> AstResult<String> {
     }
 }
 
-fn schema_node(text: &str, name: &str) -> AstResult<SourceNode> {
-    let model = match json_document(text)? {
+fn schema_node(text: &str, name: &str) -> AstResult<(SourceNode, Vec<String>)> {
+    let mut model = match json_document(text)? {
         Value::Object(mut document) => document
             .shift_remove("model")
             .unwrap_or(Value::Object(document)),
         _ => json!({}),
     };
-    tom_model_node(model, "pbit", name)
+    let groups = take_calculation_groups(&mut model);
+    Ok((tom_model_node(model, "pbit", name)?, groups))
+}
+
+fn formula(value: &Value) -> Option<String> {
+    match value {
+        Value::Array(lines) => {
+            let lines: Option<Vec<&str>> = lines.iter().map(Value::as_str).collect();
+            Some(lines?.join("\n"))
+        }
+        value => value.as_str().map(str::to_owned),
+    }
+}
+
+fn calculation_group(table: &Object) -> CalculationGroup {
+    let listed = |fields: &Value, key: &str| {
+        let entries = fields.get(key).and_then(Value::as_array);
+        entries.cloned().unwrap_or_default()
+    };
+    let text = |entry: &Value, key: &str| entry.get(key).and_then(formula);
+    let table = Value::Object(table.clone());
+    let group = &table["calculationGroup"];
+    let selections = [
+        "noSelectionExpression",
+        "multipleOrEmptySelectionExpression",
+    ]
+    .iter()
+    .filter_map(|key| group.get(key))
+    .map(|selection| text(selection, "expression").unwrap_or_default());
+    CalculationGroup {
+        table: text(&table, "name").unwrap_or_default(),
+        columns: listed(&table, "columns")
+            .iter()
+            .filter_map(|column| Some((text(column, "name")?, text(column, "sourceColumn"))))
+            .collect(),
+        items: listed(group, "calculationItems")
+            .iter()
+            .filter_map(|item| Some((text(item, "name")?, text(item, "expression")?)))
+            .collect(),
+        selections: selections.collect(),
+    }
+}
+
+fn apply_calculation_items(tables: &mut [Value], groups: Vec<CalculationGroup>) {
+    let mut measures: Vec<&mut Object> = tables
+        .iter_mut()
+        .filter_map(|table| table.get_mut("measures")?.as_array_mut())
+        .flatten()
+        .filter_map(Value::as_object_mut)
+        .collect();
+    let names: Vec<String> = measures
+        .iter()
+        .filter_map(|measure| measure.get("name")?.as_str().map(str::to_owned))
+        .collect();
+    let items = CalculationItems::new(groups, &names);
+    for measure in &mut measures {
+        let expression = measure.get("expression").and_then(formula);
+        if let Some(inlined) = expression.and_then(|expression| items.inlined(&expression)) {
+            measure.insert("expression".into(), inlined.into());
+        }
+    }
+}
+
+fn take_calculation_groups(model: &mut Value) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut groups = Vec::new();
+    if let Some(tables) = model.get_mut("tables").and_then(Value::as_array_mut) {
+        tables.retain_mut(|table| {
+            let Some(table) = table
+                .as_object_mut()
+                .filter(|table| table.get("calculationGroup").is_some_and(Value::is_object))
+            else {
+                return true;
+            };
+            names.extend(table.get("name").and_then(Value::as_str).map(str::to_owned));
+            groups.push(calculation_group(table));
+            for part in ["calculationGroup", "columns", "hierarchies", "partitions"] {
+                table.shift_remove(part);
+            }
+            table
+                .get("measures")
+                .and_then(Value::as_array)
+                .is_some_and(|measures| !measures.is_empty())
+        });
+        if !groups.is_empty() {
+            apply_calculation_items(tables, groups);
+        }
+    }
+    names
 }
 
 pub fn tom_model_node(model: Value, format: &str, name: &str) -> AstResult<SourceNode> {
@@ -475,152 +570,6 @@ fn decode_member(data: &[u8], member: &str) -> AstResult<(String, &'static str)>
     Ok((utf8(data)?, "utf-8"))
 }
 
-fn layout_node(text: &str, name: &str) -> AstResult<SourceNode> {
-    let layout = json_document(text)?;
-    let mut children = Vec::new();
-    if let Value::Object(layout) = &layout {
-        for (index, section) in items(layout, "sections")?.iter().enumerate() {
-            children.push(section_node(fields(section)?, index)?);
-        }
-    }
-    let raw_payload = match layout {
-        Value::Object(layout) => (!layout.is_empty()).then_some(layout),
-        other if truthy(&other) => return Err(INVALID_MEMBER.into()),
-        _ => None,
-    };
-    let mut node = SourceNode::power_bi(
-        stable_node_id(POWER_BI, &["pbit", name, "report_layout"])?,
-        "datasource",
-        "report_layout",
-        "ReportLayout",
-    );
-    node.attributes = object(json!({"format": "layout"}));
-    node.children = children;
-    node.raw_payload = raw_payload;
-    Ok(node)
-}
-
-fn section_node(section: &Object, index: usize) -> AstResult<SourceNode> {
-    let name = match section.get("displayName").filter(|name| truthy(name)) {
-        Some(name) => name.as_str().ok_or(INVALID_MEMBER)?.to_owned(),
-        None => name_or(section, format!("section_{index}"))?,
-    };
-    let mut children = Vec::new();
-    if let Some(Value::Array(containers)) = section.get("visualContainers") {
-        for (visual, container) in containers.iter().enumerate() {
-            children.push(visual_node(fields(container)?, index, visual)?);
-        }
-        identify_repeated_visuals(&mut children);
-    }
-    let mut node = SourceNode::power_bi(
-        stable_node_id(POWER_BI, &["pbit_section", &index.to_string(), &name])?,
-        "page",
-        "page",
-        name,
-    );
-    node.children = children;
-    node.raw_payload = Some(section.clone());
-    Ok(node)
-}
-
-fn configured_name(visual: &SourceNode) -> Option<String> {
-    let parsed;
-    let config = match visual.raw_payload.as_ref()?.get("config")? {
-        Value::String(text) => {
-            parsed = serde_json::from_str::<Value>(text).ok()?;
-            &parsed
-        }
-        config => config,
-    };
-    config["name"]
-        .as_str()
-        .filter(|name| !name.trim().is_empty())
-        .map(str::to_owned)
-}
-
-fn identify_repeated_visuals(visuals: &mut [SourceNode]) {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for visual in visuals.iter() {
-        *counts.entry(visual.name.clone()).or_default() += 1;
-    }
-    let mut used: HashSet<String> = counts
-        .iter()
-        .filter(|(_, count)| **count == 1)
-        .map(|(name, _)| name.clone())
-        .collect();
-    for (index, visual) in visuals.iter_mut().enumerate() {
-        if counts[&visual.name] == 1 {
-            continue;
-        }
-        let fallback = format!("{}_{index}", visual.name);
-        let mut id = configured_name(visual)
-            .filter(|name| !used.contains(name))
-            .unwrap_or_else(|| fallback.clone());
-        let mut attempt = 1;
-        while !used.insert(id.clone()) {
-            attempt += 1;
-            id = format!("{fallback}_{attempt}");
-        }
-        visual.attributes.insert("visual_id".into(), id.into());
-    }
-}
-
-fn visual_type(container: &Object) -> AstResult<String> {
-    let parsed;
-    let config = match container.get("config") {
-        Some(Value::String(text)) => match serde_json::from_str::<Value>(text) {
-            Ok(config) => {
-                parsed = config;
-                Some(&parsed)
-            }
-            Err(_) => return Ok(String::new()),
-        },
-        config => config,
-    };
-    match config
-        .and_then(|config| config.get("singleVisual"))
-        .and_then(Value::as_object)
-        .and_then(|single| single.get("visualType"))
-    {
-        None => Ok(String::new()),
-        Some(kind) => scalar_text(kind).ok_or_else(|| INVALID_MEMBER.into()),
-    }
-}
-
-fn visual_node(container: &Object, section: usize, index: usize) -> AstResult<SourceNode> {
-    let visual_type = visual_type(container)?;
-    let mut attributes = object(json!({"visual_type": visual_type}));
-    if let Some(config) = container
-        .get("config")
-        .and_then(Value::as_str)
-        .filter(|config| !config.is_empty())
-    {
-        attributes.insert("config".into(), config.into());
-    }
-    let name = if visual_type.is_empty() {
-        format!("visual_{index}")
-    } else {
-        visual_type
-    };
-    let mut node = SourceNode::power_bi(
-        stable_node_id(
-            POWER_BI,
-            &[
-                "pbit_section",
-                &section.to_string(),
-                "visual",
-                &index.to_string(),
-            ],
-        )?,
-        "visual",
-        "visual",
-        name,
-    );
-    node.attributes = attributes;
-    node.raw_payload = Some(container.clone());
-    Ok(node)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,38 +694,69 @@ mod tests {
     }
 
     #[test]
-    fn repeated_visual_types_get_stable_unique_ids() {
-        let container = |kind: &str, name: Value| json!({"config": json!({"name": name, "singleVisual": {"visualType": kind}}).to_string()});
-        let section = object(json!({"name": "Page", "visualContainers": [
-            container("card", json!("a1")),
-            container("card", json!("a1")),
-            container("card", Value::Null),
-            container("card", json!("barChart")),
-            container("barChart", json!("b1")),
-        ]}));
-        let ids = || -> Vec<Option<String>> {
-            section_node(&section, 0)
-                .unwrap()
-                .children
-                .iter()
-                .map(|visual| {
-                    let id = visual.attributes.get("visual_id")?;
-                    Some(id.as_str().unwrap().to_owned())
-                })
-                .collect()
+    fn calculation_groups_are_left_out_and_named() {
+        let measure = json!([{"name": "Picked", "expression": "SELECTEDVALUE(Now[Item])"}]);
+        let group = |name: &str| {
+            json!({
+                "name": name,
+                "calculationGroup": {"calculationItems": [{"name": "LY", "expression": "1"}]},
+                "columns": [{"name": "Item", "dataType": "string"}],
+                "partitions": [{"name": "Items", "source": {"type": "calculationGroup"}}],
+            })
         };
-        let found = ids();
+        let mut with_measure = group("Now");
+        with_measure["measures"] = measure;
+        let schema = json!({"model": {"tables": [
+            {"name": "Sales", "columns": [{"name": "Region", "dataType": "string"}]},
+            group("Time Intelligence"),
+            with_measure,
+        ]}});
+        let (node, groups) = schema_node(&schema.to_string(), "source").unwrap();
+        assert_eq!(groups, ["Time Intelligence", "Now"]);
+        let tables: Vec<(&str, Vec<&str>)> = node
+            .children
+            .iter()
+            .map(|table| {
+                let fields = table.children.iter().map(|field| field.name.as_str());
+                (table.name.as_str(), fields.collect())
+            })
+            .collect();
+        assert_eq!(tables, [("Sales", vec!["Region"]), ("Now", vec!["Picked"])]);
+    }
+
+    #[test]
+    fn a_measure_that_picks_a_calculation_item_carries_its_formula() {
+        let chosen = |item: &str| format!("CALCULATE([Total], Time[Period] = \"{item}\")");
+        let schema = json!({"model": {"tables": [
+            {"name": "Sales", "measures": [
+                {"name": "Total", "expression": "SUM(Sales[Amount])"},
+                {"name": "Last", "expression": ["", chosen("LY")]},
+                {"name": "Other", "expression": chosen("Gone")},
+            ]},
+            {
+                "name": "Time",
+                "calculationGroup": {
+                    "calculationItems": [{"name": "LY", "expression": ["CALCULATE(", "SELECTEDMEASURE(), Dates[Year] = 1)"]}],
+                    "noSelectionExpression": {"expression": "SELECTEDMEASURE()"},
+                },
+                "columns": [{"name": "Period", "sourceColumn": "Name"}, {"name": "Place", "sourceColumn": "Ordinal"}],
+            },
+        ]}});
+        let (node, groups) = schema_node(&schema.to_string(), "source").unwrap();
+        assert_eq!(groups, ["Time"]);
+        let formulas: Vec<&Value> = node.children[0]
+            .children
+            .iter()
+            .map(|measure| &measure.attributes["expression"])
+            .collect();
         assert_eq!(
-            found.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            formulas,
             [
-                Some("a1"),
-                Some("card_1"),
-                Some("card_2"),
-                Some("card_3"),
-                None
+                "SUM(Sales[Amount])",
+                "\nCALCULATE(\n[Total], Dates[Year] = 1)",
+                &chosen("Gone")
             ]
         );
-        assert_eq!(ids(), found);
     }
 
     #[test]

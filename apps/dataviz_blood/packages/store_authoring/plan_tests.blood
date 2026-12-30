@@ -161,6 +161,119 @@ test "a new binding joins what the visual already had" {
     assert std.text.join(groups, ",") == "Región,City,StoreId"
 }
 
+priv const BAR_BINDINGS: str = "presentation.pages.0.visuals.0.bindings"
+
+test "tab order survives editing and recompiling the saved plan" {
+    let project = migrated_project()?
+    for item in [("0", "2"), ("1", "-1"), ("2", "1")] {
+        project.documents = put_path(project.documents, "presentation.pages.0.visuals.${item.0}.accessibility.tab_index", item.1)?
+    }
+    project.stored = compile_render_plan(parsed_documents(project.documents)?)?
+    let plan = edited_plan(project, put_path(project.documents, "presentation.pages.0.visuals.0.title", "\"Updated\"")?)?
+    assert shown_at(plan_visual(plan, "bar"), "tab_order") == "2"
+    assert shown_at(plan_visual(plan, "slicer"), "tab_order") == "-1"
+    assert shown_at(plan_visual(plan, "notes"), "tab_order") == "1"
+}
+
+test "a chosen look reaches the saved plan" {
+    let project = migrated_project()?
+    let look = "{\"show_data_labels\":false,\"show_title\":false,\"background_color\":\"#FFF2CC\"}"
+    let plan = edited_plan(project, put_path(project.documents, "presentation.pages.0.visuals.0.properties.display_style", look)?)?
+    assert identical(plan, put_path(project.stored, "visuals.0.properties", look)?)
+}
+
+test "a new calculation shows its caption and the saved labels stay" {
+    let project = migrated_project()?
+    let metric = put_path(at_path(project.documents, "semantic.metrics.0"), "name", "\"Calculation_695243206596276224\"")?
+    metric = put_path(metric, "description", "\"Profit Ratio\"")?
+    project.documents = put_path(project.documents, "semantic.metrics.99", metric.encode())?
+    let segment = "{\"name\":\"Calculation_102907\",\"data_type\":\"string\",\"description\":\"Segment\"}"
+    project.documents = put_path(project.documents, "semantic.entities.0.fields.99", segment)?
+    let saved = "{\"field:City\":\"City name\",\"field:Stores.Región\":\"Area\"}"
+    project.stored = put_path(project.stored, "visuals.0.role_labels", saved)?
+    assert strictly_equal(edited_plan(project, project.documents)?, project.stored)
+
+    let assigned = put_path(project.documents, "$BAR_BINDINGS.1.field_name", "\"Calculation_695243206596276224\"")?
+    assigned = put_path(assigned, "$BAR_BINDINGS.0.field_name", "\"Sales.Calculation_102907\"")?
+    let plan = edited_plan(project, assigned)?
+    let expected = put_path(stored_json(saved)?, "measure:Calculation_695243206596276224", "\"Profit Ratio\"")?
+    expected = dv.semantic_authoring.with_member(expected, "field:Sales.Calculation_102907", dv.semantic_authoring.string("Segment"))
+    assert strictly_equal(at_path(plan_visual(plan, "bar"), "role_labels"), expected)
+}
+
+test "a compiled plan shows captions and follows a changed one" {
+    let project = migrated_project()?
+    let metric = put_path(at_path(project.documents, "semantic.metrics.0"), "name", "\"Calculation_102907\"")?
+    metric = put_path(metric, "description", "\"Profit Ratio\"")?
+    let documents = put_path(project.documents, "semantic.metrics.99", metric.encode())?
+    documents = put_path(documents, "$BAR_BINDINGS.1.field_name", "\"Calculation_102907\"")?
+    let stored = compile_render_plan(parsed_documents(documents)?)?
+    assert shown_at(plan_visual(stored, "bar"), "role_labels") == "{\"measure:Calculation_102907\":\"Profit Ratio\"}"
+    let changed = put_path(documents, "semantic.metrics.1.description", "\"Margin\"")?
+    let plan = edited_plan(MigratedProject { documents, stored }, changed)?
+    assert shown_at(plan_visual(plan, "bar"), "role_labels") == "{\"measure:Calculation_102907\":\"Margin\"}"
+}
+
+test "a new number format replaces only the saved format of its measure" {
+    let project = migrated_project()?
+    project.stored = put_path(project.stored, "visuals.0.data_roles.value", "\"field:Revenue\"")?
+    project.stored = put_path(project.stored, "visuals.0.role_formats", "{\"field:City\":\"@\",\"field:Revenue\":\"0\"}")?
+    let plan = edited_plan(project, put_path(project.documents, "$BAR_BINDINGS.1.format_string", "\"0.0%\"")?)?
+    let expected = put_path(project.stored, "visuals.0.format_string", "\"0.0%\"")?
+    expected = put_path(expected, "visuals.0.role_formats", "{\"field:City\":\"@\"}")?
+    assert strictly_equal(plan, expected)
+}
+
+test "a new number format keeps the formats of the other measures" {
+    let project = migrated_project()?
+    let amount = "{\"binding_id\":\"b9\",\"field_name\":\"Sales.Amount\",\"role\":\"value\",\"aggregation\":\"avg\",\"format_string\":\"0.00\"}"
+    project.documents = put_path(project.documents, "$BAR_BINDINGS.99", amount)?
+    let bar = plan_visual(compile_render_plan(parsed_documents(project.documents)?)?, "bar")
+    project.stored = put_path(project.stored, "visuals.0", bar.encode())?
+    project.stored = put_path(project.stored, "visuals.0.data_roles.value", "\"field:Revenue\"")?
+    let formats = "{\"field:City\":\"@\",\"field:Revenue\":\"0\",\"field:Sales.Amount\":\"0.000\"}"
+    project.stored = put_path(project.stored, "visuals.0.role_formats", formats)?
+    let plan = edited_plan(project, put_path(project.documents, "$BAR_BINDINGS.1.format_string", "\"0.0%\"")?)?
+    assert strictly_equal(plan, put_path(project.stored, "visuals.0.role_formats.field:Revenue", "\"0.0%\"")?)
+}
+
+test "a new order comes first and keeps the rest of the saved query" {
+    let project = migrated_project()?
+    let city = "{\"expression\":${field_reference("City")},\"direction\":\"asc\"}"
+    project.stored = put_path(project.stored, "visuals.0.query.sort_by", "[$city]")?
+    let revenue = ""
+    for item in dv.semantic_authoring.list_items(at_path(project.stored, "visuals.0.query"), "select") {
+        if dv.semantic_authoring.text(item, "alias") == "Revenue" { revenue = dv.semantic_authoring.member(item, "expression").encode() }
+    }
+    let descending = put_path(project.documents, "$BAR_BINDINGS.1.sort_order", "\"desc\"")?
+    let plan = edited_plan(project, descending)?
+    let expected = put_path(project.stored, "visuals.0.query.sort_by", "[{\"expression\":$revenue,\"direction\":\"desc\"},$city]")?
+    assert strictly_equal(plan, expected)
+    let saved = MigratedProject { documents: descending, stored: plan }
+    let ascending = edited_plan(saved, put_path(project.documents, "$BAR_BINDINGS.1.sort_order", "\"asc\"")?)?
+    assert strictly_equal(ascending, put_path(expected, "visuals.0.query.sort_by.0.direction", "\"asc\"")?)
+}
+
+priv fn selected_expression(plan: std.json.Value, alias: str) -> str {
+    for item in dv.semantic_authoring.list_items(at_path(plan, "visuals.0.query"), "select") {
+        if dv.semantic_authoring.text(item, "alias") == alias { return dv.semantic_authoring.member(item, "expression").encode() }
+    }
+    ""
+}
+
+test "a saved order follows the measure that replaces its own" {
+    let project = migrated_project()?
+    let city = "{\"expression\":${field_reference("City")},\"direction\":\"asc\"}"
+    let revenue = selected_expression(project.stored, "Revenue")
+    project.stored = put_path(project.stored, "visuals.0.query.sort_by", "[{\"expression\":$revenue,\"direction\":\"desc\"},$city]")?
+    let changed = put_path(project.documents, "$BAR_BINDINGS.1.field_name", "\"Sales.Amount\"")?
+    let plan = edited_plan(project, put_path(changed, "$BAR_BINDINGS.1.aggregation", "\"sum\"")?)?
+    let amount = selected_expression(plan, "Sales.Amount")
+    assert amount != ""
+    let expected = stored_json("[{\"expression\":$amount,\"direction\":\"desc\"},$city]")?
+    assert strictly_equal(at_path(plan, "visuals.0.query.sort_by"), expected)
+}
+
 test "a new slicer default replaces the saved one" {
     let project = migrated_project()?
     let plan = edited_plan(project, put_path(project.documents, "interaction.pages.0.filters.0.values", "[\"Sur\"]")?)?
@@ -181,6 +294,201 @@ test "a new slicer default replaces the saved one" {
         }
     }
     assert filters == 1
+}
+
+priv const COPY_TARGETS: [str; 3] = [
+    "interaction.pages.0.filters.0.target_visual_ids.99",
+    "interaction.pages.0.cross_filters.0.target_visual_ids.99",
+    "interaction.global_filters.0.target_visual_ids.99",
+]
+
+priv fn with_copy(documents: std.json.Value, position: str, source: str, name: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let copy = at_path(documents, "presentation.pages.0.visuals.$position")
+    copy = put_path(copy, "visual_id", "\"$name\"")?
+    copy = put_path(copy, "title", "\"Copia\"")?
+    copy = put_path(copy, "properties.copied_from", "\"$source\"")?
+    let out = put_path(documents, "presentation.pages.0.visuals.99", copy.encode())?
+    for path in COPY_TARGETS { out = put_path(out, path, "\"$name\"")? }
+    out
+}
+
+priv fn renamed_visual(visual: std.json.Value, name: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    put_path(put_path(visual, "name", "\"$name\"")?, "title", "\"Copia\"")?
+}
+
+test "a copied visual keeps the saved plan of its source" {
+    let project = migrated_project()?
+    let documents = with_copy(project.documents, "0", "bar", "bar-2")?
+    let plan = edited_plan(project, documents)?
+    let bar = at_path(project.stored, "visuals.0")
+    assert identical(plan_visual(plan, "bar"), bar)
+    assert identical(plan_visual(plan, "bar-2"), renamed_visual(bar, "bar-2")?)
+    assert std.text.join(rule_names(plan), ",") == "slicer->bar,highlight,slicer->bar-2,highlight::bar-2->notes"
+    let second = MigratedProject { documents: documents.clone(), stored: plan.clone() }
+    let again = edited_plan(second, with_copy(documents, "4", "bar-2", "bar-3")?)?
+    assert identical(plan_visual(again, "bar-3"), renamed_visual(bar, "bar-3")?)
+    assert identical(plan_visual(again, "bar-2"), plan_visual(plan, "bar-2"))
+}
+
+priv fn with_pasted(documents: std.json.Value, source: str, from: str, to: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let copy = put_path(at_path(documents, "presentation.pages.$source"), "visual_id", "\"$to\"")?
+    copy = put_path(copy, "properties.copied_from", "\"$from\"")?
+    let out = put_path(documents, "presentation.pages.1.visuals.99", copy.encode())?
+    put_path(out, "interaction.global_filters.0.target_visual_ids.99", "\"$to\"")?
+}
+
+test "a visual pasted on another page keeps its saved query there" {
+    let project = migrated_project()?
+    let plan = edited_plan(project, with_pasted(project.documents, "0.visuals.0", "bar", "bar-2")?)?
+    let copy = plan_visual(plan, "bar-2")
+    assert shown_at(copy, "data_roles.detail") == "\"field:City\""
+    assert at_path(copy, "query.filters").len() == 2
+    assert shown_at(copy, "query.filters.1.values") == "[\"Norte\",\"Sur\"]"
+
+    project.documents = put_path(project.documents, "semantic.filters", "[]")?
+    project.documents = put_path(project.documents, "interaction.pages.0.filters", "[]")?
+    let bar = plan_visual(compile_render_plan(parsed_documents(project.documents)?)?, "bar")
+    project.stored = put_path(project.stored, "visuals.0.query.filters", at_path(bar, "query.filters").encode())?
+    let rules: Vec<str> = []
+    for ends in ["bar>notes", "slicer>bar", "detail>bar"] {
+        let parts: Vec<str> = []
+        for part in ends.split(">") { parts.push(part.clone()) }
+        rules.push("{\"name\":\"$ends\",\"source\":\"${parts[0]}\",\"target\":\"${parts[1]}\",\"kind\":\"highlight\",\"data_role\":\"\",\"values\":[]}")
+    }
+    project.stored = put_path(project.stored, "interactions", "[${std.text.join(rules, ",")}]")?
+    let first = with_pasted(project.documents, "0.visuals.0", "bar", "bar-2")?
+    let pasted = edited_plan(project, first)?
+    let expected = put_path(put_path(at_path(project.stored, "visuals.0"), "name", "\"bar-2\"")?, "page", "\"page-2\"")?
+    assert identical(plan_visual(pasted, "bar-2"), expected)
+    assert std.text.join(rule_names(pasted), ",") == "bar>notes,slicer>bar,detail>bar,detail>bar::detail->bar-2"
+
+    let second = with_pasted(first, "1.visuals.1", "bar-2", "bar-3")?
+    let again = edited_plan(MigratedProject { documents: first, stored: pasted }, second)?
+    let last = put_path(second, "presentation.pages", "[${at_path(second, "presentation.pages.1").encode()}]")?
+    last = put_path(last, "interaction.pages", "[]")?
+    last = put_path(last, "interaction.global_filters.0.target_visual_ids", "[\"bar-2\",\"bar-3\"]")?
+    let left = edited_plan(MigratedProject { documents: second, stored: again }, last)?
+    assert identical(plan_visual(left, "bar-2"), expected)
+    assert identical(plan_visual(left, "bar-3"), put_path(expected, "name", "\"bar-3\"")?)
+}
+
+test "a copied page keeps saved plans and its rules to itself" {
+    let project = migrated_project()?
+    let page = at_path(project.documents, "presentation.pages.0")
+    page = put_path(put_path(put_path(page, "page_id", "\"page-3\"")?, "name", "\"page-3\"")?, "display_name", "\"Copia\"")?
+    let position: u64 = 0
+    for visual in dv.semantic_authoring.list_items(page, "visuals") {
+        let source = dv.semantic_authoring.text(visual, "visual_id").to_owned()
+        page = put_path(page, "visuals.$position.visual_id", "\"c-$source\"")?
+        page = put_path(page, "visuals.$position.properties.copied_from", "\"$source\"")?
+        position += 1
+    }
+    let rules = at_path(project.documents, "interaction.pages.0").encode()
+    for id in ["bar", "slicer", "notes", "x", "dr", "t", "n"] { rules = rules.replace("\"$id\"", "\"c-$id\"") }
+    let copied = put_path(stored_json(rules)?, "page_id", "\"page-3\"")?
+    let documents = put_path(project.documents, "presentation.pages.99", page.encode())?
+    documents = put_path(documents, "interaction.pages.99", copied.encode())?
+    documents = put_path(documents, "interaction.global_filters.0.target_visual_ids", "[\"bar\",\"c-bar\"]")?
+    let plan = edited_plan(project, documents)?
+    let expected = put_path(at_path(project.stored, "visuals.0"), "name", "\"c-bar\"")?
+    assert identical(plan_visual(plan, "c-bar"), put_path(expected, "page", "\"page-3\"")?)
+    assert std.text.join(rule_names(plan), ",") == "slicer->bar,highlight,c-slicer->c-bar,highlight::c-bar->c-notes"
+}
+
+priv fn default_rule(source: str, targets: str, behavior: str) -> str {
+    "{\"rule_id\":\"${source}::cross\",\"source_visual_id\":\"$source\",\"behavior\":\"$behavior\",\"target_visual_ids\":$targets}"
+}
+
+priv fn saved_rule(name: str, source: str, target: str, role: str) -> str {
+    "{\"name\":\"$name\",\"source\":\"$source\",\"target\":\"$target\",\"kind\":\"filter\",\"data_role\":\"$role\",\"values\":[]}"
+}
+
+priv fn imported_project() -> MigratedProject fails { dv.service_core.ServiceError, dv.semantic_authoring.Invalid } {
+    let project = migrated_project()?
+    let documents = put_path(project.documents, "interaction.pages.0.filters", "[]")?
+    let slicer = default_rule("slicer", "[\"bar\"]", "filter")
+    let bar = default_rule("bar", "[\"notes\",\"slicer\"]", "filter")
+    documents = put_path(documents, "interaction.pages.0.cross_filters", "[$slicer,$bar]")?
+    let rules: Vec<str> = [
+        saved_rule("slicer->bar", "slicer", "bar", "field:Country"),
+        saved_rule("bar->notes", "bar", "notes", ""),
+        saved_rule("bar->slicer", "bar", "slicer", ""),
+        saved_rule("control", "bar", "notes", "parameter:Metric"),
+        saved_rule("notes->bar", "notes", "bar", ""),
+    ]
+    let stored = put_path(project.stored, "interactions", "[${std.text.join(rules, ",")}]")?
+    MigratedProject { documents, stored }
+}
+
+priv fn rule_ends(plan: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for rule in dv.semantic_authoring.entries(plan, "interactions", []) {
+        let source = dv.semantic_authoring.text(rule, "source")
+        let target = dv.semantic_authoring.text(rule, "target")
+        out.push("$source>$target:${dv.semantic_authoring.text(rule, "data_role")}")
+    }
+    std.text.join(out, ",")
+}
+
+test "turning off a default filter of an import removes the saved one" {
+    let project = imported_project()?
+    let kept = "bar>slicer:,bar>notes:parameter:Metric,notes>bar:"
+    assert rule_ends(edited_plan(project, project.documents)?) == "slicer>bar:field:Country,bar>notes:,$kept"
+    let slicer = default_rule("slicer", "[\"bar\"]", "none")
+    let bar = default_rule("bar", "[\"slicer\"]", "filter")
+    let documents = put_path(project.documents, "interaction.pages.0.cross_filters", "[$slicer,$bar]")?
+    assert rule_ends(edited_plan(project, documents)?) == kept
+}
+
+test "a copy of an imported visual has its own default filters" {
+    let project = imported_project()?
+    let copy = put_path(at_path(project.documents, "presentation.pages.0.visuals.0"), "visual_id", "\"bar-2\"")?
+    copy = put_path(copy, "properties.copied_from", "\"bar\"")?
+    let documents = put_path(project.documents, "presentation.pages.0.visuals.99", copy.encode())?
+    let rules = "interaction.pages.0.cross_filters"
+    documents = put_path(documents, "$rules.0.target_visual_ids", "[\"bar\",\"bar-2\"]")?
+    documents = put_path(documents, "$rules.99", default_rule("bar-2", "[\"notes\",\"slicer\"]", "filter"))?
+    let plan = edited_plan(project, documents)?
+    assert rule_ends(plan).contains("slicer>bar-2:field:Country")
+    assert rule_ends(plan).contains("bar-2>notes:,")
+    let earlier = stored_json(plan.encode().replace("\"bar-2::cross->notes\"", "\"bar->notes::bar-2->notes\""))?
+    let edited = put_path(documents, "$rules.2.behavior", "\"none\"")?
+    for stored in [plan, earlier] {
+        let current = MigratedProject { documents: documents.clone(), stored: stored.clone() }
+        let left = rule_ends(edited_plan(current, edited)?)
+        assert !left.contains("bar-2>notes:,")
+        assert left.contains("bar>notes:,")
+        assert left.contains("slicer>bar-2:field:Country")
+    }
+}
+
+priv fn scoped_filter(documents: std.json.Value, name: str, field: str, scope: str) -> str fails { dv.service_core.ServiceError } {
+    let filter = put_path(at_path(documents, "semantic.filters.0"), "name", "\"$name\"")?
+    filter = put_path(filter, "target.name", "\"$field\"")?
+    let scoped = put_path(filter, "applies_to", "[\"$scope\"]")?
+    scoped.encode()
+}
+
+test "a copied filter in another position keeps the saved plan" {
+    let documents = migrated_project()?.documents
+    let own = scoped_filter(documents, "own", "Región", "visual:bar")?
+    let shared = scoped_filter(documents, "page", "StoreId", "page:page-1")?
+    let copied = scoped_filter(documents, "own_2", "Región", "visual:bar-2")?
+    documents = put_path(documents, "semantic.filters", "[$own,$shared]")?
+    let stored = put_path(compile_render_plan(parsed_documents(documents)?)?, "visuals.0.forecast", "{\"periods\":3}")?
+    let edited = put_path(with_copy(documents, "0", "bar", "bar-2")?, "semantic.filters.99", copied)?
+    let plan = edited_plan(MigratedProject { documents, stored: stored.clone() }, edited)?
+    let bar = at_path(stored, "visuals.0")
+    assert at_path(bar, "query.filters").len() > 1
+    assert identical(plan_visual(plan, "bar-2"), renamed_visual(bar, "bar-2")?)
+}
+
+test "only a new visual inherits and only from the base version" {
+    let project = migrated_project()?
+    let unknown = edited_plan(project, with_copy(project.documents, "0", "elsewhere", "bar-2")?)?
+    assert at_path(plan_visual(unknown, "bar-2"), "data_roles.detail").is_null()
+    let existing = put_path(project.documents, "presentation.pages.1.visuals.0.properties", "{\"copied_from\":\"bar\"}")?
+    assert identical(edited_plan(project, existing)?, project.stored)
 }
 
 test "removed visuals take their rules with them" {

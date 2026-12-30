@@ -33,22 +33,6 @@ impl st::DatasetSnapshotStorage for Storage {
         let data = blocking(move || q::decode_dataset(&dataset, &name)).await?;
         prepared(self.storage.prepare(t, d, data, None).await?)
     }
-    async fn load(
-        &self,
-        t: &str,
-        m: &st::DatasetManifest,
-        name: &str,
-        hash: &str,
-    ) -> ServiceResult<Value> {
-        let manifest = q::manifest_from_dict(m.to_value()?)?;
-        let data = self.storage.load(t, &manifest, name, hash, true).await?;
-        blocking(move || data.encode()).await
-    }
-    async fn normalize_dataset(&self, name: &str, raw: &Value) -> ServiceResult<Value> {
-        let name = name.to_owned();
-        let data = raw.clone();
-        blocking(move || q::decode_dataset(&data, &name)?.encode()).await
-    }
     async fn assert_publication_unfenced(&self, t: &str) -> ServiceResult<()> {
         self.storage.assert_publication_unfenced(t).await
     }

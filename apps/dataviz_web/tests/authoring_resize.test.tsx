@@ -1,15 +1,12 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
-import {
-  VisualAuthoringEditor,
-  addVisual,
-  applyOps,
-  createAuthoringDocument,
-  createVisual,
-  getHeadVersion,
-  loadDraft,
-  materializeVisuals,
-} from '../src/authoring';
+import { createRef } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { addVisual, materializeVisuals } from '../src/authoring/visualOperations';
+import { applyOps, getHeadVersion } from '../src/authoring/versioning';
+import { createAuthoringDocument, createVisual } from '../src/authoring/seed';
+import { loadDraft } from '../src/authoring/storage';
+import { AuthoringCanvas } from '../src/authoring/AuthoringCanvas';
 import { presentationFromIR } from '../src/authoring/presentationBridge';
 
 afterEach(() => {
@@ -124,5 +121,96 @@ describe('Redimensionado de visuales en el canvas', () => {
     const frame = screen.getByRole('button', { name: /Editar Ventas totales/ });
     fireEvent.click(frame);
     expect(resizeHandle('se')).toBeNull();
+  });
+
+  function renderCanvasWithVisuals(visuals: ReturnType<typeof createVisual>[], selectedId: string) {
+    const head = getHeadVersion(createAuthoringDocument());
+    const onResize = vi.fn();
+    render(
+      <AuthoringCanvas
+        canEdit
+        model={head.model}
+        onAdd={vi.fn()}
+        onDeselect={vi.fn()}
+        onMove={vi.fn()}
+        onResize={onResize}
+        onSelect={vi.fn()}
+        onVisualContextMenu={vi.fn()}
+        onZoomChange={vi.fn()}
+        presentation={{ ...head.presentation, visuals }}
+        proposalPreview={false}
+        selectedId={selectedId}
+        viewportRef={createRef<HTMLDivElement>()}
+        zoom={100}
+      />,
+    );
+    return onResize;
+  }
+
+  it.each([
+    { dx: 63, dy: 0, expected: { height: 150, width: 267, x: 200, y: 200 }, guideAxis: 'x', guidePos: '467px', handle: 'e' },
+    { dx: -53, dy: 0, expected: { height: 150, width: 257, x: 143, y: 200 }, guideAxis: 'x', guidePos: '143px', handle: 'w' },
+    { dx: 0, dy: 57, expected: { height: 211, width: 200, x: 200, y: 200 }, guideAxis: 'y', guidePos: '411px', handle: 's' },
+    { dx: 0, dy: -59, expected: { height: 213, width: 200, x: 200, y: 137 }, guideAxis: 'y', guidePos: '137px', handle: 'n' },
+  ] as const)('ajusta el borde $handle al objetivo más cercano y muestra su guía', ({ dx, dy, expected, guideAxis, guidePos, handle }) => {
+    const target = createVisual('bar', 0, { geometry: { height: 150, width: 200, x: 200, y: 200 }, id: 'target' });
+    const reference = createVisual('card', 1, { geometry: { height: 274, width: 324, x: 143, y: 137 }, id: 'ref' });
+    const onResize = renderCanvasWithVisuals([target, reference], target.id);
+
+    const origin = resizeHandle(handle);
+    if (!origin) {throw new Error(`falta el handle ${handle}`);}
+    fireEvent.pointerDown(origin, { button: 0, clientX: 0, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(window, { altKey: false, clientX: dx, clientY: dy, pointerId: 1 });
+
+    const guide = document.querySelector(`.dv-canvas-guide--${guideAxis}`) as HTMLElement | null;
+    expect(guide).not.toBeNull();
+    expect(guideAxis === 'x' ? guide?.style.left : guide?.style.top).toBe(guidePos);
+
+    fireEvent.pointerUp(window, { altKey: false, clientX: dx, clientY: dy, pointerId: 1 });
+    expect(onResize).toHaveBeenCalledOnce();
+    expect(onResize.mock.calls[0][0].geometry).toEqual(expected);
+  });
+
+  it.each([
+    { dx: 23, dy: 0, expected: { height: 150, width: 220, x: 200, y: 200 }, handle: 'e' },
+    { dx: -23, dy: 0, expected: { height: 150, width: 220, x: 180, y: 200 }, handle: 'w' },
+    { dx: 0, dy: -23, expected: { height: 130, width: 200, x: 200, y: 200 }, handle: 's' },
+    { dx: 0, dy: 23, expected: { height: 130, width: 200, x: 200, y: 220 }, handle: 'n' },
+  ] as const)('ajusta el borde $handle a la grilla cuando no hay objetivos cercanos', ({ dx, dy, expected, handle }) => {
+    const target = createVisual('bar', 0, { geometry: { height: 150, width: 200, x: 200, y: 200 }, id: 'target' });
+    const onResize = renderCanvasWithVisuals([target], target.id);
+
+    const origin = resizeHandle(handle);
+    if (!origin) {throw new Error(`falta el handle ${handle}`);}
+    fireEvent.pointerDown(origin, { button: 0, clientX: 0, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(window, { altKey: false, clientX: dx, clientY: dy, pointerId: 1 });
+
+    expect(document.querySelector('.dv-canvas-guide')).toBeNull();
+
+    fireEvent.pointerUp(window, { altKey: false, clientX: dx, clientY: dy, pointerId: 1 });
+    expect(onResize).toHaveBeenCalledOnce();
+    expect(onResize.mock.calls[0][0].geometry).toEqual(expected);
+  });
+
+  it.each([
+    { dx: -119, dy: 0, expected: { height: 150, width: 80, x: 200, y: 200 }, handle: 'e', refGeom: { height: 100, width: 100, x: 276, y: 20 } },
+    { dx: 119, dy: 0, expected: { height: 150, width: 80, x: 320, y: 200 }, handle: 'w', refGeom: { height: 100, width: 100, x: 324, y: 20 } },
+    { dx: 0, dy: -97, expected: { height: 53, width: 200, x: 200, y: 200 }, handle: 's', refGeom: { height: 100, width: 100, x: 20, y: 248 } },
+    { dx: 0, dy: 97, expected: { height: 53, width: 200, x: 200, y: 297 }, handle: 'n', refGeom: { height: 100, width: 100, x: 20, y: 302 } },
+  ] as const)('ignora objetivos en el borde $handle que violarían el tamaño mínimo', ({ dx, dy, expected, handle, refGeom }) => {
+    const target = createVisual('bar', 0, { geometry: { height: 150, width: 200, x: 200, y: 200 }, id: 'target' });
+    const reference = createVisual('card', 1, { geometry: refGeom, id: 'ref' });
+    const onResize = renderCanvasWithVisuals([target, reference], target.id);
+
+    const origin = resizeHandle(handle);
+    if (!origin) {throw new Error(`falta el handle ${handle}`);}
+    fireEvent.pointerDown(origin, { button: 0, clientX: 0, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(window, { altKey: false, clientX: dx, clientY: dy, pointerId: 1 });
+
+    expect(document.querySelector('.dv-canvas-guide')).toBeNull();
+
+    fireEvent.pointerUp(window, { altKey: false, clientX: dx, clientY: dy, pointerId: 1 });
+    expect(onResize).toHaveBeenCalledOnce();
+    expect(onResize.mock.calls[0][0].geometry).toEqual(expected);
   });
 });

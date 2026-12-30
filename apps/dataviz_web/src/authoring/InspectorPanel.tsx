@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import type { VisualSpec } from '../runtime/types';
 import type { Filter, Metric, Operation, PresentationSnapshot, SemanticModel, VisualLayoutSpec } from './types';
 import { modelLabel } from './modelLabel';
 import type { ModelInspectorPaneProps, ModelPaneDraftState } from './modeling/ModelInspectorPane';
@@ -7,11 +8,14 @@ import { tr } from '../uiText';
 const VisualProperties = React.lazy(() => import('./VisualProperties'));
 
 export interface InspectorPanelProps {
+  children?: React.ReactNode;
   canvas: PresentationSnapshot['canvas'];
   hidden?: boolean;
   narrow?: boolean;
   model: SemanticModel;
   selected: VisualLayoutSpec | null;
+  planned?: VisualSpec;
+  isPowerBi?: boolean;
   onAddVisual: (kind: string) => void;
   onUpdateVisual: (visual: VisualLayoutSpec, message: string) => void;
   onAddMetric: (metric: Metric) => void;
@@ -20,7 +24,6 @@ export interface InspectorPanelProps {
   onRemoveFilter: (name: string) => void;
   onApplyModelOperations?: (ops: Operation[], message: string) => void;
   onCollapse?: () => void;
-  loadModelPane?: () => Promise<{ default?: React.ComponentType<ModelInspectorPaneProps>; ModelInspectorPane?: React.ComponentType<ModelInspectorPaneProps> }>;
 }
 
 let cachedModelPane: React.ComponentType<ModelInspectorPaneProps> | null = null;
@@ -110,11 +113,14 @@ const VisualIcon: React.FC<{ kind: string }> = ({ kind }) => (
 );
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
+  children,
   canvas,
   hidden,
   narrow,
   model,
   selected,
+  planned,
+  isPowerBi,
   onAddVisual,
   onUpdateVisual,
   onAddMetric,
@@ -123,7 +129,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onRemoveFilter,
   onApplyModelOperations,
   onCollapse,
-  loadModelPane,
 }) => {
   const [tab, setTab] = useState<'visual' | 'model'>('visual');
   const [filterName, setFilterName] = useState('');
@@ -131,7 +136,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [filterValue, setFilterValue] = useState('Norte');
   const modelDraftRef = useRef<ModelPaneDraftState>({});
   const [ModelPaneComponent, setModelPaneComponent] = useState<React.ComponentType<ModelInspectorPaneProps> | null>(
-    () => (loadModelPane ? null : cachedModelPane),
+    () => cachedModelPane,
   );
   const [modelPaneError, setModelPaneError] = useState('');
   const [modelPaneRetry, setModelPaneRetry] = useState(0);
@@ -140,8 +145,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     if (tab !== 'model' || ModelPaneComponent) {return;}
     let cancelled = false;
     setModelPaneError('');
-    const loader = loadModelPane ?? defaultLoadModelPane;
-    loader()
+    defaultLoadModelPane()
       .then((mod) => {
         if (cancelled) {return;}
         const resolved = mod.default ?? mod.ModelInspectorPane ?? null;
@@ -149,7 +153,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           setModelPaneError(tr('No se pudo cargar el editor de modelo.', 'The model editor could not be loaded.'));
           return;
         }
-        if (!loadModelPane) {cachedModelPane = resolved;}
+        cachedModelPane = resolved;
         setModelPaneComponent(() => resolved);
       })
       .catch((error: unknown) => {
@@ -159,7 +163,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [tab, ModelPaneComponent, loadModelPane, modelPaneRetry]);
+  }, [tab, ModelPaneComponent, modelPaneRetry]);
 
   const fields = tab === 'model' ? model.entities.flatMap((entity) => entity.fields.map((field) => ({
     entity: entity.name,
@@ -230,7 +234,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </section>
           {selected ? (
             <React.Suspense fallback={<p role="status">{tr('Cargando propiedades…', 'Loading properties…')}</p>}>
-              <VisualProperties canvas={canvas} kinds={visualKinds()} model={model} onUpdateVisual={onUpdateVisual} selected={selected} />
+              <VisualProperties canvas={canvas} isPowerBi={isPowerBi} planned={planned} kinds={visualKinds()} model={model} onUpdateVisual={onUpdateVisual} selected={selected} />
+              {children}
             </React.Suspense>
           ) : !narrow && (
             <div className="dv-inspector-empty">

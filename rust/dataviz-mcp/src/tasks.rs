@@ -173,7 +173,7 @@ const GROUPS: &[Group] = &[
         name: "versions",
         title: "Version history",
         access: Access::Read,
-        description: "List versions by cursor, get one version_id or compare version_id with other_version_id across model, presentation and interaction. list_proposals returns submitted change proposals with their status and, once approved, the draft_version_id.",
+        description: "List versions by cursor, get one version_id or compare version_id with other_version_id across model, presentation and interaction. list_proposals returns submitted change proposals with their status and, once approved, the draft_version_id. get_proposal shows what one changes.",
         actions: &[
             action(
                 "list",
@@ -197,6 +197,12 @@ const GROUPS: &[Group] = &[
                 "list_proposals",
                 "list_authoring_proposals",
                 &["project_id"],
+                &[],
+            ),
+            action(
+                "get_proposal",
+                "get_authoring_proposal",
+                &["project_id", "proposal_id"],
                 &[],
             ),
         ],
@@ -570,15 +576,23 @@ const GROUPS: &[Group] = &[
     },
     Group {
         name: "export_dashboard",
-        title: "Export a dashboard definition",
+        title: "Export a dashboard",
         access: Access::Read,
-        description: "Export canonical dashboard JSON without rows. Use section for one model component, or offset and limit for a large file.",
-        actions: &[action(
-            "json",
-            "export_json",
-            &["project_id", "version_id"],
-            &["section", "offset", "limit"],
-        )],
+        description: "Export canonical dashboard JSON without rows. Use section for one model component, or offset and limit for a large file. power_bi prepares a Power BI project (.pbip) with its data in one .zip and returns api_path, where the person downloads it with their DataVIZ session. Tell them next_step and every notice: what the file changes or leaves out.",
+        actions: &[
+            action(
+                "json",
+                "export_json",
+                &["project_id", "version_id"],
+                &["section", "offset", "limit"],
+            ),
+            action(
+                "power_bi",
+                "export_power_bi",
+                &["project_id", "version_id"],
+                &[],
+            ),
+        ],
     },
     Group {
         name: "manage_knowledge",
@@ -1250,6 +1264,17 @@ pub(crate) async fn execute(
                 )
                 .await
         }
+        "get_authoring_proposal" => {
+            let id = field(args, "proposal_id")?;
+            client
+                .get_projected(
+                    token,
+                    &["api", "projects", project, "agent", "proposals"],
+                    &[],
+                    |value| governance::proposal(value, id),
+                )
+                .await
+        }
         "list_connections" | "get_connection" => {
             governance::connections(
                 client,
@@ -1299,6 +1324,25 @@ pub(crate) async fn execute(
             }
             let other = version(client, token, project, field(args, "other_version_id")?).await?;
             Ok(compare(&data, &other))
+        }
+        "export_power_bi" => {
+            client
+                .with_timeout(MAX_LOAD)
+                .request_json(
+                    token,
+                    Method::GET,
+                    &[
+                        "api",
+                        "projects",
+                        project,
+                        "versions",
+                        field(args, "version_id")?,
+                        "power-bi",
+                    ],
+                    &[],
+                    None,
+                )
+                .await
         }
         "upload_source" => {
             let bytes = BASE64_STANDARD

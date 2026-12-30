@@ -1,23 +1,17 @@
 use crate::{Deadline, ErrorKind, IngestError, PROTOCOL_VERSION};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
 pub const JSON_PROTOCOL_VERSION: u8 = 1;
 pub const DEFAULT_MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_MAX_JSON_ROWS: usize = 100_000;
 pub const DEFAULT_MAX_JSON_COLUMNS: usize = 1_024;
-pub const MAX_JSON_COLUMNS_CAP: usize = 4_096;
 pub const DEFAULT_MAX_JSON_CELLS: usize = 2_000_000;
 pub const DEFAULT_MAX_JSON_NODES: usize = 2_000_000;
 pub const DEFAULT_MAX_JSON_DEPTH: usize = 64;
-pub const MAX_JSON_DEPTH_CAP: usize = 128;
 pub const DEFAULT_MAX_JSON_STRING_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_JSON_INT_BITS: usize = 14_284;
 pub const MAX_JSON_INT_DIGITS: usize = 4_300;
 pub const DEFAULT_MAX_JSON_WORK_UNITS: usize = 4_000_000;
-pub const MAX_JSON_WORK_UNITS_CAP: usize = 8_000_000;
 pub const DEFAULT_MAX_JSON_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_JSON_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_JSON_DEADLINE_MS: u64 = 10_000;
@@ -55,147 +49,6 @@ impl Default for JsonLimits {
             deadline_ms: DEFAULT_JSON_DEADLINE_MS,
         }
     }
-}
-
-pub fn parse_json_limits(obj: Option<&Map<String, Value>>) -> Result<JsonLimits, IngestError> {
-    let mut limits = JsonLimits::default();
-    let Some(map) = obj else {
-        return Ok(limits);
-    };
-    for key in map.keys() {
-        if !matches!(
-            key.as_str(),
-            "max_bytes"
-                | "max_rows"
-                | "max_columns"
-                | "max_cells"
-                | "max_nodes"
-                | "max_depth"
-                | "max_string_bytes"
-                | "max_int_bits"
-                | "max_work_units"
-                | "max_memory_bytes"
-                | "max_output_bytes"
-                | "deadline_ms"
-        ) {
-            return Err(IngestError::invalid(
-                "protocol_invalid",
-                "Invalid JSON limits field.",
-            ));
-        }
-    }
-    if let Some(v) = map.get("max_bytes") {
-        let n = parse_usize_limit(v, "Invalid max_bytes.")?;
-        if n == 0 || n > DEFAULT_MAX_JSON_BYTES {
-            return Err(IngestError::budget("byte_budget", "Invalid max_bytes."));
-        }
-        limits.max_bytes = n;
-    }
-    if let Some(v) = map.get("max_rows") {
-        let n = parse_usize_limit(v, "Invalid max_rows.")?;
-        if n > DEFAULT_MAX_JSON_ROWS {
-            return Err(IngestError::budget("row_budget", "Invalid max_rows."));
-        }
-        limits.max_rows = n;
-    }
-    if let Some(v) = map.get("max_columns") {
-        let n = parse_usize_limit(v, "Invalid max_columns.")?;
-        if n == 0 || n > MAX_JSON_COLUMNS_CAP {
-            return Err(IngestError::budget("column_budget", "Invalid max_columns."));
-        }
-        limits.max_columns = n;
-    }
-    if let Some(v) = map.get("max_cells") {
-        let n = parse_usize_limit(v, "Invalid max_cells.")?;
-        if n > DEFAULT_MAX_JSON_CELLS {
-            return Err(IngestError::budget("cell_budget", "Invalid max_cells."));
-        }
-        limits.max_cells = n;
-    }
-    if let Some(v) = map.get("max_nodes") {
-        let n = parse_usize_limit(v, "Invalid max_nodes.")?;
-        if n == 0 || n > DEFAULT_MAX_JSON_NODES {
-            return Err(IngestError::budget("node_budget", "Invalid max_nodes."));
-        }
-        limits.max_nodes = n;
-    }
-    if let Some(v) = map.get("max_depth") {
-        let n = parse_usize_limit(v, "Invalid max_depth.")?;
-        if n == 0 || n > MAX_JSON_DEPTH_CAP {
-            return Err(IngestError::budget("depth_budget", "Invalid max_depth."));
-        }
-        limits.max_depth = n;
-    }
-    if let Some(v) = map.get("max_string_bytes") {
-        let n = parse_usize_limit(v, "Invalid max_string_bytes.")?;
-        if n == 0 || n > DEFAULT_MAX_JSON_BYTES {
-            return Err(IngestError::budget(
-                "string_budget",
-                "Invalid max_string_bytes.",
-            ));
-        }
-        limits.max_string_bytes = n;
-    }
-    if let Some(v) = map.get("max_int_bits") {
-        let n = parse_usize_limit(v, "Invalid max_int_bits.")?;
-        if n == 0 || n > DEFAULT_MAX_JSON_INT_BITS {
-            return Err(IngestError::budget(
-                "int_bit_budget",
-                "Invalid max_int_bits.",
-            ));
-        }
-        limits.max_int_bits = n;
-    }
-    if let Some(v) = map.get("max_work_units") {
-        let n = parse_usize_limit(v, "Invalid max_work_units.")?;
-        if n == 0 || n > MAX_JSON_WORK_UNITS_CAP {
-            return Err(IngestError::budget(
-                "work_budget",
-                "Invalid max_work_units.",
-            ));
-        }
-        limits.max_work_units = n;
-    }
-    if let Some(v) = map.get("max_memory_bytes") {
-        let n = parse_usize_limit(v, "Invalid max_memory_bytes.")?;
-        if !(256..=DEFAULT_MAX_JSON_MEMORY_BYTES).contains(&n) {
-            return Err(IngestError::budget(
-                "memory_budget",
-                "Invalid max_memory_bytes.",
-            ));
-        }
-        limits.max_memory_bytes = n;
-    }
-    if let Some(v) = map.get("max_output_bytes") {
-        let n = parse_usize_limit(v, "Invalid max_output_bytes.")?;
-        if !(128..=DEFAULT_MAX_JSON_OUTPUT_BYTES).contains(&n) {
-            return Err(IngestError::budget(
-                "output_budget",
-                "Invalid max_output_bytes.",
-            ));
-        }
-        limits.max_output_bytes = n;
-    }
-    if let Some(v) = map.get("deadline_ms") {
-        let n = v
-            .as_u64()
-            .ok_or_else(|| IngestError::invalid("protocol_invalid", "Invalid deadline_ms."))?;
-        if n == 0 || n > 30_000 {
-            return Err(IngestError::budget(
-                "deadline_exceeded",
-                "Invalid deadline_ms.",
-            ));
-        }
-        limits.deadline_ms = n;
-    }
-    Ok(limits)
-}
-
-fn parse_usize_limit(value: &Value, msg: &'static str) -> Result<usize, IngestError> {
-    value
-        .as_u64()
-        .and_then(|x| usize::try_from(x).ok())
-        .ok_or_else(|| IngestError::invalid("protocol_invalid", msg))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1630,30 +1483,4 @@ pub fn prepare_json_response(
 
     push_resp_bytes(&mut out, b"]}", max_out)?;
     Ok(out)
-}
-
-pub fn decode_json_body_base64(
-    value: Option<&Value>,
-    max_bytes: usize,
-) -> Result<Vec<u8>, IngestError> {
-    let encoded = value
-        .and_then(Value::as_str)
-        .ok_or_else(|| IngestError::invalid("protocol_invalid", "Missing body_base64."))?;
-    let max_encoded_len = max_bytes.div_ceil(3) * 4;
-    if encoded.len() > max_encoded_len {
-        return Err(IngestError::budget(
-            "byte_budget",
-            "JSON exceeds the import byte budget.",
-        ));
-    }
-    let decoded = STANDARD
-        .decode(encoded.as_bytes())
-        .map_err(|_| IngestError::invalid("protocol_invalid", "Invalid body_base64."))?;
-    if decoded.len() > max_bytes {
-        return Err(IngestError::budget(
-            "byte_budget",
-            "JSON exceeds the import byte budget.",
-        ));
-    }
-    Ok(decoded)
 }

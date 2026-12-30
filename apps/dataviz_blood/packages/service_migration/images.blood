@@ -249,11 +249,37 @@ priv fn visit_image_visual(mut resources: ImageResources, mut node: SourceNode) 
     node.raw_payload = .Some(with_member(raw, "dashboard_image", image_reference(mut resources, wanted)?))
 }
 
+priv fn visit_page(mut resources: ImageResources, mut node: SourceNode) needs { ArchiveReader, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let .Some(stored) = node.raw_payload.clone() else { return }
+    let raw = without_member(stored, "page_pictures")
+    let pictures = Members.new()
+    let found = false
+    for key in ["background", "outspace"] {
+        let declared = if has_member(raw, "pbix_page_images") {
+            reach(raw, ["pbix_page_images", key.clone()])
+        } else {
+            member(properties_of(member(raw, "objects"), key), "image")
+        }
+        let image = if has_member(declared, "image") { member(declared, "image") } else { declared }
+        let url = member(image, "url")
+        if url.is_null() || reach(url, ["expr", "Literal", "Value"]).as_str() == .Some("''") { continue }
+        let item = reach(url, ["expr", "ResourcePackageItem"])
+        let name = text_of(item, "ItemName")
+        if text_of(item, "PackageName") != "RegisteredResources" || name.contains("/") { name = "" }
+        let wanted = ImageUse { name: "Report/$IMAGE_RESOURCES$name", alt: "", fit: image_literal(member(image, "scaling")), link: "" }
+        pictures.push(key, image_reference(mut resources, wanted)?)
+        found = true
+    }
+    node.raw_payload = .Some(if found { with_member(raw, "page_pictures", pictures.finish()) } else { raw })
+}
+
 priv fn visit_images(mut resources: ImageResources, mut node: SourceNode, tableau: bool) needs { ArchiveReader, std.sys.Fs } fails { dv.service_core.ServiceError } {
     if tableau && node.kind == "layout_zone" {
         visit_zone(mut resources, mut node)?
     } else if !tableau && node.kind == "visual" && text_of(node.attributes, "visual_type") == "image" {
         visit_image_visual(mut resources, mut node)?
+    } else if !tableau && node.kind == "page" {
+        visit_page(mut resources, mut node)?
     }
     for i in 0..node.children.len() { visit_images(mut resources, mut node.children[i], tableau)? }
 }
@@ -270,16 +296,66 @@ priv fn resolve_images(mut document: SourceAst, path: str) -> std.BTreeMap<str, 
     resources.images.clone()
 }
 
-priv fn referenced_images(images: std.BTreeMap<str, Vec<u8>>, presentation: std.json.Value) -> std.BTreeMap<str, Vec<u8>> {
-    let out = std.BTreeMap.new<str, Vec<u8>>()
-    if images.is_empty() { return out }
+pub fn used_images(presentation: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
     for page in items_of(presentation, "pages") {
-        for visual in items_of(page, "visuals") {
-            let sha256 = reach(visual, ["properties", "image", "sha256"]).as_str() ?? continue
-            if images.get_cloned(sha256) is .Some(content) { out.insert(sha256, content.clone()) }
+        let holders = items_of(page, "visuals")
+        holders.push(page.clone())
+        for holder in holders {
+            let sha256 = reach(holder, ["properties", "image", "sha256"]).as_str() ?? continue
+            if !out.contains(sha256) { out.push(sha256.clone()) }
         }
     }
     out
+}
+
+priv fn referenced_images(images: std.BTreeMap<str, Vec<u8>>, presentation: std.json.Value) -> std.BTreeMap<str, Vec<u8>> {
+    let out = std.BTreeMap.new<str, Vec<u8>>()
+    if images.is_empty() { return out }
+    for sha256 in used_images(presentation) {
+        if images.get_cloned(sha256) is .Some(content) { out.insert(sha256.clone(), content.clone()) }
+    }
+    out
+}
+
+pub fn exported_images(files: Vec<PbipFile>, images: std.BTreeMap<str, Vec<u8>>) -> Vec<StagedFile> {
+    let out: Vec<StagedFile> = []
+    if images.is_empty() { return out }
+    let ending = "definition/report.json"
+    for file in files {
+        if !file.relative_path.ends_with(ending) { continue }
+        let .Ok(document) = (try parse_json(file.content)) else { continue }
+        let report = file.relative_path[0..file.relative_path.len() - ending.len()].clone()
+        for item in items_of(first_of(member(document, "resourcePackages")), "items") {
+            let name = text_of(item, "path")
+            let digest = name.split(".")[0].clone()
+            if images.get_cloned(digest) is .Some(content) { out.push(StagedFile { path: "$report$IMAGE_RESOURCES$name", content }) }
+        }
+    }
+    out
+}
+
+test "page pictures stay with the presentation that uses them" {
+    let images = std.BTreeMap.new<str, Vec<u8>>()
+    for name in ["aa", "bb", "cc"] { images.insert(name.clone(), std.slice.to_vec(std.bytes.of_str(name))) }
+    let presentation = parse_json(r#"{"pages":[{"properties":{"image":{"sha256":"aa"}},"visuals":[{"properties":{"image":{"sha256":"bb"}}}]}]}"#)?
+    let kept = referenced_images(images, presentation)
+    assert kept.contains("aa") && kept.contains("bb") && !kept.contains("cc")
+}
+
+test "exported pictures sit where the report expects them" {
+    let images = std.BTreeMap.new<str, Vec<u8>>()
+    images.insert("aa", std.slice.to_vec(std.bytes.of_str("logo")))
+    images.insert("bb", std.slice.to_vec(std.bytes.of_str("unused")))
+    let report = r#"{"resourcePackages":[{"items":[{"path":"aa.png"},{"path":"cc.png"}]}]}"#
+    let files: Vec<PbipFile> = [
+        PbipFile { relative_path: "m.Report/definition/report.json", content: report.clone() },
+        PbipFile { relative_path: "m.Report/definition/version.json", content: report },
+    ]
+    let found = exported_images(files, images)
+    assert found.len() == 1
+    assert found[0].path == "m.Report/StaticResources/RegisteredResources/aa.png"
+    assert found[0].content == std.slice.to_vec(std.bytes.of_str("logo"))
 }
 
 test "project resources come from the report its manifest names" {

@@ -1,0 +1,123 @@
+namespace dv.pbip_exporter
+
+priv const DAX_WORDS: [str; 50] = [
+    "and", "asc", "binary", "blanks", "boolean", "both", "by", "currency", "datetime", "day", "decimal", "default",
+    "dense", "desc", "double", "false", "first", "hour", "in", "integer", "keep", "last", "minute", "month", "monday",
+    "none", "not", "oneway", "oneway_leftfiltersright", "oneway_rightfiltersleft", "or", "order", "quarter", "reset",
+    "return", "second", "skip", "start", "at", "string", "text", "true", "var", "variant", "week", "year",
+    "alphabetical", "abs", "rel", "int64",
+]
+
+pub struct KnownNames {
+    columns: Names
+    tables: std.BTreeMap<str, Vec<str>>
+    measures: Names
+}
+
+pub fn KnownNames.new(model: SemanticModel) -> KnownNames {
+    let columns = Names.new()
+    let tables = std.BTreeMap.new<str, Vec<str>>()
+    for entity in model.entities {
+        let table = dv.pycompat.casefold(entity.name)
+        let listed = tables.remove(table) ?? []
+        for field in entity.fields {
+            let name = dv.pycompat.casefold(field.name)
+            let _ = columns.claim(pair_key(table, name))
+            listed.push(name)
+        }
+        tables.insert(table, listed)
+    }
+    let measures = Names.new()
+    for metric in model.metrics { let _ = measures.claim(dv.pycompat.casefold(metric.name)) }
+    for parameter in model.parameters { let _ = measures.claim(dv.pycompat.casefold(parameter.name)) }
+    KnownNames { columns, tables, measures }
+}
+
+pub fn KnownNames.is_broken(known: KnownNames, formula: Expression, own_table: str) -> bool {
+    if formula.kind != "opaque" { return false }
+    let .Some(dax) = formula.value.as_str() else { return false }
+    !known.resolves(dax, own_table)
+}
+
+priv fn KnownNames.holds(known: KnownNames, tokens: Vec<dv.pbip_dax.Token>, at: u64) -> bool {
+    if !known.tables.contains(tokens[at].name) { return false }
+    if at + 1 >= tokens.len() || tokens[at + 1].kind != dv.pbip_dax.TokenKind.Bracket { return true }
+    known.columns.seen.contains(pair_key(tokens[at].name, tokens[at + 1].name)) || known.measures.seen.contains(tokens[at + 1].name)
+}
+
+priv fn KnownNames.resolves(known: KnownNames, dax: str, own_table: str) -> bool {
+    let .Some(tokens) = dv.pbip_dax.tokenize(dax) else { return false }
+    let declared = Names.new()
+    let local = Names.new()
+    for name in known.tables.get_cloned(dv.pycompat.casefold(own_table)) ?? [] { let _ = local.claim(name) }
+    for at in 0..tokens.len() {
+        if at > 0 && dv.pbip_dax.is_token(tokens, at - 1, .Word, "var") { let _ = declared.claim(tokens[at].name) }
+        match tokens[at].kind {
+            .Text => { let _ = local.claim(tokens[at].name) }
+            .Table | .Word => for name in known.tables.get_cloned(tokens[at].name) ?? [] { let _ = local.claim(name) }
+            _ => {}
+        }
+    }
+    for at in 0..tokens.len() {
+        let is_known = match tokens[at].kind {
+            .Table => known.holds(tokens, at),
+            .Word => known.knows_word(tokens, at, declared),
+            .Bracket => known.knows_column(tokens, at, declared, local),
+            _ => true,
+        }
+        if !is_known { return false }
+    }
+    true
+}
+
+priv fn KnownNames.knows_word(known: KnownNames, tokens: Vec<dv.pbip_dax.Token>, at: u64, declared: Names) -> bool {
+    let name = tokens[at].name.clone()
+    if dv.pbip_dax.is_token(tokens, at + 1, .Symbol, "(") || declared.seen.contains(name) || known.holds(tokens, at) { return true }
+    if at > 0 && tokens[at - 1].end == tokens[at].start && is_digits(tokens[at - 1].name) { return true }
+    for word in DAX_WORDS { if word == name { return true } }
+    false
+}
+
+priv fn KnownNames.knows_column(known: KnownNames, tokens: Vec<dv.pbip_dax.Token>, at: u64, declared: Names, local: Names) -> bool {
+    let name = tokens[at].name.clone()
+    if at > 0 {
+        let before = tokens[at - 1].clone()
+        if dv.pbip_dax.is_token(tokens, at - 1, .Symbol, ".") { return false }
+        if before.kind == dv.pbip_dax.TokenKind.Table { return true }
+        if before.kind == dv.pbip_dax.TokenKind.Word && (declared.seen.contains(before.name) || known.tables.contains(before.name)) { return true }
+    }
+    known.measures.seen.contains(name) || local.seen.contains(name) || is_made_by_a_function(name)
+}
+
+priv fn is_digits(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn is_made_by_a_function(name: str) -> bool {
+    name == "date" || (name.starts_with("value") && is_digits(name[5..].clone()))
+}
+
+test "a formula is kept only when every name exists" {
+    let model = SemanticModel {
+        schema_version: "", name: "m", relationships: [], parameters: [], filters: [], rls_expressions: [],
+        entities: [
+            Entity { name: "Sales", fields: [Field { name: "Amount" }, Field { name: "A]b" }] },
+            Entity { name: "Date", fields: [Field { name: "Day" }] },
+        ],
+        metrics: [Metric { name: "Total", expression: Expression { kind: "literal" }, entity: "", data_type: "", format_string: "", hidden: false }],
+    }
+    let known = KnownNames.new(model)
+    for dax in [
+        "SUM(Sales[Amount]) + 'sales'[A]]b] * 1e5 // Gone[x]",
+        "VAR t = ADDCOLUMNS(VALUES('Date'[Day]), \"x\", [Total]) RETURN MAXX(t, [x]) + COUNTROWS(t)",
+        "CALCULATE([Total], DATEADD('Date'[Day], -1, MONTH), Sales)",
+        "SUMX({1, 2}, [Value]) + SUMX(CALENDAR(1, 2), [Date]) + Sales[Total]",
+        "IF([Total] > 0, \"Gone\", BLANK()) && TRUE",
+    ] { assert known.resolves(dax, "") }
+    for dax in [
+        "SUM(Gone[Amount])", "SUM(Sales[Gone])", "COUNTROWS('Gone')", "COUNTROWS(Gone)", "[Gone]", "[Day]", "SUM('Date'[Day].[Month])",
+        "VAR x = 1 RETURN [Gone] + x", "\"open",
+    ] { assert !known.resolves(dax, "") }
+    assert known.resolves("[Amount] * 2", "Sales")
+}

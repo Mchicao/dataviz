@@ -4,8 +4,9 @@ import type { VisualProps } from './types';
 import { withRowTotals } from './RowTotals';
 import { roleFormat } from './data';
 import { truncateLabel } from './axisDensity';
+import { axisOrder } from './axisOrder';
 import {
-  AXIS_TEXT, ChartFrame, EmptyVisual, chartSummary, compactCategoryLabels, dateOrder, formatAxis, formatDetail, maxOf, minOf, roleColumn, roleLabel, tr, useVisualMeta,
+  AXIS_TEXT, ChartFrame, EmptyVisual, chartSummary, compactCategoryLabels, formatAxis, formatDetail, maxOf, minOf, roleColumn, roleLabel, tr, useVisualMeta,
 } from './chartPrimitives';
 import {
   MUTED_OPACITY, RowTicks, familyRole, familyRoles, inkOn, isBlank, isField, isMeasure, isNumber, labelGutter, markSelection, measureRole, textOf,
@@ -15,15 +16,26 @@ import { MeasureColorLegend, measureColor, measureShade } from './measureColor';
 const HEADER_CHARS = 16;
 const SLANT = (38 * Math.PI) / 180;
 
-function inOrder(columns: Scalar[][], count: number): { keys: string[]; names: string[]; rows: Map<string, number> } {
+function inOrder(visual: InterpretedVisual, roles: InterpretedRole[], count: number): { keys: string[]; names: string[]; rows: Map<string, number> } {
+  const columns = roles.map(roleColumn);
   const rows = new Map<string, number>();
   const keys = Array.from({ length: count }, (_, row) => columns.map((column) => textOf(column[row])).join(' / '));
   for (const [row, key] of keys.entries()) {
     if (!rows.has(key)) {rows.set(key, row);}
   }
   const names = [...rows.keys()];
-  const order = columns.length === 1 ? dateOrder(names.map((name) => columns[0][rows.get(name) ?? 0] ?? null)) : names.map((_, index) => index);
-  return { keys, names: order.map((index) => names[index]), rows };
+  const arrange = (members: string[], level: number): string[] => {
+    if (level >= columns.length || members.length < 2) {return members;}
+    const groups = new Map<Scalar, string[]>();
+    for (const name of members) {
+      const value = columns[level][rows.get(name) ?? 0] ?? null;
+      const group = groups.get(value);
+      if (group) {group.push(name);} else {groups.set(value, [name]);}
+    }
+    const values = [...groups.keys()];
+    return axisOrder(visual, roles[level].ref, values).flatMap((index) => arrange(groups.get(values[index]) ?? [], level + 1));
+  };
+  return { keys, names: arrange(names, 0), rows };
 }
 
 function heatmapRoles(visual: InterpretedVisual) {
@@ -60,8 +72,8 @@ const HeatmapPlot: React.FC<VisualProps> = (props) => {
     return <EmptyVisual className="dv-heatmap" ref={frame.ref} sid={sid} title={title} typeScale={typeScale} />;
   }
 
-  const lines = inOrder(rowRoles.map(roleColumn), count);
-  const headers = inOrder(columnRoles.map(roleColumn), count);
+  const lines = inOrder(visual, rowRoles, count);
+  const headers = inOrder(visual, columnRoles, count);
   const members = new Map<string, number[]>();
   for (let row = 0; row < count; row += 1) {
     const key = JSON.stringify([lines.keys[row], headers.keys[row]]);
@@ -85,7 +97,7 @@ const HeatmapPlot: React.FC<VisualProps> = (props) => {
   }));
   const numbers = cells.flatMap((cell) => (cell.value === null ? [] : [cell.value]));
   const [min, max] = [minOf(numbers, numbers[0] ?? 0), maxOf(numbers, numbers[0] ?? 0)];
-  const { shade } = measureShade(min, max);
+  const { shade } = measureShade(min, max, visual.look?.color_scale);
   const tint = measureColor(shadeRole, visual);
 
   const shadeRef = shadeRole?.ref ?? '';
@@ -134,7 +146,7 @@ const HeatmapPlot: React.FC<VisualProps> = (props) => {
       {cells.map((cell) => {
         const x = left + cell.column * cellWidth;
         const y = top + cell.line * cellHeight;
-        const fill = cell.value === null ? undefined : shade(cell.value);
+        const fill = tint?.members ? tint.fillAt(cell.row) : cell.value === null ? undefined : shade(cell.value);
         const text = [cell.exact, cell.short].find((candidate) => candidate.length * textSize * 0.56 + 4 <= cellWidth);
         const name = [rowRoles.length > 0 && cell.rowKey, columnRoles.length > 0 && cell.columnKey].filter(Boolean).join(' / ');
         const facts = [
@@ -152,7 +164,7 @@ const HeatmapPlot: React.FC<VisualProps> = (props) => {
               width={Math.max(1, cellWidth - 1)}
               x={x}
               y={y}
-              {...selection.attrs(selectRole, cell.row, name)}
+              {...selection.attrs(selectRole, cell.row, name, true, { x: cell.column, y: cell.line })}
             >
               <title>{`${name}: ${facts}`}</title>
             </rect>

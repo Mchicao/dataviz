@@ -172,6 +172,21 @@ impl CheckpointWriter for LeasedCheckpoint<'_> {
     }
 }
 
+fn report_expired_jobs((_, failed): (u64, u64), report: impl FnOnce(u64)) {
+    if failed > 0 {
+        report(failed);
+    }
+}
+
+#[test]
+fn only_expired_final_attempts_raise_an_alert() {
+    let mut counts = Vec::new();
+    for recovered in [(0, 0), (3, 0), (3, 2)] {
+        report_expired_jobs(recovered, |failed| counts.push(failed));
+    }
+    assert_eq!(counts, [2]);
+}
+
 pub struct ProductionWorker {
     store: Arc<dyn DurableJobStore>,
     handler: Arc<dyn JobHandler>,
@@ -198,7 +213,12 @@ impl ProductionWorker {
     }
 
     pub async fn run_once(&self, tenant_id: &str) -> Result<Option<Job>, JobFailure> {
-        self.store.recover_expired_jobs(tenant_id).await?;
+        report_expired_jobs(
+            self.store.recover_expired_jobs(tenant_id).await?,
+            |failed| {
+                tracing::error!(failed, "job_retry_budget_exhausted");
+            },
+        );
         let Some((job, token)) = self.store.claim_job(tenant_id, self.lease_seconds).await? else {
             return Ok(None);
         };
@@ -280,26 +300,15 @@ impl ProductionWorker {
             }
             JobFailure::Service(error) => error,
         };
-        if is_unexpected(&error) {
+        let unexpected = is_unexpected(&error);
+        if unexpected {
             tracing::error!(
                 tenant = tenant_id,
                 job = %job.id,
                 correlation_id = %error.correlation_id,
                 "job_failed"
             );
-            self.store
-                .fail_job(
-                    tenant_id,
-                    &job.id,
-                    token,
-                    "INTERNAL_JOB_ERROR",
-                    "The job failed unexpectedly.",
-                    true,
-                )
-                .await?;
-            return Ok(());
-        }
-        if error.status >= 500 {
+        } else if error.status >= 500 {
             tracing::error!(
                 tenant = tenant_id,
                 job = %job.id,
@@ -318,16 +327,20 @@ impl ProductionWorker {
                 "job_failed_sanitized"
             );
         }
-        self.store
-            .fail_job(
-                tenant_id,
-                &job.id,
-                token,
-                &error.code,
-                &error.message,
-                false,
-            )
-            .await?;
+        let (code, message): (&str, &str) = if unexpected {
+            ("INTERNAL_JOB_ERROR", "The job failed unexpectedly.")
+        } else {
+            (&error.code, &error.message)
+        };
+        if !self
+            .store
+            .fail_job(tenant_id, &job.id, token, code, message, unexpected)
+            .await?
+        {
+            return Err(JobFailure::LeaseLost(
+                "Job lease was lost while recording failure",
+            ));
+        }
         Ok(())
     }
 }

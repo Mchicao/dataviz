@@ -13,21 +13,20 @@ pub const MAX_DEPTH: usize = 32;
 pub const MAX_FILES: usize = 4_096;
 pub const MAX_FILE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 16_384;
+pub const MAX_ERRORS: usize = 1_000;
 
 static DECLARATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"^[\s\x1f]*(measure|column)[\s\x1f]+(?:'([^']+)'|"([^"]+)"|([^\s\x1f=]+))(?:[\s\x1f]*=[\s\x1f]*(.*))?$"#,
+        r#"^[\s\x1f]*(measure|column)[\s\x1f]+(?:'((?:[^']|'')+)'|"([^"]+)"|([^\s\x1f=]+))(?:[\s\x1f]*=[\s\x1f]*(.*))?$"#,
     )
     .unwrap()
 });
 
 static TABLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^table[\s\x1f]+(?:'([^']+)'|"([^"]+)"|(.+))$"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"^table[\s\x1f]+(?:'((?:[^']|'')+)'|"([^"]+)"|(.+))$"#).unwrap());
 
 static QUALIFIED_REF_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:'([^']+)'|([A-Za-z_][\p{L}\p{N}_]*))\[([^\]]+)\]").unwrap());
-
-static UNQUALIFIED_REF_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]+)\]").unwrap());
 
 static RELATIONSHIP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^relationship[\s\x1f]+(.+)$").unwrap());
@@ -351,33 +350,38 @@ fn parse_tables(table_files: &[InputFile]) -> OrderedMap<OrderedMap<String>> {
     let mut tables = OrderedMap::new();
     for file in table_files {
         let lines = py_splitlines(&file.content);
-        let Some(&first) = lines.first() else {
+        let Some((header_idx, header_line)) = lines.iter().enumerate().find(|(_, line)| {
+            let trimmed = py_strip(line);
+            !trimmed.is_empty() && !trimmed.starts_with("///")
+        }) else {
             continue;
         };
-        let Some(table_caps) = TABLE_RE.captures(py_strip(first)) else {
+        let Some(table_caps) = TABLE_RE.captures(py_strip(header_line)) else {
             continue;
         };
-        let raw_table = table_caps
-            .get(1)
-            .or_else(|| table_caps.get(2))
-            .or_else(|| table_caps.get(3))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-        let table = py_strip(raw_table).to_string();
+        let raw_table = if let Some(single) = table_caps.get(1) {
+            single.as_str().replace("''", "'")
+        } else if let Some(other) = table_caps.get(2).or_else(|| table_caps.get(3)) {
+            other.as_str().to_owned()
+        } else {
+            String::new()
+        };
+        let table = py_strip(&raw_table).to_string();
         let mut objects = OrderedMap::new();
-        let mut index = 1usize;
+        let mut index = header_idx + 1;
         while index < lines.len() {
             let Some(caps) = DECLARATION_RE.captures(lines[index]) else {
                 index += 1;
                 continue;
             };
-            let raw_name = caps
-                .get(2)
-                .or_else(|| caps.get(3))
-                .or_else(|| caps.get(4))
-                .map(|m| m.as_str())
-                .unwrap_or("");
-            let name = py_strip(raw_name).to_string();
+            let raw_name = if let Some(single) = caps.get(2) {
+                single.as_str().replace("''", "'")
+            } else if let Some(other) = caps.get(3).or_else(|| caps.get(4)) {
+                other.as_str().to_owned()
+            } else {
+                String::new()
+            };
+            let name = py_strip(&raw_name).to_string();
             let mut expression_lines: Vec<&str> = Vec::new();
             if let Some(expr_match) = caps.get(5) {
                 expression_lines.push(expr_match.as_str());
@@ -414,6 +418,63 @@ fn parse_tables(table_files: &[InputFile]) -> OrderedMap<OrderedMap<String>> {
     tables
 }
 
+fn unquote_tmdl_ident(raw: &str) -> String {
+    let trimmed = py_strip(raw);
+    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].replace("''", "'")
+    } else if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].to_owned()
+    } else {
+        trimmed.trim_matches(['\'', '"']).to_owned()
+    }
+}
+
+fn split_qualified_endpoint(raw: &str) -> Option<(String, String)> {
+    let trimmed = py_strip(raw);
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let (table, dot_pos) = if bytes[0] == b'\'' {
+        let mut i = 1usize;
+        let mut end = None;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                end = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let close = end?;
+        if close + 1 >= bytes.len() || bytes[close + 1] != b'.' {
+            return None;
+        }
+        (trimmed[1..close].replace("''", "'"), close + 1)
+    } else if bytes[0] == b'"' {
+        let close = 1 + trimmed[1..].find('"')?;
+        if close + 1 >= bytes.len() || bytes[close + 1] != b'.' {
+            return None;
+        }
+        (trimmed[1..close].to_owned(), close + 1)
+    } else {
+        let dot = trimmed.find('.')?;
+        (py_strip(&trimmed[..dot]).to_owned(), dot)
+    };
+    let col_raw = py_strip(&trimmed[dot_pos + 1..]);
+    if table.is_empty() || col_raw.is_empty() {
+        return None;
+    }
+    let column = unquote_tmdl_ident(col_raw);
+    if column.is_empty() {
+        return None;
+    }
+    Some((table, column))
+}
+
 fn parse_relationships(all_tmdl_files: &[InputFile]) -> Vec<Relationship> {
     let mut relationships: Vec<Relationship> = Vec::new();
     for file in all_tmdl_files {
@@ -440,12 +501,30 @@ fn parse_relationships(all_tmdl_files: &[InputFile]) -> Vec<Relationship> {
             if let Some(idx) = current
                 && let Some((key, value)) = line.split_once(':')
             {
-                let cleaned = py_strip(value).trim_matches(['\'', '"']).to_string();
+                let raw_value = py_strip(value);
                 match key {
-                    "fromTable" => relationships[idx].from_table = cleaned,
-                    "fromColumn" => relationships[idx].from_column = cleaned,
-                    "toTable" => relationships[idx].to_table = cleaned,
-                    "toColumn" => relationships[idx].to_column = cleaned,
+                    "fromTable" => relationships[idx].from_table = unquote_tmdl_ident(raw_value),
+                    "fromColumn" => {
+                        if relationships[idx].from_table.is_empty()
+                            && let Some((table, col)) = split_qualified_endpoint(raw_value)
+                        {
+                            relationships[idx].from_table = table;
+                            relationships[idx].from_column = col;
+                        } else {
+                            relationships[idx].from_column = unquote_tmdl_ident(raw_value);
+                        }
+                    }
+                    "toTable" => relationships[idx].to_table = unquote_tmdl_ident(raw_value),
+                    "toColumn" => {
+                        if relationships[idx].to_table.is_empty()
+                            && let Some((table, col)) = split_qualified_endpoint(raw_value)
+                        {
+                            relationships[idx].to_table = table;
+                            relationships[idx].to_column = col;
+                        } else {
+                            relationships[idx].to_column = unquote_tmdl_ident(raw_value);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -538,6 +617,14 @@ fn parse_file_list(value: &Value) -> Result<Vec<InputFile>, &'static str> {
     Ok(files)
 }
 
+fn push_bounded_error(errors: &mut Vec<Value>, omitted: &mut usize, error: Value) {
+    if errors.len() < MAX_ERRORS {
+        errors.push(error);
+    } else {
+        *omitted += 1;
+    }
+}
+
 fn audit_model(
     semantic_model_count: usize,
     model_path: &str,
@@ -567,6 +654,7 @@ fn audit_model(
     let mut graph: HashMap<String, HashSet<String>> = HashMap::new();
     let mut reference_count = 0usize;
     let mut errors: Vec<Value> = Vec::new();
+    let mut omitted_errors = 0usize;
 
     for (table, objects) in tables.iter() {
         for (name, expression) in objects.iter() {
@@ -592,24 +680,35 @@ fn audit_model(
                     .get(target_table)
                     .is_some_and(|objs| objs.contains_key(target_name));
                 if !exists {
-                    errors.push(json!({
-                        "code": "MISSING_QUALIFIED_REFERENCE",
-                        "source": source,
-                        "target": target,
-                    }));
+                    push_bounded_error(
+                        &mut errors,
+                        &mut omitted_errors,
+                        json!({
+                            "code": "MISSING_QUALIFIED_REFERENCE",
+                            "source": source,
+                            "target": target,
+                        }),
+                    );
                 } else {
                     graph.entry(source.clone()).or_default().insert(target);
                 }
             }
 
+            let search_bytes = searchable.as_bytes();
+            let mut covered = 0usize;
             let mut pos = 0usize;
-            while pos < searchable.len() {
-                let Some(caps) = UNQUALIFIED_REF_RE.captures_at(&searchable, pos) else {
+            while pos < search_bytes.len() {
+                let Some(rel_start) = searchable[pos..].find('[') else {
                     break;
                 };
-                let full = caps.get(0).unwrap();
-                let start = full.start();
-                let end = full.end();
+                let start = pos + rel_start;
+                if start + 1 >= search_bytes.len() {
+                    break;
+                }
+                if search_bytes[start + 1] == b']' {
+                    pos = start + 1;
+                    continue;
+                }
                 let prev = searchable[..start].chars().next_back();
                 let blocked =
                     matches!(prev, Some(ch) if ch == '\'' || ch == ']' || is_py_word_char(ch));
@@ -617,15 +716,19 @@ fn audit_model(
                     pos = start + 1;
                     continue;
                 }
-                pos = end;
-                if qualified_spans
-                    .iter()
-                    .any(|&(q_start, q_end)| q_start <= start && start < q_end)
-                {
+                let Some(rel_close) = searchable[start + 1..].find(']') else {
+                    break;
+                };
+                let close = start + 1 + rel_close;
+                pos = close + 1;
+                while covered < qualified_spans.len() && qualified_spans[covered].1 <= start {
+                    covered += 1;
+                }
+                if covered < qualified_spans.len() && qualified_spans[covered].0 <= start {
                     continue;
                 }
                 reference_count += 1;
-                let target_name = caps.get(1).unwrap().as_str();
+                let target_name = &searchable[start + 1..close];
                 let candidate = if objects.contains_key(target_name) {
                     Some(table)
                 } else if let Some(locs) = object_locations.get(target_name)
@@ -641,11 +744,15 @@ fn audit_model(
                         .or_default()
                         .insert(format!("{cand_table}.{target_name}"));
                 } else {
-                    errors.push(json!({
-                        "code": "MISSING_UNQUALIFIED_REFERENCE",
-                        "source": source,
-                        "target": target_name,
-                    }));
+                    push_bounded_error(
+                        &mut errors,
+                        &mut omitted_errors,
+                        json!({
+                            "code": "MISSING_UNQUALIFIED_REFERENCE",
+                            "source": source,
+                            "target": target_name,
+                        }),
+                    );
                 }
             }
         }
@@ -661,13 +768,30 @@ fn audit_model(
                 .get(table.as_str())
                 .is_some_and(|objs| objs.contains_key(column.as_str()));
             if !valid {
-                errors.push(json!({
-                    "code": "INVALID_RELATIONSHIP_ENDPOINT",
-                    "relationship": relationship.id,
-                    "target": format!("{table}.{column}"),
-                }));
+                push_bounded_error(
+                    &mut errors,
+                    &mut omitted_errors,
+                    json!({
+                        "code": "INVALID_RELATIONSHIP_ENDPOINT",
+                        "relationship": relationship.id,
+                        "target": format!("{table}.{column}"),
+                    }),
+                );
             }
         }
+    }
+
+    let total_objects: usize = tables.iter().map(|(_, objs)| objs.len()).sum();
+    if tables.len() == 0 {
+        errors.push(json!({
+            "code": "NO_PARSED_TABLES",
+            "model": model_path,
+        }));
+    } else if total_objects == 0 {
+        errors.push(json!({
+            "code": "NO_PARSED_OBJECTS",
+            "model": model_path,
+        }));
     }
 
     if let Some(cycle) = find_cycle(&graph) {
@@ -677,7 +801,13 @@ fn audit_model(
         }));
     }
 
-    let total_objects: usize = tables.iter().map(|(_, objs)| objs.len()).sum();
+    if omitted_errors > 0 {
+        errors.push(json!({
+            "code": "ERRORS_TRUNCATED",
+            "omitted": omitted_errors,
+        }));
+    }
+
     json!({
         "ok": errors.is_empty(),
         "evidence": "static_tmdl_only",
@@ -764,5 +894,97 @@ pub fn execute_bytes(input: &[u8]) -> Vec<u8> {
     match serde_json::to_vec(&response) {
         Ok(bytes) if bytes.len() <= MAX_BYTES => bytes,
         _ => rejected_envelope("response_budget_exceeded"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_audit(tables: &[&str], all_tmdl: &[&str]) -> Value {
+        let table_files: Vec<Value> = tables
+            .iter()
+            .enumerate()
+            .map(|(i, c)| json!({"path": format!("t{i}.tmdl"), "content": c}))
+            .collect();
+        let all_files: Vec<Value> = all_tmdl
+            .iter()
+            .enumerate()
+            .map(|(i, c)| json!({"path": format!("a{i}.tmdl"), "content": c}))
+            .collect();
+        let req = json!({
+            "protocol": PROTOCOL,
+            "semantic_model_count": 1,
+            "model_path": "m.SemanticModel",
+            "table_files": table_files,
+            "all_tmdl_files": all_files,
+        });
+        let raw = execute_bytes(&serde_json::to_vec(&req).unwrap());
+        let resp: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(resp["status"], "ok");
+        resp["report"].clone()
+    }
+
+    #[test]
+    fn empty_or_objectless_models_fail_instead_of_false_passing() {
+        let empty = run_audit(&[], &[]);
+        assert_eq!(empty["ok"], false);
+        assert_eq!(empty["errors"][0]["code"], "NO_PARSED_TABLES");
+
+        let no_objects = run_audit(&["table EmptyOnly\n"], &[]);
+        assert_eq!(no_objects["ok"], false);
+        assert_eq!(no_objects["errors"][0]["code"], "NO_PARSED_OBJECTS");
+    }
+
+    #[test]
+    fn qualified_relationship_endpoints_validate_and_reject_missing_columns() {
+        let sales = "\n/// header\ntable Sales\n\tcolumn Id\n";
+        let dim = "table 'Dim Date'\n\tcolumn 'Date Key'\n";
+        let valid_rel =
+            "relationship r1\n\tfromColumn: Sales.Id\n\ttoColumn: 'Dim Date'.'Date Key'\n";
+        let ok_report = run_audit(&[sales, dim], &[valid_rel]);
+        assert_eq!(ok_report["ok"], true);
+        assert_eq!(ok_report["errors"], json!([]));
+        assert_eq!(ok_report["summary"]["relationships"], 1);
+
+        let broken_rel =
+            "relationship r2\n\tfromColumn: Sales.Missing\n\ttoColumn: 'Dim Date'.'Date Key'\n";
+        let bad_report = run_audit(&[sales, dim], &[broken_rel]);
+        assert_eq!(bad_report["ok"], false);
+        assert_eq!(
+            bad_report["errors"],
+            json!([{
+                "code": "INVALID_RELATIONSHIP_ENDPOINT",
+                "relationship": "r2",
+                "target": "Sales.Missing",
+            }])
+        );
+    }
+
+    #[test]
+    fn diagnostics_are_bounded_with_truncation_marker() {
+        let mut expr = String::new();
+        for i in 0..(MAX_ERRORS + 25) {
+            if i > 0 {
+                expr.push_str(" + ");
+            }
+            expr.push_str(&format!("Sales[Missing{i}]"));
+        }
+        let tmdl = format!("table Sales\n\tcolumn Id\n\tmeasure Big = {expr}\n");
+        let report = run_audit(&[&tmdl], &[]);
+        assert_eq!(report["ok"], false);
+        let errors = report["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), MAX_ERRORS + 1);
+        assert_eq!(errors.last().unwrap()["code"], "ERRORS_TRUNCATED");
+        assert_eq!(errors.last().unwrap()["omitted"], 25);
+    }
+
+    #[test]
+    fn mixed_qualified_and_blocked_unqualified_spans_stay_linear() {
+        let expr = "Sales[Id] + [Id] + ".repeat(5_000) + "Sales[Id]";
+        let tmdl = format!("table Sales\n\tcolumn Id\n\tmeasure Fast = {expr}\n");
+        let report = run_audit(&[&tmdl], &[]);
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["errors"], json!([]));
     }
 }

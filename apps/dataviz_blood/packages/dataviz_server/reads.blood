@@ -28,12 +28,45 @@ priv fn snapshot_binding(found: Option<dv.store_authoring.SnapshotQueryMetadata>
     })
 }
 
-priv fn snapshot_bindings(t: str, v: str, datasources: [str]) -> Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> needs { sql.Db, dv.store_platform.SnapshotStorage } fails { dv.service_core.ServiceError } {
+priv fn recalled_binding(tenant: str, version: str, datasource: str, revision: str) -> Option<dv.service_query.SnapshotBinding> needs { VersionCache } {
+    match move VersionCache.binding(tenant, version, datasource, revision) {
+        .None => .None
+        .Some(held) => {
+            let found: Option<dv.service_query.SnapshotBinding> = held.with { binding => binding.clone() }
+            std.sync.Shared.release(move held)
+            found
+        }
+    }
+}
+
+priv fn remembered_bindings(tenant: str, version: str, datasources: [str], revision: str) -> Option<Vec<dv.service_query.SnapshotBinding>> needs { VersionCache } {
+    let found: Vec<dv.service_query.SnapshotBinding> = []
+    for name in datasources {
+        match move recalled_binding(tenant, version, name, revision) {
+            .None => return .None
+            .Some(binding) => found.push(move binding)
+        }
+    }
+    .Some(found)
+}
+
+priv fn kept_binding(tenant: str, version: str, datasource: str, binding: dv.service_query.SnapshotBinding) needs { VersionCache } {
+    std.sync.Shared.release(VersionCache.keep_binding(tenant, version, datasource, binding.runtime_revision.clone(), binding_weight(binding), binding.clone()))
+}
+
+priv fn snapshot_bindings(t: str, v: str, datasources: [str]) -> Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> needs { sql.Db, dv.store_platform.SnapshotStorage, VersionCache } fails { dv.service_core.ServiceError } {
     let bindings: Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> = []
+    let at: u64 = 0
     for row in dv.store_authoring.snapshot_query_metadata_batch(t, v, datasources)? {
+        let name = datasources[at].clone()
+        at += 1
         match row {
-            .Ok(found) => bindings.push(.Ok(snapshot_binding(found)))
-            .Err(problem) => bindings.push(.Err(problem.clone()))
+            .Ok(found) => {
+                let binding = snapshot_binding(found)
+                if binding is .Some(held) { kept_binding(t, v, name, held) }
+                bindings.push(.Ok(binding))
+            }
+            .Err(problem) => bindings.push(.Err(problem.clone())),
         }
     }
     bindings
@@ -49,7 +82,9 @@ priv fn loaded_version(t: str, v: str, known: Option<str>) -> std.sync.Shared<dv
     }
     let row = dv.store_authoring.query_version_row(t, v)?
     let revision = row.runtime_revision.clone()
-    VersionCache.keep_loaded(t, v, revision, dv.service_query.LoadedVersion.new(normalized_version(row)?.finish()))
+    let stored = normalized_version(row)?.finish()
+    let weight = json_weight(stored) + json_weight(field(stored, "semantic_model"))
+    VersionCache.keep_loaded(t, v, revision, weight, dv.service_query.LoadedVersion.new(move stored))
 }
 
 priv fn legacy_timestamps(data: std.json.Value, name: str) -> std.json.Value fails { dv.service_core.ServiceError } {
@@ -103,10 +138,30 @@ priv layer LeasedReads(pool: sql.pg.Pool, options: dv.service_query.SnapshotOpti
     fn query_version_row(tenant: str, version: str, known_revision: Option<str>) -> std.sync.Shared<dv.service_query.LoadedVersion> fails { dv.service_core.ServiceError } {
         provide { sql.pg.Pooled(pool) } { loaded_version(tenant, version, known_revision)? }
     }
-    fn snapshot_query_metadata(tenant: str, version: str, datasource: str) -> Option<dv.service_query.SnapshotBinding> fails { dv.service_core.ServiceError } {
-        provide { sql.pg.Pooled(pool), SnapshotStorage.Live(options) } { snapshot_binding(dv.store_authoring.snapshot_query_metadata(tenant, version, datasource)?) }
+    fn snapshot_query_metadata(tenant: str, version: str, datasource: str, known_revision: Option<str>) -> Option<dv.service_query.SnapshotBinding> fails { dv.service_core.ServiceError } {
+        if known_revision is .Some(revision) {
+            match move recalled_binding(tenant, version, datasource, revision) {
+                .None => ()
+                .Some(binding) => return .Some(move binding)
+            }
+        }
+        provide { sql.pg.Pooled(pool), SnapshotStorage.Live(options) } {
+            let found = snapshot_binding(dv.store_authoring.snapshot_query_metadata(tenant, version, datasource)?)
+            if found is .Some(held) { kept_binding(tenant, version, datasource, held) }
+            found
+        }
     }
-    fn snapshot_query_metadata_batch(tenant: str, version: str, datasources: [str]) -> Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> fails { dv.service_core.ServiceError } {
+    fn snapshot_query_metadata_batch(tenant: str, version: str, datasources: [str], known_revision: Option<str>) -> Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> fails { dv.service_core.ServiceError } {
+        if known_revision is .Some(revision) {
+            match move remembered_bindings(tenant, version, datasources, revision) {
+                .None => ()
+                .Some(bindings) => {
+                    let found: Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> = []
+                    for binding in move bindings { found.push(.Ok(.Some(move binding))) }
+                    return found
+                }
+            }
+        }
         provide { sql.pg.Pooled(pool), SnapshotStorage.Live(options) } { snapshot_bindings(tenant, version, datasources)? }
     }
     fn query_dataset(tenant: str, version: str, datasource: str, max_query_rows: u64) -> std.json.Value fails { dv.service_core.ServiceError } {

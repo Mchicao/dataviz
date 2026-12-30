@@ -504,22 +504,11 @@ pub trait JobEnqueuer: Send + Sync {
 
 #[async_trait]
 pub trait AuthoringStore: Send + Sync {
-    async fn get_authoring_state(
-        &self,
-        tenant_id: &str,
-        project_id: &str,
-    ) -> ServiceResult<Map<String, Value>>;
-
     async fn get_authoring_head(
         &self,
         principal: &Principal,
         project_id: &str,
-    ) -> ServiceResult<Map<String, Value>> {
-        let state = self
-            .get_authoring_state(&principal.tenant_id, project_id)
-            .await?;
-        read_authoring_head(&state)
-    }
+    ) -> ServiceResult<Map<String, Value>>;
 
     async fn get_version(&self, tenant_id: &str, version_id: &str) -> ServiceResult<VersionRecord>;
 
@@ -597,12 +586,4 @@ pub fn parse_rfc3339_aware(raw: &str, label: &str) -> ServiceResult<DateTime<Utc
     let parsed = DateTime::parse_from_rfc3339(raw)
         .map_err(|_| ServiceError::bad_request(format!("{label} must be timezone-aware (UTC)")))?;
     Ok(parsed.with_timezone(&Utc))
-}
-
-pub fn read_authoring_head(state: &Map<String, Value>) -> ServiceResult<Map<String, Value>> {
-    state
-        .get("head")
-        .and_then(Value::as_object)
-        .cloned()
-        .ok_or_else(|| ServiceError::bad_request("authoring head is missing"))
 }

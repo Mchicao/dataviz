@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -180,6 +180,35 @@ impl Resources<'_> {
         result
     }
 
+    fn page_pictures(&mut self, raw: &mut Map<String, Value>) {
+        raw.remove("page_pictures");
+        let mut pictures = Map::new();
+        for key in ["background", "outspace"] {
+            let declared = match raw.get("pbix_page_images") {
+                Some(images) => &images[key],
+                None => raw.get("objects").map_or(&Value::Null, |objects| {
+                    &objects[key][0]["properties"]["image"]
+                }),
+            };
+            let image = declared.get("image").unwrap_or(declared);
+            let url = &image["url"];
+            if url.is_null() || url["expr"]["Literal"]["Value"] == "''" {
+                continue;
+            }
+            let item = &url["expr"]["ResourcePackageItem"];
+            let name = item["ItemName"]
+                .as_str()
+                .filter(|name| item["PackageName"] == "RegisteredResources" && !name.contains('/'))
+                .unwrap_or("");
+            let name = format!("Report/{RESOURCES}{name}");
+            let picture = self.reference(&name, "", &literal(&image["scaling"]), "");
+            pictures.insert(key.into(), picture);
+        }
+        if !pictures.is_empty() {
+            raw.insert("page_pictures".into(), pictures.into());
+        }
+    }
+
     fn visit(&mut self, node: &mut SourceNode, tableau: bool) {
         if tableau && node.kind == "layout_zone" {
             node.attributes.remove("dashboard_image");
@@ -272,6 +301,11 @@ impl Resources<'_> {
             .unwrap_or_default();
             let reference = self.reference(&format!("Report/{RESOURCES}{name}"), &alt, &fit, &link);
             raw.insert("dashboard_image".into(), reference);
+        } else if !tableau
+            && node.kind == "page"
+            && let Some(raw) = node.raw_payload.as_mut()
+        {
+            self.page_pictures(raw);
         }
         for child in &mut node.children {
             self.visit(child, tableau);
@@ -291,19 +325,51 @@ fn literal(value: &Value) -> String {
         .replace("''", "'")
 }
 
+pub fn used(presentation: &Value) -> BTreeSet<&str> {
+    crate::ir_compiler::items(presentation, "pages")
+        .iter()
+        .flat_map(|page| {
+            crate::ir_compiler::items(page, "visuals")
+                .iter()
+                .chain([page])
+        })
+        .filter_map(|v| v["properties"]["image"]["sha256"].as_str())
+        .collect()
+}
+
 pub(crate) fn referenced(
     mut images: BTreeMap<String, Vec<u8>>,
     presentation: &Value,
 ) -> BTreeMap<String, Vec<u8>> {
     if !images.is_empty() {
-        let used: std::collections::BTreeSet<_> = crate::ir_compiler::items(presentation, "pages")
-            .iter()
-            .flat_map(|page| crate::ir_compiler::items(page, "visuals"))
-            .filter_map(|v| v["properties"]["image"]["sha256"].as_str())
-            .collect();
+        let used = used(presentation);
         images.retain(|key, _| used.contains(key.as_str()));
     }
     images
+}
+
+pub fn exported<'a, 'b>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    images: &'b BTreeMap<String, Vec<u8>>,
+) -> Vec<(String, &'b [u8])> {
+    let mut found = Vec::new();
+    if images.is_empty() {
+        return found;
+    }
+    for (path, content) in files {
+        let Some(report) = path.strip_suffix("definition/report.json") else {
+            continue;
+        };
+        let document: Value = serde_json::from_str(content).unwrap_or_default();
+        for item in crate::ir_compiler::items(&document["resourcePackages"][0], "items") {
+            let name = crate::ir_compiler::text(item, "path");
+            let digest = name.split('.').next().unwrap_or(name);
+            if let Some(bytes) = images.get(digest) {
+                found.push((format!("{report}{RESOURCES}{name}"), bytes.as_slice()));
+            }
+        }
+    }
+    found
 }
 
 pub(crate) fn resolve(
@@ -326,6 +392,7 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::{ArchiveDirectory, ArchiveEntry, ArchiveError, ZIP_DEFLATED};
 
     #[test]
     fn pbir_resources_use_the_project_manifest_and_ignore_other_reports() {
@@ -342,6 +409,129 @@ mod tests {
         assert_eq!(
             project_report(&workspace.path().join("source.zip")).unwrap(),
             "project/Selected.Report/StaticResources/RegisteredResources/"
+        );
+    }
+
+    struct Pack(Vec<(&'static str, &'static [u8])>);
+
+    impl ArchiveReader for Pack {
+        fn directory(&self, _: &Path, _: u64, _: u64) -> Result<ArchiveDirectory, ArchiveError> {
+            let entry = |(name, bytes): &(&'static str, &'static [u8])| ArchiveEntry {
+                name: (*name).into(),
+                original_name: (*name).into(),
+                is_dir: false,
+                size: bytes.len() as u64,
+                encrypted: false,
+                compression_method: ZIP_DEFLATED,
+            };
+            Ok(ArchiveDirectory {
+                entries: self.0.iter().map(entry).collect(),
+                declared_entries: self.0.len() as u64,
+                directory_bytes: 0,
+            })
+        }
+
+        fn read(&self, _: &Path, index: usize, _: u64) -> Result<Vec<u8>, ArchiveError> {
+            Ok(self.0[index].1.to_vec())
+        }
+
+        fn extract(&self, _: &Path, _: usize, _: &Path, _: u64) -> Result<u64, ArchiveError> {
+            Err(ArchiveError::Unsupported)
+        }
+    }
+
+    #[test]
+    fn page_pictures_are_read_only_from_the_resources_of_the_report() {
+        let pack = Pack(vec![
+            (
+                "Report/StaticResources/RegisteredResources/sky.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>"#.as_slice(),
+            ),
+            (
+                "Report/StaticResources/RegisteredResources/page.html",
+                b"<html>".as_slice(),
+            ),
+        ]);
+        let picture_of = |raw: Value, key: &str| {
+            let mut root = SourceNode::power_bi("p".into(), "page", "page", "p");
+            root.raw_payload = raw.as_object().cloned();
+            let mut ast = SourceAst {
+                origin_kind: crate::source_ast::POWER_BI.into(),
+                root,
+                provenance: None,
+                metadata: Map::new(),
+            };
+            resolve(&mut ast, &pack, Path::new("source.pbix"));
+            let raw = Value::from(ast.root.raw_payload.unwrap());
+            raw["page_pictures"][key].clone()
+        };
+        let resource = |name: &str| {
+            json!({"image": {
+                "scaling": {"expr": {"Literal": {"Value": "'Normal'"}}},
+                "url": {"expr": {"ResourcePackageItem": {
+                    "PackageName": "RegisteredResources", "ItemName": name
+                }}}
+            }})
+        };
+        let linked = |url: &str| json!({"image": {"url": {"expr": {"Literal": {"Value": format!("'{url}'")}}}}});
+        let classic = |picture: Value| json!({"pbix_page_images": {"background": picture}});
+        let pbir =
+            json!({"objects": {"outspace": [{"properties": {"image": resource("sky.svg")}}]}});
+        for stored in [
+            picture_of(classic(resource("sky.svg")), "background"),
+            picture_of(pbir, "outspace"),
+        ] {
+            assert_eq!(stored["content_type"], "image/svg+xml");
+            assert_eq!(stored["fit"], "none");
+            assert_eq!(stored["sha256"].as_str().unwrap().len(), 64);
+        }
+        for refused in [
+            resource("page.html"),
+            resource("missing.png"),
+            resource("../sky.svg"),
+            linked("https://example.org/sky.png"),
+        ] {
+            let left = picture_of(classic(refused), "background");
+            assert!(left.is_object());
+            assert!(left.get("sha256").is_none() && left.get("href").is_none());
+        }
+        assert!(picture_of(classic(linked("")), "background").is_null());
+        let forged = json!({"page_pictures": {"background": {"sha256": "forged"}}});
+        assert!(picture_of(forged, "background").is_null());
+    }
+
+    #[test]
+    fn page_pictures_stay_with_the_presentation_that_uses_them() {
+        let images = BTreeMap::from([
+            ("aa".to_owned(), b"page".to_vec()),
+            ("bb".to_owned(), b"visual".to_vec()),
+            ("cc".to_owned(), b"unused".to_vec()),
+        ]);
+        let presentation = json!({"pages": [{
+            "properties": {"image": {"sha256": "aa"}},
+            "visuals": [{"properties": {"image": {"sha256": "bb"}}}]
+        }]});
+        let kept = referenced(images, &presentation);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["aa", "bb"]);
+    }
+
+    #[test]
+    fn exported_pictures_sit_where_the_report_expects_them() {
+        let images = BTreeMap::from([
+            ("aa".to_owned(), b"logo".to_vec()),
+            ("bb".to_owned(), b"unused".to_vec()),
+        ]);
+        let report = r#"{"resourcePackages":[{"items":[{"path":"aa.png"},{"path":"cc.png"}]}]}"#;
+        let files = [
+            ("m.Report/definition/report.json", report),
+            ("m.Report/definition/version.json", report),
+        ];
+        assert_eq!(
+            exported(files, &images),
+            [(
+                "m.Report/StaticResources/RegisteredResources/aa.png".to_owned(),
+                b"logo".as_slice()
+            )]
         );
     }
 

@@ -6,8 +6,8 @@ use roxmltree::{Document, Node};
 use serde_json::{Value, json};
 
 use super::predicate::{
-    Dialect, FieldResolver, Predicate, Translation, all_of, any_of, compare, negate,
-    once_excluded_roles_have_members, parse, unsupported,
+    Dialect, FieldResolver, MAX_POLICY_WORK, Predicate, TOO_MUCH_WORK, Translation, Work, all_of,
+    any_of, compare, negate, nodes, once_excluded_roles_have_members, unsupported,
 };
 use super::{Policy, SecurityPlan};
 use crate::ir_compiler::{items, text};
@@ -51,6 +51,8 @@ struct Workbook<'a, 'i> {
     sources: Vec<Source<'a, 'i>>,
     semantic_model: &'a Value,
     hidden: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
+    translated: RefCell<BTreeMap<(String, String, usize), Translation<Predicate>>>,
+    work: Work,
 }
 
 struct Scope<'w, 'a, 'i> {
@@ -151,8 +153,14 @@ impl<'a, 'i> Source<'a, 'i> {
     }
 }
 
-impl FieldResolver for Scope<'_, '_, '_> {
-    fn resolve(&self, table: Option<&str>, name: &str, depth: usize) -> Translation<Predicate> {
+impl<'w, 'a, 'i> Scope<'w, 'a, 'i> {
+    fn reference(
+        &self,
+        table: Option<&str>,
+        name: &str,
+        depth: usize,
+        nested: bool,
+    ) -> Translation<Predicate> {
         if table.is_some_and(|table| table != self.source.name) {
             return unsupported("the policy reads a parameter or another data source");
         }
@@ -169,7 +177,9 @@ impl FieldResolver for Scope<'_, '_, '_> {
             if depth >= MAX_REFERENCES {
                 return unsupported("calculations are nested too deeply");
             }
-            return parse(formula, Dialect::Tableau, self, depth + 1);
+            return self
+                .workbook
+                .calculation(self, formula, name, depth, nested);
         }
         if self.source.groups.contains_key(name) {
             return unsupported("the policy uses a set inside a calculation");
@@ -178,7 +188,44 @@ impl FieldResolver for Scope<'_, '_, '_> {
     }
 }
 
+impl FieldResolver for Scope<'_, '_, '_> {
+    fn resolve(&self, table: Option<&str>, name: &str, depth: usize) -> Translation<Predicate> {
+        self.reference(table, name, depth, true)
+    }
+}
+
 impl<'a, 'i> Workbook<'a, 'i> {
+    fn calculation(
+        &self,
+        scope: &Scope<'_, 'a, 'i>,
+        formula: &str,
+        name: &str,
+        depth: usize,
+        nested: bool,
+    ) -> Translation<Predicate> {
+        if self.work.is_exhausted() {
+            return unsupported(TOO_MUCH_WORK);
+        }
+        let key = (scope.source.name.clone(), name.to_owned(), depth);
+        let cached = self.translated.borrow().get(&key).cloned();
+        match cached {
+            Some(found) => {
+                if let Ok(predicate) = &found
+                    && nested
+                    && !self.work.charge(nodes(predicate))
+                {
+                    return unsupported(TOO_MUCH_WORK);
+                }
+                found
+            }
+            None => {
+                let found = self.work.parse(formula, Dialect::Tableau, scope, depth + 1);
+                self.translated.borrow_mut().insert(key, found.clone());
+                found
+            }
+        }
+    }
+
     fn field(&self, source: &Source<'a, 'i>, name: &str) -> Translation<Predicate> {
         let entity = items(self.semantic_model, "entities")
             .iter()
@@ -248,7 +295,7 @@ impl<'a, 'i> Workbook<'a, 'i> {
             "empty-level" => Ok(Predicate::Bool(false)),
             "filter" => {
                 let expression = attr(node, "expression");
-                let condition = parse(expression, Dialect::Tableau, scope, 0)?;
+                let condition = self.work.parse(expression, Dialect::Tableau, scope, 0)?;
                 let condition = compare("eq", condition, Predicate::Bool(true), Dialect::Tableau)?;
                 Ok(all_of(nested()?.into_iter().chain([condition])))
             }
@@ -274,8 +321,8 @@ impl<'a, 'i> Workbook<'a, 'i> {
 
     fn level(&self, scope: &Scope<'_, 'a, 'i>, level: &str) -> Translation<Predicate> {
         match brackets(level).as_slice() {
-            [name] => scope.resolve(None, name, 0),
-            [table, name] => scope.resolve(Some(table), name, 0),
+            [name] => scope.reference(None, name, 0, false),
+            [table, name] => scope.reference(Some(table), name, 0, false),
             _ => unsupported("the filtered field is not clear"),
         }
     }
@@ -350,6 +397,8 @@ pub fn plan(xml: &str, semantic_model: &Value) -> ServiceResult<SecurityPlan> {
         sources,
         semantic_model,
         hidden: RefCell::default(),
+        translated: RefCell::default(),
+        work: Work::with_limit(MAX_POLICY_WORK),
     };
     let mut result = SecurityPlan::default();
     let mut applied: BTreeSet<(String, String)> = BTreeSet::new();
@@ -428,6 +477,10 @@ pub fn plan(xml: &str, semantic_model: &Value) -> ServiceResult<SecurityPlan> {
                 };
                 (label.to_owned(), predicate)
             }
+        };
+        let predicate = match (workbook.work.is_exhausted(), predicate) {
+            (true, Ok(_)) => unsupported(TOO_MUCH_WORK),
+            (_, found) => found,
         };
         if predicate == Ok(Predicate::Bool(true)) {
             continue;

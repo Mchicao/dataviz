@@ -694,4 +694,43 @@ describe('CustomVisualEditor — edición manual v2 y deshacer', () => {
     const restoredEditor = await findByLabelText('Editor de capas personalizado');
     expect(within(restoredEditor).getByText('2/6')).toBeTruthy();
   });
+
+  it('preserves first and last axis labels when zero lies near an endpoint', () => {
+    const lineSpec = {
+      layers: [{ mark: 'line', x_role: 'x_axis', y_role: 'y_axis' }],
+      max_data_points: 100,
+      schema_version: '1.0.0',
+    };
+    const roles = { x_axis: 'field:Step', y_axis: 'measure:Delta' };
+
+    const nearLow = interpretCustom(lineSpec, roles, {
+      'field:Step': ['A', 'B'],
+      'measure:Delta': [-1, 100],
+    });
+    const lowRender = render(<CustomVisual visual={nearLow} />);
+    const lowTicks = [...lowRender.container.querySelectorAll('g[data-axis="left"] text')].map((el) => el.textContent);
+    expect(lowTicks[0]).toBe('-1');
+    expect(lowTicks.at(-1)).toBe('100');
+    lowRender.unmount();
+
+    const nearHigh = interpretCustom(lineSpec, roles, {
+      'field:Step': ['A', 'B'],
+      'measure:Delta': [-100, 1],
+    });
+    const highRender = render(<CustomVisual visual={nearHigh} />);
+    const highTicks = [...highRender.container.querySelectorAll('g[data-axis="left"] text')].map((el) => el.textContent);
+    expect(highTicks[0]).toBe('-100');
+    expect(highTicks.at(-1)).toBe('1');
+    highRender.unmount();
+
+    const centered = interpretCustom(lineSpec, roles, {
+      'field:Step': ['A', 'B'],
+      'measure:Delta': [-40, 60],
+    });
+    const centeredRender = render(<CustomVisual visual={centered} />);
+    const centeredTicks = [...centeredRender.container.querySelectorAll('g[data-axis="left"] text')].map((el) => el.textContent);
+    expect(centeredTicks[0]).toBe('-40');
+    expect(centeredTicks.at(-1)).toBe('60');
+    expect(centeredTicks).toContain('0');
+  });
 });

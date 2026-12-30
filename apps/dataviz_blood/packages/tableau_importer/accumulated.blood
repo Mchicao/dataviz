@@ -1,0 +1,129 @@
+namespace dv.tableau_importer
+
+priv const PREVIOUS: str = "PREVIOUS_VALUE"
+
+priv struct Piece {
+    sign: str
+    text: str
+}
+
+priv fn is_formula_keyword(word: str) -> bool {
+    match dv.pycompat.upper(word) {
+        "AND" | "CASE" | "ELSE" | "ELSEIF" | "END" | "IF" | "IN" | "NOT" | "OR" | "THEN" | "WHEN" => true,
+        _ => false,
+    }
+}
+
+priv fn split_formula(text: str, separators: str) -> Option<Vec<Piece>> {
+    let pieces: Vec<Piece> = []
+    let words: Vec<str> = [""]
+    let depth: u64 = 0
+    let from: u64 = 0
+    let sign = "+"
+    let quote: u8 = 0
+    let has_operand = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            continue
+        }
+        if c == '/' && i + 1 < text.len() && (text.byte(i + 1) == '/' || text.byte(i + 1) == '*') { return .None }
+        if c == '\'' || c == '"' {
+            quote = c
+        } else if c == '[' {
+            quote = ']'
+        } else if c == '(' || c == '{' {
+            depth += 1
+        } else if c == ')' || c == '}' {
+            if depth == 0 { return .None }
+            depth -= 1
+        } else if depth > 0 {
+            continue
+        } else if c == '<' || c == '>' || c == '=' || c == '!' {
+            return .None
+        } else if c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '^' {
+            let operator = text[i..i + 1].clone()
+            if has_operand && separators.contains(operator) {
+                pieces.push(Piece { sign, text: dv.tableau_parser.trim(text[from..i]) })
+                sign = operator
+                from = i + 1
+            }
+            has_operand = false
+            words.push("")
+            continue
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            words.push("")
+            continue
+        } else {
+            let at = words.len() - 1
+            let is_ascii = c < 128
+            words[at] = "${words[at]}${if is_ascii { text[i..i + 1].clone() } else { "_" }}"
+        }
+        has_operand = true
+    }
+    if depth > 0 || quote != 0 || !has_operand { return .None }
+    for word in words { if is_formula_keyword(word) { return .None } }
+    pieces.push(Piece { sign, text: dv.tableau_parser.trim(text[from..]) })
+    .Some(pieces)
+}
+
+priv fn unwrapped(formula: str) -> str {
+    let text = dv.tableau_parser.trim(formula)
+    while text.len() > 2 && text.starts_with("(") && text.ends_with(")") {
+        let inner = text[1..text.len() - 1].clone()
+        if split_formula(inner, "").is_none() { break }
+        text = dv.tableau_parser.trim(inner)
+    }
+    text
+}
+
+priv fn all_digits(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    !text.is_empty()
+}
+
+priv fn first_value(piece: str) -> Option<str> {
+    let text = unwrapped(piece)
+    if text.len() <= PREVIOUS.len() || dv.pycompat.upper(text[0..PREVIOUS.len()].clone()) != PREVIOUS { return .None }
+    let call = dv.tableau_parser.trim(text[PREVIOUS.len()..])
+    if call.len() < 3 || !call.starts_with("(") || !call.ends_with(")") { return .None }
+    let number = dv.tableau_parser.trim(call[1..call.len() - 1])
+    let digits = if number.starts_with("-") { number[1..].clone() } else { number.clone() }
+    let parts = digits.split(".")
+    if parts.len() > 2 { return .None }
+    for part in parts { if !all_digits(part) { return .None } }
+    .Some(number)
+}
+
+priv fn accumulated(formula: str) -> Option<str> {
+    if dv.pycompat.upper(formula).split(PREVIOUS).len() != 2 { return .None }
+    let text = unwrapped(formula)
+    let .Some(sums) = split_formula(text, "+-") else { return .None }
+    let is_sum = sums.len() > 1
+    let pieces = sums.clone()
+    if !is_sum {
+        let .Some(ratios) = split_formula(text, "/%") else { return .None }
+        if ratios.len() > 1 { return .None }
+        let .Some(factors) = split_formula(text, "*") else { return .None }
+        pieces = factors.clone()
+    }
+    let first: Option<str> = .None
+    let value = ""
+    for piece in pieces {
+        if first.is_none() && piece.sign != "-" && first_value(piece.text) is .Some(number) {
+            first = .Some(number)
+            continue
+        }
+        if !value.is_empty() {
+            value.push(" ${piece.sign} ")
+        } else if piece.sign == "-" {
+            value.push("-")
+        }
+        value.push(piece.text)
+    }
+    let .Some(start) = first else { return .None }
+    if value.is_empty() { return .None }
+    let total = if is_sum { "$start + RUNNING_SUM($value)" } else { "$start * RUNNING_PRODUCT($value)" }
+    .Some("IF RUNNING_COUNT($value) = INDEX() THEN $total END")
+}

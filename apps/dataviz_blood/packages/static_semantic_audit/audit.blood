@@ -1,6 +1,7 @@
 namespace dv.static_semantic_audit
 
 pub const PROTOCOL: str = "dataviz.static_semantic_audit.v1"
+pub const MAX_ERRORS: u64 = 1000
 
 priv struct Request {
     model_count: u64
@@ -16,8 +17,17 @@ priv struct Home {
 
 priv struct Audit {
     errors: buf<std.json.Value>
+    omitted: u64
     graph: Graph
     references: u64
+}
+
+priv fn push_bounded_error(mut audit: Audit, move error: std.json.Value) {
+    if audit.errors.len() < MAX_ERRORS {
+        audit.errors.push(move error)
+    } else {
+        audit.omitted += 1
+    }
 }
 
 priv fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
@@ -64,7 +74,7 @@ priv fn check_expression(
         if has_object(model, reference.table, reference.name) {
             connect(mut audit.graph, source, target)
         } else {
-            audit.errors.push(reference_error("MISSING_QUALIFIED_REFERENCE", source, target))
+            push_bounded_error(mut audit, reference_error("MISSING_QUALIFIED_REFERENCE", source, target))
         }
     }
     for name in unqualified_references(searchable, qualified, word) {
@@ -76,7 +86,7 @@ priv fn check_expression(
         if homes.get_cloned(name) is .Some(home) && home.is_unique {
             connect(mut audit.graph, source, "${home.table}.$name")
         } else {
-            audit.errors.push(reference_error("MISSING_UNQUALIFIED_REFERENCE", source, name))
+            push_bounded_error(mut audit, reference_error("MISSING_UNQUALIFIED_REFERENCE", source, name))
         }
     }
 }
@@ -87,7 +97,7 @@ priv fn check_endpoint(model: Model, id: str, table: str, column: str, mut audit
     out.push("code", text_value("INVALID_RELATIONSHIP_ENDPOINT"))
     out.push("relationship", text_value(id))
     out.push("target", text_value("$table.$column"))
-    audit.errors.push(out.finish())
+    push_bounded_error(mut audit, out.finish())
 }
 
 priv fn count_report(model_count: u64) -> std.json.Value {
@@ -111,6 +121,7 @@ priv fn audit_model(request: Request) -> std.json.Value fails { Rejection } {
     let homes = object_homes(model)
     let audit = Audit {
         errors: std.buf.new<std.json.Value>(),
+        omitted: 0,
         graph: Graph { index: std.BTreeMap.new<str, u64>(), edges: [] },
         references: 0,
     }
@@ -126,11 +137,28 @@ priv fn audit_model(request: Request) -> std.json.Value fails { Rejection } {
         check_endpoint(model, relationship.id, relationship.from_table, relationship.from_column, mut audit)
         check_endpoint(model, relationship.id, relationship.to_table, relationship.to_column, mut audit)
     }
+    if model.tables.is_empty() {
+        let missing = std.json.object()
+        missing.push("code", text_value("NO_PARSED_TABLES"))
+        missing.push("model", text_value(request.model_path))
+        audit.errors.push(missing.finish())
+    } else if objects == 0 {
+        let empty = std.json.object()
+        empty.push("code", text_value("NO_PARSED_OBJECTS"))
+        empty.push("model", text_value(request.model_path))
+        audit.errors.push(empty.finish())
+    }
     if find_cycle(audit.graph) is .Some(path) {
         let cycle = std.json.object()
         cycle.push("code", text_value("DEPENDENCY_CYCLE"))
         cycle.push("path", text_values(path))
         audit.errors.push(cycle.finish())
+    }
+    if audit.omitted > 0 {
+        let truncated = std.json.object()
+        truncated.push("code", text_value("ERRORS_TRUNCATED"))
+        truncated.push("omitted", std.json.Value.from_u64(audit.omitted))
+        audit.errors.push(truncated.finish())
     }
     let summary = std.json.object()
     summary.push("tables", std.json.Value.from_u64(model.tables.len()))

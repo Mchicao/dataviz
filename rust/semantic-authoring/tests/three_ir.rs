@@ -1,3 +1,4 @@
+use dataviz_semantic_authoring::model::{SemanticModel, Target};
 use dataviz_semantic_authoring::{DEFAULT_BUDGET, PROTOCOL, handle_request};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -57,6 +58,31 @@ fn base_presentation() -> Value {
         ),
         page("p2", json!([])),
     ]))
+}
+
+#[test]
+fn a_new_field_repairs_only_missing_field_guards() {
+    for (reason, blocked) in [
+        (
+            "the data source no longer has a field that this visual uses",
+            false,
+        ),
+        ("report filter has no exact query translation", true),
+    ] {
+        let mut doc = base_presentation();
+        doc["pages"][0]["visuals"][0]["properties"]["query_unavailable_reason"] = json!(reason);
+        let mut edited = visual("v1", json!({}));
+        edited["bindings"][0]["field_name"] = json!("Profit");
+        let response =
+            materialize_presentation(doc, json!([visual_op("update", "p1", "v1", edited)]));
+        assert_eq!(outcome(&response).0, "ok");
+        assert_eq!(
+            response["presentation"]["pages"][0]["visuals"][0]["properties"]
+                .get("query_unavailable_reason")
+                .is_some(),
+            blocked
+        );
+    }
 }
 
 fn visual_ids(response: &Value, page: usize) -> Vec<&str> {
@@ -135,6 +161,79 @@ fn presentation_identity_failures_reject_before_any_change() {
 }
 
 #[test]
+fn replacing_a_measure_moves_repeats_and_preserves_independent_choices() {
+    use dataviz_semantic_authoring::{
+        BatchRequest, PresentationOperation, SemanticModel, batch::materialize_agent_batch,
+        parse_presentation,
+    };
+    let model = json!({"schema_version":"2.0.0","name":"sales","entities":[{"name":"orders","fields":[{"name":"Region"},{"name":"Sales"},{"name":"Profit"},{"name":"Margin"},{"name":"Units"}]}]});
+    let mut v = visual("v", json!({"sort_by_columns":{"x":"measure:Sales"}}));
+    v["bindings"] = json!([
+        {"binding_id":"x","field_name":"Region","role":"y_axis","sort_order":"desc"},
+        {"binding_id":"m","field_name":"Sales","role":"x_axis","aggregation":"sum"},
+        {"binding_id":"l","field_name":"Sales","role":"label","aggregation":"sum","format_string":"0%"},
+        {"binding_id":"t","field_name":"Sales","role":"tooltip","aggregation":"avg"},
+        {"binding_id":"c","field_name":"Margin","role":"color"},
+        {"binding_id":"s","field_name":"Sales","role":"size","aggregation":"sum"}
+    ]);
+    let doc = presentation(json!([page("p", json!([v]))]));
+    v["bindings"][1]["field_name"] = json!("Profit");
+    v["bindings"][5]["field_name"] = json!("Units");
+    for op in [
+        visual_op("update", "p", "v", v.clone()),
+        json!({"kind":"update","target":"page","name":"p","payload":page("p",json!([v]))}),
+    ] {
+        let batch = materialize_agent_batch(
+            BatchRequest {
+                semantic: SemanticModel::parse(&model).unwrap(),
+                presentation: Some(parse_presentation(&doc).unwrap()),
+                interaction: None,
+                semantic_ops: vec![],
+                interaction_ops: vec![],
+                presentation_ops: vec![PresentationOperation::parse(&op).unwrap()],
+            },
+            &DEFAULT_BUDGET,
+        )
+        .unwrap();
+        let saved = &batch.presentation.as_ref().unwrap()["pages"][0]["visuals"][0];
+        let payload = batch.presentation_ops[0].payload.as_ref().unwrap();
+        assert_eq!(payload.get("visuals").map_or(payload, |v| &v[0]), saved);
+        assert_eq!(
+            saved["properties"]["sort_by_columns"]["x"],
+            "measure:Profit"
+        );
+        assert_eq!(saved["bindings"][2]["format_string"], Value::Null);
+        for (i, field) in ["Region", "Profit", "Profit", "Sales", "Margin", "Units"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(saved["bindings"][i]["field_name"], *field);
+        }
+    }
+}
+
+#[test]
+fn editor_draft_preserves_a_separately_drawn_label_with_null_aggregation() {
+    let mut v = visual("v", json!({}));
+    v["bindings"] = json!([
+        {"binding_id":"m","field_name":"Total","role":"value","aggregation":null},
+        {"binding_id":"l","field_name":"Total","role":"label","aggregation":null}
+    ]);
+    let doc = presentation(json!([page("p", json!([v]))]));
+    v["bindings"][0]["field_name"] = json!("Sales");
+    let ops = json!([visual_op("update", "p", "v", v)]);
+    let draft = materialize_presentation(doc.clone(), ops.clone());
+    let batch = run(
+        json!({"protocol":PROTOCOL,"operation":"materialize_batch","semantic":semantic(),"presentation":doc,"presentation_ops":ops,"interaction":null,"semantic_ops":[],"interaction_ops":[]}),
+    );
+    for result in [draft, batch] {
+        let bindings = &result["presentation"]["pages"][0]["visuals"][0]["bindings"];
+        assert_eq!(bindings[0]["field_name"], "Sales", "{result}");
+        assert_eq!(bindings[1]["field_name"], "Total");
+    }
+}
+
+#[test]
 fn replacing_visual_or_page_cannot_omit_an_existing_query_guard() {
     let replacement = visual("v1", json!({"note": "edited"}));
     for operation in [
@@ -201,6 +300,27 @@ fn semantic() -> Value {
                          "children": [{"kind": "field_ref", "entity": "orders", "name": "Sales"}]}}]})
 }
 
+#[test]
+fn a_many_to_many_relationship_without_a_direction_filters_both_ways() {
+    for (cardinality, given, kept) in [
+        ("many_to_many", None, "both"),
+        ("many_to_many", Some("single"), "single"),
+        ("many_to_one", None, "single"),
+        ("one_to_one", None, "single"),
+    ] {
+        let mut model = semantic();
+        let mut link = json!({"name": "link", "from_entity": "orders", "from_fields": ["Region"],
+            "to_entity": "returns", "to_fields": ["Region"], "cardinality": cardinality});
+        if let Some(given) = given {
+            link["cross_filter"] = json!(given);
+        }
+        model["relationships"] = json!([link]);
+        let parsed = SemanticModel::parse(&model).unwrap();
+        let links = parsed.section(Target::Relationship);
+        assert_eq!(links[0]["cross_filter"], kept, "{cardinality} {given:?}");
+    }
+}
+
 fn coherence(presentation: Value, interaction: Value) -> Value {
     run(
         json!({"protocol": PROTOCOL, "operation": "coherence", "semantic": semantic(),
@@ -249,6 +369,32 @@ fn coherence_reports_dangling_references_with_oracle_messages() {
     for (page, code, message) in cases {
         let response = coherence(base_presentation(), interaction_page(page));
         assert_eq!(outcome(&response), ("rejected", code, message));
+    }
+}
+
+#[test]
+fn bookmark_can_refer_to_a_deleted_page_but_navigation_cannot() {
+    for kind in ["bookmark", "page_nav"] {
+        let page = json!({"page_id":"p1","navigations":[{"action_id":"n","trigger_source_id":"v1","kind":kind,"target_page_id":"gone"}]});
+        let response = coherence(base_presentation(), interaction_page(page));
+        assert_eq!(
+            outcome(&response).0 == "ok",
+            kind == "bookmark",
+            "{response}"
+        );
+    }
+}
+
+#[test]
+fn bookmark_reset_parameters_are_typed() {
+    for (parameters, accepted) in [
+        (json!({"resets_data": true, "reset_visuals": ["v1"]}), true),
+        (json!({"resets_data": "yes"}), false),
+        (json!({"resets_data": true, "reset_visuals": [1]}), false),
+    ] {
+        let page = json!({"page_id":"p1","navigations":[{"action_id":"n","trigger_source_id":"v1","kind":"bookmark","target_page_id":null,"parameters":parameters}]});
+        let response = coherence(base_presentation(), interaction_page(page));
+        assert_eq!(outcome(&response).0 == "ok", accepted, "{response}");
     }
 }
 

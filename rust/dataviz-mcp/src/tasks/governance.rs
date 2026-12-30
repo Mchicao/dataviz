@@ -166,21 +166,45 @@ pub(super) fn open_requests(value: &Value) -> Result<Value, ToolFailure> {
     )
 }
 
+const PROPOSAL: [&str; 11] = [
+    "proposal_id",
+    "status",
+    "message",
+    "base_version",
+    "current",
+    "destructive",
+    "high_cost",
+    "change_count",
+    "created_at",
+    "decided_at",
+    "draft_version_id",
+];
+
 pub(super) fn proposals(value: &Value) -> Result<Value, ToolFailure> {
-    listed(
-        value,
-        &[
-            "proposal_id",
-            "status",
-            "message",
-            "base_version",
-            "current",
-            "change_count",
-            "created_at",
-            "decided_at",
-            "draft_version_id",
-        ],
-    )
+    listed(value, &PROPOSAL)
+}
+
+pub(super) fn proposal(value: &Value, id: &str) -> Result<Value, ToolFailure> {
+    let found = value["items"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .find(|item| item["proposal_id"] == id)
+        .ok_or_else(|| {
+            ToolFailure::new(
+                "MCP_RESOURCE_UNAVAILABLE",
+                "Proposal unavailable. Take proposal_id from list_proposals.",
+            )
+        })?;
+    let mut summary = metadata(found, &PROPOSAL)?;
+    let changes = found["changes"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|change| metadata(change, &["kind", "target", "name", "title"]))
+        .collect::<Result<Vec<_>, _>>()?;
+    summary["changes"] = json!(changes);
+    Ok(summary)
 }
 
 pub(super) async fn review(

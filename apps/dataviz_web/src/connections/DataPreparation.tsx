@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { RemoteDurableVersion } from '../authoring/types';
 import type { ConnectionState, ConnectionsApi } from './api';
+import { isTabularConflict } from './api';
 import { connectionCopy } from './copy';
 import type { ConnectionsLocale } from './copy';
 import type { Preparation, Sample, Step } from './preparation';
@@ -34,9 +35,10 @@ function description(step: Step, es: boolean) {
   return step.column;
 }
 
-export function DataPreparation({ api, state, locale, onImported }: {
+export function DataPreparation({ api, state, locale, onImported, onBaseReloaded }: {
   api: ConnectionsApi; state: ConnectionState; locale: ConnectionsLocale;
   onImported: (version: RemoteDurableVersion) => Promise<void>;
+  onBaseReloaded: (state: ConnectionState, message: string) => void;
 }) {
   const es = locale === 'es';
   const copy = connectionCopy(locale);
@@ -77,7 +79,13 @@ export function DataPreparation({ api, state, locale, onImported }: {
     active.current = controller; setBusy(true); setError('');
     try { await task(controller.signal); }
     catch (error_) {
-      if (!controller.signal.aborted) { setError(error_ instanceof Error ? error_.message : copy.importFailed); }
+      if (!controller.signal.aborted && isTabularConflict(error_)) {
+        setKey(crypto.randomUUID());
+        try {
+          const canonical = await api.discover(controller.signal);
+          if (!controller.signal.aborted) { onBaseReloaded(canonical, error_.message); }
+        } catch { if (!controller.signal.aborted) { setError(copy.tabularReloadFailed); } }
+      } else if (!controller.signal.aborted) { setError(error_ instanceof Error ? error_.message : copy.importFailed); }
     }
     if (!controller.signal.aborted) { active.current = null; setBusy(false); }
   }

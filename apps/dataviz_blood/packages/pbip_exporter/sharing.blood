@@ -1,0 +1,414 @@
+namespace dv.pbip_exporter
+
+pub const DECLARED: str = "declared"
+pub const BLANK_AS_ZERO: str = "blank_as_zero"
+priv const WORTH_NAMING: u64 = 60
+priv const MAX_ROUNDS: u64 = 64
+priv const MAX_HINT: u64 = 24
+
+pub fn is_filter(expr: Expression) -> bool {
+    has_text(["reset_filter", "selected_filter", "add_filter", "replace_filter"], expr.name)
+}
+
+priv fn is_scope(expr: Expression) -> bool {
+    is_filter(expr)
+        || has_text(["", "remove_filter", "all_selected", "sum_values", "avg_values", "min_values", "max_values"], expr.name)
+}
+
+priv fn is_leaf(expr: Expression) -> bool {
+    has_text(["average_rows", "year_to_date", "prior_in_partition", "selected_value", "row_value"], expr.name)
+}
+
+priv fn is_same(a: Expression, b: Expression) -> bool {
+    if a.kind != b.kind || a.name != b.name || a.entity != b.entity || a.distinct != b.distinct || a.children.len() != b.children.len() { return false }
+    if a.op != b.op && a.kind != "measure_ref" { return false }
+    if compact_json(a.value) != compact_json(b.value) { return false }
+    for i in 0..a.children.len() {
+        if !is_same(a.children[i], b.children[i]) { return false }
+    }
+    true
+}
+
+priv fn is_literal_number(expr: Expression, number: f64) -> bool {
+    expr.kind == "literal" && has_text(["unknown", "", "integer", "decimal"], expr.data_type) && expr.value.as_f64() == .Some(number)
+}
+
+priv fn all_have_value(expr: Expression, first: u64) -> bool {
+    for i in first..expr.children.len() {
+        if !has_value(expr.children[i]) { return false }
+    }
+    true
+}
+
+priv fn has_value(expr: Expression) -> bool {
+    let is_sum = expr.kind == "binary" && (expr.op == "add" || expr.op == "sub")
+    if (expr.kind == "func" && expr.name == "coalesce") || (is_sum && expr.name == BLANK_AS_ZERO) {
+        for child in expr.children { if has_value(child) { return true } }
+        return false
+    }
+    match expr.kind {
+        "literal" => !expr.value.is_null(),
+        "binary" => (is_sum || expr.op == "mul") && all_have_value(expr, 0),
+        "conditional" => all_have_value(expr, 1),
+        _ => false,
+    }
+}
+
+priv fn is_text_or_truth(expr: Expression) -> bool {
+    let kind = value_type(expr)
+    kind == "text" || kind == "truth"
+}
+
+priv fn zero_filled(expr: Expression) -> Option<Expression> {
+    if expr.kind != "func" || expr.name != "coalesce" || expr.children.len() != 2 { return .None }
+    if !is_literal_number(expr.children[1], 0.0) || is_null_literal(expr.children[0]) || is_text_or_truth(expr.children[0]) { return .None }
+    .Some(expr.children[0].clone())
+}
+
+priv fn blank_as_zero(expr: Expression, left: Expression, right: Expression) -> Expression {
+    Expression {
+        kind: "binary", name: BLANK_AS_ZERO.clone(), op: expr.op.clone(), data_type: expr.data_type.clone(),
+        children: [left.clone(), right.clone()],
+    }
+}
+
+priv fn is_plain(side: Expression) -> bool { has_value(side) && side.data_type != "string" && !is_text_or_truth(side) }
+
+priv fn over_filled(expr: Expression) -> Option<Expression> {
+    if expr.kind != "binary" || expr.name == BLANK_AS_ZERO || expr.children.len() != 2 { return .None }
+    let compares = has_text(["eq", "ne", "lt", "le", "gt", "ge"], expr.op)
+    if !compares && expr.op != "add" && expr.op != "sub" { return .None }
+    let left = zero_filled(expr.children[0])
+    let right = zero_filled(expr.children[1])
+    if left is .Some(first) {
+        if right is .Some(second) { return if compares { .Some(blank_as_zero(expr, first, second)) } else { .None } }
+        return if is_plain(expr.children[1]) { .Some(blank_as_zero(expr, first, expr.children[1])) } else { .None }
+    }
+    if right is .Some(second) && is_plain(expr.children[0]) { return .Some(blank_as_zero(expr, expr.children[0], second)) }
+    .None
+}
+
+priv fn tested_blank(probe: Expression) -> Option<Expression> {
+    if probe.kind != "binary" || probe.op != "eq" || probe.children.len() != 2 || !is_null_literal(probe.children[1]) { return .None }
+    .Some(probe.children[0].clone())
+}
+
+priv fn both_blank(tested: Expression, other: Expression) -> Option<Expression> {
+    if tested.kind != "func" || tested.name != "coalesce" || tested.children.len() != 2 { return .None }
+    if other.kind != "binary" || (other.op != "add" && other.op != "sub") || other.children.len() != 2 { return .None }
+    let .Some(left) = zero_filled(other.children[0]) else { return .None }
+    let .Some(right) = zero_filled(other.children[1]) else { return .None }
+    if !is_same(tested.children[0], left) || !is_same(tested.children[1], right) { return .None }
+    .Some(blank_as_zero(other, tested.children[0], tested.children[1]))
+}
+
+priv fn is_negative_of(alone: Expression, second: Expression) -> bool {
+    if alone.kind != "conditional" || alone.children.len() != 3 || !is_null_literal(alone.children[1]) { return false }
+    let .Some(tested) = tested_blank(alone.children[0]) else { return false }
+    let less = alone.children[2].clone()
+    is_same(tested, second) && less.kind == "binary" && less.op == "sub" && less.children.len() == 2
+        && is_literal_number(less.children[0], 0.0) && is_same(less.children[1], second)
+}
+
+priv fn either_blank(first: Expression, alone: Expression, both: Expression) -> Option<Expression> {
+    if both.kind != "binary" || both.children.len() != 2 || !is_same(first, both.children[0]) { return .None }
+    let .Some(second) = zero_filled(both.children[1]) else { return .None }
+    let is_found = (both.op == "sub" && is_negative_of(alone, second)) || (both.op == "add" && is_same(alone, second))
+    if is_found { .Some(blank_as_zero(both, first, second)) } else { .None }
+}
+
+priv fn counts_blank(expr: Expression) -> Option<Expression> {
+    let probe = expr.children[0].clone()
+    let count = expr.children[1].clone()
+    let more = expr.children[2].clone()
+    if probe.kind != "func" || probe.name != "is_blank" || probe.children.len() != 1 { return .None }
+    if count.kind != "agg" || count.name != "count_distinct" || count.children.len() != 1 { return .None }
+    if more.kind != "binary" || more.op != "add" || more.children.len() != 2 { return .None }
+    let blanks = probe.children[0].clone()
+    let column = count.children[0].clone()
+    if blanks.kind != "agg" || blanks.name != "sum" || blanks.children.len() != 2 || column.kind != "field_ref" { return .None }
+    let .Some(tested) = tested_blank(blanks.children[1]) else { return .None }
+    let is_found = is_literal_number(blanks.children[0], 1.0) && is_same(tested, column) && blanks.entity == column.entity
+        && is_same(more.children[0], count) && is_literal_number(more.children[1], 1.0)
+    if !is_found { return .None }
+    count.name = "DISTINCTCOUNT"
+    .Some(count)
+}
+
+priv fn shorter_conditional(expr: Expression) -> Option<Expression> {
+    if tested_blank(expr.children[0]) is .Some(tested) {
+        let yes = expr.children[1].clone()
+        let no = expr.children[2].clone()
+        if has_value(tested) { return .Some(no) }
+        if yes.kind == "literal" && is_same(tested, no) {
+            if yes.value.is_null() { return .Some(tested.clone()) }
+            return .Some(Expression { kind: "func", name: "coalesce", children: [tested.clone(), yes] })
+        }
+        if is_null_literal(yes) && both_blank(tested, no) is .Some(native) { return .Some(native.clone()) }
+        if either_blank(tested, yes, no) is .Some(native) { return .Some(native.clone()) }
+    }
+    counts_blank(expr)
+}
+
+priv fn shorter(expr: Expression) -> Option<Expression> {
+    if expr.kind == "func" && expr.name == "coalesce" && expr.children.len() > 1 && has_value(expr.children[0]) {
+        return .Some(expr.children[0].clone())
+    }
+    if expr.kind == "conditional" && expr.children.len() == 3 { return shorter_conditional(expr) }
+    over_filled(expr)
+}
+
+pub fn simplified(expr: Expression) -> Expression {
+    let out = expr.clone()
+    out.children = [simplified(child) for child in expr.children]
+    while true {
+        let .Some(next) = shorter(out) else { break }
+        out = next.clone()
+    }
+    out
+}
+
+priv struct Place {
+    path: Vec<u64> = []
+    lazy: u64 = 0
+    row: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct Facts {
+    id: u64 = 0
+    cost: u64 = 0
+    reads: bool = false
+    free: bool = false
+    fixed: bool = false
+}
+
+priv struct Survey {
+    ids: std.BTreeMap<str, u64>
+    places: Vec<Vec<Place>> = []
+    costs: Vec<u64> = []
+}
+
+priv fn inside(expr: Expression, place: Option<Place>, index: u64) -> Option<Place> {
+    let .Some(from) = place else { return .None }
+    let is_row = expr.kind == "modify" && is_filter(expr) && expr.children.len() == 2 && index == 1
+    if !is_row && !has_text([DECLARED.clone(), "unary", "binary", "func", "conditional"], expr.kind) { return .None }
+    if calendar_of(expr).is_some() { return .None }
+    let is_lazy = index > 0 && (expr.kind == "conditional" || (expr.kind == "func" && expr.name == "coalesce"))
+    let next = from.clone()
+    next.path.push(index)
+    if from.row.is_none() {
+        if is_lazy { next.lazy = next.path.len() }
+        if is_row { next.row = .Some(from.path.len()) }
+    }
+    .Some(next)
+}
+
+priv fn can_be_named(expr: Expression, facts: Facts, is_row: bool) -> bool {
+    let is_shape = match expr.kind {
+        "agg" | "lod" | "modify" | "func" | "conditional" => true,
+        "binary" => has_text(["add", "sub", "mul", "div", "concat"], expr.op),
+        "unary" => expr.op == "neg",
+        _ => false,
+    }
+    is_shape && facts.reads && !facts.fixed && !(is_row && facts.free)
+}
+
+priv fn own_facts(expr: Expression) -> Facts {
+    let is_modify = expr.kind == "modify"
+    let content: str = if expr.value.as_str() is .Some(written) { written.clone() } else { "" }
+    Facts {
+        cost: 4 + expr.name.len() + expr.entity.len() + content.len(),
+        reads: has_text(["agg", "measure_ref", "lod"], expr.kind) || (is_modify && expr.name != "row_value"),
+        free: expr.kind == "field_ref",
+        fixed: has_text(["window", "opaque", "set_membership", "lookup_map", DECLARED.clone()], expr.kind)
+            || (is_modify && !is_scope(expr) && !is_leaf(expr)),
+    }
+}
+
+priv fn Survey.visit(mut survey: Survey, expr: Expression, place: Option<Place>) -> Facts {
+    let facts = own_facts(expr)
+    let is_boundary = expr.kind == "agg" || expr.kind == "lod" || expr.kind == "modify"
+    let op = if expr.kind == "measure_ref" || expr.kind == "bound" { "" } else { expr.op.clone() }
+    let key = ""
+    for part in [expr.kind.clone(), op, expr.name.clone(), expr.entity.clone(), expr.data_type.clone(), "${expr.distinct}", compact_json(expr.value)] {
+        key.push("${part.len()}:$part")
+    }
+    for i in 0..expr.children.len() {
+        let found = survey.visit(expr.children[i], inside(expr, place, i))
+        key.push(" ${found.id}")
+        facts.cost += found.cost
+        facts.reads = facts.reads || found.reads
+        facts.free = facts.free || found.free
+        facts.fixed = facts.fixed || (found.fixed && !is_boundary)
+    }
+    facts.free = facts.free && !is_boundary
+    if survey.ids.get_cloned(key) is .Some(known) {
+        facts.id = known
+    } else {
+        facts.id = survey.places.len()
+        survey.ids.insert(key, facts.id)
+        survey.places.push([])
+        survey.costs.push(facts.cost)
+    }
+    if place is .Some(at) && can_be_named(expr, facts, at.row.is_some()) { survey.places[facts.id].push(at.clone()) }
+    facts
+}
+
+priv fn common_length(places: Vec<Place>) -> u64 {
+    let shared = places[0].path.len()
+    for place in places {
+        let same: u64 = 0
+        while same < shared && same < place.path.len() && place.path[same] == places[0].path[same] { same += 1 }
+        shared = same
+        if place.row is .Some(row) && row < shared { shared = row }
+    }
+    shared
+}
+
+priv struct Repeated {
+    places: Vec<Place>
+    shared: u64
+    cost: u64
+}
+
+priv fn Survey.best(survey: Survey) -> Option<Repeated> {
+    let best: Option<Repeated> = .None
+    let highest: u64 = 0
+    for id in 0..survey.places.len() {
+        let count = survey.places[id].len()
+        let cost = survey.costs[id]
+        if count < 2 || cost * (count - 1) < WORTH_NAMING || cost <= highest { continue }
+        let shared = common_length(survey.places[id])
+        if !survey.places[id].any(|place| place.lazy <= shared) { continue }
+        highest = cost
+        best = .Some(Repeated { places: survey.places[id].clone(), shared, cost })
+    }
+    best
+}
+
+priv fn hint_of(expr: Expression) -> str {
+    let named = ""
+    if expr.kind == "measure_ref" {
+        named = expr.name.clone()
+    } else if expr.kind == "agg" && expr.children[0].kind == "field_ref" {
+        named = "${expr.name} ${expr.children[0].name}"
+    } else if expr.kind == "modify" && (expr.name == "selected_value" || expr.name == "row_value") {
+        named = expr.children[0].name.clone()
+    } else {
+        let first: u64 = if expr.kind == "conditional" { 1 } else { 0 }
+        for i in first..expr.children.len() {
+            let found = hint_of(expr.children[i])
+            if !found.is_empty() { return found }
+        }
+        return if first == 1 && !expr.children.is_empty() { hint_of(expr.children[0]) } else { "" }
+    }
+    let written = ""
+    for i in 0..named.len() {
+        if written.len() >= MAX_HINT { break }
+        let c = named.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            written.push(std.text.ascii_lower_str(named[i..i + 1].clone()))
+        } else if !written.is_empty() && !written.ends_with("_") {
+            written.push("_")
+        }
+    }
+    if written.ends_with("_") { written[..written.len() - 1].clone() } else { written }
+}
+
+priv fn reference_to(expr: Expression, name: str) -> Expression {
+    let found = bound(expr, name)
+    if found.data_type == "decimal" && is_whole(expr) { found.data_type = "integer" }
+    found
+}
+
+priv fn expression_at(expr: Expression, path: Vec<u64>) -> Expression {
+    let found = expr.clone()
+    for index in path { found = found.children[index].clone() }
+    found
+}
+
+priv fn with_reference(expr: Expression, path: Vec<u64>, from: u64, name: str) -> Expression {
+    if from == path.len() { return reference_to(expr, name) }
+    let out = expr.clone()
+    out.children[path[from]] = with_reference(expr.children[path[from]], path, from + 1, name)
+    out
+}
+
+priv fn declares(holder: Expression, index: u64, name: str, value: Expression) -> Expression {
+    let out = holder.clone()
+    out.children = []
+    let names: Vec<str> = []
+    let known: Vec<str> = if holder.name.is_empty() { [] } else { holder.name.split(" ") }
+    for i in 0..holder.children.len() {
+        if i == index {
+            names.push(name.clone())
+            out.children.push(value.clone())
+        }
+        if i < known.len() { names.push(known[i].clone()) }
+        out.children.push(holder.children[i].clone())
+    }
+    out.name = std.text.join(names, " ")
+    out
+}
+
+priv fn with_declaration(expr: Expression, group: Repeated, from: u64, name: str, value: Expression) -> Expression {
+    let path = group.places[0].path.clone()
+    if from == group.shared {
+        if expr.kind != DECLARED { return declares(Expression { kind: DECLARED.clone(), children: [expr.clone()] }, 0, name, value) }
+        let index = path[from]
+        for place in group.places { if place.path[from] < index { index = place.path[from] } }
+        return declares(expr, index, name, value)
+    }
+    let next = path[from]
+    if from + 1 == group.shared && expr.kind == DECLARED && expr.children[next].kind != DECLARED {
+        return declares(expr, next, name, value)
+    }
+    let out = expr.clone()
+    out.children[next] = with_declaration(expr.children[next], group, from + 1, name, value)
+    out
+}
+
+priv fn share_within(expr: Expression, mut serial: u64) -> Expression {
+    let out = expr.clone()
+    for _ in 0..MAX_ROUNDS {
+        let survey = Survey { ids: std.BTreeMap.new<str, u64>() }
+        let _ = survey.visit(out, .Some(Place {}))
+        let .Some(group) = survey.best() else { break }
+        serial += 1
+        let value = expression_at(out, group.places[0].path)
+        let hint = hint_of(value)
+        let name = "__${if hint.is_empty() { "value" } else { hint }}_$serial"
+        for place in group.places { out = with_reference(out, place.path, 0, name) }
+        out = with_declaration(out, group, 0, name, value)
+    }
+    share_scopes(out, mut serial)
+}
+
+priv fn share_scopes(expr: Expression, mut serial: u64) -> Expression {
+    if expr.children.is_empty() { return expr.clone() }
+    let opens = expr.kind == "lod" || (expr.kind == "modify" && is_scope(expr))
+    let is_closed = expr.kind == "agg" || expr.kind == "window"
+    let out = expr.clone()
+    for i in 0..expr.children.len() {
+        if opens && i == 0 {
+            out.children[i] = share_within(expr.children[i], mut serial)
+        } else if !is_closed {
+            out.children[i] = share_scopes(expr.children[i], mut serial)
+        }
+    }
+    out
+}
+
+pub fn shared(expr: Expression) -> Expression {
+    let serial: u64 = 0
+    share_within(expr, mut serial)
+}
+
+pub fn declared_to_dax(expr: Expression, mut notes: Notes, depth: u64) -> str fails { ExportError } {
+    let names = expr.name.split(" ")
+    if expr.children.len() != names.len() + 1 { fail invalid("a declaration needs a result") }
+    let known: Vec<(str, str)> = []
+    for i in 0..names.len() { known.push((names[i].clone(), translate(expr.children[i], mut notes, depth)?)) }
+    declared(known, translate(expr.children[names.len()], mut notes, depth)?)
+}

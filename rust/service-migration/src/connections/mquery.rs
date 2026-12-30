@@ -154,6 +154,7 @@ struct Parser {
     tokens: Vec<Token>,
     at: usize,
     depth: usize,
+    deepest: usize,
 }
 
 pub(super) fn parse(source: &str) -> Extraction<Expr> {
@@ -161,6 +162,7 @@ pub(super) fn parse(source: &str) -> Extraction<Expr> {
         tokens: tokens(source)?,
         at: 0,
         depth: 0,
+        deepest: 0,
     };
     let found = parser.expression()?;
     if parser.word("meta") {
@@ -197,11 +199,18 @@ impl Parser {
         }
     }
 
-    fn expression(&mut self) -> Extraction<Expr> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
+    fn wrap(&mut self) -> Extraction<()> {
+        self.deepest += 1;
+        if self.deepest > MAX_DEPTH {
             return unsupported("its query is nested too deeply");
         }
+        Ok(())
+    }
+
+    fn expression(&mut self) -> Extraction<Expr> {
+        let sibling = std::mem::replace(&mut self.deepest, self.depth);
+        self.wrap()?;
+        self.depth += 1;
         let found = if self.word("let") {
             self.bindings()
         } else if self.word("each") {
@@ -210,6 +219,7 @@ impl Parser {
             self.binary(0)
         };
         self.depth -= 1;
+        self.deepest = self.deepest.max(sibling);
         found
     }
 
@@ -278,7 +288,10 @@ impl Parser {
         }
         let mut left = self.binary(level + 1)?;
         while let Some(operator) = self.operator(level) {
+            let left_depth = std::mem::replace(&mut self.deepest, self.depth);
             let right = self.binary(level + 1)?;
+            self.deepest = self.deepest.max(left_depth);
+            self.wrap()?;
             left = Expr::Binary(operator, Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -302,12 +315,15 @@ impl Parser {
         let mut found = self.primary()?;
         loop {
             if self.mark("(") {
+                self.wrap()?;
                 found = Expr::Call(Box::new(found), self.list(")")?);
             } else if self.mark("{") {
+                self.wrap()?;
                 let key = self.expression()?;
                 self.expect("}")?;
                 found = Expr::Item(Box::new(found), Box::new(key));
             } else if self.mark("[") {
+                self.wrap()?;
                 let name = self.field_name()?;
                 self.expect("]")?;
                 found = Expr::Field(Box::new(found), name);
@@ -382,4 +398,19 @@ impl Parser {
             self.expect(",")?;
         }
     }
+}
+
+#[test]
+fn mquery_limits_chains_by_tree_depth() {
+    for suffix in ["()", "[x]", "{0}", " & x", " and x"] {
+        assert!(parse(&format!("x{}", suffix.repeat(MAX_DEPTH - 1))).is_ok());
+        assert_eq!(
+            parse(&format!("x{}", suffix.repeat(2000))).unwrap_err(),
+            "its query is nested too deeply"
+        );
+    }
+    let calls = "()".repeat(MAX_DEPTH / 2);
+    assert!(parse(&format!("(x{calls}){calls}")).is_err());
+    assert!(parse(&format!("x{calls}{}", " & x".repeat(MAX_DEPTH / 2))).is_err());
+    assert!(parse(&format!("{{{}x}}", "x(),".repeat(100))).is_ok());
 }

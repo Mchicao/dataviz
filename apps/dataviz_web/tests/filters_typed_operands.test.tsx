@@ -1,6 +1,9 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { VisualAuthoringEditor, createAuthoringDocument, getHeadVersion, loadDraft } from '../src/authoring';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { createAuthoringDocument } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
+import { loadDraft } from '../src/authoring/storage';
 import { FiltersPanel, filterValuesFromDraft, parseFilterOperand } from '../src/authoring/FiltersPanel';
 
 beforeEach(() => { window.localStorage.setItem('dataviz-demo-lang', 'es'); });

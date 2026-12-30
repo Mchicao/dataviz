@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AccessPanel } from '../src/workspaces/AccessPanel';
+import { DataRoles } from '../src/workspaces/DataRoles';
+import { workspaceCopy } from '../src/workspaces/copy';
 import { InvitationAccept, takeInviteToken, WorkspaceApi, WorkspaceCatalog } from '../src/workspaces';
 
 type Role = 'viewer' | 'editor' | 'owner';
@@ -226,5 +228,45 @@ describe('invitation acceptance', () => {
     expect(link.search).toBe('');
     expect(link.hash).toBe(`#invite=${TOKEN}`);
     vi.unstubAllGlobals();
+  });
+
+  it('ignores a second data-role change while the first request is still pending', async () => {
+    let finishFirst: ((value: { role: string; members: string[] }[]) => void) | undefined;
+    const changeDataRole = vi.fn(
+      () => new Promise<{ role: string; members: string[] }[]>((resolve) => { finishFirst = resolve; }),
+    );
+    const listDataRoles = vi.fn(async () => [
+      { members: [], role: 'North' },
+      { members: [], role: 'South' },
+    ]);
+    const api = { changeDataRole, listDataRoles } as unknown as WorkspaceApi;
+
+    render(<DataRoles api={api} projectId="p1" people={['ana', 'luis']} t={workspaceCopy.en} />);
+    const northInput = await screen.findByLabelText('User ID for North');
+    const southInput = screen.getByLabelText('User ID for South');
+    fireEvent.change(northInput, { target: { value: 'ana' } });
+    fireEvent.change(southInput, { target: { value: 'luis' } });
+
+    fireEvent.submit(northInput.closest('form') as HTMLFormElement);
+    fireEvent.submit(southInput.closest('form') as HTMLFormElement);
+    expect(changeDataRole).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      finishFirst?.([
+        { members: ['ana'], role: 'North' },
+        { members: [], role: 'South' },
+      ]);
+    });
+    await expect(screen.findByText('ana')).resolves.toBeTruthy();
+
+    fireEvent.submit(southInput.closest('form') as HTMLFormElement);
+    expect(changeDataRole).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      finishFirst?.([
+        { members: ['ana'], role: 'North' },
+        { members: ['luis'], role: 'South' },
+      ]);
+    });
+    await expect(screen.findByText('luis')).resolves.toBeTruthy();
   });
 });

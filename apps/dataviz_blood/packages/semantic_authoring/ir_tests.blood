@@ -61,6 +61,57 @@ test "presentation identity failures reject before any change" {
     }
 }
 
+test "replacing a measure moves repeats and preserves independent choices" {
+    let model = r#"{"schema_version":"2.0.0","name":"sales","entities":[{"name":"orders","fields":[{"name":"Region"},{"name":"Sales"},{"name":"Profit"},{"name":"Margin"},{"name":"Units"}]}]}"#
+    let visual = r#"{"visual_id":"v","intent":"bar","properties":{"sort_by_columns":{"x":"measure:Sales"}},"bindings":[{"binding_id":"x","field_name":"Region","role":"y_axis","sort_order":"desc"},{"binding_id":"m","field_name":"Sales","role":"x_axis","aggregation":"sum"},{"binding_id":"l","field_name":"Sales","role":"label","aggregation":"sum","format_string":"0%"},{"binding_id":"t","field_name":"Sales","role":"tooltip","aggregation":"avg"},{"binding_id":"c","field_name":"Margin","role":"color"},{"binding_id":"s","field_name":"Sales","role":"size","aggregation":"sum"}]}"#
+    let document = ir_presentation(ir_page("p", visual))
+    let edited = visual.replace("\"Sales\",\"role\":\"x_axis\"", "\"Profit\",\"role\":\"x_axis\"").replace("\"Sales\",\"role\":\"size\"", "\"Units\",\"role\":\"size\"")
+    for op in [cost_visual_op("p", "update", "v", edited), page_payload_op("update", "p", ir_page("p", edited))] {
+        let batch = materialize_agent_batch(BatchRequest {
+            semantic: SemanticModel.parse(std.json.Value.parse(model)?)?,
+            presentation: .Some(parse_presentation(std.json.Value.parse(document)?)?), interaction: .None,
+            semantic_ops: [], interaction_ops: [], presentation_ops: [PresentationOperation.parse(std.json.Value.parse(op)?)?],
+        }, DEFAULT_BUDGET)?
+        let .Some(report) = batch.presentation else { assert false; return }
+        let saved = std.json.Value.parse(shown(report, ["pages", "0", "visuals", "0"]))?
+        let .Some(payload) = batch.presentation_ops[0].payload else { assert false; return }
+        assert payload == saved || shown(payload, ["visuals", "0"]) == saved.encode()
+        assert shown(saved, ["properties", "sort_by_columns", "x"]) == quoted("measure:Profit")
+        assert shown(saved, ["bindings", "2", "format_string"]) == "null"
+        let expected = ["Region", "Profit", "Profit", "Sales", "Margin", "Units"]
+        for i in 0..expected.len() { assert shown(saved, ["bindings", "$i", "field_name"]) == quoted(expected[i]) }
+    }
+}
+
+test "a many-to-many relationship without a direction filters both ways" {
+    for (cardinality, given, kept) in [("many_to_many", "", "both"), ("many_to_many", ",\"cross_filter\":\"single\"", "single"), ("many_to_one", "", "single"), ("one_to_one", "", "single")] {
+        let raw = "{\"name\":\"link\",\"from_entity\":\"orders\",\"from_fields\":[\"Region\"],\"to_entity\":\"returns\",\"to_fields\":[\"Region\"],\"cardinality\":${quoted(cardinality)}$given}"
+        assert shown(parse_relationship(std.json.Value.parse(raw)?)?, ["cross_filter"]) == quoted(kept)
+    }
+}
+
+test "editor draft preserves a separately drawn label with null aggregation" {
+    let visual = r#"{"visual_id":"v","intent":"bar","bindings":[{"binding_id":"m","field_name":"Big","role":"value","aggregation":null},{"binding_id":"l","field_name":"Big","role":"label","aggregation":null}]}"#
+    let document = ir_presentation(ir_page("p", visual))
+    let edited = visual.replace("\"Big\",\"role\":\"value\"", "\"Sales\",\"role\":\"value\"")
+    let op = cost_visual_op("p", "update", "v", edited)
+    let batch = answer_with(batch_text(document, interaction_text(""), "[]", "[$op]", "[]"), DEFAULT_BUDGET)?
+    for answer in [presented(document, op)?, batch] {
+        assert shown(answer, ["presentation", "pages", "0", "visuals", "0", "bindings", "0", "field_name"]) == quoted("Sales")
+        assert shown(answer, ["presentation", "pages", "0", "visuals", "0", "bindings", "1", "field_name"]) == quoted("Big")
+    }
+}
+
+test "a new field repairs only missing field guards" {
+    let edited = ir_visual("v1", "{}").replace("Sales", "Profit")
+    for reason in [BLOCKED, "the data source no longer has a field that this visual uses"] {
+        let response = presented(base_presentation().replace(BLOCKED, reason), cost_visual_op("p1", "update", "v1", edited))?
+        assert verdict(response) == "ok/"
+        let visual = std.json.Value.parse(shown(response, ["presentation", "pages", "0", "visuals", "0"]))?
+        assert member(visual, "properties").get_view("query_unavailable_reason").is_some() == (reason == BLOCKED)
+    }
+}
+
 test "replacing a visual or page cannot omit an existing query guard" {
     let replacement = ir_visual("v1", r#"{"note":"edited"}"#)
     let operations = [
@@ -72,6 +123,15 @@ test "replacing a visual or page cannot omit an existing query guard" {
         assert verdict(response) == "ok/"
         assert shown(response, ["presentation", "pages", "0", "visuals", "0", "properties", "note"]) == "\"edited\""
         assert shown(response, ["presentation", "pages", "0", "visuals", "0", "properties", "query_unavailable_reason"]) == quoted(BLOCKED)
+    }
+}
+
+test "relative dates check offsets before saving" {
+    for item in [("['periods',-2,'calendar_quarter',0]", true), ("['periods',0,'calendar_month',false]", false),
+        ("['periods',0,'calendar_month',0.5]", false), ("['periods',1,'calendar_month',0]", false)] {
+        let raw = "{'filter_id':'period','operator':'relative_date','target_field':'Calendar.Day','values':${item.0}}"
+        let value = std.json.Value.parse(raw.replace("'", "\""))?
+        assert (try parse_filter_condition(value)).is_err() != item.1
     }
 }
 
@@ -121,6 +181,19 @@ test "coherence reports dangling references with the oracle messages" {
     for (page, expected) in cases {
         assert verdict_text(coherent(base_presentation(), interaction_text(page))?) == "rejected/$expected"
     }
+}
+
+test "a bookmark can refer to a deleted page but navigation cannot" {
+    let page = r#"{"page_id":"p1","navigations":[{"action_id":"n","trigger_source_id":"v1","kind":"bookmark","target_page_id":"gone"}]}"#
+    assert verdict(coherent(base_presentation(), interaction_text(page))?) == "ok/"
+    assert verdict(coherent(base_presentation(), interaction_text(page.replace("bookmark", "page_nav")))?) != "ok/"
+}
+
+test "bookmark reset parameters are typed" {
+    let page = r#"{"page_id":"p1","navigations":[{"action_id":"n","trigger_source_id":"v1","kind":"bookmark","target_page_id":null,"parameters":{"resets_data":true,"reset_visuals":["v1"]}}]}"#
+    assert verdict(coherent(base_presentation(), interaction_text(page))?) == "ok/"
+    assert verdict(coherent(base_presentation(), interaction_text(page.replace("true", "\"yes\"")))?) != "ok/"
+    assert verdict(coherent(base_presentation(), interaction_text(page.replace("[\"v1\"]", "[1]")))?) != "ok/"
 }
 
 test "coherence accepts falsy links and ambiguous unqualified fields" {

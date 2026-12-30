@@ -645,7 +645,13 @@ fn date_text(date: &Node, pattern: &str, english: bool) -> Lowered<Node> {
     parts.try_fold(first, |text, part| binary("concat", text, part))
 }
 
-fn number_text(amount: Node, scale: usize, grouped: bool, percent: bool) -> Lowered<Node> {
+fn number_text(
+    amount: Node,
+    scale: usize,
+    grouped: bool,
+    percent: bool,
+    (decimal, group): (char, char),
+) -> Lowered<Node> {
     let whole = is_whole(&amount);
     let digits = i64::try_from(scale).map_err(|_| Fail::Unsupported)?;
     if digits > MAX_DIGITS {
@@ -661,16 +667,22 @@ fn number_text(amount: Node, scale: usize, grouped: bool, percent: bool) -> Lowe
     } else {
         let factor = if percent { 100 } else { 1 };
         let args = vec![amount, number(digits)?, number(factor)?];
-        modified("fixed_text", "", args)?
+        let shown = modified("fixed_text", "", args)?;
+        if scale > 0 && decimal != '.' {
+            replaced(shown, r"\.", &decimal.to_string())?
+        } else {
+            shown
+        }
     };
     if grouped {
+        let split = format!(r"\1{group}\2");
         for _ in 0..GROUPS {
-            shown = replaced(shown, r"^(-?\d+)(\d{3})", r"\1,\2")?;
+            shown = replaced(shown, r"^(-?\d+)(\d{3})", &split)?;
         }
     }
     let mut suffix = String::new();
     if whole && scale > 0 {
-        suffix.push('.');
+        suffix.push(decimal);
         suffix.push_str(&"0".repeat(scale));
     }
     if percent {
@@ -682,16 +694,18 @@ fn number_text(amount: Node, scale: usize, grouped: bool, percent: bool) -> Lowe
     binary("concat", shown, word(&suffix)?)
 }
 
-fn formatted(operand: Node, pattern: &str, english: bool) -> Lowered<Node> {
+fn formatted(operand: Node, pattern: &str, context: &Context) -> Lowered<Node> {
     let shown = match Pattern::parse(pattern) {
         Ok(Pattern::Number {
             whole: 1,
             scale,
             grouped,
             percent,
-        }) if numeric(&operand) => number_text(operand, scale, grouped, percent)?,
+        }) if numeric(&operand) => {
+            number_text(operand, scale, grouped, percent, context.separators)?
+        }
         _ if pattern.chars().count() > 1 && is_date(&operand) => {
-            date_text(&operand, pattern, english)?
+            date_text(&operand, pattern, context.english)?
         }
         _ => return Err(Fail::Unsupported),
     };
@@ -796,7 +810,7 @@ pub(super) fn period(name: &str, args: &[Node]) -> Lowered<Node> {
     )
 }
 
-pub(super) fn scalar(name: &str, args: Vec<Node>, english: bool) -> Lowered<Node> {
+pub(super) fn scalar(name: &str, args: Vec<Node>, context: &Context) -> Lowered<Node> {
     let mut given = args.into_iter();
     let args: [Option<Node>; 4] = std::array::from_fn(|_| given.next());
     if given.next().is_some() {
@@ -843,7 +857,7 @@ pub(super) fn scalar(name: &str, args: Vec<Node>, english: bool) -> Lowered<Node
         }
         ("FORMAT", [Some(x), Some(pattern), None, _]) if is_literal(&pattern) => {
             let pattern = pattern.value["value"].as_str().ok_or(Fail::Unsupported)?;
-            formatted(x, pattern, english)
+            formatted(x, pattern, context)
         }
         ("LEFT", [Some(x), count, None, _]) => {
             let count = count.map_or_else(|| number(1), Ok)?;

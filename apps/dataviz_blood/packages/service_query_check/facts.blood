@@ -48,6 +48,40 @@ priv fn decimal_keys(root: str) needs { Report, dv.service_query.ObjectBackend, 
     expect_rows("decimal keys meet whole keys in memory", memory, wanted)
 }
 
+priv fn shared_edge(from: str, key: str, to: str, cross_filter: str) -> str {
+    "{'from_entity':'$from','to_entity':'$to','from_fields':['$key'],'to_fields':['id'],'cardinality':'many_to_one','cross_filter':'$cross_filter'}"
+}
+
+priv fn run_bridged(root: str, policies: str, group: str, plan: str, rest: str, more_budget: str, more_dates: str) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let sales = stored(root, "Sales", facts_table("Sales", "'date_id','amount'", "[{'date_id':1,'amount':10},{'date_id':2,'amount':5},{'date_id':3,'amount':7}]"))?
+    let budget = stored(root, "Budget", facts_table("Budget", "'month_id','goal'", "[{'month_id':1,'goal':100},{'month_id':2,'goal':50},{'month_id':3,'goal':40}$more_budget]"))?
+    let dates = stored(root, "Date", facts_table("Date", "'id','month_id','year','day'", "[{'id':1,'month_id':1,'year':2024,'day':'Mon'},{'id':2,'month_id':1,'year':2024,'day':'Tue'},{'id':3,'month_id':2,'year':2024,'day':'Mon'},{'id':4,'month_id':3,'year':2025,'day':'Mon'}$more_dates]"))?
+    let months = stored(root, "Month", facts_table("Month", "'id'", "[{'id':1},{'id':2},{'id':3}]"))?
+    let entities = "{'name':'Sales','fields':[{'name':'date_id'},{'name':'amount'}]},{'name':'Budget','fields':[{'name':'month_id'},{'name':'goal'}]},{'name':'Date','fields':[{'name':'id'},{'name':'month_id'},{'name':'year'},{'name':'day'}]},{'name':'Month','fields':[{'name':'id'}]}"
+    let links = "${shared_edge("Sales", "date_id", "Date", "single")},${shared_edge("Budget", "month_id", "Month", "single")},${shared_edge("Date", "month_id", "Month", "both")}"
+    let model = "{'entities':[$entities],'relationships':[$links],'rls_intents':[$policies]}"
+    let key = field("Date", group)
+    let q = spec("{'from_datasource':'Sales','facts':['Sales','Budget'],'select':[${picked("key", key)},${picked("plan", plan)},${picked("sales", sum("Sales", "amount"))}],'group_by':[$key]$rest}")?
+    ask(root, 50, 100, canned(model, [sales, budget, dates, months]), q)?
+}
+
+priv fn bridged_facts(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let goal = sum("Budget", "goal")
+    let years = "[{'key':2024,'plan':150,'sales':22},{'key':2025,'plan':40,'sales':null}]"
+    expect_rows("a shared table carries groups without repeating rows", try run_bridged(root, "", "year", goal, "", "", ""), years)
+    expect_rows("a fact row counts in every group it matches", try run_bridged(root, "", "day", goal, "", "", ""), "[{'key':'Mon','plan':190,'sales':17},{'key':'Tue','plan':100,'sales':5}]")
+    expect_rows("a filter on another column of a two way table", try run_bridged(root, "", "year", goal, ",'filters':[{'op':'in','expression':${field("Date", "id")},'values':[1,2]}]", "", ""), "[{'key':2024,'plan':100,'sales':15}]")
+    let policy = "{'entity':'Date','roles':['owners'],'expression':${bin("eq", col("day"), "{'kind':'literal','value':'Tue','data_type':'string'}")}}"
+    expect_rows("a policy on a two way table", try run_bridged(root, policy, "year", goal, "", "", ""), "[{'key':2024,'plan':100,'sales':5}]")
+    let month = ",{'month_id':9,'goal':1000}"
+    let date = ",{'id':5,'month_id':8,'year':2026,'day':'Wed'}"
+    expect_rows("a fact row without a shared key", try run_bridged(root, "", "year", goal, "", month, ""), years)
+    expect_rows("a group row without a shared key", try run_bridged(root, "", "year", goal, "", "", date), years)
+    expect_error("rows without a shared key on both sides", try run_bridged(root, "", "year", goal, "", month, date), 500, "RUNTIME_MATERIALIZATION_ERROR", "Rows without a key in the shared table")
+    let every = modify("remove_filter", "", "", [goal, field("Month", "id")])
+    expect_error("a changed filter across a shared table", try run_bridged(root, "", "year", every, "", "", ""), 422, "UNSUPPORTED_QUERY", "changes filters")
+}
+
 priv fn both_sales() -> Vec<str> { [picked("online", measured("Online Sales")), picked("stores", measured("Store Sales"))] }
 
 priv fn region_name() -> Option<str> { .Some(field("Region", "name")) }
@@ -67,6 +101,132 @@ priv fn refused_facts(root: str) needs { Report, dv.service_query.ObjectBackend,
         ask(root, 50, 100, canned(facts_model(""), []), q)?
     }
     expect_error("one listed fact", checked, 422, "UNSUPPORTED_QUERY", "query.facts must list 2 to 8 different tables")
+}
+
+priv fn ask_picks(root: str, policies: str, groups: [str], omit: bool) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let online = stored(root, "Online", facts_table("Online", "'region_id','product_id','amount'", ONLINE))?
+    let stores = stored(root, "Stores", facts_table("Stores", "'region_id','amount'", STORES))?
+    let regions = stored(root, "Region", facts_table("Region", "'id','name','area'", REGIONS))?
+    let product = stored(root, "Product", facts_table("Product", "'id','name'", PRODUCTS))?
+    let picks = stored(root, "Pick", facts_table("Pick", "'id'", "[{'id':1},{'id':2},{'id':3},{'id':9}]"))?
+    let pick = field("Pick", "id")
+    let near = modify("among_values", "", "", [field("Online", "region_id"), pick.clone()])
+    let select: Vec<str> = [picked("key$i", groups[i]) for i in 0..groups.len]
+    select.push(picked("online", modify("replace_filter", "", "", [measured("Online Sales"), near])))
+    let model = facts_model(policies).replace("{'entities':[", "{'entities':[{'name':'Pick','fields':[{'name':'id'}]},")
+    let q = spec("{'from_datasource':'Online','select':[${listed(select)}],'group_by':[${listed(groups)}],'filters':[{'op':'in','expression':$pick,'values':[1,2,9]}],'omit_blank_rows':$omit}")?
+    ask(root, 50, 100, canned(model, [online, stores, regions, product, picks]), q)?
+}
+
+priv fn separate_tables(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let pick = field("Pick", "id")
+    expect_rows("a table without relationships groups a measure", try ask_picks(root, "", [pick.clone()], true), "[{'key0':1,'online':15},{'key0':2,'online':7}]")
+    let policy = "{'entity':'Region','roles':['owners'],'expression':${bin("eq", col("name"), "{'kind':'literal','value':'North','data_type':'string'}")}}"
+    expect_rows("a policy limits a measure by a table without relationships", try ask_picks(root, policy, [pick.clone()], true), "[{'key0':1,'online':15}]")
+    expect_rows("a table without relationships beside a dimension", try ask_picks(root, "", [field("Product", "name"), pick.clone()], true), "[{'key0':'A','key1':1,'online':10},{'key0':'A','key1':2,'online':7},{'key0':'B','key1':1,'online':5}]")
+    expect_rows("a table without relationships and shown blank rows", try ask_picks(root, "", [pick], false), "[{'key0':1,'online':15},{'key0':2,'online':7},{'key0':9,'online':null}]")
+}
+
+priv fn axis_metric(name: str, table: str) -> str {
+    modify("replace_filter", "", "", [measured(name), bin("le", field(table, "region_id"), agg("max", field("Axis", "level")))])
+}
+
+priv fn by_axis(root: str, policies: str, measures: [str], rest: str) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let online = stored(root, "Online", facts_table("Online", "'region_id','product_id','amount'", ONLINE))?
+    let stores = stored(root, "Stores", facts_table("Stores", "'region_id','amount'", STORES))?
+    let regions = stored(root, "Region", facts_table("Region", "'id','name','area'", REGIONS))?
+    let product = stored(root, "Product", facts_table("Product", "'id','name'", PRODUCTS))?
+    let axis = stored(root, "Axis", facts_table("Axis", "'name','level'", "[{'name':'one','level':1},{'name':'two','level':2},{'name':'none','level':0}]"))?
+    let key = field("Axis", "name")
+    let select: Vec<str> = [picked("key", key)]
+    for measure in measures { select.push(measure.clone()) }
+    let model = facts_model(policies).replace("{'entities':[", "{'entities':[{'name':'Axis','fields':[{'name':'name'},{'name':'level'}]},")
+    let q = spec("{'from_datasource':'Online','select':[${listed(select)}],'group_by':[$key]$rest}")?
+    ask(root, 50, 100, canned(model, [online, stores, regions, product, axis]), q)?
+}
+
+priv fn same_text(column: str, value: str) -> str { bin("eq", column, "{'kind':'literal','value':'$value','data_type':'string'}") }
+
+priv fn disconnected_axis(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let level = picked("level", agg("max", field("Axis", "level")))
+    let one: Vec<str> = [level, picked("online", axis_metric("Online Sales", "Online")), picked("whole", measured("Online Sales"))]
+    expect_rows("a measure reads the value of a disconnected axis", try by_axis(root, "", one, ""), "[{'key':'none','level':0,'online':null,'whole':27},{'key':'one','level':1,'online':15,'whole':27},{'key':'two','level':2,'online':22,'whole':27}]")
+    let axis_policy = "{'entity':'Axis','roles':['owners'],'expression':${same_text(col("name"), "two")}}"
+    expect_rows("a policy limits the values of a disconnected axis", try by_axis(root, axis_policy, one, ""), "[{'key':'two','level':2,'online':22,'whole':27}]")
+    let policy = "{'entity':'Region','roles':['owners'],'expression':${same_text(col("name"), "South")}}"
+    expect_rows("a policy limits a measure by a disconnected axis", try by_axis(root, policy, one, ""), "[{'key':'none','level':0,'online':null,'whole':7},{'key':'one','level':1,'online':null,'whole':7},{'key':'two','level':2,'online':7,'whole':7}]")
+    expect_error("a disconnected axis without a measure", try by_axis(root, "", [], ""), 422, "UNSUPPORTED_QUERY", "needs a measure")
+    let chosen = modify("selected_value", "", "", [field("Axis", "name"), lit("null")])
+    let choice = "{'kind':'conditional','children':[${same_text(chosen, "one")},${measured("Online Sales")},${measured("Store Sales")}]}"
+    let several: Vec<str> = [picked("chosen", choice), picked("stores", axis_metric("Store Sales", "Stores"))]
+    let facts = ",'facts':['Online','Stores']"
+    expect_rows("a disconnected axis chooses between two facts", try by_axis(root, "", several, facts), "[{'key':'none','chosen':211,'stores':null},{'key':'one','chosen':27,'stores':100},{'key':'two','chosen':211,'stores':150}]")
+    let first = "$facts${only("eq", field("Axis", "name"), "'one'")}"
+    expect_rows("a filter on an axis between two facts", try by_axis(root, "", several, first), "[{'key':'one','chosen':27,'stores':100}]")
+    expect_error("too many combinations of disconnected tables", try many_combinations(root), 413, "QUERY_INPUT_TOO_LARGE", "combinations of groups")
+    expect_error("combined disconnected groups across facts", try merged_combinations(root), 413, "QUERY_INPUT_TOO_LARGE", "combinations of groups")
+}
+
+priv fn merged_combinations(root: str) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let online = stored(root, "Online", facts_table("Online", "'region_id','product_id','amount'", ONLINE))?
+    let stores = stored(root, "Stores", facts_table("Stores", "'region_id','amount'", STORES))?
+    let regions = stored(root, "Region", facts_table("Region", "'id','name','area'", REGIONS))?
+    let product = stored(root, "Product", facts_table("Product", "'id','name'", PRODUCTS))?
+    let rows = "[${listed(["{'id':$i}" for i in 0..20001])}]"
+    let axis = stored(root, "Axis", facts_table("Axis", "'id'", rows))?
+    let model = facts_model("").replace("{'entities':[", "{'entities':[{'name':'Axis','fields':[{'name':'id'}]},")
+    let groups: Vec<str> = [field("Region", "id"), field("Axis", "id")]
+    let q = spec("{'from_datasource':'Online','facts':['Online','Stores'],'limit':5,'group_by':[${listed(groups)}],'select':[${picked("region", groups[0])},${picked("axis", groups[1])},${listed(both_sales())}]}")?
+    ask(root, 50, 100, canned(model, [online, stores, regions, product, axis]), q)?
+}
+
+priv fn many_combinations(root: str) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let rows = "[${listed(["{'id':$i}" for i in 0..400])}]"
+    let fact = stored(root, "Fact", facts_table("Fact", "'id'", "[{'id':1}]"))?
+    let left = stored(root, "Left", facts_table("Left", "'id'", rows))?
+    let right = stored(root, "Right", facts_table("Right", "'id'", rows))?
+    let entities: Vec<str> = ["{'name':'$name','fields':[{'name':'id'}]}" for name in ["Fact", "Left", "Right"]]
+    let groups: Vec<str> = [field("Left", "id"), field("Right", "id")]
+    let q = spec("{'from_datasource':'Fact','limit':5,'group_by':[${listed(groups)}],'select':[${picked("left", groups[0])},${picked("right", groups[1])},${picked("rows", sum("Fact", "id"))}]}")?
+    ask(root, 50, 100, canned("{'entities':[${listed(entities)}]}", [fact, left, right]), q)?
+}
+
+priv fn repeated_facts(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let product = field("Product", "name")
+    let online = ",'filters':[{'op':'is_not_null','expression':${measured("Online Sales")},'values':[]}]"
+    expect_rows("a measure repeats over a group its table does not reach", try run_facts(root, "", .Some(product.clone()), both_sales(), online), "[{'key':'A','online':22,'stores':211},{'key':'B','online':5,'stores':211}]")
+    let policy = "{'entity':'Region','roles':['owners'],'expression':${bin("eq", col("area"), "{'kind':'literal','value':'EU','data_type':'string'}")}}"
+    expect_rows("a policy limits a repeated measure", try run_facts(root, policy, .Some(product.clone()), both_sales(), online), "[{'key':'A','online':17,'stores':150},{'key':'B','online':5,'stores':150}]")
+    let stores = ",'filters':[{'op':'is_not_null','expression':${measured("Store Sales")},'values':[]}]"
+    expect_error("a required measure that does not reach the group", try run_facts(root, "", .Some(product), both_sales(), stores), 422, "UNSUPPORTED_QUERY", "needs one active many-to-one path from 'Stores'")
+}
+
+priv fn by_district(root: str, policies: str, measures: [str], rest: str) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let sales = stored(root, "Sales", facts_table("Sales", "'store_id','month','amount'", "[{'store_id':1,'month':1,'amount':60},{'store_id':1,'month':2,'amount':40},{'store_id':2,'month':1,'amount':50},{'store_id':4,'month':1,'amount':30}]"))?
+    let stores = stored(root, "Store", facts_table("Store", "'id','district_id','type','size'", "[{'id':1,'district_id':1,'type':'Same','size':10},{'id':2,'district_id':1,'type':'New','size':5},{'id':3,'district_id':1,'type':'Same','size':10},{'id':4,'district_id':2,'type':'Same','size':6}]"))?
+    let districts = stored(root, "District", facts_table("District", "'id','name'", "[{'id':1,'name':'North'},{'id':2,'name':'South'},{'id':3,'name':'Empty'}]"))?
+    let entities = "{'name':'Sales','fields':[{'name':'store_id'},{'name':'month'},{'name':'amount'}]},{'name':'Store','fields':[{'name':'id'},{'name':'district_id'},{'name':'type'},{'name':'size'}]},{'name':'District','fields':[{'name':'id'},{'name':'name'}]}"
+    let links = "${shared_edge("Sales", "store_id", "Store", "single")},${shared_edge("Store", "district_id", "District", "single")}"
+    let total = "{'name':'Sales','entity':'Sales','expression':${sum("Sales", "amount")}}"
+    let density = "{'name':'Per Area','entity':'Sales','expression':${bin("div", measured("Sales"), sum("Store", "size"))}}"
+    let model = "{'entities':[$entities],'relationships':[$links],'metrics':[$total,$density],'rls_intents':[$policies]}"
+    let key = field("District", "name")
+    let select: Vec<str> = [picked("key", key)]
+    for measure in measures { select.push(measure.clone()) }
+    let q = spec("{'from_datasource':'Sales','select':[${listed(select)}],'group_by':[$key]$rest}")?
+    ask(root, 50, 100, canned(model, [sales, stores, districts]), q)?
+}
+
+priv fn lookup_sums(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let both: Vec<str> = [picked("sales", measured("Sales")), picked("density", measured("Per Area"))]
+    expect_rows("a measure sums a lookup that has its own lookup", try by_district(root, "", both, ""), "[{'key':'North','sales':150,'density':6.0},{'key':'South','sales':30,'density':5.0}]")
+    expect_rows("a filter on the summed lookup", try by_district(root, "", both, only("eq", field("Store", "type"), "'Same'")), "[{'key':'North','sales':100,'density':5.0},{'key':'South','sales':30,'density':5.0}]")
+    expect_rows("a filter that does not reach the summed lookup", try by_district(root, "", both, only("eq", field("Sales", "month"), "2")), "[{'key':'North','sales':40,'density':1.6}]")
+    let policy = "{'entity':'Store','roles':['owners'],'expression':${same_text(col("type"), "New")}}"
+    expect_rows("a policy limits the summed lookup", try by_district(root, policy, both, ""), "[{'key':'North','sales':50,'density':10.0}]")
+    let one: Vec<str> = [both[0].clone()]
+    expect_rows("a filter by a measure counts every lookup row once", try by_district(root, "", one, only("gt", sum("Store", "size"), "24")), "[{'key':'North','sales':150}]")
+    expect_rows("a filter by a measure at its exact value", try by_district(root, "", one, only("gt", sum("Store", "size"), "25")), "[]")
 }
 
 pub fn fact_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
@@ -93,4 +253,9 @@ pub fn fact_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv
     expect_rows("a filter around a combined measure", try run_facts(root, "", .None, [picked("total", measured("Total Sales")), picked("american", american)], area), "[{'total':172,'american':66}]")
     expect("decimal keys run", (try decimal_keys(root)).is_ok())
     refused_facts(root)
+    repeated_facts(root)
+    separate_tables(root)
+    disconnected_axis(root)
+    bridged_facts(root)
+    lookup_sums(root)
 }

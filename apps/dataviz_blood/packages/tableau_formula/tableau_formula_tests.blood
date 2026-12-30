@@ -54,13 +54,18 @@ priv fn check(formula: str, expected: str) fails { std.Malformed, std.json.Bad }
     assert "$formula => $actual" == "$formula => $expected"
 }
 
+test "remainder preserves both operands" {
+    check("-7 % 5 + 1", "add(mod(-7,5),1)")?
+    assert parsed("IF INT([Profit]) % 5 != 0 THEN [Profit] END")?.starts_with("if(")
+}
+
 test "dates texts and row extremes have neutral shapes" {
-    check("[d] >= #2018-05-01#", "ge(d,date:2018-05-01)")?
+    check("[d] >= #2018-05-01#", "if(eq(d,null),null,ge(d,date:2018-05-01))")?
     check("DATEDIFF('day',[d],TODAY())", "date_diff(date_trunc(d,\"day\"),date_trunc(today(),\"day\"))")?
     check("DATEDIFF('month',[a],[b])", "add(mul(sub(year(b),year(a)),12),sub(month(b),month(a)))")?
     check("DATEADD('quarter',2,[d])", "date_add(d,\"months\",mul(2,3))")?
     check("DATEPART('hour',[d])", "hour(d)")?
-    check("STARTSWITH([t],'ab')", "eq(substring(t,0,2),\"ab\")")?
+    check("STARTSWITH([t],'ab')", "if(eq(t,null),null,eq(substring(t,0,2),\"ab\"))")?
     check("RIGHT([t],3)", "substring(t,sub(length(t),3),3)")?
     check("MID([t],2,4)", "substring(t,1,4)")?
     check("'n: ' + STR([n])", "concat(\"n: \",to_string(n))")?
@@ -68,25 +73,42 @@ test "dates texts and row extremes have neutral shapes" {
     check("1 + IF [a] THEN 2 ELSE 3 END", "add(1,if(a,2,3))")?
     check("MAX([a],[b])", "if(ge(a,b),a,if(lt(a,b),b,null))")?
     check("MAX([a])", "max(a)")?
-    check("[a] == 1", "eq(a,1)")?
-    check("NOT [a] = 1 AND [b]", "and(not(eq(a,1)),b)")?
-    check("[a] = NOT [b]", "eq(a,not(b))")?
-    check("NOT [a] IN ('x', 'y', 'z')", "not(or(or(eq(a,\"x\"),eq(a,\"y\")),eq(a,\"z\")))")?
-    check("DATE([d])", "date_trunc(d,\"day\")")?
+    check("[a] == 1", "if(eq(a,null),null,eq(a,1))")?
+    check("NOT [a] = 1 AND [b]", "if(and(and(ne(a,null),not(eq(a,1))),b),boolean:true,if(or(eq(a,1),and(ne(b,null),not(b))),boolean:false,null))")?
+    check("[a] = NOT [b]", "if(or(eq(a,null),eq(if(eq(b,null),null,not(b)),null)),null,eq(a,if(eq(b,null),null,not(b))))")?
+    check("NOT [a] IN ('x', 'y', 'z')", "if(eq(a,null),null,not(or(or(eq(a,\"x\"),eq(a,\"y\")),eq(a,\"z\"))))")?
+    check("DATE([d])", "parse_date(d,\"auto\")")?
+    check("DATETIME([s])", "parse_datetime(s,\"auto\")")?
+    check("DATEPARSE('MM/dd/yyyy',[s])", "parse_datetime(s,\"MM/dd/yyyy\")")?
     check("{MAX([a])}", "fixed(max(a))")?
     check("{FIXED [b] : MAX([a])}", "fixed(max(a),b)")?
     check("{FIXED : MAX([a])}", "fixed(max(a))")?
     check("{ FIXED [b], MONTH([d]), YEAR([d]) : MAX([a]) }", "fixed(max(a),b,month(d),year(d))")?
     let refused = [
         "#soon#", "SUM([a],[b])", "DATEDIFF('day',[a])", "#2018-05-01", "[a] IN ()", "[a] IN ('x', NULL)",
-        "DATE('soon')", "[a] /* open",
+        "[a] /* open",
     ]
     for formula in refused { check(formula, "unsupported")? }
+    check("DATEPARSE([format], [d])", "unsupported_date_format")?
+}
+
+test "date order requires a locale or an explicit mask" {
+    for locale in ["", "en", "en-GB", "fr_FR", "es"] {
+        let req = request("DATEPARSE('d-MMM-yyyy',[s])")
+        req.push("locale", text_value(locale))
+        assert code(req.finish().encode())? == (if locale is "fr_FR" | "es" { "unsupported_date_format" } else { "ok" })
+    }
+    for (locale, mode) in [("en-US", "auto_mdy"), ("en_GB", "auto_dmy"), ("en", "auto")] {
+        let req = request("DATE([s])")
+        req.push("locale", text_value(locale))
+        assert shown(reply(req.finish().encode())?.get("expression")?) == "parse_date(s,\"$mode\")"
+    }
+    check("DATEPARSE('yy-M-d',[s])", "unsupported_date_format")?
 }
 
 test "comments never reach into texts or names" {
     check("/* a ] ' */ [a] /* b\n// c */ + 1 // d", "add(a,1)")?
-    check("[a]/*x*/AND/*y*/[b]", "and(a,b)")?
+    check("[a]/*x*/AND/*y*/[b]", "if(and(a,b),boolean:true,if(or(and(ne(a,null),not(a)),and(ne(b,null),not(b))),boolean:false,null))")?
     check("[p] + '://' + \"/*\"", "concat(concat(p,\"://\"),\"/*\")")?
     check("'it\\'s // ' + [a]", "concat(\"it's // \",a)")?
     check("-[Gap // (copy)]", "neg(Gap // (copy))")?
@@ -103,7 +125,7 @@ test "fields without brackets are read unless the word means something else" {
     check("IF Category = 'x' THEN Sales END", "if(eq(Category,\"x\"),Sales,null)")?
     check("Order + Island", "add(Order,Island)")?
     check("Yearly", "Yearly")?
-    check("[a] IN (Null_Text)", "eq(a,Null_Text)")?
+    check("[a] IN (Null_Text)", "if(or(eq(a,null),eq(Null_Text,null)),null,eq(a,Null_Text))")?
     let refused = [
         "SUM(Sum)",
         "MAX(Date)",
@@ -136,17 +158,35 @@ test "remaining date and text functions" {
     check("DATETRUNC('month',[d],'monday')", "unsupported")?
     check("MID([t],3)", "substring(t,2,1073741824)")?
     check("MID([t],0)", "unsupported")?
-    check("ENDSWITH([t],'é')", "eq(substring(t,sub(length(t),1),1),\"é\")")?
+    check("ENDSWITH([t],'é')", "if(eq(t,null),null,eq(substring(t,sub(length(t),1),1),\"é\"))")?
     check("REPLACE([t],'a.b$','\\')", "unsupported")?
     check("REPLACE([t],'a.b$','c')", "regexp_replace(t,\"a\\\\.b\\\\$$\",\"c\")")?
     check("# 2018-05-01 01:02:03 #", "timestamp:2018-05-01 01:02:03")?
 }
 
 test "conditions keep three valued logic" {
-    check("IIF([a]=1,2,3)", "if(or(eq(a,null),eq(1,null)),null,if(eq(a,1),2,3))")?
-    check("IIF([a]=NULL,2,3)", "if(eq(a,null),2,3)")?
-    check("IIF([a],2,3,4)", "if(eq(a,null),4,if(a,2,3))")?
+    check("IF [a] = 'x' THEN 1 END", "if(eq(a,\"x\"),1,null)")?
+    check("IF [a] > 5 THEN 1 END", "if(gt(a,5),1,null)")?
+    check("IF [a] < 5 THEN 1 END", "if(and(ne(a,null),lt(a,5)),1,null)")?
+    check("IF 5 > [a] THEN 1 END", "if(and(ne(a,null),gt(5,a)),1,null)")?
+    check("IF [a] = 0 THEN 1 END", "if(and(ne(a,null),eq(a,0)),1,null)")?
+    check("IF [a] <> 'x' THEN 1 END", "if(and(ne(a,null),ne(a,\"x\")),1,null)")?
+    check("IF NOT [a] > 1 THEN 1 END", "if(and(ne(a,null),not(gt(a,1))),1,null)")?
+    check("IF NOT ([a] = 1 OR [b]) THEN 1 END", "if(and(and(ne(a,null),not(eq(a,1))),and(ne(b,null),not(b))),1,null)")?
+    check("IF [a] = [b] THEN 1 END", "if(and(ne(a,null),and(ne(b,null),eq(a,b))),1,null)")?
+    check("IF [a] = NULL THEN 1 END", "if(boolean:false,1,null)")?
+    check("CASE [a] WHEN NULL THEN 1 ELSE 2 END", "if(boolean:false,1,2)")?
+    check("[a] = NULL", "null")?
+    check("COUNT([a]) > 1", "gt(count(a),1)")?
+    check("[Parameters].[P] = 1", "eq(P(),1)")?
+    check("ISNULL([a]) OR [a] <> 1", "or(eq(a,null),ne(a,1))")?
+    check("[a] < 5 AND NOT ISNULL([a])", "and(lt(a,5),not(eq(a,null)))")?
+    check("IIF([a] = 1, 2, 3)", "if(eq(a,null),null,if(eq(a,1),2,3))")?
+    check("IIF([a] = NULL, 2, 3)", "null")?
+    check("IIF([a], 2, 3, 4)", "if(eq(a,null),4,if(a,2,3))")?
+    check("IIF([a] > 1 AND [b] = 2, 1, 2, 3)", "if(and(gt(a,1),eq(b,2)),1,if(or(and(ne(a,null),not(gt(a,1))),and(ne(b,null),not(eq(b,2)))),2,3))")?
     check("CASE [a] WHEN 1 THEN 'x' WHEN 2 THEN 'y' END", "if(eq(a,1),\"x\",if(eq(a,2),\"y\",null))")?
+    for formula in ["IIF([a], 1)", "IIF([a], 1, 2, 3, 4)"] { check(formula, "unsupported")? }
 }
 
 test "numbers comments and errors" {
@@ -218,20 +258,79 @@ test "fields of another source need that source to be known" {
 
 test "node sizes equal the encoded text" {
     let formula = "IIF([a]='\"é\\n',SUM([b])/2.5,{FIXED [c],[d]:MAX([e])})"
-    let root = parse_formula(formula, std.BTreeMap.new<str, ()>())?
+    let root = parse_formula(formula, std.BTreeMap.new<str, ()>(), "")?
     assert root.bytes == to_json(root).encode().len()
     assert root.bytes == exact_bytes(root)
 }
 
 test "work stops at the four second deadline" {
-    let late = Parser { text: "1", pos: 0, nest: 0, work: 0, started_ns: 0, sources: std.BTreeMap.new<str, ()>() }
+    let late = Parser { text: "1", pos: 0, nest: 0, work: 0, started_ns: 0, locale: "", sources: std.BTreeMap.new<str, ()>(), is_along: false }
     let now = std.perf.now_ns()
     assert now >= DEADLINE_NS
     assert try {
         spend(mut late)?
         false
     } catch { _ => true }
-    let fresh = Parser { text: "1", pos: 0, nest: 0, work: 0, started_ns: now, sources: std.BTreeMap.new<str, ()>() }
+    let fresh = Parser { text: "1", pos: 0, nest: 0, work: 0, started_ns: now, locale: "", sources: std.BTreeMap.new<str, ()>(), is_along: false }
     spend(mut fresh)?
     assert fresh.work == 1
+}
+
+priv fn windows(node: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if node.get_view("children") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(child) { parts.push(windows(child)) }
+        }
+    }
+    let inner = std.text.join(parts, ",")
+    let name = string_of(node, "name")
+    let op = string_of(node, "op")
+    match string_of(node, "kind") {
+        "window" => "<$op>($inner)",
+        "binary" => "$op($inner)",
+        "field_ref" => name,
+        "literal" => if node.get_view("value") is .Some(found) { found.encode() } else { "<missing>" },
+        _ => "$name($inner)",
+    }
+}
+
+priv fn check_frame(body: str, expected: str) fails { std.Malformed, std.json.Bad } {
+    let formula = "{ALONG [d], YEAR([e]) EVERY [k] : $body}"
+    let answer = reply(request(formula).finish().encode())?
+    let actual = if answer.get_view("expression") is .Some(expression) { windows(expression) } else { "refused" }
+    assert "$body => $actual" == "$body => <along:2>($expected,d,year(e),k)"
+}
+
+test "table functions read their frame inside an addressed scope" {
+    check_frame("RUNNING_SUM(SUM([v]))", "<sum:*:0>(sum(v))")?
+    check_frame("RUNNING_PRODUCT(SUM([v]))", "<product:*:0>(sum(v))")?
+    check_frame("IF RUNNING_COUNT(SUM([v])) = INDEX() THEN 1 * RUNNING_PRODUCT(SUM([v])) END", "(and(ne(<count:*:0>(sum(v)),null),and(ne(<index>(),null),eq(<count:*:0>(sum(v)),<index>()))),mul(1,<product:*:0>(sum(v))),null)")?
+    check_frame("LOOKUP(SUM([v]), 2)", "<lookup:2>(sum(v))")?
+    check_frame("RUNNING_AVG(SUM([v]))", "<avg:*:0>(sum(v))")?
+    check_frame("WINDOW_SUM(SUM([v]))", "<sum:*:*>(sum(v))")?
+    check_frame("WINDOW_AVG(SUM([v]), -2, 0)", "<avg:-2:0>(sum(v))")?
+    check_frame("WINDOW_MAX(SUM([v]), FIRST(), LAST())", "<max:*:*>(sum(v))")?
+    check_frame("WINDOW_MIN(SUM([v]), FIRST(), 0)", "<min:*:0>(sum(v))")?
+    check_frame("SUM([v]) - LOOKUP(SUM([v]), -1)", "sub(sum(v),<lookup:-1>(sum(v)))")?
+    check_frame("LOOKUP(SUM([v]), FIRST())", "<lookup:first>(sum(v))")?
+    check_frame("RANK(SUM([v]))", "<rank:competition:desc>(sum(v))")?
+    check_frame("RANK_DENSE(SUM([v]), 'asc')", "<rank:dense:asc>(sum(v))")?
+    check_frame("RANK_PERCENTILE(SUM([v]))", "<rank:percentile:asc>(sum(v))")?
+    check_frame("INDEX() / SIZE()", "div(<index>(),<size>())")?
+    check_frame("SUM([v]) / TOTAL(SUM([v]))", "div(sum(v),<total>(sum(v)))")?
+}
+
+test "table functions without an exact frame stay unread" {
+    let refused = [
+        "{ALONG [d] : PREVIOUS_VALUE(0)}",
+        "{ALONG [d] : WINDOW_STDEV(SUM([v]))}",
+        "{ALONG [d] : WINDOW_SUM(SUM([v]), 1, -1)}",
+        "{ALONG [d] : WINDOW_SUM(SUM([v]), [n], 0)}",
+        "{ALONG [d] : LOOKUP(SUM([v]), [n])}",
+        "{ALONG [d] : {ALONG [e] : INDEX()}}",
+        "{ALONG : INDEX()}",
+        "RUNNING_SUM(SUM([v]))",
+    ]
+    for formula in refused { check(formula, "unsupported")? }
 }

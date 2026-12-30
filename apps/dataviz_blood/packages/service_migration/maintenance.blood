@@ -13,6 +13,12 @@ pub service ExpiredDocuments {
     fn purge_documents(tenant_id: str, as_of: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError };
 }
 
+priv const KNOWLEDGE_SECONDS: f64 = 3600.0
+
+pub service PublishedKnowledge {
+    fn project_missing_knowledge(tenant_id: str) -> u64 fails { dv.service_core.ServiceError };
+}
+
 pub service ExpiredAnalyses {
     fn purge_analyses(tenant_id: str, as_of: std.time.Timestamp) fails { dv.service_core.ServiceError };
 }
@@ -28,6 +34,7 @@ priv enum Pass {
     Proposals
     ApiUsage
     SnapshotGarbage
+    Knowledge
 }
 
 priv fn pass_name(pass: Pass) -> str {
@@ -37,6 +44,7 @@ priv fn pass_name(pass: Pass) -> str {
         .Proposals => "proposals",
         .ApiUsage => "api_usage",
         .SnapshotGarbage => "gc",
+        .Knowledge => "knowledge",
     }
 }
 
@@ -59,6 +67,7 @@ pub fn MaintenancePass.new(tenants: Vec<str>, intervals: MaintenanceIntervals) -
         (.Proposals, intervals.proposals_seconds),
         (.ApiUsage, intervals.api_usage_seconds),
         (.SnapshotGarbage, intervals.gc_seconds),
+        (.Knowledge, .Some(KNOWLEDGE_SECONDS)),
     ]
     for (pass, wanted) in configured {
         let .Some(interval) = wanted else { continue }
@@ -151,13 +160,28 @@ priv fn collect_garbage(tenants: Vec<str>, as_of: std.time.Timestamp) needs { Ex
     }
 }
 
-priv fn run_schedules(tenants: Vec<str>, due: Vec<Schedule>) needs { ExpiredAnalyses, ExpiredDocuments, MaintenanceStore, std.Log, std.sys.Clock, std.sys.Random } {
+priv fn project_knowledge(tenants: Vec<str>) needs { PublishedKnowledge, std.Log, std.sys.Random } {
+    for tenant in tenants {
+        match (try PublishedKnowledge.project_missing_knowledge(tenant)) {
+            .Ok(0) => {}
+            .Ok(projected) => std.Log.info("maintenance_knowledge_projected", [.Str("tenant", tenant), .Uint("projected", projected)]),
+            .Err(error) => {
+                dv.store_platform.log_internal(error)
+                std.Log.error("maintenance_knowledge_failed", [.Str("tenant", tenant), .Str("error_code", error.code)])
+            }
+        }
+    }
+}
+
+priv fn run_schedules(tenants: Vec<str>, due: Vec<Schedule>)
+    needs { ExpiredAnalyses, ExpiredDocuments, MaintenanceStore, PublishedKnowledge, std.Log, std.sys.Clock, std.sys.Random } {
     if due.is_empty() { return }
     let as_of = dv.service_core.Moment.now().at
     for schedule in due {
         match schedule.pass {
             .Purge => purge(tenants, as_of),
             .SnapshotGarbage => collect_garbage(tenants, as_of),
+            .Knowledge => project_knowledge(tenants),
             .Jobs | .Proposals | .ApiUsage => prune(tenants, schedule, as_of),
         }
     }

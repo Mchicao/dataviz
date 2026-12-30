@@ -25,15 +25,63 @@ for i in "${!staged[@]}"; do
     exit 1
   fi
   case "$path" in
+    rust/service-store/migrations/[0-9][0-9][0-9][0-9]_*.sql)
+      version=${path##*/}
+      if (( 10#${version%%_*} <= 32 )); then
+        continue
+      fi
+      if ! git show ":$path" | awk -v RS=';' '
+        {
+          $0 = tolower($0)
+          gsub(/[[:space:]]+/, " ")
+          sub(/^ /, "")
+          gsub(/public\./, "")
+          gsub(/\(/, " (")
+        }
+        /^drop table / { unsafe = 1 }
+        /^create table / && $3 != "if" { fresh[$3] = 1 }
+        /^create (unique )?index / && !/^create (unique )?index concurrently / {
+          sub(/^.* on (only )?/, "")
+          if (!($1 in fresh)) unsafe = 1
+        }
+        END { exit unsafe }
+      '; then
+        echo "pre-commit: unsafe migration $path: avoid DROP TABLE and blocking indexes on existing tables" >&2
+        exit 1
+      fi
+      ;;
     *.py) python_files+=("$path") ;;
-    rust/*.rs) rust_files+=("${path#rust/}") ;;
+    rust/*.rs) rust_files+=("$path") ;;
   esac
 done
 
 if (( ${#python_files[@]} )); then
-  uv run --frozen --no-sync ruff check --quiet -- "${python_files[@]}"
+  py_failed=0
+  for path in "${python_files[@]}"; do
+    if ! git show ":$path" | uv run --frozen --no-sync ruff check --quiet --stdin-filename "$path" -; then
+      py_failed=1
+    fi
+  done
+  if (( py_failed )); then
+    exit 1
+  fi
 fi
 
 if (( ${#rust_files[@]} )); then
-  (cd rust && rustfmt --edition 2024 --check -- "${rust_files[@]}")
+  rust_failed=0
+  for path in "${rust_files[@]}"; do
+    staged_oid=$(git rev-parse --verify ":$path")
+    if ! formatted_oid=$(git cat-file blob "$staged_oid" | (cd rust && rustfmt --edition 2024 --emit stdout) | git hash-object --stdin); then
+      echo "pre-commit: rustfmt failed on staged $path" >&2
+      rust_failed=1
+      continue
+    fi
+    if [[ $staged_oid != "$formatted_oid" ]]; then
+      echo "pre-commit: $path is not formatted (staged content)" >&2
+      rust_failed=1
+    fi
+  done
+  if (( rust_failed )); then
+    exit 1
+  fi
 fi

@@ -168,6 +168,40 @@ priv fn is_close(a: f64, b: f64, relative: f64, absolute: f64) -> bool {
     difference <= std.f64.abs(relative * b) || difference <= std.f64.abs(relative * a) || difference <= absolute
 }
 
+priv fn whole_parts(text: str) -> Option<(bool, u64)> {
+    let negative = text.starts_with("-")
+    let digits = if negative { text[1..].clone() } else { text.clone() }
+    if is_whole(text) {
+        let parsed: Option<u64> = try std.num.parse_u64(digits)
+        let .Some(magnitude) = parsed else { return .None }
+        return .Some((negative, magnitude))
+    }
+    let magnitude = std.num.parse_f64(digits) ?? std.f64.NAN
+    if !std.f64.is_finite(magnitude) || std.f64.trunc(magnitude) != magnitude || magnitude >= TWO_POW_64 { return .None }
+    .Some((negative, magnitude.to_u64()))
+}
+
+priv fn whole_distance(left: str, right: str) -> Option<f64> {
+    let .Some(a) = whole_parts(left) else { return .None }
+    let .Some(b) = whole_parts(right) else { return .None }
+    if a.0 != b.0 { return .Some(a.1.to_f64() + b.1.to_f64()) }
+    let distance = if a.1 > b.1 { a.1 - b.1 } else { b.1 - a.1 }
+    .Some(distance.to_f64())
+}
+
+priv fn numbers_close(left: str, right: str, relative: f64, absolute: f64) -> bool {
+    let a = std.num.parse_f64(left) ?? std.f64.NAN
+    let b = std.num.parse_f64(right) ?? std.f64.NAN
+    let distance = whole_distance(left, right)
+    if distance.is_none() && a == b && !number_equal(left, right) { distance = .Some(1.0) }
+    let .Some(difference) = distance else { return is_close(a, b, relative, absolute) }
+    difference == 0.0 || difference <= std.f64.abs(relative * b) || difference <= std.f64.abs(relative * a) || difference <= absolute
+}
+
+priv fn number_text(value: std.json.Value) -> str {
+    if value is .Number { value: number } { number.text.clone() } else { "" }
+}
+
 priv fn tolerance_value(tolerance: std.json.Value, key: str, label: str) -> f64 fails { Failure } {
     if !has(tolerance, key) { return 0.0 }
     number_from(tolerance.get_view(key), "$label.tolerance.$key")?
@@ -176,12 +210,12 @@ priv fn tolerance_value(tolerance: std.json.Value, key: str, label: str) -> f64 
 priv fn matches_value(expected: std.json.Value, observed: std.json.Value, tolerance: std.json.Value, label: str) -> bool fails { Failure } {
     match expected {
         .Number { .. } => {
-            let wanted = number_from(.Some(expected), label)?
-            let actual = number_from(.Some(observed), "$label.observed")?
+            let _ = number_from(.Some(expected), label)?
+            let _ = number_from(.Some(observed), "$label.observed")?
             let absolute = tolerance_value(tolerance, "absolute", label)?
             let relative = tolerance_value(tolerance, "relative", label)?
             if absolute < 0.0 || relative < 0.0 { fail invalid("$label.tolerance values must be non-negative") }
-            is_close(wanted, actual, relative, absolute)
+            numbers_close(number_text(expected), number_text(observed), relative, absolute)
         }
         .Object { keys, values } => {
             if !observed.is_object() || keys.len() != observed.len() { return false }

@@ -1,13 +1,52 @@
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 const STACK_BYTES: usize = 64 * 1024 * 1024;
+const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+
+fn as_exact_int(number: &Number) -> Option<i128> {
+    if let Some(v) = number.as_u64() {
+        return Some(i128::from(v));
+    }
+    if let Some(v) = number.as_i64() {
+        if v == 0 && number.to_string() == "-0" {
+            return None;
+        }
+        return Some(i128::from(v));
+    }
+    None
+}
+
+fn int_equals_f64(int_val: i128, float_val: f64) -> bool {
+    if !float_val.is_finite() || float_val.fract() != 0.0 {
+        return false;
+    }
+    if float_val == 0.0 {
+        return int_val == 0 && !float_val.is_sign_negative();
+    }
+    if float_val < (i64::MIN as f64) || float_val >= TWO_POW_64 {
+        return false;
+    }
+    (float_val as i128) == int_val
+}
+
+fn same_number(a: &Number, b: &Number) -> bool {
+    match (as_exact_int(a), as_exact_int(b)) {
+        (Some(x), Some(y)) => x == y,
+        (Some(x), None) => b.as_f64().is_some_and(|y| int_equals_f64(x, y)),
+        (None, Some(y)) => a.as_f64().is_some_and(|x| int_equals_f64(y, x)),
+        (None, None) => {
+            a.to_string() == b.to_string()
+                || matches!(
+                    (a.as_f64(), b.as_f64()),
+                    (Some(x), Some(y)) if x.to_bits() == y.to_bits()
+                )
+        }
+    }
+}
 
 fn same(left: &Value, right: &Value) -> bool {
     match (left, right) {
-        (Value::Number(a), Value::Number(b)) => {
-            a.to_string() == b.to_string()
-                || matches!((a.as_f64(), b.as_f64()), (Some(a), Some(b)) if a.to_bits() == b.to_bits())
-        }
+        (Value::Number(a), Value::Number(b)) => same_number(a, b),
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
         }
@@ -101,10 +140,63 @@ mod tests {
     }
 
     #[test]
+    fn equal_large_integers_and_exact_integer_floats_match_in_nested_objects() {
+        check(
+            r#"{"case":"exact","request":"{\"z\":[9007199254740993,-9007199254740993,9007199254740992.0,18446744073709551615,-9223372036854775808],\"a\":1.50}","response":"{\"a\":1.5,\"z\":[9007199254740993,-9007199254740993,9007199254740992,18446744073709551615,-9223372036854775808]}"}"#,
+            <[u8]>::to_vec,
+        );
+    }
+
+    #[test]
     #[should_panic(expected = "1 of 1 recorded cases changed")]
     fn a_changed_answer_fails() {
         check(
             r#"{"case":"a","request":"1","response":"2"}"#,
+            <[u8]>::to_vec,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "1 of 1 recorded cases changed")]
+    fn adjacent_positive_integers_above_2_pow_53_do_not_match() {
+        check(
+            r#"{"case":"pos_big","request":"{\"nested\":[9007199254740993]}","response":"{\"nested\":[9007199254740992]}"}"#,
+            <[u8]>::to_vec,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "1 of 1 recorded cases changed")]
+    fn adjacent_negative_integers_beyond_2_pow_53_do_not_match() {
+        check(
+            r#"{"case":"neg_big","request":"{\"nested\":[-9007199254740993]}","response":"{\"nested\":[-9007199254740992]}"}"#,
+            <[u8]>::to_vec,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "1 of 1 recorded cases changed")]
+    fn odd_large_integer_does_not_match_rounded_float() {
+        check(
+            r#"{"case":"int_vs_float","request":"{\"v\":9007199254740993}","response":"{\"v\":9007199254740992.0}"}"#,
+            <[u8]>::to_vec,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "1 of 1 recorded cases changed")]
+    fn u64_max_boundary_integers_do_not_match() {
+        check(
+            r#"{"case":"u64_max","request":"{\"v\":18446744073709551615}","response":"{\"v\":18446744073709551614}"}"#,
+            <[u8]>::to_vec,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "1 of 1 recorded cases changed")]
+    fn signed_zero_remains_distinct_from_positive_zero() {
+        check(
+            r#"{"case":"neg_zero","request":"{\"v\":-0.0}","response":"{\"v\":0}"}"#,
             <[u8]>::to_vec,
         );
     }

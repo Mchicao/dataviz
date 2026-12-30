@@ -1,14 +1,13 @@
-import { INTERACTION_IR_SCHEMA_VERSION } from '../interactions';
-import type { InteractionIR } from '../interactions';
+import type { InteractionIR } from '../interactions/types';
 import type {
   CanonicalVisualPresentation,
   Document,
   Operation,
   PresentationIR,
   PresentationSnapshot,
-  RemoteAuthoringState,
   RemoteDraftRequest,
   RemoteDurableVersion,
+  RemoteEdits,
   RemoteInteractionOperation,
   RemotePresentationOperation,
   RemoteRollbackRequest,
@@ -17,13 +16,18 @@ import type {
   VisualLayoutSpec,
   VisualOperation,
 } from './types';
-import { jsonEqual } from './jsonEqual';
+import { createInteractionIR, snapshot, validateDocument } from './documentContracts';
 import { materialize } from './operations';
+import { tr } from '../uiText';
 import {
   presentationFromIR,
   presentationToIR,
   updatePresentationIRFromSnapshot,
+  visualFromIR,
 } from './presentationBridge';
+import { isRemoteChecksum } from './remoteHead';
+
+export { isRemoteChecksum, remoteHeadDocument } from './remoteHead';
 
 function getNowISO(): string {
   return new Date().toISOString();
@@ -40,91 +44,6 @@ function checkBaseVersion(doc: Document, baseVersion?: number): void {
   const actual = getHeadVersion(doc).number;
   if (baseVersion !== actual) {
     throw new Error(`stale base version: expected ${baseVersion}, actual ${actual}`);
-  }
-}
-
-function createInteractionIR(docId: string): InteractionIR {
-  return {
-    doc_id: docId,
-    global_filters: [],
-    metadata: {},
-    pages: [],
-    schema_version: INTERACTION_IR_SCHEMA_VERSION,
-  };
-}
-
-function validateInteractionIR(ir: InteractionIR, docId: string): void {
-  if (ir.schema_version !== INTERACTION_IR_SCHEMA_VERSION) {
-    throw new Error(`Incompatible InteractionIR schema_version: ${ir.schema_version}`);
-  }
-  if ((ir.doc_id ?? '') !== docId) {
-    throw new Error(`InteractionIR doc_id must equal document doc_id "${docId}"`);
-  }
-  const pageIds = (ir.pages ?? []).map((page) => page.page_id);
-  if (new Set(pageIds).size !== pageIds.length) {throw new Error('duplicate InteractionIR page_id');}
-  const filterIds = (ir.global_filters ?? []).map((filter) => filter.filter_id);
-  if (new Set(filterIds).size !== filterIds.length) {throw new Error('duplicate InteractionIR global filter_id');}
-}
-
-function snapshot<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
-}
-
-export function validateDocument(doc: Document): void {
-  if (!doc.doc_id || typeof doc.doc_id !== 'string') {
-    throw new Error('doc_id is required');
-  }
-  if (!doc.versions || doc.versions.length === 0) {
-    throw new Error('Document must have at least one version');
-  }
-  const numbers = doc.versions.map((v) => v.number);
-  const sorted = [...numbers].sort((a, b) => a - b);
-  if (
-    JSON.stringify(numbers) !== JSON.stringify(sorted) ||
-    new Set(numbers).size !== numbers.length
-  ) {
-    throw new Error('versions must be unique and strictly increasing by number');
-  }
-  const publishedCount = doc.versions.filter((v) => v.status === 'published').length;
-  if (publishedCount > 1) {
-    throw new Error('at most one published version is allowed');
-  }
-  for (const version of doc.versions) {
-    if (version.dataset_fingerprint !== undefined
-      && typeof version.dataset_fingerprint !== 'string') {
-      throw new Error(`version ${version.number} has an invalid dataset_fingerprint`);
-    }
-    assertUnique(version.presentation.visuals.map((visual) => visual.id), 'visual id', version.number);
-    assertUnique(version.presentation.visuals.map((visual) => visual.name), 'visual name', version.number);
-    if (!version.presentation_ir) {throw new Error(`version ${version.number} is missing PresentationIR`);}
-    if (version.presentation_ir.doc_id !== doc.doc_id) {
-      throw new Error(`version ${version.number} PresentationIR doc_id does not match document`);
-    }
-    const pageId = version.active_page_id ?? version.presentation_ir.pages[0]?.page_id;
-    const projected = presentationFromIR(version.presentation_ir, pageId);
-    if (!jsonEqual(projected, version.presentation)) {
-      throw new Error(`version ${version.number} presentation cache diverges from canonical PresentationIR`);
-    }
-    if (!version.interaction_ir) {throw new Error(`version ${version.number} is missing InteractionIR`);}
-    validateInteractionIR(version.interaction_ir, doc.doc_id);
-    const semanticSections = [
-      ['entity', version.model.entities],
-      ['relationship', version.model.relationships],
-      ['metric', version.model.metrics],
-      ['parameter', version.model.parameters],
-      ['filter', version.model.filters],
-      ['rls_intent', version.model.rls_intents],
-    ] as const;
-    for (const [label, items] of semanticSections) {
-      assertUnique(items.map((item) => item.name), `${label} name`, version.number);
-    }
-    materialize(version.model, []);
-  }
-}
-
-function assertUnique(values: string[], label: string, version: number): void {
-  if (new Set(values).size !== values.length) {
-    throw new Error(`duplicate ${label} in version ${version}`);
   }
 }
 
@@ -209,6 +128,26 @@ export function applyOps(
         ? updatePresentationIRFromSnapshot(head.presentation_ir, options.presentation, doc.doc_id, options.activePageId)
         : head.presentation_ir),
   );
+  const removed = new Set(ops.filter((op) => op.target === 'metric' && op.kind === 'remove').map((op) => op.name));
+  if (removed.size) {
+    for (const metric of newModel.metrics) {removed.delete(metric.name);}
+    const uses = new Map<string, Set<string>>();
+    for (const page of canonicalPresentation.pages) {
+      for (const visual of page.visuals) {
+        for (const ref of Object.values(visualFromIR(visual).data_roles)) {
+          if (!ref.startsWith('measure:')) {continue;}
+          const name = ref.slice('measure:'.length);
+          if (!removed.has(name)) {continue;}
+          const titles = uses.get(name) ?? new Set<string>();
+          titles.add(`${page.display_name || page.name} / ${visual.title || visual.visual_id}`);
+          uses.set(name, titles);
+        }
+      }
+    }
+    if (uses.size) {
+      throw new Error([...uses].map(([name, titles]) => tr(`${name} se usa en ${[...titles].join(', ')}`, `${name} is used by ${[...titles].join(', ')}`)).join('\n'));
+    }
+  }
   const projectedPresentation = presentationFromIR(canonicalPresentation, options.activePageId);
   const canonicalInteraction = snapshot(options.interaction_ir ?? head.interaction_ir);
   const newVersion: Version = {
@@ -260,26 +199,6 @@ export function rollback(
   return nextDoc;
 }
 
-export function upgradeDocumentContracts(document: Document): Document {
-  const versions = document.versions.map((version) => {
-    if (!version.presentation || !Array.isArray(version.presentation.visuals)) {
-      throw new Error(`version ${version.number} has no authoring presentation snapshot`);
-    }
-    const presentationIR = version.presentation_ir
-      ?? presentationToIR(version.presentation, document.doc_id);
-    const interactionIR = version.interaction_ir ?? createInteractionIR(document.doc_id);
-    return {
-      ...version,
-      interaction_ir: snapshot(interactionIR),
-      presentation: presentationFromIR(presentationIR, version.active_page_id),
-      presentation_ir: snapshot(presentationIR),
-    };
-  });
-  const upgraded = { ...document, versions };
-  validateDocument(upgraded);
-  return upgraded;
-}
-
 export function createPresentation(visuals: VisualLayoutSpec[]): PresentationSnapshot {
   return {
     canvas: {
@@ -291,34 +210,6 @@ export function createPresentation(visuals: VisualLayoutSpec[]): PresentationSna
   };
 }
 
-
-const REMOTE_CHECKSUM_PATTERN = /^[0-9a-f]{64}$/;
-
-export function isRemoteChecksum(value: string): boolean {
-  return REMOTE_CHECKSUM_PATTERN.test(value);
-}
-
-export function remoteHeadDocument(state: RemoteAuthoringState): Document {
-  const {head} = state;
-  const docId = head.presentation.doc_id;
-  const headVersion: Version = {
-    created_at: head.created_at,
-    interaction_ir: snapshot(head.interaction),
-    message: head.message ?? '',
-    model: snapshot(head.semantic),
-    number: head.version_number,
-    parent: null,
-    presentation: presentationFromIR(head.presentation),
-    presentation_ir: snapshot(head.presentation),
-    status:
-      state.published_version !== null && state.published_version === head.version_number
-        ? 'published'
-        : 'draft',
-  };
-  const doc: Document = { doc_id: docId, versions: [headVersion] };
-  validateDocument(doc);
-  return doc;
-}
 
 export function remoteBaseFromVersion(version: Pick<RemoteDurableVersion, 'version_number' | 'checksum'>): {
   version_number: number;
@@ -353,6 +244,22 @@ export function presentationOpsFromVisualOps(
       target: 'visual',
     };
   });
+}
+
+function lastUpdates<T extends { kind: string; name: string; target: string; page_id?: string | null }>(ops: readonly T[]): T[] {
+  return ops.filter((op, index) => {
+    const next = ops[index + 1];
+    return !(op.kind === 'update' && next?.kind === 'update' && next.target === op.target && next.name === op.name && next.page_id === op.page_id);
+  });
+}
+
+export function joinRemoteEdits(edits: readonly RemoteEdits[]): RemoteEdits {
+  return {
+    interaction_ops: lastUpdates(edits.flatMap((edit) => edit.interaction_ops)),
+    message: Array.from([...new Set(edits.map((edit) => edit.message))].join(' · ')).slice(0, 500).join(''),
+    presentation_ops: lastUpdates(edits.flatMap((edit) => edit.presentation_ops)),
+    semantic_ops: lastUpdates(edits.flatMap((edit) => edit.semantic_ops)),
+  };
 }
 
 export function buildRemoteDraftRequest(options: {

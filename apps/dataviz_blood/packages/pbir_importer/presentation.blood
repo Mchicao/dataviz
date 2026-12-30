@@ -91,22 +91,51 @@ priv fn page_nodes(p: Project, dir: str, report: str, mut nodes: Vec<std.json.Va
     for page in pages { nodes.push(page_node(p, page, report)?) }
 }
 
+priv fn read_theme_file(p: Project, static_dir: str, candidates: Vec<str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    for rel in candidates {
+        let path = join(static_dir, rel)
+        let .Ok(found) = try is_file(p, path) else { continue }
+        if !found { continue }
+        let .Ok(info) = try metadata(path) else { continue }
+        if info.len > 16777216 { continue }
+        let .Ok(doc) = try read_json(p, path) else { continue }
+        if doc.is_object() { return .Some(doc) }
+    }
+    .None
+}
+
+priv fn report_theme_payload(p: Project, root: str, data: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let collection = get(data, "themeCollection")
+    if !collection.is_object() { return .Null }
+    let static_dir = join(root, "StaticResources")
+    let .Ok(has_static) = try is_dir_inside(p, static_dir) else { return .Null }
+    if !has_static { return .Null }
+    let paths = dv.core_pbi_analyzers.report_theme_paths(collection, get(data, "resourcePackages"))
+    let base_doc = read_theme_file(p, static_dir, paths.0)
+    let custom_doc = read_theme_file(p, static_dir, paths.1)
+    if base_doc.is_none() && custom_doc.is_none() { return .Null }
+    let .Some(out) = dv.core_pbi_analyzers.merge_report_theme(get(get(collection, "baseTheme"), "name").as_str(), base_doc, custom_doc) else { return .Null }
+    if out.len() == 0 { .Null } else { obj([("pbix_theme", out)]) }
+}
+
 priv fn report_node(p: Project, dir: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
     let root = contained(p, dir, false)?
     let report = name_of(root)?
     let definition = join(root, "definition")
     if !is_dir_inside(p, definition)? { fail .Refused("PbixProj report layouts are outside the Rust PBIP import") }
     let nodes: Vec<std.json.Value> = []
+    let report_raw: std.json.Value = .Null
     let config = join(definition, "report.json")
     if is_file(p, config)? {
         let data = read_object(p, config)?
+        report_raw = report_theme_payload(p, root, data)
         let filters = filter_nodes(data, report, ["report"])?
         nodes.push(node("unknown", "report_config", "report.json", ["report", report.clone(), "config"], obj([]), data, [])?)
         for item in filters { nodes.push(item.clone()) }
     }
     let pages = join(definition, "pages")
     if is_dir_inside(p, pages)? { page_nodes(p, pages, report, mut nodes)? }
-    node("datasource", "report", report, ["report", report.clone()], obj([("format", .Str("pbir"))]), .Null, nodes)?
+    node("datasource", "report", report, ["report", report.clone()], obj([("format", .Str("pbir"))]), report_raw, nodes)?
 }
 
 priv fn page_node(p: Project, page: str, report: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
@@ -123,15 +152,6 @@ priv fn page_node(p: Project, page: str, report: str) -> std.json.Value needs { 
     node("page", "page", label, ["report", report.clone(), "page", id.clone()], attrs, raw_or_null(data), children)?
 }
 
-priv fn visual_title(data: std.json.Value) -> str {
-    let titles = array(get(get(data, "visual"), "visualContainerObjects"), "title")
-    if titles.is_empty() { return "" }
-    let value = titles[0].clone()
-    for key in ["properties", "text", "expr", "Literal"] { value = get(value, key) }
-    let text = s(value, "Value")
-    if text.len() >= 2 && text.starts_with("'") && text.ends_with("'") { text[1..text.len() - 1].clone().replace("''", "'") } else { "" }
-}
-
 priv fn selection_nodes(data: std.json.Value, report: str, scope: Vec<str>) -> Vec<std.json.Value> fails { Error } {
     let out: Vec<std.json.Value> = []
     for entry in array(get(get(data, "visual"), "objects"), "general") {
@@ -146,6 +166,7 @@ priv fn selection_nodes(data: std.json.Value, report: str, scope: Vec<str>) -> V
 
 priv fn visual_type(data: std.json.Value) -> str fails { Error } {
     let visual = get(data, "visual")
+    if !visual.is_object() && has(data, "visualGroup") { return "visualGroup" }
     if !visual.is_object() || !has(visual, "visualType") { return "" }
     let .Str(kind) = get(visual, "visualType") else { fail .Refused("Non-string visualType is outside the Rust PBIP import") }
     kind.clone()
@@ -156,7 +177,11 @@ priv fn visual_node(p: Project, dir: str, report: str, page: str) -> std.json.Va
     let data = optional_object(p, join(dir, "visual.json"))?
     if projection_config(data)? is .Some(config) { put(mut data, "config", config.clone()) }
     let kind = visual_type(data)?
-    let title = visual_title(data)
+    let single = get(data, "visual")
+    let title = dv.core_pbi_analyzers.visual_title(single, kind) ?? ""
+    let style = std.json.object().finish()
+    dv.core_pbi_analyzers.text_style(single, mut style)
+    if style.len() > 0 { put(mut data, "pbix_style", style) }
     let label = if !title.is_empty() { title } else if !kind.is_empty() { kind.clone() } else { id.clone() }
     let scope: Vec<str> = ["page", page.clone(), "visual", id.clone()]
     let filters = filter_nodes(data, report, scope)?

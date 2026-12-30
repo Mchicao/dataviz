@@ -69,6 +69,10 @@ test('the mounted production editor defers chart rendering, properties, CSV pars
 
 test('Studio consumption routes do not eagerly load identity, catalog or SaaS UI modules', async () => {
   const { output, manifest } = await studio();
+  const remoteFiles = new Set(bundleFiles(manifest, ['index.html', 'src/ViewerEntry.tsx', 'src/saas/SaaSEntry.tsx']));
+  const renderer = output.find((item) => item.type === 'chunk' && Object.keys(item.modules).some((id) => id.endsWith('/visuals/base/registry.tsx')));
+  expect(renderer).toBeDefined();
+  expect(remoteFiles.has(renderer!.fileName)).toBe(false);
   const viewerFiles = new Set(bundleFiles(manifest, [
     'index.html', 'src/ViewerEntry.tsx', 'src/authoring/LocalViewerEntry.tsx',
   ]));
@@ -78,6 +82,15 @@ test('Studio consumption routes do not eagerly load identity, catalog or SaaS UI
     && !id.endsWith('/saas/routes.ts'))).toEqual([]);
   expect(viewerModules.filter((id) => /\/node_modules\/(oidc-client-ts|jwt-decode)\//.test(id))).toEqual([]);
   expect(viewerModules.filter((id) => /\/(MapVisualAdvanced|AnalysisVisual|BookmarkManager|PageTooltip)\.tsx$|\/runtime\/(client|query|http)\.ts$/.test(id))).toEqual([]);
+  const local = manifest['src/authoring/LocalViewerEntry.tsx'];
+  const readers = local.dynamicImports.filter((key: string) => manifest[key].name !== 'presentationBridge');
+  expect(readers).toContain('src/authoring/localRuntime.ts');
+  const readFiles = new Set(bundleFiles(manifest, [
+    ...readers, 'src/authoring/AuthoringEntry.tsx', 'src/authoring/remoteHistory.tsx',
+  ]));
+  const readModules = output.filter((item) => item.type === 'chunk' && readFiles.has(item.fileName))
+    .flatMap((chunk) => Object.keys(chunk.modules).map((id) => id.replaceAll('\\', '/')));
+  expect([...viewerModules, ...readModules].filter((id) => /\/(operations|presentationBridge|versioning|queryBody|slicedQuery)\.ts$/.test(id))).toEqual([]);
   expect(manifest['src/saas/SaaSEntry.tsx']?.isDynamicEntry).toBe(true);
 }, 20_000);
 
@@ -96,6 +109,12 @@ test('the actual ES and UMD viewer libraries remain independent of identity and 
   const renderer = factory.default(React, { MapViewStateContext });
   expect(renderer.MapViewStateContext).toBe(MapViewStateContext);
   expect(renderer.MapVisualAdvanced).toBeTypeOf('function');
+  const images = outputs.find((output) => output.fileName.startsWith('visuals/ImageVisual-'));
+  if (images?.type !== 'asset') {throw new Error('Missing deferred image renderer');}
+  const imageFactory = await import(`data:text/javascript;base64,${Buffer.from(images.source).toString('base64')}`);
+  const imageRenderer = imageFactory.default(React, { ImageClientContext: React.createContext({}) });
+  expect(imageRenderer.ImageVisual).toBeTypeOf('function');
+  expect(imageRenderer.PagePictureLayer).toBeTypeOf('function');
   const modules = outputs.filter((output) => output.type === 'chunk')
     .flatMap((chunk) => Object.keys(chunk.modules).map((id) => id.replaceAll('\\', '/')));
   expect(modules.filter((id) => /\/src\/(auth|saas|workspaces|authoring)\//.test(id))).toEqual([]);

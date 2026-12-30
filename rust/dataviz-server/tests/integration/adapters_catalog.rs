@@ -51,9 +51,12 @@ async fn bookmark_adapter_preserves_patch_unset_vs_null_and_exact_json_shape() {
     repo.register_version("tenant-a", "proj-1", "ver-1");
     repo.grant_version_read("tenant-a", "alice", "ver-1");
     repo.grant_version_read("tenant-a", "bob", "ver-1");
-    let svc = Arc::new(CatalogBookmarkService::new(repo).with_clock(Arc::new(fixed_time)));
+    let svc = Arc::new(
+        CatalogBookmarkService::new(Arc::clone(&repo) as _).with_clock(Arc::new(fixed_time)),
+    );
     let adapter = BookmarkServiceAdapter::new(svc);
     let alice = principal("tenant-a", "alice", &[Scope::Read, Scope::Write]);
+    let bob = principal("tenant-a", "bob", &[Scope::Read]);
 
     let created = adapter
         .create_bookmark(
@@ -86,6 +89,7 @@ async fn bookmark_adapter_preserves_patch_unset_vs_null_and_exact_json_shape() {
             "visibility",
             "shared_with",
             "state",
+            "values_withheld",
             "created_at",
             "updated_at"
         ]
@@ -93,6 +97,7 @@ async fn bookmark_adapter_preserves_patch_unset_vs_null_and_exact_json_shape() {
     assert_eq!(created["description"], "Initial summary");
     assert_eq!(created["visibility"], "private");
     assert_eq!(created["is_owner"], true);
+    assert_eq!(created["values_withheld"], false);
     assert_eq!(created["created_at"], "2026-05-01T12:00:00+00:00");
     let id = created["id"].as_str().unwrap().to_owned();
 
@@ -138,6 +143,23 @@ async fn bookmark_adapter_preserves_patch_unset_vs_null_and_exact_json_shape() {
 
     let fetched = adapter.get_bookmark(&alice, "ver-1", &id).await.unwrap();
     assert_eq!(fetched["id"], id);
+
+    repo.set_version_row_security("tenant-a", "ver-1", Some(true));
+    let bob_fetched = adapter.get_bookmark(&bob, "ver-1", &id).await.unwrap();
+    assert_eq!(bob_fetched["values_withheld"], true);
+    assert_eq!(bob_fetched["state"]["target_page_id"], "page-1");
+    assert!(!bob_fetched.to_string().contains("West"));
+    let bob_listed = adapter
+        .list_bookmarks(&bob, "ver-1", true, 50)
+        .await
+        .unwrap();
+    assert_eq!(bob_listed.len(), 1);
+    assert_eq!(bob_listed[0]["values_withheld"], true);
+    assert!(!bob_listed[0].to_string().contains("West"));
+
+    let alice_fetched = adapter.get_bookmark(&alice, "ver-1", &id).await.unwrap();
+    assert_eq!(alice_fetched["values_withheld"], false);
+    assert_eq!(alice_fetched["state"]["slicer_values"]["region"], "West");
 
     adapter.delete_bookmark(&alice, "ver-1", &id).await.unwrap();
     assert!(adapter.get_bookmark(&alice, "ver-1", &id).await.is_err());

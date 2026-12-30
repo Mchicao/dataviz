@@ -10,6 +10,7 @@ use dataviz_service_core::{ServiceError, ServiceResult};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod along;
 pub(crate) mod blend;
 pub(crate) mod lookup;
 pub(crate) mod merge;
@@ -88,6 +89,7 @@ pub(crate) struct Step {
     parent_unique: bool,
     child_unique: bool,
     semi: bool,
+    expands: bool,
     required: bool,
     date_part: bool,
     single: bool,
@@ -122,6 +124,7 @@ pub(crate) struct Plan {
     pub views: Vec<usize>,
     pub parts: Vec<merge::Part>,
     pub counted: BTreeSet<usize>,
+    pub along: Option<along::Along>,
 }
 impl Plan {
     pub fn standalone(&self, owner: usize) -> bool {
@@ -133,9 +136,17 @@ impl Plan {
             .find(|(_, v)| v.as_str() == a)
             .and_then(|((owner, _), _)| self.owners.iter().position(|v| v == owner))
     }
+    fn looked_up(&self, owner: usize) -> bool {
+        let one = |s: &Step| s.child == owner && s.single && s.child_unique;
+        owner == 0
+            || self
+                .steps
+                .iter()
+                .any(|s| one(s) && self.looked_up(s.parent))
+    }
     pub fn calendar(&self, m: &SemanticModel, a: &str) -> bool {
         self.steps.iter().any(|s| {
-            s.parent == 0
+            self.looked_up(s.parent)
                 && s.single
                 && s.child_unique
                 && s.child_keys.len() == 1
@@ -151,7 +162,7 @@ impl Plan {
 pub fn queried_entities(model: &SemanticModel, query: &QuerySpec) -> BTreeSet<String> {
     let mut entities = BTreeSet::from([query.from_datasource.clone()]);
     entities.extend(query.facts.iter().cloned());
-    let mut measures = BTreeSet::new();
+    let mut expanded = BTreeSet::new();
     let mut pending = query
         .select
         .iter()
@@ -165,18 +176,47 @@ pub fn queried_entities(model: &SemanticModel, query: &QuerySpec) -> BTreeSet<St
                 .map(|predicate| &predicate.expression),
         )
         .chain(query.sort_by.iter().map(|key| &key.expression))
+        .map(|expression| (expression, query.from_datasource.as_str()))
         .collect::<Vec<_>>();
-    while let Some(expression) = pending.pop() {
-        if !expression.entity.is_empty() && model.entity(&expression.entity).is_some() {
-            entities.insert(expression.entity.clone());
+    while let Some((expression, owner)) = pending.pop() {
+        let is_set = expression.kind == "set_membership";
+        let entity = if is_set || expression.entity.is_empty() {
+            owner
+        } else {
+            &expression.entity
+        };
+        let field = match expression.kind.as_str() {
+            "field_ref" | "lookup_map" => Some(expression.name.as_str()),
+            "set_membership" => Some(expression.entity.as_str()),
+            _ => None,
+        };
+        if (field.is_some() || !expression.entity.is_empty()) && model.entity(entity).is_some() {
+            entities.insert(entity.to_owned());
+        }
+        if let Some(name) = field
+            && expanded.insert(("field", entity, name))
+            && let Some(inner) = model
+                .field(entity, name)
+                .and_then(|f| f.expression.as_ref())
+        {
+            pending.push((inner, entity));
         }
         if expression.kind == "measure_ref"
-            && measures.insert(&expression.name)
             && let Some(metric) = model.metrics.iter().find(|m| m.name == expression.name)
         {
-            pending.push(&metric.expression);
+            let owner = if metric.entity.is_empty() {
+                owner
+            } else {
+                &metric.entity
+            };
+            if expanded.insert(("measure", owner, expression.name.as_str())) {
+                pending.push((&metric.expression, owner));
+            }
         }
-        pending.extend(&expression.children);
+        pending.extend(expression.children.iter().enumerate().map(|(i, child)| {
+            let blended = i == 0 && blend::is_blend(expression);
+            (child, if blended { entity } else { owner })
+        }));
     }
     loop {
         let known = entities.len();
@@ -245,6 +285,7 @@ fn resolve(
         return Err(input("Expression AST exceeds query budget."));
     }
     *budget -= 1;
+    e.check_distinct()?;
     let entity = if e.entity.is_empty() {
         owner
     } else {
@@ -258,6 +299,7 @@ fn resolve(
             .ok_or_else(unsupported)?;
         let row_value = (in_row
             && metric.expression.kind == "agg"
+            && !metric.expression.distinct
             && metric.expression.children.len() == 1
             && matches!(
                 metric.expression.name.as_str(),
@@ -419,13 +461,54 @@ impl Plan {
         found
     }
 }
-pub(crate) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Plan> {
+pub(crate) fn ignore_one_way_filters(model: &SemanticModel, q: &mut QuerySpec) {
+    let [flowing, linked] =
+        [false, true].map(|two_way| merge::reached(model, &q.from_datasource, false, two_way));
+    if !q.facts.is_empty() || flowing.len() == linked.len() {
+        return;
+    }
+    let ignored = |p: &Predicate| {
+        let mut reads = false;
+        let mut one_way = true;
+        p.expression.walk(&mut |e| match e.kind.as_str() {
+            "field_ref" => {
+                reads = true;
+                one_way &= linked.contains(&e.entity)
+                    && !flowing.contains(&e.entity)
+                    && model.field(&e.entity, &e.name).is_some();
+            }
+            "literal" | "parameter_ref" | "unary" | "binary" | "func" | "conditional" => {}
+            _ => one_way = false,
+        });
+        reads && one_way
+    };
+    q.filters.retain(|p| !ignored(p));
+    q.selections.retain(|p| !ignored(p));
+}
+pub(crate) fn plan(model: &SemanticModel, q: QuerySpec) -> ServiceResult<Plan> {
+    let none = BTreeSet::new();
+    let Some((inner, along)) = along::split(model, &q)? else {
+        return plan_across(model, q, &none, &none, true);
+    };
+    let mut plan = plan_across(model, inner, &none, &none, true)?;
+    plan.along = Some(along);
+    Ok(plan)
+}
+fn plan_across(
+    model: &SemanticModel,
+    mut q: QuerySpec,
+    bridged: &BTreeSet<String>,
+    foreign: &BTreeSet<String>,
+    separable: bool,
+) -> ServiceResult<Plan> {
     q.validate()?;
     if !q.facts.is_empty() {
         return merge::plan(model, q);
     }
+    let given = q.clone();
+    ignore_one_way_filters(model, &mut q);
     q.sort_by_outputs();
-    q.check_sort_names()?;
+    q.check_sort_names(model)?;
     let base = q.from_datasource.clone();
     let mut context = false;
     let mut having = Vec::new();
@@ -546,6 +629,7 @@ pub(crate) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
         .iter()
         .flat_map(|r| [&r.from_entity, &r.to_entity])
         .collect::<BTreeSet<_>>();
+    refs.retain(|owner| !foreign.contains(owner));
     if !edges.is_empty() && (refs.iter().any(|r| r != &base) || !model.rls_intents.is_empty()) {
         let names = model
             .entities
@@ -556,7 +640,7 @@ pub(crate) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
             .into_iter()
             .collect::<Vec<_>>();
         let index = |s: &String| names.binary_search(s).map_err(|_| insecure());
-        let links=edges.iter().map(|e|Ok(json!({"source":index(&e.from_entity)?,"target":index(&e.to_entity)?,"cardinality":e.cardinality,"direction":e.cross_filter}))).collect::<ServiceResult<Vec<_>>>()?;
+        let links=edges.iter().map(|e|Ok(json!({"source":index(&e.from_entity)?,"target":index(&e.to_entity)?,"cardinality":e.cardinality,"direction":e.direction()}))).collect::<ServiceResult<Vec<_>>>()?;
         let policies = model
             .rls_intents
             .iter()
@@ -623,7 +707,7 @@ pub(crate) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
             let semi = node["semijoin"].as_bool().ok_or_else(insecure)?;
             let required = node["required"].as_bool().ok_or_else(insecure)?;
             let date_part = r.join_key_mode == "date_part";
-            let single = r.cross_filter == "single";
+            let single = r.direction() == "single";
             if date_part && (semi || !single || one || left.len() != 1) {
                 return Err(unsupported());
             }
@@ -635,18 +719,30 @@ pub(crate) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
                 parent_unique,
                 child_unique,
                 semi,
+                expands: semi && bridged.contains(name),
                 required,
                 date_part,
                 single,
             });
         }
     }
-    for owner in refs {
-        if owners.contains(&owner) {
+    let reached = merge::reached(model, &base, false, false);
+    for owner in refs.into_iter().chain(foreign.iter().cloned()) {
+        let known = owners.contains(&owner);
+        if known && reached.contains(&owner) {
             continue;
         }
-        if related.contains(&owner) || model.entity(&owner).is_none() {
+        let repeated = foreign.contains(&owner);
+        if known || related.contains(&owner) && !repeated || model.entity(&owner).is_none() {
             return Err(unsupported());
+        }
+        let grouped = aliases.iter().any(|((name, _), alias)| {
+            *name == owner && q.group_by.iter().any(|key| key.fields().contains(alias))
+        });
+        if grouped && !repeated && q.measures().is_empty() {
+            return Err(blend::refused(&format!(
+                "Grouping by a field of '{owner}', which has no relationships, needs a measure."
+            )));
         }
         detached.insert(owners.len());
         owners.push(owner);
@@ -673,7 +769,7 @@ pub(crate) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
     if owners.len() > 33 || q.select.is_empty() && owners.len() > 1 {
         return Err(unsupported());
     }
-    for step in steps.iter().filter(|s| s.semi) {
+    for step in steps.iter().filter(|s| s.semi && !s.expands) {
         let owner = &owners[step.child];
         if q.select
             .iter()
@@ -696,41 +792,55 @@ pub(crate) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
             .position(|name| name == owner)
             .is_some_and(|owner| standalone(&steps, owner))
     };
-    for item in &q.select {
-        let mut bad = false;
-        item.expression.walk(&mut |e| {
-            if e.kind == "agg"
-                && let Some(arg) = e.children.first()
-            {
-                let allowed = matches!(e.name.as_str(), "min" | "max") && q.group_by.contains(arg);
-                let read = e.fields();
-                let sources = aliases
+    let mut bad = false;
+    let mut apart = BTreeSet::new();
+    let measured = q.select.iter().map(|item| &item.expression);
+    for expression in measured.chain(having.iter().map(|p| &p.expression)) {
+        expression.walk(&mut |e| {
+            if e.kind != "agg" {
+                return;
+            }
+            let Some(arg) = e.children.first() else {
+                if e.entity != base && related.contains(&e.entity) && !standalone(&e.entity) {
+                    apart.insert(e.entity.clone());
+                }
+                return;
+            };
+            let allowed = matches!(e.name.as_str(), "min" | "max") && q.group_by.contains(arg);
+            let read = e.fields();
+            let sources = aliases
+                .iter()
+                .filter(|(_, alias)| read.contains(*alias))
+                .map(|((owner, _), _)| owner)
+                .collect::<BTreeSet<_>>();
+            if !allowed
+                && sources
                     .iter()
-                    .filter(|(_, alias)| read.contains(*alias))
-                    .map(|((owner, _), _)| owner)
-                    .collect::<BTreeSet<_>>();
-                if !allowed
-                    && sources
-                        .iter()
-                        .any(|owner| related.contains(owner) && *owner != &base)
-                {
-                    if sources.len() == 1 && sources.iter().all(|owner| standalone(owner)) {
-                        context = true
-                    } else {
-                        bad = true
+                    .any(|owner| related.contains(owner) && *owner != &base)
+            {
+                match sources.first() {
+                    Some(owner) if sources.len() == 1 && standalone(owner) => context = true,
+                    Some(owner) if sources.len() == 1 => {
+                        apart.insert((*owner).clone());
                     }
+                    _ => bad = true,
                 }
             }
         });
-        if bad {
-            return Err(unsupported());
-        }
+    }
+    if bad || (!apart.is_empty() && (!separable || apart.len() >= MAX_FACTS)) {
+        return Err(unsupported());
+    }
+    if !apart.is_empty() {
+        let facts = std::iter::once(base).chain(apart).collect();
+        return merge::plan(model, QuerySpec { facts, ..given });
     }
     Ok(Plan {
         query: q,
         views: (0..owners.len()).collect(),
         parts: Vec::new(),
         counted: BTreeSet::new(),
+        along: None,
         owners,
         steps,
         detached,
@@ -809,6 +919,13 @@ pub(crate) fn source(
     let mut conditions = vec![Vec::<String>::new(); manifests.len()];
     let mut dimensions = vec![Vec::<String>::new(); manifests.len()];
     let mut joins = Vec::new();
+    let grouped: BTreeSet<String> = plan
+        .query
+        .group_by
+        .iter()
+        .flat_map(Expression::fields)
+        .collect();
+    let mut matches = vec![String::new(); manifests.len()];
     for (i, m) in manifests.iter().enumerate() {
         let mut names = BTreeSet::new();
         for f in &m.schema {
@@ -846,7 +963,10 @@ pub(crate) fn source(
             fields.insert(alias.clone(), f.clone());
             let col = format!("t{i}.{} AS {}", ident(name)?, ident(alias)?);
             dimensions[i].push(col.clone());
-            if !plan.detached.contains(&i) && !plan.steps.iter().any(|s| s.child == i && s.semi) {
+            let semi = plan.steps.iter().find(|s| s.child == i && s.semi);
+            if !plan.detached.contains(&i)
+                && semi.is_none_or(|s| s.expands && grouped.contains(alias))
+            {
                 projections.push(col)
             }
         }
@@ -856,6 +976,7 @@ pub(crate) fn source(
         let (p, c) = (step.parent, step.child);
         let mut left = Vec::new();
         let mut right = Vec::new();
+        let mut listed = BTreeSet::new();
         for (l, r) in step.parent_keys.iter().zip(&step.child_keys) {
             let field = |i: usize, k: &str| {
                 model
@@ -912,6 +1033,7 @@ pub(crate) fn source(
                 integer == Some(c),
                 &mut checks,
             )?;
+            listed.insert(ident(&z.name)?);
             left.push(if whole[0] { whole_key(&from) } else { from });
             right.push(if whole[1] { whole_key(&to) } else { to });
         }
@@ -940,6 +1062,32 @@ pub(crate) fn source(
         if !step.semi {
             joins.push(format!("LEFT JOIN secured_{c} t{c} ON {on}"))
         }
+        if step.expands {
+            for ((owner, name), alias) in &plan.aliases {
+                if *owner == plan.owners[c] && grouped.contains(alias) {
+                    listed.insert(ident(name)?);
+                }
+            }
+            let listed = listed.into_iter().collect::<Vec<_>>().join(",");
+            joins.push(format!(
+                "JOIN (SELECT DISTINCT {listed} FROM secured_{c}) t{c} ON {on}"
+            ));
+            let unmatched = |table: usize, on: &str| {
+                format!(
+                    "EXISTS (SELECT 1 FROM snapshot_rows_{} t{table} WHERE NOT EXISTS (SELECT 1 FROM snapshot_rows_{} t{p} WHERE {on}))",
+                    plan.views[table], plan.views[p]
+                )
+            };
+            checks.push((
+                format!(
+                    "SELECT 1 WHERE {} AND {}",
+                    unmatched(0, &matches[p]),
+                    unmatched(c, &on)
+                ),
+                "Rows without a key in the shared table cannot be grouped exactly.",
+            ));
+        }
+        matches[c].clone_from(&on);
         if step.required {
             links.push((
                 p,

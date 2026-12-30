@@ -2,15 +2,11 @@ import React from 'react';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import {
-  DEFAULT_CSV_LIMITS,
-  VisualAuthoringEditor,
-  applyOps,
-  createAuthoringDocument,
-  createVisual,
-  getHeadVersion,
-  loadDraft,
-} from '../src/authoring';
+import { DEFAULT_CSV_LIMITS } from '../src/authoring/dataset';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { applyOps, getHeadVersion } from '../src/authoring/versioning';
+import { createAuthoringDocument, createVisual } from '../src/authoring/seed';
+import { loadDraft } from '../src/authoring/storage';
 import { visualToIR } from '../src/authoring/presentationBridge';
 
 afterEach(() => {
@@ -68,8 +64,10 @@ describe('CSV authoring flow', () => {
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
     fireEvent.change(screen.getByLabelText('Importar archivo CSV local'), { target: { files: [csvFile('Quantity\n5')] } });
     await screen.findByText('Sum_Quantity');
-    const head = getHeadVersion(loadDraft(window.localStorage, storageKey)!);
-    expect(head.presentation_ir.pages.map(page => page.visuals)).toEqual([[], []]);
+    await waitFor(() => {
+      const head = getHeadVersion(loadDraft(window.localStorage, storageKey)!);
+      expect(head.presentation_ir.pages.map(page => page.visuals)).toEqual([[], []]);
+    });
   });
 
   it('imports local data transactionally, binds new visuals and persists the snapshot', async () => {

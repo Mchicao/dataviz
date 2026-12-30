@@ -1,17 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
-use super::{Native, blocking, cache, invoke, rejected};
-use arrow_array::{
-    Array, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, LargeStringArray, StringArray, StringViewArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+use super::{
+    Native, blocking, cache, dax::linked_calendars, invoke, items, parquet_rows::ParquetRows,
+    rejected,
 };
-use arrow_schema::{DataType as ArrowType, TimeUnit};
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use dataviz_powerbi_compiler as compiler;
 use dataviz_powerbi_source_diagnosis as diagnosis;
 use dataviz_pycompat::{
@@ -23,227 +18,48 @@ use dataviz_service_migration::{
     archive::ArchiveLimits,
     dataset::MaterializedDataset,
     ports::{
-        HydrationLimits, PbipFile, PbipProjectBuilder, PbipProjectRequest, PbixImportFailure,
-        PbixImporter, PowerBiCompilation, PowerBiImport, PowerBiProjectReader,
-        PowerBiRenderPlanCompiler, PowerBiSourceDiagnosis,
+        HydrationLimits, PbipData, PbipFile, PbipNote, PbipProject, PbipProjectBuilder,
+        PbipProjectRequest, PbixImportFailure, PbixImporter, PowerBiCompilation, PowerBiImport,
+        PowerBiProjectReader, PowerBiRenderPlanCompiler, PowerBiSourceDiagnosis, TableFiles,
+        TemplateReport,
     },
     pyjson::repr_character,
-    render_plan::{direct_lookups, filter_reach, related_lookups},
+    render_plan::{bridged_lookups, direct_lookups, filter_reach, related_lookups},
     source_ast::{POWER_BI, SCHEMA_VERSION as SOURCE_AST_SCHEMA_VERSION, SourceAst, SourceNode},
 };
 use dataviz_service_pbix as pbix;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use pbip_exporter as exporter;
+use pbip_exporter::{self as exporter, rows::Rows};
 use pbir_importer as importer;
 use serde_json::{Map, Value, json};
 
-fn format_decimal_i128(value: i128, scale: i8) -> String {
-    if scale <= 0 {
-        return value.to_string();
+struct Tables<'a>(&'a mut dyn TableFiles);
+
+impl exporter::rows::TableFiles for Tables<'_> {
+    fn create(&mut self, path: &str) -> std::io::Result<&mut dyn std::io::Write> {
+        self.0.create(path)
     }
-    let scale = scale as usize;
-    let neg = value < 0;
-    let digits = value.unsigned_abs().to_string();
-    let mut out = if neg {
-        String::from("-")
+}
+
+fn export_dataset(
+    ds: &MaterializedDataset,
+    data: PbipData,
+) -> ServiceResult<exporter::model::Dataset> {
+    let (columns, rows) = if data == PbipData::Summary {
+        let columns = ds.schema.iter().map(|field| field.name.clone()).collect();
+        (columns, Rows::Held(Vec::new()))
     } else {
-        String::new()
+        let source = ParquetRows::open(&ds.parquet_path).map_err(ServiceError::internal)?;
+        (source.columns(), Rows::Read(Arc::new(source)))
     };
-    if digits.len() <= scale {
-        out.push_str("0.");
-        for _ in 0..(scale - digits.len()) {
-            out.push('0');
-        }
-        out.push_str(&digits);
-    } else {
-        let split = digits.len() - scale;
-        out.push_str(&digits[..split]);
-        out.push('.');
-        out.push_str(&digits[split..]);
-    }
-    out
-}
-
-fn arrow_cell_json(col: &dyn Array, row: usize) -> Value {
-    if col.is_null(row) {
-        return Value::Null;
-    }
-    match col.data_type() {
-        ArrowType::Boolean => json!(
-            col.as_any()
-                .downcast_ref::<BooleanArray>()
-                .unwrap()
-                .value(row)
-        ),
-        ArrowType::Int8 => json!(col.as_any().downcast_ref::<Int8Array>().unwrap().value(row)),
-        ArrowType::Int16 => json!(
-            col.as_any()
-                .downcast_ref::<Int16Array>()
-                .unwrap()
-                .value(row)
-        ),
-        ArrowType::Int32 => json!(
-            col.as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .value(row)
-        ),
-        ArrowType::Int64 => json!(
-            col.as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(row)
-        ),
-        ArrowType::UInt8 => json!(
-            col.as_any()
-                .downcast_ref::<UInt8Array>()
-                .unwrap()
-                .value(row)
-        ),
-        ArrowType::UInt16 => json!(
-            col.as_any()
-                .downcast_ref::<UInt16Array>()
-                .unwrap()
-                .value(row)
-        ),
-        ArrowType::UInt32 => json!(
-            col.as_any()
-                .downcast_ref::<UInt32Array>()
-                .unwrap()
-                .value(row)
-        ),
-        ArrowType::UInt64 => json!(
-            col.as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap()
-                .value(row)
-        ),
-        ArrowType::Float32 => {
-            let v = f64::from(
-                col.as_any()
-                    .downcast_ref::<Float32Array>()
-                    .unwrap()
-                    .value(row),
-            );
-            if v.is_finite() { json!(v) } else { Value::Null }
-        }
-        ArrowType::Float64 => {
-            let v = col
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .unwrap()
-                .value(row);
-            if v.is_finite() { json!(v) } else { Value::Null }
-        }
-        ArrowType::Utf8 => json!(
-            col.as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .value(row)
-        ),
-        ArrowType::LargeUtf8 => json!(
-            col.as_any()
-                .downcast_ref::<LargeStringArray>()
-                .unwrap()
-                .value(row)
-        ),
-        ArrowType::Utf8View => json!(
-            col.as_any()
-                .downcast_ref::<StringViewArray>()
-                .unwrap()
-                .value(row)
-        ),
-        ArrowType::Date32 => {
-            let days = col
-                .as_any()
-                .downcast_ref::<Date32Array>()
-                .unwrap()
-                .value(row);
-            NaiveDate::from_ymd_opt(1970, 1, 1)
-                .and_then(|epoch| epoch.checked_add_signed(TimeDelta::days(i64::from(days))))
-                .map_or(Value::Null, |d| json!(d.format("%Y-%m-%d").to_string()))
-        }
-        ArrowType::Decimal128(_, scale) => {
-            let v = col
-                .as_any()
-                .downcast_ref::<Decimal128Array>()
-                .unwrap()
-                .value(row);
-            json!(format_decimal_i128(v, *scale))
-        }
-        ArrowType::Timestamp(unit, tz) => {
-            let dt = match unit {
-                TimeUnit::Second => DateTime::<Utc>::from_timestamp(
-                    col.as_any()
-                        .downcast_ref::<TimestampSecondArray>()
-                        .unwrap()
-                        .value(row),
-                    0,
-                ),
-                TimeUnit::Millisecond => DateTime::<Utc>::from_timestamp_millis(
-                    col.as_any()
-                        .downcast_ref::<TimestampMillisecondArray>()
-                        .unwrap()
-                        .value(row),
-                ),
-                TimeUnit::Microsecond => DateTime::<Utc>::from_timestamp_micros(
-                    col.as_any()
-                        .downcast_ref::<TimestampMicrosecondArray>()
-                        .unwrap()
-                        .value(row),
-                ),
-                TimeUnit::Nanosecond => Some(DateTime::<Utc>::from_timestamp_nanos(
-                    col.as_any()
-                        .downcast_ref::<TimestampNanosecondArray>()
-                        .unwrap()
-                        .value(row),
-                )),
-            };
-            dt.map_or(Value::Null, |ts| {
-                let text = if tz.is_some() {
-                    ts.to_rfc3339()
-                } else {
-                    ts.naive_utc().format("%Y-%m-%dT%H:%M:%S%.f").to_string()
-                };
-                json!(text)
-            })
-        }
-        _ => Value::Null,
-    }
-}
-
-fn export_dataset(ds: &MaterializedDataset) -> ServiceResult<exporter::model::Dataset> {
-    let file = File::open(&ds.parquet_path).map_err(ServiceError::internal)?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(ServiceError::internal)?;
-    let columns: Vec<String> = builder
-        .schema()
-        .fields()
-        .iter()
-        .map(|f| f.name().clone())
-        .collect();
-    let reader = builder.build().map_err(ServiceError::internal)?;
-    let mut rows = Vec::with_capacity(ds.row_count);
-    for batch in reader {
-        let batch = batch.map_err(ServiceError::internal)?;
-        for r in 0..batch.num_rows() {
-            let mut row = Vec::with_capacity(batch.num_columns());
-            for c in 0..batch.num_columns() {
-                row.push(arrow_cell_json(batch.column(c).as_ref(), r));
-            }
-            rows.push(row);
-        }
-    }
-    Ok(exporter::model::Dataset {
-        name: ds.name.clone(),
-        columns,
-        rows,
-    })
+    Ok(exporter::model::Dataset::new(&ds.name, columns, rows))
 }
 
 #[async_trait]
 impl PbipProjectBuilder for Native {
-    async fn build_project(&self, request: PbipProjectRequest<'_>) -> ServiceResult<Vec<PbipFile>> {
+    async fn build_project(&self, request: PbipProjectRequest<'_>) -> ServiceResult<PbipProject> {
         let owned_datasets = request.datasets.clone();
+        let data = request.data;
+        let tables = request.tables;
         let origin = request.origin.to_owned();
         let display_name = request.display_name.to_owned();
         let relationship_strategy = request.relationship_strategy.to_owned();
@@ -253,7 +69,7 @@ impl PbipProjectBuilder for Native {
         blocking(move || {
             let datasets = owned_datasets
                 .iter()
-                .map(|(name, ds)| Ok((name.clone(), export_dataset(ds)?)))
+                .map(|(name, ds)| Ok((name.clone(), export_dataset(ds, data)?)))
                 .collect::<ServiceResult<_>>()?;
             let request = serde_json::to_vec(&json!({
                 "protocol": exporter::model::PROTOCOL,
@@ -266,15 +82,50 @@ impl PbipProjectBuilder for Native {
                 "interaction": interaction,
             }))
             .map_err(ServiceError::internal)?;
-            let files = exporter::build_project(&request, datasets)
-                .map_err(|response| rejected(&response))?;
-            Ok(files
-                .into_iter()
-                .map(|file| PbipFile {
-                    relative_path: file.relative_path,
-                    content: file.content,
-                })
-                .collect())
+            let mut tables = match &tables {
+                Some(tables) => Some(tables.lock().map_err(ServiceError::internal)?),
+                None => None,
+            };
+            let mut tables = tables.as_mut().map(|tables| Tables(&mut **tables));
+            let project = exporter::build_project(
+                &request,
+                datasets,
+                tables
+                    .as_mut()
+                    .map(|tables| tables as &mut dyn exporter::rows::TableFiles),
+            )
+            .map_err(|response| {
+                if data == PbipData::Download && response["code"] == "output_limit" {
+                    return migration::pbip_export::too_large();
+                }
+                let refusal = rejected(&response);
+                match response["message"].as_str() {
+                    Some(cause)
+                        if data != PbipData::Migration && response["value_error"] == true =>
+                    {
+                        migration::pbip_export::unsupported_project(cause)
+                    }
+                    _ => refusal,
+                }
+            })?;
+            Ok(PbipProject {
+                files: project
+                    .files
+                    .into_iter()
+                    .map(|file| PbipFile {
+                        relative_path: file.relative_path,
+                        content: file.content,
+                    })
+                    .collect(),
+                notes: project
+                    .approximations
+                    .into_iter()
+                    .map(|mut note| PbipNote {
+                        category: note.remove("category").unwrap_or_default(),
+                        source: note.remove("source").unwrap_or_default(),
+                    })
+                    .collect(),
+            })
         })
         .await
     }
@@ -284,12 +135,14 @@ impl PowerBiProjectReader for Native {
     fn import_project(&self, project: &Path, workspace_root: &Path) -> ServiceResult<SourceAst> {
         let value = importer::import_project(project, workspace_root).map_err(|err| {
             let code = importer::rejection_code(err.as_ref());
+            tracing::warn!(code, "powerbi_project_rejected");
             if code == "input_limit" {
-                migration::errors::invalid_migration_input(
+                migration::errors::migration_input_error(
+                    "TOO_LARGE",
                     "Power BI project exceeded input limits.",
                 )
             } else {
-                migration::errors::invalid_migration_input("Invalid Power BI project.")
+                migration::errors::migration_input_error("PROJECT", "Invalid Power BI project.")
             }
         })?;
         SourceAst::from_value(value).map_err(ServiceError::internal)
@@ -314,8 +167,56 @@ impl PowerBiSourceDiagnosis for Native {
     }
 }
 
+fn pbix_import_failure(error: ServiceError) -> PbixImportFailure {
+    if error.status == 500 {
+        PbixImportFailure::Service(error)
+    } else {
+        PbixImportFailure::Model {
+            reason: error.message,
+        }
+    }
+}
+
 #[async_trait]
 impl PbixImporter for Native {
+    fn read_template_report(
+        &self,
+        source: &Path,
+        archive: ArchiveLimits,
+        model: Option<&SourceNode>,
+    ) -> ServiceResult<Option<TemplateReport>> {
+        let options = pbix::PbixImportOptions {
+            max_archive_files: usize::try_from(archive.max_files).unwrap_or(20_000),
+            max_expanded_bytes: archive.max_expanded_bytes,
+            ..Default::default()
+        };
+        let model = model
+            .map(|node| serde_json::from_value(node.to_value()))
+            .transpose()
+            .map_err(ServiceError::internal)?;
+        let found = pbix::import_template_report_sync(source, &options, model.as_ref()).map_err(
+            |error| match error.code {
+                pbix::PbixRejectionCode::Budget => migration::errors::migration_input_error(
+                    "TOO_LARGE",
+                    "The report of the Power BI template exceeds the import limits.",
+                ),
+                _ => migration::errors::migration_input_error(
+                    "ARCHIVE",
+                    "The report of the Power BI template could not be read.",
+                ),
+            },
+        )?;
+        found
+            .map(|found| {
+                let report = serde_json::to_value(&found.report).map_err(ServiceError::internal)?;
+                Ok(TemplateReport {
+                    report: SourceNode::from_value(report).map_err(ServiceError::internal)?,
+                    visual_calculations: found.visual_calculations,
+                })
+            })
+            .transpose()
+    }
+
     async fn import_pbix_with_security(
         &self,
         source: &Path,
@@ -336,9 +237,7 @@ impl PbixImporter for Native {
             Some(output_dir.to_owned()),
         )
         .await
-        .map_err(|err| PbixImportFailure::Model {
-            reason: err.message,
-        })?;
+        .map_err(pbix_import_failure)?;
         let source_ast = cache::from_ast_value(&output.ast).map_err(PbixImportFailure::Service)?;
         let credential_report = cache::map_pbix_scan(&output.scan);
         let mapped_hydration = cache::from_pbix_hydration(&output.hydration);
@@ -353,8 +252,6 @@ impl PbixImporter for Native {
 }
 
 const COMPILER_DESTINATION: &str = "dataviz_render";
-const PLAN_SCHEMA_VERSION: &str = "1.0.0";
-const AUTO_DATE_TABLE: &str = "LocalDateTable_";
 const MAX_COMPILER_NODES: usize = 1_000_000;
 const MAX_EXPRESSION_NODES: usize = 4_000_000;
 const MAX_TEXT_BYTES: usize = 128 * 1024 * 1024;
@@ -491,40 +388,11 @@ fn legacy_projections(raw: Option<&Map<String, Value>>) -> Value {
     let Some(single) = config.get("singleVisual").and_then(Value::as_object) else {
         return Value::Null;
     };
-    let Some(mut projections) = single
+    single
         .get("projections")
         .filter(|value| value.is_object())
         .cloned()
-    else {
-        return Value::Null;
-    };
-    let aggregates: HashMap<&str, &str> = single
-        .get("prototypeQuery")
-        .and_then(|query| query["Select"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let function = usize::try_from(item["Aggregation"]["Function"].as_u64()?).ok()?;
-            let aggregate =
-                ["sum", "avg", "count_distinct", "min", "max", "count"].get(function)?;
-            Some((item["Name"].as_str()?, *aggregate))
-        })
-        .collect();
-    for item in projections
-        .as_object_mut()
-        .into_iter()
-        .flat_map(Map::values_mut)
-        .filter_map(Value::as_array_mut)
-        .flatten()
-    {
-        if let Some(aggregate) = item["queryRef"]
-            .as_str()
-            .and_then(|name| aggregates.get(name))
-        {
-            item["aggregation"] = json!(aggregate);
-        }
-    }
-    projections
+        .unwrap_or(Value::Null)
 }
 
 fn column_format(node: &SourceNode) -> Option<String> {
@@ -548,6 +416,15 @@ fn column_format(node: &SourceNode) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn unquoted_name(part: &str) -> String {
+    let part = strip(part);
+    if part.len() >= 2 && part.starts_with('\'') && part.ends_with('\'') {
+        part[1..part.len() - 1].replace("''", "'")
+    } else {
+        part.to_owned()
+    }
+}
+
 fn column_sort_by(node: &SourceNode) -> Option<String> {
     let raw = node.raw_payload.as_ref();
     let properties = raw
@@ -559,13 +436,7 @@ fn column_sort_by(node: &SourceNode) -> Option<String> {
     {
         value = props.get("sortByColumn");
     }
-    let text = value.and_then(Value::as_str)?;
-    let trimmed = strip(text);
-    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        trimmed[1..trimmed.len() - 1].replace("''", "'")
-    } else {
-        trimmed.to_owned()
-    };
+    let unquoted = unquoted_name(value.and_then(Value::as_str)?);
     (!unquoted.is_empty() && unquoted != node.name).then_some(unquoted)
 }
 
@@ -574,122 +445,26 @@ fn split_property_ref(reference: &str) -> (String, String) {
     let Some((table, column)) = trimmed.rsplit_once('.') else {
         return (String::new(), String::new());
     };
-    let unquote = |part: &str| -> String {
-        let part = strip(part);
-        if part.len() >= 2 && part.starts_with('\'') && part.ends_with('\'') {
-            part[1..part.len() - 1].replace("''", "'")
-        } else {
-            part.to_owned()
-        }
-    };
-    (unquote(table), unquote(column))
-}
-
-fn pbir_source_entity(expression: Option<&Value>) -> Option<&str> {
-    let map = expression?.as_object()?;
-    if map.len() != 1 {
-        return None;
-    }
-    let source = map.get("SourceRef")?.as_object()?;
-    if source.len() != 1 {
-        return None;
-    }
-    source.get("Entity")?.as_str().filter(|s| !s.is_empty())
+    (unquoted_name(table), unquoted_name(column))
 }
 
 fn pbir_hierarchy_level_key(expression: &Value) -> ServiceResult<Vec<String>> {
-    let invalid = || {
-        migration::errors::invalid_migration_input(
+    importer::hierarchy_level(expression).map_err(|_| {
+        migration::errors::migration_input_error(
+            "VISUALS",
             "Unsupported PBIR projection: HierarchyLevel shape",
         )
-    };
-    let map = expression.as_object().ok_or_else(invalid)?;
-    if map.len() != 2 || !map.contains_key("Expression") || !map.contains_key("Level") {
-        return Err(invalid());
-    }
-    let source = map
-        .get("Expression")
-        .and_then(Value::as_object)
-        .filter(|s| s.len() == 1)
-        .ok_or_else(invalid)?;
-    let hierarchy = source
-        .get("Hierarchy")
-        .and_then(Value::as_object)
-        .filter(|h| h.len() == 2 && h.contains_key("Expression") && h.contains_key("Hierarchy"))
-        .ok_or_else(invalid)?;
-    let name = hierarchy
-        .get("Hierarchy")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(invalid)?;
-    let level = map
-        .get("Level")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(invalid)?;
-    let owner = hierarchy.get("Expression");
-    if let Some(entity) = pbir_source_entity(owner) {
-        return Ok(vec![entity.to_owned(), name.to_owned(), level.to_owned()]);
-    }
-    let variation = owner
-        .and_then(Value::as_object)
-        .filter(|o| o.len() == 1)
-        .and_then(|o| o.get("PropertyVariationSource"))
-        .and_then(Value::as_object)
-        .filter(|v| {
-            v.len() == 3
-                && v.contains_key("Expression")
-                && v.contains_key("Name")
-                && v.contains_key("Property")
-        })
-        .ok_or_else(invalid)?;
-    let entity = pbir_source_entity(variation.get("Expression")).ok_or_else(invalid)?;
-    let variation_name = variation
-        .get("Name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(invalid)?;
-    let column = variation
-        .get("Property")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(invalid)?;
-    Ok(vec![
-        entity.to_owned(),
-        column.to_owned(),
-        variation_name.to_owned(),
-        name.to_owned(),
-        level.to_owned(),
-    ])
+    })
 }
 
 fn query_state_fields(raw: Option<&Map<String, Value>>) -> Vec<&Value> {
-    let Some(state) = raw
-        .and_then(|r| r.get("visual"))
-        .and_then(Value::as_object)
-        .and_then(|v| v.get("query"))
-        .and_then(Value::as_object)
-        .and_then(|q| q.get("queryState"))
-        .and_then(Value::as_object)
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for bucket in state.values() {
-        let Some(projections) = bucket
-            .as_object()
-            .and_then(|b| b.get("projections"))
-            .and_then(Value::as_array)
-        else {
-            continue;
-        };
-        for item in projections {
-            if let Some(field) = item.as_object().and_then(|i| i.get("field")) {
-                out.push(field);
-            }
-        }
-    }
-    out
+    raw.and_then(|raw| raw.get("visual"))
+        .and_then(|visual| visual["query"]["queryState"].as_object())
+        .into_iter()
+        .flat_map(Map::values)
+        .flat_map(|bucket| items(bucket, "projections"))
+        .filter_map(|item| item.get("field"))
+        .collect()
 }
 
 fn pbir_hierarchy_columns(
@@ -974,65 +749,24 @@ fn expr_json(
     })
 }
 
+fn func(name: &str, data_type: &str, source: Value) -> Value {
+    expr_json("func", name, "", Value::Null, data_type, "", vec![source])
+}
+
 fn auto_date_expression(part: &str, source: Value) -> Value {
     if part != "quarter_label" {
-        return expr_json("func", part, "", Value::Null, "integer", "", vec![source]);
+        return func(part, "integer", source);
     }
-    let quarter = expr_json(
-        "func",
-        "quarter",
-        "",
-        Value::Null,
-        "integer",
-        "",
-        vec![source.clone()],
-    );
-    let text = expr_json(
-        "func",
-        "to_string",
-        "",
-        Value::Null,
-        "string",
-        "",
-        vec![quarter],
-    );
-    let prefix = expr_json(
-        "literal",
-        "",
-        "",
-        Value::String("Qtr ".to_owned()),
-        "string",
-        "",
-        Vec::new(),
-    );
-    let label = expr_json(
-        "binary",
-        "",
-        "",
-        Value::Null,
-        "string",
-        "concat",
-        vec![prefix, text],
-    );
-    let blank = expr_json(
-        "func",
-        "is_blank",
-        "",
-        Value::Null,
-        "boolean",
-        "",
-        vec![source],
-    );
-    let missing = expr_json("literal", "", "", Value::Null, "string", "", Vec::new());
-    expr_json(
-        "conditional",
-        "",
-        "",
-        Value::Null,
-        "string",
-        "",
-        vec![blank, missing, label],
-    )
+    let text = |kind: &str, value: Value, op: &str, children: Vec<Value>| {
+        expr_json(kind, "", "", value, "string", op, children)
+    };
+    let quarter = func("quarter", "integer", source.clone());
+    let shown = func("to_string", "string", quarter);
+    let prefix = text("literal", json!("Qtr "), "", Vec::new());
+    let label = text("binary", Value::Null, "concat", vec![prefix, shown]);
+    let blank = func("is_blank", "boolean", source);
+    let missing = text("literal", Value::Null, "", Vec::new());
+    text("conditional", Value::Null, "", vec![blank, missing, label])
 }
 
 fn pbix_date_levels(
@@ -1068,24 +802,15 @@ fn pbix_date_levels(
         return BTreeMap::new();
     }
     let columns = pbir_hierarchy_columns(nodes);
-    let links = semantic_model["relationships"].as_array();
+    let links = linked_calendars(semantic_model);
     asked
         .into_iter()
         .filter_map(|key| {
-            let mut tables = links.into_iter().flatten().filter_map(|link| {
-                (link["active"] == true
-                    && link["cardinality"] == "many_to_one"
-                    && link["from_entity"] == key[0].as_str()
-                    && link["from_fields"] == json!([key[1]])
-                    && link["to_fields"] == json!(["Date"]))
-                .then(|| link["to_entity"].as_str())
-                .flatten()
-                .filter(|table| table.starts_with(AUTO_DATE_TABLE))
-            });
-            let table = tables.next()?.to_owned();
-            if tables.next().is_some() {
-                return None;
-            }
+            let table = links
+                .iter()
+                .find(|link| link[0] == key[0].as_str() && link[1] == key[1].as_str())?[2]
+                .as_str()?
+                .to_owned();
             let column = columns
                 .get(&(table.clone(), key[3].clone(), key[4].clone()))?
                 .clone()?;
@@ -1137,8 +862,8 @@ fn share_metric(item: &Value, semantic_model: &Value) -> Option<Value> {
         "",
         vec![part.clone()],
     );
-    let metric = json!({
-        "name": label,
+    let mut metric = json!({
+        "name": "",
         "entity": owner,
         "data_type": "decimal",
         "description": "",
@@ -1146,12 +871,16 @@ fn share_metric(item: &Value, semantic_model: &Value) -> Option<Value> {
         "hidden": true,
         "expression": expr_json("binary", "", "", Value::Null, "unknown", "div", vec![part, whole]),
     });
-    let taken = semantic_model["entities"]
-        .as_array()?
-        .iter()
-        .any(|entity| find(&entity["fields"], &label).is_some());
-    let free = find(&semantic_model["metrics"], &label).is_none_or(|known| known == metric);
-    (!taken && free).then_some(metric)
+    let entities = semantic_model["entities"].as_array()?;
+    let qualified = format!("{label} ({owner})");
+    [label, qualified].into_iter().find_map(|label| {
+        metric["name"] = json!(label);
+        let taken = entities
+            .iter()
+            .any(|entity| find(&entity["fields"], &label).is_some());
+        let free = find(&semantic_model["metrics"], &label).is_none_or(|known| known == metric);
+        (!taken && free).then(|| metric.clone())
+    })
 }
 
 fn resolve_shares(nodes: &[&SourceNode], semantic_model: &mut Value) -> HashMap<usize, Value> {
@@ -1212,20 +941,16 @@ fn resolve_variation_levels(
         tables.entry(node.name.as_str()).or_default().push(node);
     }
     let mut fields: HashMap<(String, String), Value> = HashMap::new();
-    if let Some(entities) = semantic_model.get("entities").and_then(Value::as_array) {
-        for entity in entities {
-            let Some(entity_name) = entity.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(entity_fields) = entity.get("fields").and_then(Value::as_array) {
-                for field in entity_fields {
-                    if let Some(field_name) = field.get("name").and_then(Value::as_str) {
-                        fields.insert(
-                            (entity_name.to_owned(), field_name.to_owned()),
-                            field.clone(),
-                        );
-                    }
-                }
+    for entity in items(semantic_model, "entities") {
+        let Some(entity_name) = entity["name"].as_str() else {
+            continue;
+        };
+        for field in items(entity, "fields") {
+            if let Some(field_name) = field["name"].as_str() {
+                fields.insert(
+                    (entity_name.to_owned(), field_name.to_owned()),
+                    field.clone(),
+                );
             }
         }
     }
@@ -1318,6 +1043,10 @@ fn resolve_variation_levels(
     Ok(targets)
 }
 
+fn text_field<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
 fn flatten_expression(
     expr: &Value,
     arena: &mut Vec<Value>,
@@ -1328,78 +1057,43 @@ fn flatten_expression(
             "PowerBI compiler expression must be an object.",
         ));
     }
-    let kind = expr.get("kind").and_then(Value::as_str).unwrap_or("");
-    let name = expr.get("name").and_then(Value::as_str).unwrap_or("");
-    let entity = expr.get("entity").and_then(Value::as_str).unwrap_or("");
-    tables.admit(name)?;
-    tables.admit(entity)?;
-    let root = arena.len();
-    if root > MAX_EXPRESSION_NODES {
+    let position = arena.len();
+    if position > MAX_EXPRESSION_NODES {
         return Err(ServiceError::internal(
             "PowerBI compiler expression budget exceeded.",
         ));
     }
-    arena.push(json!([kind, name, entity, []]));
-    let mut pending = vec![(expr, root)];
-    while let Some((node, index)) = pending.pop() {
-        let Some(children) = node.get("children").and_then(Value::as_array) else {
-            continue;
-        };
-        for child in children {
-            let position = arena.len();
-            if position > MAX_EXPRESSION_NODES {
-                return Err(ServiceError::internal(
-                    "PowerBI compiler expression budget exceeded.",
-                ));
-            }
-            let c_kind = child.get("kind").and_then(Value::as_str).unwrap_or("");
-            let c_name = child.get("name").and_then(Value::as_str).unwrap_or("");
-            let c_entity = child.get("entity").and_then(Value::as_str).unwrap_or("");
-            tables.admit(c_name)?;
-            tables.admit(c_entity)?;
-            arena.push(json!([c_kind, c_name, c_entity, []]));
-            if let Some(kids) = arena[index].get_mut(3).and_then(Value::as_array_mut) {
-                kids.push(Value::from(position));
-            }
-            pending.push((child, position));
-        }
-    }
-    Ok(root)
+    let (name, entity) = (text_field(expr, "name"), text_field(expr, "entity"));
+    tables.admit(name)?;
+    tables.admit(entity)?;
+    arena.push(json!([text_field(expr, "kind"), name, entity, []]));
+    let children = items(expr, "children")
+        .iter()
+        .map(|child| flatten_expression(child, arena, tables))
+        .collect::<ServiceResult<Vec<_>>>()?;
+    arena[position][3] = json!(children);
+    Ok(position)
 }
 
 fn build_model_request(model: &Value, tables: &mut TextTables) -> ServiceResult<Value> {
-    if model
-        .get("filters")
-        .and_then(Value::as_array)
-        .is_some_and(|filters| !filters.is_empty())
-    {
-        return Err(migration::errors::invalid_migration_input(
+    if !items(model, "filters").is_empty() {
+        return Err(migration::errors::migration_input_error(
+            "FILTERS",
             "PowerBI compiler semantic filters are unsupported.",
         ));
     }
-    let name = model.get("name").and_then(Value::as_str).unwrap_or("");
-    let schema_version = model
-        .get("schema_version")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let name = text_field(model, "name");
+    let schema_version = text_field(model, "schema_version");
     tables.admit(name)?;
     tables.admit(schema_version)?;
     let mut arena = Vec::new();
     let mut entities = Vec::new();
-    for entity in model
-        .get("entities")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice)
-    {
-        let entity_name = entity.get("name").and_then(Value::as_str).unwrap_or("");
+    for entity in items(model, "entities") {
+        let entity_name = text_field(entity, "name");
         tables.admit(entity_name)?;
         let mut fields = Vec::new();
-        for field in entity
-            .get("fields")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice)
-        {
-            let field_name = field.get("name").and_then(Value::as_str).unwrap_or("");
+        for field in items(entity, "fields") {
+            let field_name = text_field(field, "name");
             tables.admit(field_name)?;
             let expr = match field.get("expression") {
                 None | Some(Value::Null) => Value::Null,
@@ -1416,17 +1110,10 @@ fn build_model_request(model: &Value, tables: &mut TextTables) -> ServiceResult<
         }));
     }
     let mut metrics = Vec::new();
-    for metric in model
-        .get("metrics")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice)
-    {
-        let metric_name = metric.get("name").and_then(Value::as_str).unwrap_or("");
-        let entity = metric.get("entity").and_then(Value::as_str).unwrap_or("");
-        let format_string = metric
-            .get("format_string")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+    for metric in items(model, "metrics") {
+        let metric_name = text_field(metric, "name");
+        let entity = text_field(metric, "entity");
+        let format_string = text_field(metric, "format_string");
         tables.admit(metric_name)?;
         tables.admit(entity)?;
         tables.admit(format_string)?;
@@ -1445,19 +1132,12 @@ fn build_model_request(model: &Value, tables: &mut TextTables) -> ServiceResult<
         }));
     }
     let mut parameters = Vec::new();
-    for param in model
-        .get("parameters")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice)
-    {
-        let param_name = param.get("name").and_then(Value::as_str).unwrap_or("");
+    for param in items(model, "parameters") {
+        let param_name = text_field(param, "name");
         tables.admit(param_name)?;
         parameters.push(Value::String(param_name.to_owned()));
     }
-    let relationships = model
-        .get("relationships")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
+    let relationships = items(model, "relationships").len();
     let lookups = direct_lookups(model);
     let reach = filter_reach(model);
     for entity_name in reach.keys() {
@@ -1476,6 +1156,9 @@ fn build_model_request(model: &Value, tables: &mut TextTables) -> ServiceResult<
     });
     if let Some(related) = related_lookups(model) {
         request["related_lookups"] = related;
+    }
+    if let Some(bridged) = bridged_lookups(model) {
+        request["bridged_lookups"] = bridged;
     }
     Ok(request)
 }
@@ -1567,6 +1250,26 @@ fn build_nodes_request(
                 raw = Value::Object(payload.clone());
                 tables.admit_json(&raw, counter)?;
             }
+        } else if matches!(
+            node.origin_tag.as_str(),
+            "report" | "report_layout" | "report_config"
+        ) {
+            if let Some(theme) = node.raw_payload.as_ref().and_then(|p| p.get("pbix_theme")) {
+                raw = json!({"pbix_theme": theme});
+                tables.admit_json(&raw, counter)?;
+            } else if node.origin_tag == "report_config"
+                && let Some(base_name) = node
+                    .raw_payload
+                    .as_ref()
+                    .and_then(|p| p.get("themeCollection"))
+                    .and_then(|t| t.get("baseTheme"))
+                    .and_then(|b| b.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| s.len() <= 128 && s.starts_with("Fluent2-"))
+            {
+                raw = json!({"pbix_theme": {"base_name": base_name}});
+                tables.admit_json(&raw, counter)?;
+            }
         } else if node.origin_tag == "hierarchy" && table_columns.contains(&index) {
             if let (Some(levels), Some(columns)) = (
                 node.attributes.get("levels").and_then(Value::as_array),
@@ -1645,7 +1348,7 @@ fn omitted_column_notes(source_ast: &SourceAst) -> Vec<String> {
         .filter_map(|column| {
             let part = |key: &str| column.get(key).and_then(Value::as_str);
             Some(format!(
-                "column {}.{}: {} data is not supported; column omitted, dependent queries are unavailable",
+                "column {}.{}: {} data is not supported, so visuals that use it show no data",
                 part("table")?,
                 part("name")?,
                 part("data_type")?
@@ -1724,63 +1427,24 @@ fn build_compile_request(
 }
 
 fn splice_raw_filters(body: &mut Value, nodes: &[&SourceNode]) -> ServiceResult<()> {
-    let Some(metadata) = body.get_mut("metadata").and_then(Value::as_object_mut) else {
-        return Err(ServiceError::internal(
-            "PowerBI compiler preserved-filter section is malformed.",
-        ));
-    };
-    let Some(entries) = metadata
-        .get("raw_filters_preserved")
-        .and_then(Value::as_array)
-    else {
-        return Err(ServiceError::internal(
-            "PowerBI compiler preserved-filter section is malformed.",
-        ));
-    };
-    let mut spliced = Vec::with_capacity(entries.len());
+    let malformed =
+        || ServiceError::internal("PowerBI compiler preserved-filter section is malformed.");
+    let entries = body
+        .get_mut("metadata")
+        .and_then(|metadata| metadata.get_mut("raw_filters_preserved"))
+        .and_then(Value::as_array_mut)
+        .ok_or_else(malformed)?;
     for entry in entries {
-        let Some(map) = entry.as_object() else {
-            return Err(ServiceError::internal(
-                "PowerBI compiler preserved-filter entry is malformed.",
-            ));
-        };
-        if map
-            .keys()
-            .any(|key| !matches!(key.as_str(), "page_id" | "visual_id" | "raw_node"))
-        {
-            return Err(ServiceError::internal(
-                "PowerBI compiler preserved-filter entry is malformed.",
-            ));
-        }
-        let Some(index) = map
-            .get("raw_node")
-            .and_then(Value::as_u64)
-            .and_then(|value| usize::try_from(value).ok())
-        else {
-            return Err(ServiceError::internal(
-                "PowerBI compiler preserved-filter index is invalid.",
-            ));
-        };
-        let Some(node) = nodes.get(index) else {
-            return Err(ServiceError::internal(
-                "PowerBI compiler preserved-filter index is invalid.",
-            ));
-        };
-        let Some(raw_payload) = node.raw_payload.as_ref().filter(|_| node.kind == "filter") else {
-            return Err(ServiceError::internal(
-                "PowerBI compiler preserved-filter target is invalid.",
-            ));
-        };
-        let mut item = Map::new();
-        for (key, value) in map {
-            if key != "raw_node" {
-                item.insert(key.clone(), value.clone());
-            }
-        }
-        item.insert("raw".to_owned(), Value::Object(raw_payload.clone()));
-        spliced.push(Value::Object(item));
+        let map = entry.as_object_mut().ok_or_else(malformed)?;
+        let raw = map
+            .shift_remove("raw_node")
+            .and_then(|index| usize::try_from(index.as_u64()?).ok())
+            .and_then(|index| nodes.get(index))
+            .filter(|node| node.kind == "filter")
+            .and_then(|node| node.raw_payload.clone())
+            .ok_or_else(malformed)?;
+        map.insert("raw".to_owned(), Value::Object(raw));
     }
-    metadata.insert("raw_filters_preserved".to_owned(), Value::Array(spliced));
     Ok(())
 }
 
@@ -1795,53 +1459,14 @@ fn unpack_compile_response(
             "PowerBI compiler response shape is invalid.",
         ));
     };
-    let expected_keys = [
-        "protocol",
-        "status",
-        "presentation",
-        "interaction",
-        "body",
-        "notes",
-        "destination",
-    ];
-    if map.len() != expected_keys.len() || expected_keys.iter().any(|key| !map.contains_key(*key)) {
-        return Err(ServiceError::internal(
-            "PowerBI compiler response shape is invalid.",
-        ));
-    }
     let notes_value = map
         .shift_remove("notes")
         .ok_or_else(|| ServiceError::internal("PowerBI compiler response missing notes."))?;
-    let notes_array = notes_value
-        .as_array()
-        .ok_or_else(|| ServiceError::internal("PowerBI compiler notes must be an array."))?;
-    let mut compiled_notes = Vec::with_capacity(notes_array.len());
-    for entry in notes_array {
-        let text = entry
-            .as_str()
-            .ok_or_else(|| ServiceError::internal("PowerBI compiler note must be a string."))?;
-        compiled_notes.push(text.to_owned());
-    }
-    if compiled_notes.len() < semantic_notes.len()
-        || compiled_notes[..semantic_notes.len()] != *semantic_notes
-    {
+    let compiled_notes = serde_json::from_value::<Vec<String>>(notes_value.clone())
+        .map_err(ServiceError::internal)?;
+    if !compiled_notes.starts_with(semantic_notes) {
         return Err(ServiceError::internal(
             "PowerBI compiler notes disagree with the semantic notes.",
-        ));
-    }
-    let expected_envelope = json!({
-        "schema_version": PLAN_SCHEMA_VERSION,
-        "destination": COMPILER_DESTINATION,
-        "origin": POWER_BI,
-        "source_model": semantic_model.get("name").and_then(Value::as_str).unwrap_or(""),
-        "source_schema_version": semantic_model.get("schema_version").and_then(Value::as_str).unwrap_or(""),
-    });
-    let envelope = map
-        .shift_remove("destination")
-        .ok_or_else(|| ServiceError::internal("PowerBI compiler response missing destination."))?;
-    if envelope != expected_envelope {
-        return Err(ServiceError::internal(
-            "PowerBI compiler destination envelope disagrees.",
         ));
     }
     let presentation_ir = map
@@ -1866,17 +1491,12 @@ fn unpack_compile_response(
             "PowerBI compiler diagnostics disagree with the notes.",
         ));
     }
-    let announced: Vec<(&str, &str, &str)> = presentation_ir
-        .get("pages")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let announced: Vec<(&str, &str, &str)> = items(&presentation_ir, "pages")
+        .iter()
         .flat_map(|page| {
-            let page_id = page.get("page_id").and_then(Value::as_str).unwrap_or("");
-            page.get("visuals")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+            let page_id = text_field(page, "page_id");
+            items(page, "visuals")
+                .iter()
                 .filter(|visual| {
                     visual["is_visible"] != false
                         || visual["intent"] == "slicer_filter"
@@ -1884,26 +1504,20 @@ fn unpack_compile_response(
                 })
                 .map(move |visual| {
                     (
-                        visual
-                            .get("visual_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or(""),
+                        text_field(visual, "visual_id"),
                         page_id,
-                        visual.get("title").and_then(Value::as_str).unwrap_or(""),
+                        text_field(visual, "title"),
                     )
                 })
         })
         .collect();
-    let declared: Vec<(&str, &str, &str)> = body
-        .get("visuals")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let declared: Vec<(&str, &str, &str)> = items(&body, "visuals")
+        .iter()
         .map(|visual| {
             (
-                visual.get("name").and_then(Value::as_str).unwrap_or(""),
-                visual.get("page").and_then(Value::as_str).unwrap_or(""),
-                visual.get("title").and_then(Value::as_str).unwrap_or(""),
+                text_field(visual, "name"),
+                text_field(visual, "page"),
+                text_field(visual, "title"),
             )
         })
         .collect();
@@ -1945,7 +1559,28 @@ impl PowerBiRenderPlanCompiler for Native {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
+
+    #[test]
+    fn power_bi_summary_uses_only_schema() {
+        let dataset = MaterializedDataset {
+            name: "orders".into(),
+            parquet_path: Default::default(),
+            row_count: 1_000_000,
+            schema: vec![migration::dataset::DatasetColumn {
+                name: "city".into(),
+                data_type: "string".into(),
+                nullable: false,
+            }],
+            aliases: BTreeMap::new(),
+            omitted_columns: Vec::new(),
+        };
+        let summary = export_dataset(&dataset, PbipData::Summary).unwrap();
+        assert_eq!(summary.columns, ["city"]);
+        assert!(summary.rows.is_empty());
+    }
 
     fn sample_model() -> Value {
         json!({
@@ -2135,7 +1770,13 @@ mod tests {
         let vis_node = encoded.iter().find(|n| n["i"] == "sn_vis").unwrap();
         assert!(vis_node["r"].is_object());
         assert!(vis_node["r"].get("config").is_none());
-        assert!(vis_node["a"]["projections"].is_object());
+        assert_eq!(
+            vis_node["a"]["projections"],
+            json!({
+                "Category": [{"queryRef": "Sales.Region"}],
+                "Y": [{"queryRef": "Sales.Total"}]
+            })
+        );
         let col_node = encoded.iter().find(|n| n["i"] == "sn_month").unwrap();
         assert_eq!(
             col_node["a"],
@@ -2150,6 +1791,10 @@ mod tests {
         let response = invoke(request, compiler::run).unwrap();
         let compiled = unpack_compile_response(response, model, &notes, &nodes).unwrap();
         assert_eq!(compiled.notes[0], "note-1");
+        assert_eq!(
+            compiled.presentation_ir["metadata"]["pbi_backgrounds"],
+            true
+        );
         assert!(compiled.presentation_ir.get("pages").is_some());
         assert!(compiled.interaction_ir.get("pages").is_some());
         assert!(compiled.render_plan.get("visuals").is_some());
@@ -2166,36 +1811,20 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_template_with_two_cards_keeps_both_and_their_aggregates() {
+    fn imported_template(members: &[(&str, Value)]) -> ServiceResult<SourceAst> {
         use std::io::Write;
-        let card = |name: &str, reference: &str, function: u64| {
-            json!({"config": json!({"name": name, "singleVisual": {
-                "visualType": "card",
-                "projections": {"Values": [{"queryRef": reference}]},
-                "prototypeQuery": {"Select": [{"Name": reference, "Aggregation": {
-                    "Function": function,
-                    "Expression": {"Column": {"Property": "Region"}}
-                }}]}
-            }}).to_string()})
-        };
-        let layout = json!({"sections": [{"name": "Page", "visualContainers": [
-            card("first", "Count(Sales.Region)", 2),
-            card("second", "CountNonNull(Sales.Region)", 5),
-        ]}]});
-        let schema = json!({"model": {"tables": [
-            {"name": "Sales", "columns": [{"name": "Region", "dataType": "string"}]}]}});
         let workspace = tempfile::tempdir().unwrap();
         let source = workspace.path().join("source.pbit");
         let mut zip = zip::ZipWriter::new(File::create(&source).unwrap());
-        for (name, body) in [("DataModelSchema", schema), ("Report/Layout", layout)] {
-            zip.start_file(name, zip::write::SimpleFileOptions::default())
+        for (name, body) in members {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
                 .unwrap();
             zip.write_all(body.to_string().as_bytes()).unwrap();
         }
         zip.finish().unwrap();
-        let ast = migration::pbit::import_pbit(
+        migration::pbit::import_pbit(
             &super::super::archive::Archives::default(),
+            &Native,
             &source,
             workspace.path(),
             ArchiveLimits {
@@ -2203,11 +1832,165 @@ mod tests {
                 max_expanded_bytes: 65_536,
             },
         )
-        .unwrap();
+    }
+
+    async fn compiled_template(layout: Value) -> PowerBiCompilation {
+        let schema = json!({"model": {"tables": [
+            {"name": "Sales", "columns": [{"name": "Region", "dataType": "string"}]}]}});
+        let ast =
+            imported_template(&[("DataModelSchema", schema), ("Report/Layout", layout)]).unwrap();
+        Native
+            .compile_native(&ast, sample_model(), Vec::new())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_template_in_the_new_report_format_keeps_its_pages() {
+        let schema = json!({"model": {"tables": [
+            {"name": "Sales", "columns": [{"name": "Region", "dataType": "string"}],
+             "measures": [{"name": "Total", "expression": "1"}]},
+            {"name": "Time", "columns": [{"name": "Item", "dataType": "string"}],
+             "calculationGroup": {"calculationItems": []}},
+        ]}});
+        let total = json!({"field": {"Measure": {
+            "Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Total"}}});
+        let average = json!({"field": {"NativeVisualCalculation": {
+            "Language": "dax", "Expression": "MOVINGAVERAGE([Total], 3)", "Name": "Average"}}});
+        let visual = json!({"name": "v1", "position": {"x": 1, "y": 2, "width": 30, "height": 40},
+            "visual": {"visualType": "card", "query": {"queryState": {
+                "Values": {"projections": [total, average]}}}}});
+        let mut members = vec![
+            ("DataModelSchema", schema),
+            ("Report/definition/report.json", json!({})),
+            (
+                "Report/definition/pages/pages.json",
+                json!({"pageOrder": ["p1"]}),
+            ),
+            (
+                "Report/definition/pages/p1/page.json",
+                json!({"name": "p1", "displayName": "Overview", "width": 1280, "height": 720}),
+            ),
+            ("Report/definition/pages/p1/visuals/v1/visual.json", visual),
+        ];
+        let ast = imported_template(&members).unwrap();
+        assert_eq!(ast.metadata["calculation_groups"], json!(["Time"]));
+        assert_eq!(ast.metadata["visual_calculations"], json!(["Average"]));
         let compiled = Native
             .compile_native(&ast, sample_model(), Vec::new())
             .await
             .unwrap();
+        let pages = compiled.presentation_ir["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0]["page_id"], "p1");
+        let visuals = compiled.render_plan["visuals"].as_array().unwrap();
+        assert_eq!(visuals.len(), 1);
+        let selected = visuals[0]["query"]["select"].as_array().unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0]["expression"]["name"], "Total");
+
+        members[2].1 = json!({"pageOrder": ["other"]});
+        let error = imported_template(&members).unwrap_err();
+        assert_eq!(error.code, "MIGRATION_INPUT_ARCHIVE");
+    }
+
+    #[tokio::test]
+    async fn a_template_hides_what_its_author_hid_until_a_bookmark_shows_it() {
+        let literal = |value: &str| json!({"expr": {"Literal": {"Value": value}}});
+        let visual = |x: u64, name: &str, single: Value| json!({"x": x, "config": json!({"name": name, "singleVisual": single}).to_string()});
+        let from = json!([{"Name": "s", "Entity": "Sales", "Type": 0}]);
+        let grouped = json!({"name": "card", "parentGroupName": "group", "singleVisual": {
+            "visualType": "card", "projections": {"Values": [{"queryRef": "Sales.Total"}]},
+            "prototypeQuery": {"From": from, "Select": [{"Name": "Sales.Total", "Measure": {
+                "Expression": {"SourceRef": {"Source": "s"}}, "Property": "Total"}}]},
+        }});
+        let region = json!([{"Name": "Sales.Region", "Column": {
+            "Expression": {"SourceRef": {"Source": "s"}}, "Property": "Region"}}]);
+        let slicer = json!({
+            "visualType": "slicer", "display": {"mode": "hidden"},
+            "projections": {"Values": [{"queryRef": "Sales.Region"}]},
+            "prototypeQuery": {"From": from, "Select": region},
+            "objects": {"general": [{"properties": {"filter": {"filter": {"From": from, "Where": [
+                {"Condition": {"In": {
+                    "Expressions": [{"Column": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Region"}}],
+                    "Values": [[{"Literal": {"Value": "'West'"}}]],
+                }}},
+            ]}}}}]},
+        });
+        let button = json!({"visualType": "actionButton", "vcObjects": {"visualLink": [{"properties": {
+            "show": literal("true"), "type": literal("'Bookmark'"), "bookmark": literal("'b1'"),
+        }}]}});
+        let bookmark = json!({"name": "b1", "options": {"suppressData": true}, "explorationState": {
+            "activeSection": "s1", "sections": {"s1": {"visualContainerGroups": {"group": {}}}},
+        }});
+        let compiled = compiled_template(json!({
+            "config": json!({"bookmarks": [bookmark]}).to_string(),
+            "sections": [{"name": "s1", "displayName": "Page", "visualContainers": [
+                {"x": 5, "config": grouped.to_string()},
+                {"x": 100, "config": json!({"name": "group", "singleVisualGroup": {"isHidden": true}}).to_string()},
+                visual(7, "region", slicer),
+                visual(3, "open", button),
+            ]}],
+        }))
+        .await;
+        let shown: Vec<(&str, bool, f64)> = compiled.presentation_ir["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|visual| {
+                (
+                    visual["visual_id"].as_str().unwrap(),
+                    visual["is_visible"].as_bool().unwrap(),
+                    visual["geometry"]["x"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("s1::card", false, 105.0),
+                ("s1::group", false, 100.0),
+                ("s1::region", false, 7.0),
+                ("s1::open", true, 3.0),
+            ]
+        );
+        let page = &compiled.interaction_ir["pages"][0];
+        assert_eq!(
+            page["navigations"][0]["parameters"],
+            json!({"show": ["s1::card"], "hide": []})
+        );
+        assert_eq!(page["filters"][0]["values"], json!(["West"]));
+        let card = compiled.render_plan["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|visual| visual["name"] == "s1::card")
+            .unwrap();
+        assert_eq!(card["query"]["filters"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_template_with_two_cards_keeps_both_and_their_aggregates() {
+        let card = |name: &str, reference: &str, function: u64| {
+            json!({"config": json!({"name": name, "singleVisual": {
+                "visualType": "card",
+                "projections": {"Values": [{"queryRef": reference}]},
+                "prototypeQuery": {
+                    "From": [{"Name": "s", "Entity": "Sales", "Type": 0}],
+                    "Select": [{"Name": reference, "Aggregation": {
+                        "Function": function,
+                        "Expression": {"Column": {
+                            "Expression": {"SourceRef": {"Source": "s"}}, "Property": "Region",
+                        }},
+                    }}],
+                }
+            }}).to_string()})
+        };
+        let layout = json!({"sections": [{"name": "Page", "visualContainers": [
+            card("first", "Count(Sales.Region)", 2),
+            card("second", "CountNonNull(Sales.Region)", 5),
+        ]}]});
+        let compiled = compiled_template(layout).await;
         let found: Vec<(&str, &str)> = compiled.render_plan["visuals"]
             .as_array()
             .unwrap()
@@ -2228,6 +2011,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_template_applies_its_filters_or_says_why_a_visual_has_no_numbers() {
+        let source = json!({"SourceRef": {"Source": "s"}});
+        let from = json!([{"Name": "s", "Entity": "Sales", "Type": 0}]);
+        let region = json!({"Column": {"Expression": source, "Property": "Region"}});
+        let saved = |condition: Value| {
+            json!([{"filter": {"From": from, "Where": [{"Condition": condition}]}}]).to_string()
+        };
+        let keeps = |value: &str| {
+            saved(json!({"In": {
+                "Expressions": [region], "Values": [[{"Literal": {"Value": value}}]],
+            }}))
+        };
+        let card = |name: &str, filters: String| {
+            json!({"filters": filters, "config": json!({"name": name, "singleVisual": {
+                "visualType": "card",
+                "projections": {"Values": [{"queryRef": "Sales.Total"}]},
+                "prototypeQuery": {"From": from, "Select": [{"Name": "Sales.Total", "Measure": {
+                    "Expression": source, "Property": "Total",
+                }}]},
+            }}).to_string()})
+        };
+        let unknown = saved(json!({"EndsWith": {
+            "Left": region, "Right": {"Literal": {"Value": "'t'"}},
+        }}));
+        let compiled = compiled_template(json!({
+            "filters": keeps("'North'"),
+            "sections": [{
+                "name": "s1", "displayName": "Page",
+                "config": json!({"visibility": 1}).to_string(),
+                "filters": keeps("'East'"),
+                "visualContainers": [
+                    card("filtered", keeps("'West'")),
+                    card("unknown", unknown),
+                ],
+            }],
+        }))
+        .await;
+        let page = &compiled.presentation_ir["pages"][0];
+        assert_eq!(page["is_hidden"], true);
+        let reason =
+            |index: usize| &page["visuals"][index]["properties"]["query_unavailable_reason"];
+        assert!(reason(0).is_null());
+        assert_eq!(
+            reason(1),
+            "Its data is not shown because one of its filters could not be converted."
+        );
+        assert!(
+            compiled
+                .notes
+                .iter()
+                .any(|note| note.contains("its condition could not be converted"))
+        );
+        let filters = &compiled.render_plan["visuals"][0]["query"]["filters"];
+        assert_eq!(filters.as_array().unwrap().len(), 3);
+        let shown = filters.to_string();
+        for region in ["North", "East", "West"] {
+            assert!(shown.contains(region), "{region}");
+        }
+    }
+
+    #[tokio::test]
     async fn omitted_columns_are_reported_before_other_notes() {
         let mut ast = sample_ast();
         ast.metadata.insert(
@@ -2241,10 +2085,70 @@ mod tests {
         assert_eq!(
             compiled.notes[..2],
             [
-                "column Store.Photo: binary data is not supported; column omitted, dependent queries are unavailable",
+                "column Store.Photo: binary data is not supported, so visuals that use it show no data",
                 "note-1"
             ]
         );
+    }
+
+    #[test]
+    fn pbip_calendar_levels_keep_year_and_month_distinct() {
+        let node = |tag: &str, name: &str, attrs: Value| {
+            let mut item = SourceNode::power_bi(name.into(), "field", tag, name);
+            item.attributes = object(attrs);
+            item
+        };
+        let mut fact = node("table", "Sales", json!({}));
+        fact.children.push(node("column", "Ordered", json!({
+            "data_type_hint":"datetime", "variations":[{"name":"V","relationship":"r","default_hierarchy":"Local.Dates"}]
+        })));
+        let mut link = node(
+            "relationship",
+            "r",
+            json!({
+                "from_table":"Sales","from_columns":["Ordered"],"to_table":"Local","to_columns":["Date"],
+                "is_active":true,"cross_filter":"single","cardinality":"many_to_one"
+            }),
+        );
+        link.raw_payload = Some(object(
+            json!({"properties":{"joinOnDateBehavior":"datePartOnly"}}),
+        ));
+        let mut local = node("table", "Local", json!({}));
+        local.children = vec![
+            node(
+                "annotation",
+                "__PBI_LocalDateTable",
+                json!({"value":"true"}),
+            ),
+            node(
+                "partition",
+                "P",
+                json!({"source_kind":"calculated","source_expression":"Calendar(Date(Year(MIN('Sales'[Ordered])), 1, 1), Date(Year(MAX('Sales'[Ordered])), 12, 31))"}),
+            ),
+            node("column", "Date", json!({"data_type_hint":"datetime"})),
+            node(
+                "calculated_column",
+                "Y",
+                json!({"expression":"YEAR([Date])"}),
+            ),
+            node(
+                "calculated_column",
+                "M",
+                json!({"expression":"MONTH([Date])"}),
+            ),
+            node(
+                "hierarchy",
+                "Dates",
+                json!({"levels":["Year","Month"],"level_columns":["Y","M"]}),
+            ),
+        ];
+        let resolved = pbir_auto_date_levels(&[&fact, &local, &link]);
+        for (level, expected) in [("Year", "year"), ("Month", "month")] {
+            let key = ["Sales", "Ordered", "V", "Dates", level].map(str::to_owned);
+            let (table, target, date) = resolved[key.as_slice()].as_ref().unwrap();
+            assert_eq!(table, "Local");
+            assert_eq!(auto_date_part(&local, target, date, 0), Some(expected));
+        }
     }
 
     #[test]
@@ -2347,10 +2251,76 @@ mod tests {
         let ranked = visual(json!({"type": "TopN", "field": {}, "filter": {}}));
         assert!(resolve_shares(&[&ranked], &mut model).is_empty());
         model["entities"][0]["fields"][0]["name"] = json!("%GT Total");
+        let found = resolve_shares(&[&plain], &mut model);
+        assert_eq!(found[&0][0]["property"], "%GT Total (Sales)");
+        model["entities"][0]["fields"][0]["name"] = json!("%GT Total (Sales)");
+        model["entities"][1]["fields"][0]["name"] = json!("%GT Total");
         assert_eq!(
             resolve_shares(&[&plain], &mut model)[&0][0]["kind"],
             "Share"
         );
+    }
+
+    #[test]
+    fn shares_of_the_same_field_name_in_two_tables_are_both_kept() {
+        let mut model = sample_model();
+        model["entities"][1]["fields"][0]["name"] = json!("Amount");
+        let share = |table: &str| json!({"kind": "Share", "entity": table, "property": "Amount", "aggregation": "sum", "role": "Y"});
+        let mut visual = SourceNode::power_bi("v".into(), "visual", "visual", "v");
+        visual.raw_payload = Some(object(
+            json!({"pbix_bindings": [share("Sales"), share("Calendar"), share("Calendar")]}),
+        ));
+        let before = items(&model, "metrics").len();
+        let found = resolve_shares(&[&visual], &mut model);
+        let names: Vec<_> = found[&0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| text_field(item, "property"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "%GT Amount",
+                "%GT Amount (Calendar)",
+                "%GT Amount (Calendar)"
+            ]
+        );
+        let added = &items(&model, "metrics")[before..];
+        assert_eq!(added.len(), 2);
+        for (metric, table) in added.iter().zip(["Sales", "Calendar"]) {
+            assert_eq!(metric["entity"], table);
+            assert_eq!(
+                metric["expression"]["children"][0]["children"][0]["entity"],
+                table
+            );
+            assert_eq!(metric["hidden"], true);
+            assert_eq!(metric["format_string"], "0.00%");
+        }
+    }
+
+    #[test]
+    fn a_crash_while_reading_a_pbix_is_not_reported_as_a_bad_file() {
+        let status =
+            |error| migration::powerbi_import::pbix_failure(pbix_import_failure(error)).status;
+        assert_eq!(status(ServiceError::internal("worker panicked")), 500);
+        for (refused, expected) in [
+            (pbix::PbixModelError::invalid("empty_text"), 422),
+            (pbix::PbixModelError::budget("timeout"), 422),
+            (pbix::PbixModelError::failed("IOError"), 503),
+        ] {
+            assert_eq!(status(refused.into()), expected);
+        }
+    }
+
+    #[test]
+    fn column_settings_fall_back_to_the_project_properties() {
+        let mut column = SourceNode::power_bi("c".into(), "field", "column", "Month");
+        column.raw_payload = Some(object(
+            json!({"properties": {"formatString": "MMM", "sortByColumn": "'Month No'"}}),
+        ));
+        assert_eq!(column_format(&column).as_deref(), Some("MMM"));
+        assert_eq!(column_sort_by(&column).as_deref(), Some("Month No"));
     }
 
     #[test]

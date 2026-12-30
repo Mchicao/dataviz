@@ -7,6 +7,7 @@ export interface ProjectAccess {
   principal: PublicationPrincipal;
   permissions: readonly AuthoringPermission[];
   projectName?: string;
+  publishedVersionId?: string;
 }
 
 const MAX_CATALOG_PAGES = 20;
@@ -29,7 +30,7 @@ export async function findProjectName(api: Pick<WorkspaceApi, 'listWorkspaces' |
 
 export async function readProjectAccess(fetchImpl: typeof fetch, apiBase: string, projectId: string, signal: AbortSignal): Promise<ProjectAccess> {
   const response = await fetchImpl(`${apiBase}/api/projects/${encodeURIComponent(projectId)}/access`, { signal });
-  if (!response.ok) { throw new Error('Project access unavailable'); }
+  if (!response.ok) { throw Object.assign(new Error('Project access unavailable'), { status: response.status }); }
   const body: unknown = await response.json();
   if (!body || typeof body !== 'object' || !('schema_version' in body) || body.schema_version !== '1.0'
     || !('project_id' in body) || body.project_id !== projectId || !('principal' in body)
@@ -47,5 +48,7 @@ export async function readProjectAccess(fetchImpl: typeof fetch, apiBase: string
     principal: { id: String(principal.id), tenantId: String(principal.tenant_id), organizationId: String(principal.organization_id) },
     permissions: ALL_AUTHORING_PERMISSIONS.filter((permission) => granted.includes(permission)),
     ...('project_name' in body && typeof body.project_name === 'string' && body.project_name.trim() ? { projectName: body.project_name.trim() } : {}),
+    ...(granted.includes('consume') && 'published_version_id' in body && typeof body.published_version_id === 'string' && body.published_version_id
+      ? { publishedVersionId: body.published_version_id } : {}),
   };
 }

@@ -233,16 +233,29 @@ priv fn ranking_query(query: std.json.Value, name: str) -> Option<std.json.Value
     found
 }
 
+priv fn filter_level(field: std.json.Value, aliases: std.BTreeMap<str, str>) -> Option<Field> {
+    let level = at(field, "HierarchyLevel")
+    let hierarchy = along(level, ["Expression", "Hierarchy"])
+    let owner = at(hierarchy, "Expression")
+    if object_size(level) != 2 || object_size(at(level, "Expression")) != 1 || object_size(hierarchy) != 2 { return .None }
+    if object_size(owner) != 1 || object_size(at(owner, "SourceRef")) != 1 { return .None }
+    hierarchy_level(level, .None, aliases)
+}
+
 priv fn ranking_filter(
     condition: std.json.Value,
     query: std.json.Value,
     aliases: std.BTreeMap<str, str>,
     card: Option<Target>,
+    level: Option<Field>,
 ) -> Option<std.json.Value> {
     let body = at(condition, "In")
     let expressions = list(at(body, "Expressions"))?
     if expressions.len() != 1 || object_size(body) != 2 { return .None }
-    let target = filter_target(expressions[0], aliases)?
+    let target = if level is .Some(expected) {
+        if object_size(expressions[0]) != 1 || !same_field(filter_level(expressions[0], aliases)?, expected) { return .None }
+        card?.clone()
+    } else { filter_target(expressions[0], aliases)? }
     if !is_plain_column(target) || differs_from_card(card, target) { return .None }
     let inner = ranking_query(query, identifier(along(body, ["Table", "SourceRef", "Source"]))?)?
     if has(inner, "Where") || has(inner, "Skip") { return .None }
@@ -250,8 +263,12 @@ priv fn ranking_filter(
     let select = list(at(inner, "Select"))?
     let order = list(at(inner, "OrderBy"))?
     if select.len() != 1 || order.len() != 1 { return .None }
-    let selected = filter_target(single("Column", at(select[0], "Column")), inner_aliases)?
-    if !is_same_target(selected, target) { return .None }
+    if level is .Some(expected) {
+        if object_size(select[0]) != 2 || !has(select[0], "Name") || !same_field(filter_level(select[0], inner_aliases)?, expected) { return .None }
+    } else {
+        let selected = filter_target(single("Column", at(select[0], "Column")), inner_aliases)?
+        if !is_same_target(selected, target) { return .None }
+    }
     let measure = filter_target(at(order[0], "Expression"), inner_aliases)?
     let summed = if measure.function is .Some(function) { function <= 2 || function == 5 } else { false }
     if measure.kind != "Measure" && !summed { return .None }
@@ -347,26 +364,39 @@ priv fn names_auto_date_level(field: std.json.Value, aliases: std.BTreeMap<str, 
     true
 }
 
-priv fn card_target(owner: std.json.Value, aliases: std.BTreeMap<str, str>) -> Option<Option<Target>> {
+priv fn card_target(owner: std.json.Value, aliases: std.BTreeMap<str, str>) -> Option<(Option<Target>, Option<Field>)> {
     if is_text(at(owner, "type"), "RelativeTime") || has(owner, "anchorDate") || has(owner, "anchor") { return .None }
     let card: Option<Target> = .None
+    let level: Option<Field> = .None
     for key in ["field", "expression"] {
         if !has(owner, key) { continue }
         if names_auto_date_level(at(owner, key), aliases) { continue }
+        if has(at(owner, key), "HierarchyLevel") {
+            if object_size(at(owner, key)) != 1 || card.is_some() { return .None }
+            let found = filter_level(at(owner, key), aliases)?
+            card = .Some(Target { kind: "Column", function: .None, entity: found.entity.clone(), property: found.property.clone() })
+            level = .Some(found)
+            continue
+        }
         let target = filter_target(at(owner, key), aliases)?
         if differs_from_card(card, target) { return .None }
         card = .Some(target)
     }
-    .Some(card)
+    .Some((card, level))
 }
 
 priv fn projected_filters(query: std.json.Value, owner: Option<std.json.Value>) -> Option<Vec<std.json.Value>> {
     let aliases = sources(query)?
     let card: Option<Target> = .None
-    if owner is .Some(holder) { card = card_target(holder, aliases)? }
+    let level: Option<Field> = .None
+    if owner is .Some(holder) {
+        let parsed = card_target(holder, aliases)?
+        card = parsed.0
+        level = parsed.1
+    }
     if has(query, "anchorDate") || has(query, "anchor") { return .None }
     if has(query, "operator") || has(query, "conditions") || has(query, "timeUnitType") || has(query, "includeToday") {
-        if has(query, "Where") { return .None }
+        if level.is_some() || has(query, "Where") { return .None }
         let column: Option<ColumnName> = .None
         if card is .Some(target) {
             if !is_plain_column(target) { return .None }
@@ -387,11 +417,15 @@ priv fn projected_filters(query: std.json.Value, owner: Option<std.json.Value>) 
                 pending.push(at(both, "Right"))
                 pending.push(at(both, "Left"))
             } else if has(at(condition, "In"), "Table") {
-                out.push(ranking_filter(condition, query, aliases, card)?)
+                out.push(ranking_filter(condition, query, aliases, card, level)?)
             } else {
                 out.push(filter_atom(condition, aliases, card)?)
             }
         }
+    }
+    if level is .Some(found) {
+        let name = text(found.hierarchy?)
+        for i in 0..out.len() { out[i] = with_member(out[i], "pbix_hierarchy", name) }
     }
     if out.is_empty() { .None } else { .Some(out) }
 }

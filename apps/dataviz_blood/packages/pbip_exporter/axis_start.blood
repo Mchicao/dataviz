@@ -1,0 +1,339 @@
+namespace dv.pbip_exporter
+
+priv const LOST_START: str = "lost_axis_start"
+pub const EXACT_LABELS: str = "exact_labels"
+priv const LOST_MONTHS: str = "lost_month_names"
+priv const LOST_FORMAT: str = "lost_axis_format"
+priv const AVERAGE_DECIMALS: i64 = 3
+priv const MAX_SIGN_DEPTH: u64 = 32
+
+priv struct AxisLimit {
+    side: str
+    key: str
+    limit: std.json.Value
+}
+
+priv fn is_positive(value: std.json.Value) -> bool {
+    match value {
+        .Null => true,
+        .Number { .. } => (value.as_f64() ?? -1.0) >= 0.0,
+        .Str(content) => (std.num.parse_f64(content) catch { std.Malformed { .. } => -1.0 }) >= 0.0,
+        _ => false,
+    }
+}
+
+priv fn reads_positive(dataset: Dataset, name: str) -> bool needs { TableRows } {
+    let slots = column_slots(dataset.columns)
+    let .Some(slot) = slots.get_cloned(name) else { return false }
+    let has_values = false
+    let is_kept = true
+    dataset.each_row([slot], { row, at =>
+        let value = dataset.cell(row, slot, at)
+        if !value.is_null() { has_values = true }
+        is_kept = is_positive(value)
+        is_kept
+    }) catch { ExportError { } => return false }
+    has_values && is_kept
+}
+
+priv fn Export.is_field_positive(x: Export, name: str, table: str, depth: u64, mut known: std.BTreeMap<str, bool>) -> bool needs { TableRows } {
+    let owner = (table.clone(), name.clone())
+    if !x.has_field(table, name) {
+        let .Some(found) = x.owned_field(name) else { return false }
+        owner = found
+    }
+    for entity in x.model.entities {
+        if entity.name != owner.0 { continue }
+        for field in entity.fields {
+            if field.name != owner.1 { continue }
+            if !field.expression.is_empty() { return x.never_negative(field.expression[0], entity.name, depth + 1, mut known) }
+            if field.data_type != "integer" && field.data_type != "decimal" { return false }
+            let key = pair_key(entity.name, field.name)
+            if known.get_cloned(key) is .Some(earlier) { return earlier }
+            let .Some(slot) = dataset_slot(x.datasets, entity.name) else { return false }
+            let is_kept = reads_positive(x.datasets[slot], field.name)
+            known.insert(key, is_kept)
+            return is_kept
+        }
+    }
+    false
+}
+
+priv fn read_values(expr: Expression) -> (u64, u64) {
+    let every = expr.children.len()
+    let first: (u64, u64) = (0, if every > 0 { 1 } else { 0 })
+    let none: (u64, u64) = (0, 0)
+    match expr.kind {
+        "agg" => if has_text(["sum", "avg", "min", "max", "median"], expr.name) { first } else { none },
+        "lod" => first,
+        "window" => {
+            let op = if expr.op.is_empty() { expr.name.clone() } else { expr.op.split(":")[0].clone() }
+            if has_text(["along", "avg", "lookup", "max", "median", "min", "product", "sum", "total"], op) { first } else { none }
+        }
+        "binary" => if has_text(["add", "mul", "div"], expr.op) { (0, every) } else { none },
+        "conditional" => (1, every),
+        "func" => {
+            if expr.name == "coalesce" { return (0, every) }
+            if has_text(["ceiling", "floor", "round"], expr.name) { first } else { none }
+        }
+        _ => none,
+    }
+}
+
+priv fn is_always_positive(expr: Expression) -> bool {
+    match expr.kind {
+        "agg" => expr.name.starts_with("count"),
+        "func" => expr.name == "abs" || expr.name == "sqrt",
+        "window" => {
+            let op = if expr.op.is_empty() { expr.name.clone() } else { expr.op.split(":")[0].clone() }
+            has_text(["count", "index", "last", "rank", "size"], op)
+        }
+        _ => false,
+    }
+}
+
+priv fn Export.never_negative(x: Export, expr: Expression, table: str, depth: u64, mut known: std.BTreeMap<str, bool>) -> bool needs { TableRows } {
+    if depth > MAX_SIGN_DEPTH { return false }
+    let owner = if expr.entity.is_empty() { table.clone() } else { expr.entity.clone() }
+    if expr.kind == "literal" { return is_positive(expr.value) }
+    if expr.kind == "field_ref" { return x.is_field_positive(expr.name, owner, depth, mut known) }
+    if expr.kind == "measure_ref" {
+        let .Some(metric) = x.metric_named(expr.name) else { return false }
+        return x.never_negative(metric.expression, metric.entity, depth + 1, mut known)
+    }
+    if is_always_positive(expr) { return true }
+    let read = read_values(expr)
+    if read.0 >= read.1 { return false }
+    for i in read.0..read.1 {
+        if !x.never_negative(expr.children[i], owner, depth + 1, mut known) { return false }
+    }
+    true
+}
+
+priv fn Export.is_binding_positive(x: Export, binding: Binding, mut known: std.BTreeMap<str, bool>) -> bool needs { TableRows } {
+    let function = binding.aggregation ?? ""
+    if function.starts_with("count") { return true }
+    if !function.is_empty() { return x.is_field_positive(binding.field_name, "", 0, mut known) }
+    let .Some(metric) = x.metric_named(binding.field_name) else { return false }
+    x.never_negative(metric.expression, metric.entity, 0, mut known)
+}
+
+priv fn starts_anywhere(intent: str, side: str) -> bool {
+    has_text(["area", "custom_visual", "line", "scatter", "stacked_area"], intent) || (intent == "combo" && side == "second")
+}
+
+priv fn is_on_side(visual: Visual, family: str, side: str) -> bool {
+    let is_value = has_text(["value", "x_axis", "y_axis"], family)
+    let is_second = family == "comparison_metric" || family == "target_metric"
+    if !is_value && !is_second { return false }
+    if visual.intent == "scatter" && family == "x_axis" { return side == "category" }
+    if visual.intent == "custom_visual" {
+        return side == "value" || (side == "second" && custom_layers(visual).any(|layer| text(layer, "axis", "") == "right"))
+    }
+    side == if is_value { "value" } else { "second" }
+}
+
+priv fn is_charted(visual: Visual) -> bool {
+    if visual.intent == "custom_visual" { return !custom_layers(visual).is_empty() }
+    has_text(["area", "bar", "column", "combo", "line", "scatter", "stacked_area", "stacked_bar", "stacked_column"], visual.intent)
+}
+
+priv fn declared_range(visual: Visual, shown: Vec<Binding>, key: str) -> std.json.Value {
+    let ranges = any_value(visual.properties, "axis_ranges")
+    for binding in shown {
+        let found = any_value(any_value(ranges, source_role(visual, binding)), key)
+        if !found.is_null() { return found }
+    }
+    .Null
+}
+
+priv fn with_limit(properties: std.json.Value, found: AxisLimit) -> std.json.Value {
+    let outer = if found.side == "second" { "display_style" } else { "axes" }
+    let inner = if found.side == "second" { "second_axis" } else { found.side.clone() }
+    let axes = any_value(properties, outer)
+    let axis = any_value(axes, inner)
+    if !any_value(axis, found.key).is_null() { return properties.clone() }
+    with_entry(properties, outer, with_entry(axes, inner, with_entry(axis, found.key, found.limit)))
+}
+
+priv fn Export.format_of(x: Export, binding: Binding) -> str {
+    if !binding.format_string.is_empty() { return binding.format_string.clone() }
+    if x.metric_named(binding.field_name) is .Some(metric) { metric.format_string.clone() } else { "" }
+}
+
+priv fn is_shortened(format: str) -> bool {
+    let is_quoted = false
+    for i in 0..format.len() {
+        let letter = format.byte(i)
+        if letter == '"' { is_quoted = !is_quoted }
+        if letter != ',' || is_quoted { continue }
+        if i + 1 == format.len() { return true }
+        let next = format.byte(i + 1)
+        if next != '#' && next != '0' && next != ',' { return true }
+    }
+    false
+}
+
+priv fn is_digit_mark(letter: u8) -> bool { letter == '#' || letter == '0' || letter == ',' || letter == '.' }
+
+priv fn scaled_run(run: str, is_last: bool) -> str {
+    let end = run.len()
+    while end > 0 && run.byte(end - 1) == ',' { end -= 1 }
+    if end == run.len() { return run.clone() }
+    let commas = run[end..]
+    for i in 0..end {
+        if run.byte(i) == '.' { return "${run[0..i]}$commas${run[i..end]}" }
+    }
+    if is_last { run.clone() } else { "$run." }
+}
+
+pub fn scaled_format(format: str) -> str {
+    let written = ""
+    let at: u64 = 0
+    while at < format.len() {
+        let letter = format.byte(at)
+        let end = at + 1
+        if letter == '"' {
+            while end < format.len() && format.byte(end) != '"' { end += 1 }
+            if end < format.len() { end += 1 }
+        } else if letter == '\\' {
+            if end < format.len() { end += 1 }
+            while end < format.len() && format.byte(end) >= 128 && format.byte(end) < 192 { end += 1 }
+        } else if letter == '#' || letter == '0' {
+            while end < format.len() && is_digit_mark(format.byte(end)) { end += 1 }
+            let run = scaled_run(format[at..end].clone(), end == format.len() || format.byte(end) == ';')
+            written = "$written$run"
+            at = end
+            continue
+        } else {
+            while end < format.len() && format.byte(end) >= 128 && format.byte(end) < 192 { end += 1 }
+        }
+        written = "$written${format[at..end]}"
+        at = end
+    }
+    written
+}
+
+pub fn Export.write_scaled_formats(mut x: Export, mut view: Presentation) {
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            for b in 0..view.pages[p].visuals[v].bindings.len() {
+                let format = view.pages[p].visuals[v].bindings[b].format_string.clone()
+                if is_shortened(format) { view.pages[p].visuals[v].bindings[b].format_string = scaled_format(format) }
+            }
+        }
+    }
+    for m in 0..x.model.metrics.len() {
+        let format = x.model.metrics[m].format_string.clone()
+        if is_shortened(format) { x.model.metrics[m].format_string = scaled_format(format) }
+    }
+}
+
+priv fn lowest_line(visual: Visual, side: str) -> f64 {
+    let lowest = 0.0
+    for line in values(visual.properties, "reference_lines") {
+        let axis = match text(line, "axis", "") {
+            "x" => "category",
+            "second" => "second",
+            _ => "value",
+        }
+        if axis != side || text(line, "compute", "") != "constant" || text(line, "style", "") == "none" { continue }
+        if any_value(line, "value").as_f64() is .Some(value) {
+            if value < lowest { lowest = value }
+        }
+    }
+    lowest
+}
+
+priv fn Export.has_formats(x: Export, visual: Visual) -> bool {
+    for binding in visual.bindings {
+        if role_family(binding.role) == "tooltip" || !x.is_measure(binding) { continue }
+        if x.format_of(binding).is_empty() { return false }
+    }
+    true
+}
+
+priv fn has_labels(visual: Visual) -> bool {
+    has_flag(any_value(visual.properties, "display_style"), "show_data_labels") || visual.bindings.any(|binding| role_family(binding.role) == "label")
+}
+
+priv fn shared_number(numbers: Vec<AxisNumber>) -> AxisNumber {
+    if !numbers.any(|number| number != numbers[0]) { return numbers[0].clone() }
+    for number in numbers { if number.units > 0 { return AxisNumber { units: number.units } } }
+    AxisNumber { }
+}
+
+priv fn with_average_decimals(properties: std.json.Value) -> std.json.Value {
+    let lines = values(properties, "reference_lines")
+    if lines.is_empty() { return properties.clone() }
+    for i in 0..lines.len() {
+        if has_text(["average", "median"], text(lines[i], "compute", "")) { lines[i] = with_entry(lines[i], "decimals", int_value(AVERAGE_DECIMALS)) }
+    }
+    with_entry(properties, "reference_lines", list_value(lines))
+}
+
+priv fn Export.started_axes(x: Export, mut visual: Visual, mut known: std.BTreeMap<str, bool>) -> std.json.Value needs { TableRows } {
+    let properties = visual.properties.clone()
+    if !x.shown_months(visual).is_empty() { properties = with_entry(properties, LOST_MONTHS, bool_value(true)) }
+    if !is_charted(visual) { return properties }
+    if x.has_formats(visual) { properties = with_entry(properties, EXACT_LABELS, bool_value(true)) }
+    if visual.intent != "scatter" && x.names_axis(visual) {
+        let axes = any_value(properties, "axes")
+        properties = with_entry(properties, "axes", with_entry(axes, "category", with_entry(any_value(axes, "category"), "discrete", bool_value(true))))
+    }
+    let is_labelled = has_labels(visual)
+    let formats = std.BTreeMap.new<str, str>()
+    let is_average_plain = false
+    for side in ["category", "value", "second"] {
+        let shown: Vec<Binding> = []
+        for binding in visual.bindings {
+            if x.is_measure(binding) && is_on_side(visual, role_family(binding.role), side) { shown.push(binding.clone()) }
+        }
+        if shown.is_empty() { continue }
+        let start = declared_range(visual, shown, "start")
+        let end = declared_range(visual, shown, "end")
+        let has_zero = declared_range(visual, shown, "include_zero").as_bool() ?? true
+        if start.as_f64().is_none() && has_zero && starts_anywhere(visual.intent, side) {
+            let is_kept = for binding in shown {
+                if !x.is_binding_positive(binding, mut known) { break false }
+            } else {
+                true
+            }
+            if is_kept {
+                start = .Number { value: std.json.Number { text: "${lowest_line(visual, side)}" } }
+            } else {
+                properties = with_entry(properties, LOST_START, bool_value(true))
+            }
+        }
+        if start.as_f64().is_some() { properties = with_limit(properties, AxisLimit { side: side.clone(), key: "start", limit: start }) }
+        if end.as_f64().is_some() { properties = with_limit(properties, AxisLimit { side: side.clone(), key: "end", limit: end }) }
+        let ranges = any_value(visual.properties, "axis_ranges")
+        let declared: Vec<Option<str>> = []
+        for binding in shown { declared.push(any_value(any_value(ranges, source_role(visual, binding)), "format").as_str()) }
+        let numbers = [axis_number(x.format_of(shown[i]), declared[i], is_labelled) for i in 0..shown.len()]
+        let number = shared_number(numbers)
+        for i in 0..shown.len() {
+            if numbers[i].is_lost || (numbers[i] != number && declared[i].is_some()) { properties = with_entry(properties, LOST_FORMAT, bool_value(true)) }
+            if !number.format.is_empty() { formats.insert(shown[i].binding_id.clone(), number.format.clone()) }
+        }
+        if side == "value" && shown.len() == 1 && x.format_of(shown[0]).is_empty() { is_average_plain = true }
+        if number.units > 0 { properties = with_limit(properties, AxisLimit { side: side.clone(), key: "units", limit: int_value(number.units) }) }
+        if number.decimals >= 0 { properties = with_limit(properties, AxisLimit { side: side.clone(), key: "decimals", limit: int_value(number.decimals) }) }
+    }
+    for b in 0..visual.bindings.len() {
+        if formats.get_cloned(visual.bindings[b].binding_id) is .Some(format) { visual.bindings[b].format_string = format }
+    }
+    if is_average_plain && formats.len() == 0 { with_average_decimals(properties) } else { properties }
+}
+
+pub fn Export.write_axis_starts(x: Export, mut view: Presentation) needs { TableRows } {
+    let known = std.BTreeMap.new<str, bool>()
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            let visual = view.pages[p].visuals[v].clone()
+            if is_unreadable(visual) { continue }
+            visual.properties = x.started_axes(mut visual, mut known)
+            view.pages[p].visuals[v] = visual
+        }
+    }
+}

@@ -1,7 +1,8 @@
 use crate::json::JVal;
 use crate::model::{
-    CanonDecimal, Fail, PyDict, PyKey, PyScalar, Request, Res, Work, parse_canon_decimal,
-    py_jval_eq, python_repr_f64, python_repr_scalar_list, python_repr_str_list, reject,
+    CanonDecimal, Fail, PyDict, PyKey, PyScalar, Request, Res, Work, exact_int_string_of_f64,
+    parse_canon_decimal, py_jval_eq, python_repr_f64, python_repr_scalar_list,
+    python_repr_str_list, reject,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -36,6 +37,9 @@ fn parse_day_field(bytes: &[u8], pos: &mut usize) -> Option<u32> {
             *pos += 2;
             return Some((b1 - b'0') as u32);
         }
+        return None;
+    }
+    if !b0.is_ascii_digit() {
         return None;
     }
     if let Some(&b1) = bytes.get(*pos + 1)
@@ -377,6 +381,115 @@ fn normalize_jval(val: &JVal) -> JVal {
     }
 }
 
+fn strip_sign(raw: &str) -> (bool, &str) {
+    if let Some(rest) = raw.strip_prefix('-') {
+        (rest != "0", rest)
+    } else {
+        (false, raw)
+    }
+}
+
+fn cmp_uint_str(a: &str, b: &str) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn add_uint_str(a: &str, b: &str) -> String {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut i = ab.len();
+    let mut j = bb.len();
+    let mut carry = 0u8;
+    let mut out = Vec::with_capacity(ab.len().max(bb.len()) + 1);
+    while i > 0 || j > 0 || carry > 0 {
+        let da = if i > 0 {
+            i -= 1;
+            ab[i] - b'0'
+        } else {
+            0
+        };
+        let db = if j > 0 {
+            j -= 1;
+            bb[j] - b'0'
+        } else {
+            0
+        };
+        let sum = da + db + carry;
+        out.push(b'0' + (sum % 10));
+        carry = sum / 10;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn sub_uint_str(larger: &str, smaller: &str) -> String {
+    let ab = larger.as_bytes();
+    let bb = smaller.as_bytes();
+    let mut i = ab.len();
+    let mut j = bb.len();
+    let mut borrow = 0i16;
+    let mut out = Vec::with_capacity(ab.len());
+    while i > 0 {
+        i -= 1;
+        let da = (ab[i] - b'0') as i16 - borrow;
+        let db = if j > 0 {
+            j -= 1;
+            (bb[j] - b'0') as i16
+        } else {
+            0
+        };
+        let diff = if da < db {
+            borrow = 1;
+            da + 10 - db
+        } else {
+            borrow = 0;
+            da - db
+        };
+        out.push(b'0' + diff as u8);
+    }
+    while out.len() > 1 && out.last() == Some(&b'0') {
+        out.pop();
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn abs_diff_int_str(a: &str, b: &str) -> String {
+    let (neg_a, mag_a) = strip_sign(a);
+    let (neg_b, mag_b) = strip_sign(b);
+    if neg_a != neg_b {
+        add_uint_str(mag_a, mag_b)
+    } else {
+        match cmp_uint_str(mag_a, mag_b) {
+            std::cmp::Ordering::Equal => "0".to_owned(),
+            std::cmp::Ordering::Greater => sub_uint_str(mag_a, mag_b),
+            std::cmp::Ordering::Less => sub_uint_str(mag_b, mag_a),
+        }
+    }
+}
+
+fn exact_int_str(val: &JVal) -> Option<String> {
+    match val {
+        JVal::Int(s) => Some(s.clone()),
+        JVal::Float(f) if f.is_finite() && f.fract() == 0.0 => Some(exact_int_string_of_f64(*f)),
+        _ => None,
+    }
+}
+
+fn uint_le_f64_bound(abs_diff: &str, bound: f64) -> bool {
+    if abs_diff == "0" {
+        return true;
+    }
+    if !bound.is_finite() {
+        return bound.is_sign_positive();
+    }
+    let floored = bound.floor();
+    if floored < 1.0 {
+        return false;
+    }
+    let bound_int = exact_int_string_of_f64(floored);
+    cmp_uint_str(abs_diff, &bound_int) != std::cmp::Ordering::Greater
+}
+
 fn same_value(expected: &JVal, actual: &JVal, relative: f64, absolute: f64) -> Res<bool> {
     if matches!(expected, JVal::Null) {
         return Ok(matches!(actual, JVal::Null));
@@ -389,6 +502,11 @@ fn same_value(expected: &JVal, actual: &JVal, relative: f64, absolute: f64) -> R
     {
         let a = jval_to_f64(expected)?;
         let b = jval_to_f64(actual)?;
+        if let (Some(ia), Some(ib)) = (exact_int_str(expected), exact_int_str(actual)) {
+            let diff = abs_diff_int_str(&ia, &ib);
+            let bound = (relative * a.abs()).max(relative * b.abs()).max(absolute);
+            return Ok(uint_le_f64_bound(&diff, bound));
+        }
         return Ok(math_isclose(a, b, relative, absolute));
     }
     Ok(py_jval_eq(
@@ -828,44 +946,32 @@ pub fn compare_visual_rows(req: &Request, work: &mut Work) -> Res<JVal> {
 
     let mut mismatches: Vec<(String, Vec<PyScalar>, JVal, JVal)> = Vec::new();
     let mut checked = 0usize;
-    if expected.len() < actual.len() {
-        for (exp_key, canon, exp_val) in &expected.entries {
-            work.tick()?;
-            if let Some((_, _, act_val)) = actual.get_by_canon(canon) {
-                checked += 1;
-                if !same_value(
-                    exp_val,
-                    act_val,
-                    req.relative_tolerance,
-                    req.absolute_tolerance,
-                )? {
-                    mismatches.push((
-                        python_repr_scalar_list(exp_key),
-                        exp_key.clone(),
-                        exp_val.clone(),
-                        act_val.clone(),
-                    ));
-                }
-            }
-        }
+    let (primary, secondary, primary_is_expected) = if expected.len() < actual.len() {
+        (&expected, &actual, true)
     } else {
-        for (act_key, canon, act_val) in &actual.entries {
-            work.tick()?;
-            if let Some((_, _, exp_val)) = expected.get_by_canon(canon) {
-                checked += 1;
-                if !same_value(
-                    exp_val,
-                    act_val,
-                    req.relative_tolerance,
-                    req.absolute_tolerance,
-                )? {
-                    mismatches.push((
-                        python_repr_scalar_list(act_key),
-                        act_key.clone(),
-                        exp_val.clone(),
-                        act_val.clone(),
-                    ));
-                }
+        (&actual, &expected, false)
+    };
+    for (key, canon, primary_val) in &primary.entries {
+        work.tick()?;
+        if let Some((_, _, secondary_val)) = secondary.get_by_canon(canon) {
+            checked += 1;
+            let (exp_val, act_val) = if primary_is_expected {
+                (primary_val, secondary_val)
+            } else {
+                (secondary_val, primary_val)
+            };
+            if !same_value(
+                exp_val,
+                act_val,
+                req.relative_tolerance,
+                req.absolute_tolerance,
+            )? {
+                mismatches.push((
+                    python_repr_scalar_list(key),
+                    key.clone(),
+                    exp_val.clone(),
+                    act_val.clone(),
+                ));
             }
         }
     }
@@ -987,4 +1093,81 @@ pub fn compare_visual_rows(req: &Request, work: &mut Work) -> Res<JVal> {
             JVal::Int(ignored_forecast_rows.to_string()),
         ),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_str;
+    use crate::run;
+    use serde_json::Value;
+
+    fn compare_request(
+        expected_val: &str,
+        actual_val: &str,
+        relative_tol: f64,
+        absolute_tol: f64,
+    ) -> Value {
+        let payload = format!(
+            concat!(
+                r#"{{"protocol":"{}","visual_id":"v","measure":"Sales","#,
+                r#""visual":{{"query":{{"group_by":[{{"kind":"field_ref","name":"Id"}}]}}}},"#,
+                r#""expected_result":{{"field:Id":[1],"measure:Sales":[{}]}},"#,
+                r#""actual_rows":[{{"[Id]":1,"[value]":{} }}],"#,
+                r#""relative_tolerance":{},"absolute_tolerance":{},"#,
+                r#""blank_false_group_fields":[],"blank_empty_string_group_fields":[],"case_surrogate_group_fields":{{}}}}"#,
+            ),
+            crate::PROTOCOL,
+            expected_val,
+            actual_val,
+            relative_tol,
+            absolute_tol
+        );
+        serde_json::from_slice(&run(payload.as_bytes())).unwrap()
+    }
+
+    #[test]
+    fn malformed_date_prefixes_do_not_underflow_or_panic() {
+        for raw in ["-1:2", "/1:2", "-0-01-2020 0:0:0", "00-01-2020 0:0:0"] {
+            assert_eq!(normalize_str(raw), raw);
+        }
+        assert_eq!(normalize_str("1-2-2020 00:00:00"), "1-2-2020");
+        assert_eq!(normalize_str("1-2-2020 00:00:00.000"), "2020-02-01");
+    }
+
+    #[test]
+    fn large_integer_values_respect_exact_and_tolerant_boundaries() {
+        let zero_tol_pos = compare_request("9007199254740992", "9007199254740993", 0.0, 0.0);
+        assert_eq!(zero_tol_pos["result"]["status"], "mismatch");
+        assert_eq!(zero_tol_pos["result"]["checked_values"], 1);
+
+        let zero_tol_neg = compare_request("-9007199254740992", "-9007199254740993", 0.0, 0.0);
+        assert_eq!(zero_tol_neg["result"]["status"], "mismatch");
+
+        let zero_tol_int_float =
+            compare_request("9007199254740993", "9007199254740992.0", 0.0, 0.0);
+        assert_eq!(zero_tol_int_float["result"]["status"], "mismatch");
+
+        let zero_tol_exact_float =
+            compare_request("9007199254740992", "9007199254740992.0", 0.0, 0.0);
+        assert_eq!(zero_tol_exact_float["result"]["status"], "match");
+
+        let tight_abs = compare_request("9007199254740992", "9007199254740993", 0.0, 0.5);
+        assert_eq!(tight_abs["result"]["status"], "mismatch");
+
+        let tight_rel = compare_request("9007199254740992", "9007199254740993", 1e-17, 0.0);
+        assert_eq!(tight_rel["result"]["status"], "mismatch");
+
+        let exact_abs = compare_request("9007199254740992", "9007199254740993", 0.0, 1.0);
+        assert_eq!(exact_abs["result"]["status"], "match");
+
+        let standard_tol = compare_request("9007199254740992", "9007199254740993", 1e-9, 1e-8);
+        assert_eq!(standard_tol["result"]["status"], "match");
+
+        let signed_zero = compare_request("-0.0", "0", 0.0, 0.0);
+        assert_eq!(signed_zero["result"]["status"], "match");
+
+        let overflow = compare_request(&"9".repeat(400), "1", 0.0, 0.0);
+        assert_eq!(overflow["status"], "rejected");
+        assert_eq!(overflow["reason"], "float_overflow");
+    }
 }

@@ -100,11 +100,22 @@ test "node identities follow the origin and path" {
     assert id.starts_with("sn_") && id.len() == 19
 }
 
-test "repeated visual types get stable unique ids" {
-    let section = parse_json(r#"{"name":"Page","visualContainers":[{"config":"{\"name\":\"a1\",\"singleVisual\":{\"visualType\":\"card\"}}"},{"config":"{\"name\":\"a1\",\"singleVisual\":{\"visualType\":\"card\"}}"},{"config":"{\"singleVisual\":{\"visualType\":\"card\"}}"},{"config":"{\"name\":\"barChart\",\"singleVisual\":{\"visualType\":\"card\"}}"},{"config":"{\"name\":\"b1\",\"singleVisual\":{\"visualType\":\"barChart\"}}"}]}"#)?
-    for _ in 0..2u64 {
-        let found: Vec<str> = []
-        for visual in section_node(section, 0)?.children { found.push(text_of(visual.attributes, "visual_id")) }
-        assert std.text.join(found, ",") == "a1,card_1,card_2,card_3,"
-    }
+test "calculation groups are left out and named" {
+    let schema = r#"{"model":{"tables":[{"name":"Sales","columns":[{"name":"Region"}]},{"name":"Time","calculationGroup":{"calculationItems":[]},"columns":[{"name":"Item"}]},{"name":"Mixed","calculationGroup":{},"columns":[{"name":"Item"}],"hierarchies":[{"name":"H","levels":[]}],"partitions":[{"name":"p"}],"measures":[{"name":"Total","expression":"1"}]}]}}"#
+    let (node, groups) = schema_node(schema, "source")?
+    assert groups == ["Time", "Mixed"]
+    let tags: Vec<str> = []
+    tags_of(node, mut tags)
+    assert tags == ["data_model:DataModelSchema", "table:Sales", "column:Region", "table:Mixed", "measure:Total"]
+    assert member_names(node.children[1].raw_payload.clone() ?? .Null) == ["name", "measures"]
+    assert (try schema_node(r#"{"model":{"tables":{}}}"#, "source")) is .Err(_)
+}
+
+test "a measure that picks a calculation item carries its formula" {
+    let schema = r#"{"model":{"tables":[{"name":"Sales","measures":[{"name":"Total","expression":"SUM(Sales[Amount])"},{"name":"Last","expression":["","CALCULATE([Total], Time[Period] = \"LY\")"]},{"name":"Other","expression":"CALCULATE([Total], Time[Period] = \"Gone\")"}]},{"name":"Time","calculationGroup":{"calculationItems":[{"name":"LY","expression":["CALCULATE(","SELECTEDMEASURE(), Dates[Year] = 1)"]}],"noSelectionExpression":{"expression":"SELECTEDMEASURE()"}},"columns":[{"name":"Period","sourceColumn":"Name"},{"name":"Place","sourceColumn":"Ordinal"}]}]}}"#
+    let (node, groups) = schema_node(schema, "source")?
+    assert groups == ["Time"]
+    let formulas: Vec<str> = []
+    for measure in node.children[0].children { formulas.push(text_of(measure.attributes, "expression")) }
+    assert formulas == ["SUM(Sales[Amount])", "\nCALCULATE(\n[Total], Dates[Year] = 1)", "CALCULATE([Total], Time[Period] = \"Gone\")"]
 }

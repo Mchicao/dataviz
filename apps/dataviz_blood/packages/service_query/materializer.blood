@@ -74,6 +74,28 @@ priv fn column_state(v: VisualSpec, data: Option<Dataset>, name: str) -> std.jso
     list_value(cells)
 }
 
+priv fn slicer_query(v: VisualSpec, model: SemanticModel, mut q: QuerySpec) {
+    if v.kind != "slicer" || q.select.len() != 1 || q.select[0].expression.kind != "field_ref" { return }
+    let .Object { values, .. } = v.data_roles else { return }
+    let reference = "field:${item_name(q.select[0])}"
+    for i in 0..values.len() {
+        if (values.get(i).as_str() ?? "") != reference { return }
+    }
+    let field = q.select[0].expression.clone()
+    let owner = owned_name(field.entity, q.from_datasource)
+    let implicit = v.slicer_style.is_none() && v.selection_mode.is_none() &&
+        find_field(model, owner, field.name) is .Some(f) && (f.data_type is "date" | "datetime" | "timestamp")
+    if !implicit && (v.slicer_style ?? "") != "range" && (v.selection_mode ?? "") != "range" { return }
+    q.select = []
+    for name in ["min", "max"] {
+        q.select.push(SelectItem { alias: name.clone(), expression: Expression { kind: "agg", name: name.clone(), children: [field.clone()] } })
+    }
+    q.group_by = []
+    q.sort_by = []
+    q.offset = .None
+    q.limit = .Some(1)
+}
+
 priv fn visual_state(v: VisualSpec, data: Option<Dataset>, params: std.BTreeMap<str, std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
     let .Object { values, .. } = v.data_roles else { fail unsupported() }
     let references: Vec<Option<str>> = []
@@ -87,6 +109,14 @@ priv fn visual_state(v: VisualSpec, data: Option<Dataset>, params: std.BTreeMap<
         let parts = key.split(":")
         if parts.len() < 2 || key.len() == parts[0].len() + 1 { fail material("Invalid neutral reference") }
         let name = key[parts[0].len() + 1..]
+        if v.kind == "slicer" && v.query is .Some(q) && q.select.len() == 1 && data is .Some(found) &&
+            found.columns.len() == 2 && found.columns[0] == "min" && found.columns[1] == "max" {
+            let cells: Vec<std.json.Value> = []
+            for row in found.rows { for cell in row { cells.push(cell.value()?) } }
+            set_member(mut out, "slicer_mode", string_value("range"))
+            set_member(mut out, key, list_value(cells))
+            continue
+        }
         let value = if parts[0] == "parameter" {
             params.get_cloned(name) ?? fail material("Parameter is unavailable")
         } else {
@@ -163,7 +193,7 @@ priv fn report_slow_visual(name: str, elapsed_ns: u64) needs { std.Log } {
 }
 
 pub fn materialize_runtime_results(plan: RenderPlan, model: SemanticModel, principal: Option<dv.service_core.Principal>, options: MaterializationOptions) -> std.json.Value needs { VisualQueryRunner, ForecastRunner, std.Log, std.sys.Clock } fails { dv.service_core.ServiceError } {
-    let (value, _) = materialize_runtime_prefix(plan, model, principal, options, |problem: dv.service_core.ServiceError| -> bool { false })?
+    let (value, _) = materialize_runtime_prefix(plan, model, principal, options, |_problem: dv.service_core.ServiceError| -> bool { false })?
     value
 }
 
@@ -192,6 +222,7 @@ pub fn materialize_runtime_prefix(plan: RenderPlan, model: SemanticModel, princi
             continue
         }
         let q = asked.clone()
+        slicer_query(v, model, mut q)
         drop_list_parameters(mut q, pass.params)
         if first_relative == resume && q.has_relative_dates() { first_relative = i }
         let expanding = try q.expand_relative_dates(model, anchor)
@@ -221,7 +252,7 @@ pub fn materialize_runtime_prefix(plan: RenderPlan, model: SemanticModel, princi
         report_slow_visual(v.name, timer.elapsed_ns())
         match move outcome {
             .Ok(found) => {
-                if found.1 && capped.contains(v.name) { limited.push(v.name.clone()) }
+                if found.1 && (v.kind == "slicer" || capped.contains(v.name)) { limited.push(v.name.clone()) }
                 set_member(mut visuals, v.name, found.0)
             }
             .Err(problem) => {

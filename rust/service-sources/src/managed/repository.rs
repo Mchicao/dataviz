@@ -50,6 +50,14 @@ pub struct ImportResult {
     pub target_rows: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logical_content_sha256: Option<String>,
+    #[serde(skip)]
+    pub checked_at: DateTime<Utc>,
+}
+
+struct Committed {
+    version: Version,
+    replayed: bool,
+    checked_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +149,7 @@ pub struct ImportRequest {
     pub retyped: Vec<PhysicalField>,
     pub preparation: Option<Value>,
     pub finalizer: Option<Arc<dyn ImportFinalizer>>,
+    pub scheduled: bool,
 }
 
 struct CheckedProfileAuthorizeGuard {
@@ -471,6 +480,7 @@ impl ManagedSourcesService {
             retyped: params.retyped,
             preparation: params.preparation,
             finalizer: None,
+            scheduled: false,
         };
         let result = self
             .import_source(req, |schema, max_rows| {
@@ -554,6 +564,7 @@ impl ManagedSourcesService {
             },
             retyped: Vec::new(),
             preparation: None,
+            scheduled: params.finalizer.is_some(),
             finalizer: params.finalizer,
         };
         let result = self
@@ -618,7 +629,8 @@ impl ManagedSourcesService {
         {
             self.record_freshness(
                 &request,
-                &replay.version,
+                &replay.version.id,
+                replay.checked_at,
                 std::slice::from_ref(&request.datasource),
             )
             .await;
@@ -698,7 +710,11 @@ impl ManagedSourcesService {
             .await?;
         request.authorize.authorize().await?;
         let changed = BTreeMap::from([(request.datasource.clone(), prepared)]);
-        let (version, replayed) = self
+        let Committed {
+            version,
+            replayed,
+            checked_at,
+        } = self
             .commit_draft(
                 &request,
                 &request_sha,
@@ -709,7 +725,8 @@ impl ManagedSourcesService {
             .await?;
         self.record_freshness(
             &request,
-            &version,
+            &version.id,
+            checked_at,
             std::slice::from_ref(&request.datasource),
         )
         .await;
@@ -719,6 +736,7 @@ impl ManagedSourcesService {
             source_rows: (!replayed).then_some(data.row_count),
             target_rows: (!replayed).then_some(restored_rows),
             logical_content_sha256: (!replayed).then_some(source_digest),
+            checked_at,
         })
     }
 
@@ -782,8 +800,13 @@ impl ManagedSourcesService {
             )
             .await?
         {
-            self.record_freshness(&request, &replay.version, &datasources)
-                .await;
+            self.record_freshness(
+                &request,
+                &replay.version.id,
+                replay.checked_at,
+                &datasources,
+            )
+            .await;
             return Ok(replay);
         }
         let state = self
@@ -825,10 +848,14 @@ impl ManagedSourcesService {
             }
             request.authorize.authorize().await?;
         }
-        let (version, replayed) = self
+        let Committed {
+            version,
+            replayed,
+            checked_at,
+        } = self
             .commit_draft(&request, &request_sha, changed, rows, None)
             .await?;
-        self.record_freshness(&request, &version, &datasources)
+        self.record_freshness(&request, &version.id, checked_at, &datasources)
             .await;
         lease.mark_finished();
         Ok(ImportResult {
@@ -837,20 +864,23 @@ impl ManagedSourcesService {
             source_rows: (!replayed).then_some(rows),
             target_rows: (!replayed).then_some(rows),
             logical_content_sha256: None,
+            checked_at,
         })
     }
 
     async fn record_freshness(
         &self,
         request: &ImportRequest,
-        version: &Version,
+        version_id: &str,
+        checked_at: DateTime<Utc>,
         datasources: &[String],
     ) {
         self.freshness
             .materialized(
                 &request.tenant_id,
                 &request.project_id,
-                version,
+                version_id,
+                checked_at,
                 datasources,
             )
             .await;
@@ -867,23 +897,22 @@ impl ManagedSourcesService {
             .snapshots
             .prepare(tenant_id, datasource, data, schema)
             .await?;
-        let restored = self
+        let (target_digest, rows) = self
             .snapshots
-            .load(
+            .stored_digest(
                 tenant_id,
                 &prepared.manifest,
-                &data.name,
                 &prepared.manifest_sha256,
+                schema,
             )
             .await?;
         let (source_digest, _) = canonical_frames_digest(schema, &data.batches)?;
-        let (target_digest, _) = canonical_frames_digest(schema, &restored.batches)?;
-        if data.row_count != restored.row_count || source_digest != target_digest {
+        if data.row_count != rows || source_digest != target_digest {
             return Err(runtime_materialization_error(
                 "Imported snapshot failed source/target integrity verification.",
             ));
         }
-        Ok((prepared, restored.row_count, source_digest))
+        Ok((prepared, rows, source_digest))
     }
 
     async fn commit_draft(
@@ -893,7 +922,7 @@ impl ManagedSourcesService {
         changed: BTreeMap<String, PreparedSnapshot>,
         source_rows: usize,
         entity_schema: Option<&[PhysicalField]>,
-    ) -> ServiceResult<(Version, bool)> {
+    ) -> ServiceResult<Committed> {
         let tx = self.db.transaction(&request.tenant_id).await?;
         let project_row = tx
             .query_opt(
@@ -906,7 +935,7 @@ impl ManagedSourcesService {
         }
         let replay_row = tx
             .query_opt(
-                "SELECT request_sha256, result_version_id FROM authoring_mutations \
+                "SELECT request_sha256, result_version_id, created_at FROM authoring_mutations \
                  WHERE tenant_id=$1::text AND project_id=$2::text AND idempotency_key=$3::text",
                 &[
                     &request.tenant_id,
@@ -927,6 +956,9 @@ impl ManagedSourcesService {
             let version_id: String = replay
                 .try_get("result_version_id")
                 .map_err(ServiceError::internal)?;
+            let checked_at = replay
+                .try_get("created_at")
+                .map_err(ServiceError::internal)?;
             let version_row = tx
                 .query_one(
                     "SELECT id, project_id, version_number, checksum, is_active, created_at \
@@ -940,12 +972,17 @@ impl ManagedSourcesService {
                 finalizer.finalize(&tx, &version, None).await?;
             }
             tx.commit().await?;
-            return Ok((version, true));
+            return Ok(Committed {
+                version,
+                replayed: true,
+                checked_at,
+            });
         }
 
         let head = tx
             .query_opt(
-                "SELECT id, version_number, checksum, semantic_model, presentation_ir, interaction_ir, render_plan \
+                "SELECT id, project_id, version_number, checksum, is_active, created_at, semantic_model, \
+                 presentation_ir, interaction_ir, render_plan \
                  FROM versions WHERE tenant_id=$1::text AND project_id=$2::text \
                  ORDER BY version_number DESC LIMIT 1 FOR UPDATE",
                 &[&request.tenant_id, &request.project_id],
@@ -967,7 +1004,12 @@ impl ManagedSourcesService {
         request.authorize.authorize().await?;
 
         let draft_id = draft_version_id(&request.project_id, &request.idempotency_key);
-        let version_row = if let Some(entity_schema) = entity_schema {
+        let unchanged = request.scheduled
+            && entity_schema.is_none()
+            && head_holds(&tx, &request.tenant_id, &head_id, &changed).await?;
+        let version_row = if unchanged {
+            head
+        } else if let Some(entity_schema) = entity_schema {
             let semantic_model: Value = head
                 .try_get("semantic_model")
                 .map_err(ServiceError::internal)?;
@@ -1060,52 +1102,15 @@ impl ManagedSourcesService {
         };
         let version = row_to_version(&version_row)?;
 
-        let inherited = tx
-            .query(
-                "SELECT b.datasource, b.manifest_sha256, b.dataset_name, s.manifest, s.manifest_key \
-                 FROM version_dataset_bindings b JOIN dataset_snapshots s \
-                 ON s.tenant_id=b.tenant_id AND s.manifest_sha256=b.manifest_sha256 \
-                 WHERE b.tenant_id=$1::text AND b.version_id=$2::text \
-                 AND b.datasource<>ALL($3::text[])",
-                &[
-                    &request.tenant_id,
-                    &head_id,
-                    &changed.keys().cloned().collect::<Vec<String>>(),
-                ],
-            )
-            .await?;
-        let mut snapshots = BTreeMap::new();
-        for row in inherited {
-            let ds: String = row.try_get("datasource").map_err(ServiceError::internal)?;
-            let sha: String = row
-                .try_get("manifest_sha256")
-                .map_err(ServiceError::internal)?;
-            let name: String = row
-                .try_get("dataset_name")
-                .map_err(ServiceError::internal)?;
-            let manifest_val: Value = row.try_get("manifest").map_err(ServiceError::internal)?;
-            let key: String = row
-                .try_get("manifest_key")
-                .map_err(ServiceError::internal)?;
-            let manifest: DatasetManifest =
-                serde_json::from_value(manifest_val).map_err(ServiceError::internal)?;
-            snapshots.insert(
-                ds,
-                PreparedSnapshot {
-                    manifest,
-                    manifest_sha256: sha,
-                    manifest_key: key,
-                    dataset_name: name,
-                },
-            );
+        if !unchanged {
+            bind_draft(&tx, &request.tenant_id, &head_id, &version.id, changed).await?;
         }
-        snapshots.extend(changed);
-        bind_prepared_snapshots(&tx, &request.tenant_id, &draft_id, &snapshots).await?;
 
-        tx.execute(
+        let mutation = tx.query_one(
             "INSERT INTO authoring_mutations(tenant_id, project_id, idempotency_key, request_sha256, \
              base_version, base_checksum, result_version_id, created_by, preparation) \
-             VALUES ($1::text, $2::text, $3::text, $4::text, $5::bigint, $6::text, $7::text, $8::text, $9::jsonb)",
+             VALUES ($1::text, $2::text, $3::text, $4::text, $5::bigint, $6::text, $7::text, $8::text, $9::jsonb) \
+             RETURNING created_at",
             &[
                 &request.tenant_id,
                 &request.project_id,
@@ -1113,18 +1118,25 @@ impl ManagedSourcesService {
                 &request_sha,
                 &request.base_version,
                 &request.base_checksum,
-                &draft_id,
+                &version.id,
                 &request.principal_id,
                 &request.preparation,
             ],
         )
         .await?;
+        let checked_at = mutation
+            .try_get("created_at")
+            .map_err(ServiceError::internal)?;
         request.authorize.authorize().await?;
         if let Some(finalizer) = &request.finalizer {
             finalizer.finalize(&tx, &version, Some(source_rows)).await?;
         }
         tx.commit().await?;
-        Ok((version, false))
+        Ok(Committed {
+            version,
+            replayed: false,
+            checked_at,
+        })
     }
 
     async fn check_replay(
@@ -1139,7 +1151,7 @@ impl ManagedSourcesService {
         let tx = self.db.transaction(tenant_id).await?;
         let replay = tx
             .query_opt(
-                "SELECT request_sha256, result_version_id FROM authoring_mutations \
+                "SELECT request_sha256, result_version_id, created_at FROM authoring_mutations \
                  WHERE tenant_id=$1::text AND project_id=$2::text AND idempotency_key=$3::text",
                 &[&tenant_id, &project_id, &idempotency_key],
             )
@@ -1160,6 +1172,9 @@ impl ManagedSourcesService {
         let version_id: String = replay
             .try_get("result_version_id")
             .map_err(ServiceError::internal)?;
+        let checked_at = replay
+            .try_get("created_at")
+            .map_err(ServiceError::internal)?;
         let version_row = tx
             .query_one(
                 "SELECT id, project_id, version_number, checksum, is_active, created_at \
@@ -1178,6 +1193,7 @@ impl ManagedSourcesService {
             source_rows: None,
             target_rows: None,
             logical_content_sha256: None,
+            checked_at,
         }))
     }
 }
@@ -1206,6 +1222,91 @@ fn compute_request_sha256(request: &ImportRequest) -> ServiceResult<String> {
     );
     let bytes = canonical_json_bytes(&Value::Object(map))?;
     Ok(sha256_hex(&bytes))
+}
+
+async fn head_holds(
+    tx: &TenantTransaction,
+    tenant_id: &str,
+    head_id: &str,
+    changed: &BTreeMap<String, PreparedSnapshot>,
+) -> ServiceResult<bool> {
+    let bound = tx
+        .query(
+            "SELECT datasource, manifest_sha256, dataset_name FROM version_dataset_bindings \
+             WHERE tenant_id=$1::text AND version_id=$2::text AND datasource=ANY($3::text[])",
+            &[
+                &tenant_id,
+                &head_id,
+                &changed.keys().cloned().collect::<Vec<String>>(),
+            ],
+        )
+        .await?;
+    for row in &bound {
+        let datasource: String = row.try_get("datasource").map_err(ServiceError::internal)?;
+        let sha: String = row
+            .try_get("manifest_sha256")
+            .map_err(ServiceError::internal)?;
+        let name: String = row
+            .try_get("dataset_name")
+            .map_err(ServiceError::internal)?;
+        if !changed
+            .get(&datasource)
+            .is_some_and(|new| new.manifest_sha256 == sha && new.dataset_name == name)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(bound.len() == changed.len())
+}
+
+async fn bind_draft(
+    tx: &TenantTransaction,
+    tenant_id: &str,
+    head_id: &str,
+    draft_id: &str,
+    changed: BTreeMap<String, PreparedSnapshot>,
+) -> ServiceResult<()> {
+    let inherited = tx
+        .query(
+            "SELECT b.datasource, b.manifest_sha256, b.dataset_name, s.manifest, s.manifest_key \
+             FROM version_dataset_bindings b JOIN dataset_snapshots s \
+             ON s.tenant_id=b.tenant_id AND s.manifest_sha256=b.manifest_sha256 \
+             WHERE b.tenant_id=$1::text AND b.version_id=$2::text \
+             AND b.datasource<>ALL($3::text[])",
+            &[
+                &tenant_id,
+                &head_id,
+                &changed.keys().cloned().collect::<Vec<String>>(),
+            ],
+        )
+        .await?;
+    let mut snapshots = BTreeMap::new();
+    for row in inherited {
+        let ds: String = row.try_get("datasource").map_err(ServiceError::internal)?;
+        let sha: String = row
+            .try_get("manifest_sha256")
+            .map_err(ServiceError::internal)?;
+        let name: String = row
+            .try_get("dataset_name")
+            .map_err(ServiceError::internal)?;
+        let manifest_val: Value = row.try_get("manifest").map_err(ServiceError::internal)?;
+        let key: String = row
+            .try_get("manifest_key")
+            .map_err(ServiceError::internal)?;
+        let manifest: DatasetManifest =
+            serde_json::from_value(manifest_val).map_err(ServiceError::internal)?;
+        snapshots.insert(
+            ds,
+            PreparedSnapshot {
+                manifest,
+                manifest_sha256: sha,
+                manifest_key: key,
+                dataset_name: name,
+            },
+        );
+    }
+    snapshots.extend(changed);
+    bind_prepared_snapshots(tx, tenant_id, draft_id, &snapshots).await
 }
 
 pub async fn bind_prepared_snapshots(

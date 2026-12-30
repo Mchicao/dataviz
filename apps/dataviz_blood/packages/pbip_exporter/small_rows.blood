@@ -1,0 +1,96 @@
+namespace dv.pbip_exporter
+
+priv const SMALL_ROWS: str = "small_rows"
+priv const LOST_VALUES: str = "lost_row_values"
+priv const LOST_ORDER: str = "lost_row_order"
+priv const MAX_ROWS: u64 = 36
+priv const UNKNOWN_ROWS: u64 = 4
+priv const ROW_HEIGHT: f64 = 75.0
+priv const FRAME_HEIGHT: f64 = 90.0
+
+pub fn move_row_values(mut view: Presentation) {
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            let visual = view.pages[p].visuals[v].clone()
+            let roles = [role.as_str() ?? "" for role in values(visual.properties, "row_values")]
+            let is_moved = false
+            for b in 0..visual.bindings.len() {
+                if !roles.contains(source_role(visual, visual.bindings[b])) { continue }
+                view.pages[p].visuals[v].bindings[b].role = "tooltip"
+                is_moved = true
+            }
+            if is_moved { view.pages[p].visuals[v].properties = with_entry(visual.properties, LOST_VALUES, bool_value(true)) }
+        }
+    }
+}
+
+priv fn Export.row_members(x: Export, rows: Vec<Binding>) -> u64 needs { TableRows } {
+    let table = ""
+    let names: Vec<str> = []
+    for binding in rows {
+        let .Some(owner) = x.owned_field(binding.field_name) else { return UNKNOWN_ROWS }
+        let .Some(field) = x.field_at(owner.0, owner.1) else { return UNKNOWN_ROWS }
+        if !field.expression.is_empty() || (!table.is_empty() && table != owner.0) { return UNKNOWN_ROWS }
+        table = owner.0.clone()
+        names.push(field.name.clone())
+    }
+    let .Some(at) = dataset_slot(x.datasets, table) else { return UNKNOWN_ROWS }
+    let slots = column_slots(x.datasets[at].columns)
+    let places: Vec<u64> = []
+    for name in names {
+        let .Some(place) = slots.get_cloned(name) else { return UNKNOWN_ROWS }
+        places.push(place)
+    }
+    let found = std.BTreeMap.new<str, ()>()
+    x.datasets[at].each_row(places, { row, index =>
+        let shown: Vec<std.json.Value> = []
+        for place in places {
+            let value = x.datasets[at].cell(row, place, index)
+            shown.push(if value is .Str(content) { string_value(dv.pycompat.casefold(content)) } else { value })
+        }
+        found.insert(compact_json(list_value(shown)), ())
+        found.len() < MAX_ROWS
+    }) catch { ExportError { } => return UNKNOWN_ROWS }
+    if found.len() == 0 { UNKNOWN_ROWS } else { found.len() }
+}
+
+priv fn Export.axis_bindings(x: Export, visual: Visual, family: str, is_value: bool) -> Vec<Binding> {
+    [binding.clone() for binding in visual.bindings if role_family(binding.role) == family && x.is_measure(binding) == is_value]
+}
+
+priv fn with_axis_flag(properties: std.json.Value, name: str, is_on: bool) -> std.json.Value {
+    let axes = any_value(properties, "axes")
+    with_entry(properties, "axes", with_entry(axes, "value", with_entry(any_value(axes, "value"), name, bool_value(is_on))))
+}
+
+priv fn Export.small_rows(x: Export, visual: Visual) -> std.json.Value needs { TableRows } {
+    let properties = visual.properties.clone()
+    if !has_text(["area", "column", "combo", "line", "stacked_area", "stacked_column"], visual.intent) || is_unreadable(visual) { return properties }
+    let rows = x.axis_bindings(visual, "y_axis", false)
+    let drawn = x.axis_bindings(visual, "y_axis", true)
+    if rows.is_empty() || drawn.is_empty() || x.axis_bindings(visual, "x_axis", false).is_empty() { return properties }
+    let place: u64 = 1
+    let free = visual.geometry.height - FRAME_HEIGHT - 2.0 * ROW_HEIGHT
+    while place < MAX_ROWS && free >= 0.0 {
+        place += 1
+        free -= ROW_HEIGHT
+    }
+    let members = x.row_members(rows)
+    let count = if members < place { members } else { place }
+    properties = with_entry(properties, SMALL_ROWS, int_value(count.to_i64()))
+    if visual.bindings.any(|binding| x.is_measure(binding) && !binding.sort_order.is_empty()) { properties = with_entry(properties, LOST_ORDER, bool_value(true)) }
+    let ranges = any_value(visual.properties, "axis_ranges")
+    if drawn.any(|binding| has_flag(any_value(ranges, source_role(visual, binding)), "independent")) { properties = with_axis_flag(properties, "independent", true) }
+    let is_seen = drawn.any(|binding| any_value(any_value(ranges, source_role(visual, binding)), "show").as_bool() ?? true)
+    if !is_seen && any_value(any_value(any_value(properties, "axes"), "value"), "show").is_null() { properties = with_axis_flag(properties, "show", false) }
+    properties
+}
+
+pub fn Export.write_small_rows(x: Export, mut view: Presentation) needs { TableRows } {
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            let visual = view.pages[p].visuals[v].clone()
+            view.pages[p].visuals[v].properties = x.small_rows(visual)
+        }
+    }
+}

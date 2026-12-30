@@ -1,7 +1,6 @@
 namespace dv.dataviz_worker
 
 priv const COMPILER_DESTINATION: str = "dataviz_render"
-priv const PLAN_SCHEMA_VERSION: str = "1.0.0"
 priv const MAX_COMPILER_NODES: u64 = 1000000
 priv const MAX_EXPRESSION_NODES: u64 = 4000000
 priv const MAX_TEXT_BYTES: u64 = 134217728
@@ -127,7 +126,7 @@ priv fn metric_requests(model: std.json.Value, mut arena: Vec<ArenaNode>, mut t:
 }
 
 priv fn model_request(model: std.json.Value, mut t: TextTables) -> std.json.Value fails { dv.service_core.ServiceError } {
-    if size_of(model, "filters") > 0 { fail dv.service_migration.invalid_migration_input("PowerBI compiler semantic filters are unsupported.") }
+    if size_of(model, "filters") > 0 { fail dv.service_migration.migration_input_error("FILTERS", "PowerBI compiler semantic filters are unsupported.") }
     admit(mut t, text(model, "name"))?
     admit(mut t, text(model, "schema_version"))?
     let arena: Vec<ArenaNode> = []
@@ -160,7 +159,9 @@ priv fn model_request(model: std.json.Value, mut t: TextTables) -> std.json.Valu
         ("parameters", texts(parameters)),
         ("nodes", listed(move nodes)),
     ])
-    if dv.service_migration.related_lookups(model) is .Some(related) { with(request, "related_lookups", related.clone()) } else { request }
+    if dv.service_migration.related_lookups(model) is .Some(related) { request = with(request, "related_lookups", related.clone()) }
+    if dv.service_migration.bridged_lookups(model) is .Some(bridged) { request = with(request, "bridged_lookups", bridged.clone()) }
+    request
 }
 
 priv struct NodeParts {
@@ -222,6 +223,23 @@ priv fn node_parts(nodes: Vec<FlatNode>, at: u64, mut t: TextTables) -> NodePart
         let raw = node.raw.clone() ?? .Null
         if node.raw.is_some() { admit_value(mut t, raw, 0)? }
         return NodeParts { attributes: empty_object(), raw }
+    }
+    if node.tag is "report" | "report_layout" | "report_config" {
+        if node.raw is .Some(payload) {
+            if has(payload, "pbix_theme") {
+                let raw = object([("pbix_theme", field(payload, "pbix_theme"))])
+                admit_value(mut t, raw, 0)?
+                return NodeParts { attributes: empty_object(), raw }
+            }
+            if node.tag == "report_config" {
+                let base_name = text(field(field(payload, "themeCollection"), "baseTheme"), "name")
+                if base_name.len() <= 128 && base_name.starts_with("Fluent2-") {
+                    let raw = object([("pbix_theme", object([("base_name", quoted(base_name))]))])
+                    admit_value(mut t, raw, 0)?
+                    return NodeParts { attributes: empty_object(), raw }
+                }
+            }
+        }
     }
     let is_owned = has_parent(nodes, at, .None, "table")
     if is_owned && node.tag == "hierarchy" { return NodeParts { attributes: hierarchy_attributes(node, mut t)?, raw: .Null } }
@@ -362,18 +380,7 @@ priv fn announced_visuals(presentation: std.json.Value) -> Vec<str> {
 
 priv fn unpacked_compilation(answer: std.json.Value, model: std.json.Value, notes: Vec<str>, nodes: Vec<FlatNode>) -> dv.service_migration.PowerBiCompilation
     fails { dv.service_core.ServiceError } {
-    if !holds_exactly(answer, ["protocol", "status", "presentation", "interaction", "body", "notes", "destination"]) {
-        fail internal("PowerBI compiler response shape is invalid.")
-    }
     let shown = compiled_notes(answer, notes)?
-    let envelope = object([
-        ("schema_version", quoted(PLAN_SCHEMA_VERSION)),
-        ("destination", quoted(COMPILER_DESTINATION)),
-        ("origin", quoted(dv.service_migration.POWER_BI)),
-        ("source_model", quoted(text(model, "name"))),
-        ("source_schema_version", quoted(text(model, "schema_version"))),
-    ])
-    if !dv.json.same(field(answer, "destination"), envelope) { fail internal("PowerBI compiler destination envelope disagrees.") }
     let presentation = required_object(answer, "presentation")?
     let interaction = required_object(answer, "interaction")?
     let body = spliced_body(required_object(answer, "body")?, nodes)?
@@ -385,7 +392,7 @@ priv fn unpacked_compilation(answer: std.json.Value, model: std.json.Value, note
 
 priv fn omitted_column_notes(document: dv.service_migration.SourceAst) -> Vec<str> {
     [
-        "column ${text(column, "table")}.${text(column, "name")}: ${text(column, "data_type")} data is not supported; column omitted, dependent queries are unavailable"
+        "column ${text(column, "table")}.${text(column, "name")}: ${text(column, "data_type")} data is not supported, so visuals that use it show no data"
         for column in items(document.metadata, "omitted_columns")
     ]
 }

@@ -48,18 +48,42 @@ test "the compile request follows the wire protocol and goes through the compile
     assert text(field(request, "fold"), "ß") == "ss" && text(field(request, "lower"), "ß") == "ß" && text(field(request, "escapes"), "\n") == "\\n"
     assert dv.json.same(field(encoded_node(request, "sn_page"), "a"), parsed_json("{\"page_id\":\"p1\",\"width\":1280.0,\"height\":720.0}")?)
     let visual = encoded_node(request, "sn_vis")
-    assert field(visual, "r").is_object() && !has(field(visual, "r"), "config") && field(field(visual, "a"), "projections").is_object()
+    assert field(visual, "r").is_object() && !has(field(visual, "r"), "config")
+    assert dv.json.same(field(field(visual, "a"), "projections"), parsed_json("{\"Category\":[{\"queryRef\":\"Sales.Region\"}],\"Y\":[{\"queryRef\":\"Sales.Total\"}]}")?)
     assert field(encoded_node(request, "sn_month"), "a") == parsed_json("{\"format\":\"MMM\",\"sort_by\":\"MonthNum\"}")?
     assert field(encoded_node(request, "sn_hier"), "a") == parsed_json("{\"level_columns\":[[\"Year\",\"Year\"],[\"Month\",null]]}")?
     let compiled = provide { std.Log.Null, PowerBiRenderPlanCompiler.Live } {
         dv.service_migration.PowerBiRenderPlanCompiler.compile_native(document, dv.service_migration.CompiledModel { model: parsed_json(SAMPLE_MODEL)?, notes })?
     }
     assert compiled.notes[0] == "note-1" && has(compiled.presentation_ir, "pages") && has(compiled.interaction_ir, "pages")
+    assert field(field(compiled.presentation_ir, "metadata"), "pbi_backgrounds").as_bool() == .Some(true)
     assert has(compiled.render_plan, "visuals") && !has(compiled.render_plan, "body")
     let metadata = field(compiled.render_plan, "metadata")
     let preserved = items(metadata, "raw_filters_preserved")
     assert preserved.len() == 1 && !has(preserved[0], "raw_node") && text(field(preserved[0], "raw"), "displayName") == "Straße\nFilter"
     assert field(metadata, "diagnostics") == texts(compiled.notes)
+}
+
+priv fn table_states(names: [str], status: str, rows: Option<u64>) -> dv.service_migration.PowerBiHydration {
+    let out = dv.service_migration.PowerBiHydration.new()
+    for name in names {
+        out.sources.push(dv.service_migration.HydratedSource { name: name.clone(), state: dv.service_migration.SourceStatus { status: status.clone(), reason: .None, rows, partitions: 1 } })
+        if rows is .Some(count) {
+            out.datasets.insert(name.clone(), dv.service_migration.MaterializedDataset { name: name.clone(), parquet_path: "rows.parquet", schema: [], row_count: count, aliases: std.BTreeMap.new<str, str>() })
+        }
+    }
+    out
+}
+
+test "a table filled from the cache is no longer reported as missing" {
+    let hydration = table_states(["Orders", "Lost"], "external_data_required", .None)
+    let loaded = table_states(["Regions"], "materialized", .Some(3))
+    hydration.sources.push(loaded.sources[0].clone())
+    hydration.datasets = loaded.datasets
+    fill_missing_tables(mut hydration, table_states(["Orders", "Regions", "Dates"], "materialized", .Some(9)))
+    let rows: Vec<str> = ["${source.name}:${source.state.status}:${source.state.rows ?? 0}" for source in hydration.sources]
+    assert rows == ["Orders:materialized:9", "Lost:external_data_required:0", "Regions:materialized:3", "Dates:materialized:9"]
+    assert hydration.datasets.len() == 3
 }
 
 test "omitted columns are reported before other notes" {
@@ -68,7 +92,7 @@ test "omitted columns are reported before other notes" {
     let compiled = provide { std.Log.Null, PowerBiRenderPlanCompiler.Live } {
         dv.service_migration.PowerBiRenderPlanCompiler.compile_native(document, dv.service_migration.CompiledModel { model: parsed_json(SAMPLE_MODEL)?, notes: ["note-1"] })?
     }
-    assert compiled.notes[0] == "column Store.Photo: binary data is not supported; column omitted, dependent queries are unavailable"
+    assert compiled.notes[0] == "column Store.Photo: binary data is not supported, so visuals that use it show no data"
     assert compiled.notes[1] == "note-1"
 }
 
@@ -93,6 +117,29 @@ priv fn date_level(links: str) -> Vec<str> fails { std.json.Bad, dv.service_core
         if resolved.levels.get_cloned(key) is .Some(level) { out.push(level.entity) }
     }
     out
+}
+
+test "PBIP calendar levels keep year and month distinct" {
+    let column = sample_node("c", "field", "column", "Ordered", r#"{"data_type_hint":"datetime","variations":[{"name":"V","relationship":"r","default_hierarchy":"Local.Dates"}]}"#, "", [])?
+    let sales = sample_node("s", "datasource", "table", "Sales", "{}", "", [column])?
+    let link = sample_node("r", "relationship", "relationship", "r", r#"{"from_table":"Sales","from_columns":["Ordered"],"to_table":"Local","to_columns":["Date"],"is_active":true,"cross_filter":"single","cardinality":"many_to_one"}"#, r#"{"properties":{"joinOnDateBehavior":"datePartOnly"}}"#, [])?
+    let local = sample_node("t", "datasource", "table", "Local", "{}", "", [
+        sample_node("a", "annotation", "annotation", "__PBI_LocalDateTable", r#"{"value":"true"}"#, "", [])?,
+        sample_node("p", "partition", "partition", "P", r#"{"source_kind":"calculated","source_expression":"Calendar(Date(Year(MIN('Sales'[Ordered])), 1, 1), Date(Year(MAX('Sales'[Ordered])), 12, 31))"}"#, "", [])?,
+        sample_node("d", "field", "column", "Date", r#"{"data_type_hint":"datetime"}"#, "", [])?,
+        sample_node("y", "calculation", "calculated_column", "Y", r#"{"expression":"YEAR([Date])"}"#, "", [])?,
+        sample_node("m", "calculation", "calculated_column", "M", r#"{"expression":"MONTH([Date])"}"#, "", [])?,
+        sample_node("h", "field", "hierarchy", "Dates", r#"{"levels":["Year","Month"],"level_columns":["Y","M"]}"#, "", [])?,
+    ])?
+    let nodes = flat_nodes(sample_node("root", "document", "pbip", "Doc", "{}", "", [sales, local, link])?)
+    let levels = auto_date_levels(nodes)
+    let .Some(at) = only_tagged(nodes, "table", "Local") else { fail unsupported_level() }
+    for (level, expected) in [("Year", "year"), ("Month", "month")] {
+        let key = key_of(["Sales", "Ordered", "V", "Dates", level.clone()])
+        let .Some(entry) = levels.get_cloned(key) else { fail unsupported_level() }
+        let .Some(found) = entry.found else { fail unsupported_level() }
+        assert found.local == "Local" && auto_date_part(nodes, at, found.target, found.date, 0) == .Some(expected.clone())
+    }
 }
 
 test "an automatic date level follows the only active date relationship" {
@@ -126,7 +173,31 @@ test "a share of the grand total becomes a measure" {
     let ranked = resolve_shares(flat_nodes(shared_visual("{\"type\":\"TopN\",\"field\":{}}")?), model)
     assert share_names(ranked)[0] == "Share Total" && dv.json.same(ranked.model, model)
     let taken = with(model, "entities", parsed_json("[{\"name\":\"Sales\",\"fields\":[{\"name\":\"%GT Total\"}]}]")?)
-    assert share_names(resolve_shares(flat_nodes(shared_visual("{\"field\":{}}")?), taken))[0] == "Share Total"
+    assert share_names(resolve_shares(flat_nodes(shared_visual("{\"field\":{}}")?), taken))[0] == "Measure %GT Total (Sales)"
+    let full = with(model, "entities", parsed_json("[{\"name\":\"Sales\",\"fields\":[{\"name\":\"%GT Total\"},{\"name\":\"%GT Total (Sales)\"}]}]")?)
+    assert share_names(resolve_shares(flat_nodes(shared_visual("{\"field\":{}}")?), full))[0] == "Share Total"
+}
+
+test "shares of the same field name in two tables are both kept" {
+    let fields = "[{\"name\":\"Amount\",\"data_type\":\"decimal\",\"expression\":null}]"
+    let model = with(parsed_json(SAMPLE_MODEL)?, "entities", parsed_json("[{\"name\":\"Sales\",\"fields\":$fields},{\"name\":\"Returns\",\"fields\":$fields}]")?)
+    let sales = "{\"kind\":\"Share\",\"entity\":\"Sales\",\"property\":\"Amount\",\"aggregation\":\"sum\",\"role\":\"Y\"}"
+    let returns = "{\"kind\":\"Share\",\"entity\":\"Returns\",\"property\":\"Amount\",\"aggregation\":\"sum\",\"role\":\"Y\"}"
+    let visual = sample_node("v", "visual", "visual", "v", "{}", "{\"pbix_bindings\":[$sales,$returns,$returns]}", [])?
+    let shared = resolve_shares(flat_nodes(visual), model)
+    assert share_names(shared) == ["Measure %GT Amount", "Measure %GT Amount (Returns)", "Measure %GT Amount (Returns)"]
+    assert size_of(shared.model, "metrics") == size_of(model, "metrics") + 2
+    let .Some(metric) = named(shared.model, "metrics", "%GT Amount (Returns)") else {
+        assert false
+        return
+    }
+    assert text(metric, "entity") == "Returns" && text(metric, "format_string") == "0.00%" && is_flag(metric, "hidden")
+}
+
+test "a refused project keeps a neutral message" {
+    let problem: dv.pbir_importer.Error = .Refused("Potential credential in Sales")
+    let refused = provide { std.Log.Null } { refused_project(problem) }
+    assert refused.status == 422 && refused.message == "Invalid Power BI project."
 }
 
 test "a share of the grand total is queried next to its groups" {
@@ -143,9 +214,119 @@ test "a share of the grand total is queried next to its groups" {
     assert named(compiled.semantic_model, "metrics", "%GT Total").is_some()
 }
 
-test "template projections take their aggregate from the query" {
-    let config = "{\"singleVisual\":{\"projections\":{\"Values\":[{\"queryRef\":\"Count(Sales.Region)\"},{\"queryRef\":\"Sales.Region\"}]},\"prototypeQuery\":{\"Select\":[{\"Name\":\"Count(Sales.Region)\",\"Aggregation\":{\"Function\":2}}]}}}"
-    let found = items(legacy_projections(object([("config", quoted(config))])), "Values")
-    assert text(found[0], "aggregation") == "count_distinct"
-    assert !has(found[1], "aggregation")
+priv fn put_fields(mut out: Vec<u8>, fields: Vec<(u64, u64)>) {
+    for (value, width) in fields {
+        for i in 0..width { out.push(((value >> (i * 8)) & 0xff).to_u8()) }
+    }
+}
+
+priv fn stored_template(members: Vec<(str, str)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let directory: Vec<u8> = []
+    for (name, text) in members {
+        let content = std.slice.to_vec<u8>(text)
+        let sizes: Vec<(u64, u64)> = [(0, 8), (std.hash.crc32(content.view_of()).to_u64(), 4), (content.len(), 4), (content.len(), 4), (name.len(), 2)]
+        let start = out.len()
+        let local: Vec<(u64, u64)> = [(0x04034b50, 4), (20, 2)]
+        let central: Vec<(u64, u64)> = [(0x02014b50, 4), (20, 2), (20, 2)]
+        let placed: Vec<(u64, u64)> = [(0, 8), (0, 4), (start, 4)]
+        put_fields(mut out, local)
+        put_fields(mut out, sizes)
+        out.push(0)
+        out.push(0)
+        out.push_bytes(name)
+        out.push_bytes(text)
+        put_fields(mut directory, central)
+        put_fields(mut directory, sizes)
+        put_fields(mut directory, placed)
+        directory.push_bytes(name)
+    }
+    let end: Vec<(u64, u64)> = [(0x06054b50, 4), (0, 4), (members.len(), 2), (members.len(), 2), (directory.len(), 4), (out.len(), 4), (0, 2)]
+    out.append_move(move directory)
+    put_fields(mut out, end)
+    out
+}
+
+priv fn imported_template(members: Vec<(str, str)>) -> dv.service_migration.SourceAst
+    needs { dv.service_migration.ArchiveReader, dv.service_migration.ArtifactPaths, dv.service_migration.PbixImporter, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    std.sys.Fs.make_dir_all("/work") catch { _ => fail internal("setup") }
+    std.sys.Fs.write("/work/source.pbit", stored_template(members)) catch { _ => fail internal("setup") }
+    dv.service_migration.import_pbit("/work/source.pbit", "/work", dv.service_migration.ArchiveLimits { max_files: 10, max_expanded_bytes: 65536 })?
+}
+
+priv const TEMPLATE_REGION: str = r#"{"Column":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Region"}}"#
+
+priv fn template_filters(condition: str) -> str {
+    quoted("[{\"filter\":{\"From\":[{\"Name\":\"s\",\"Entity\":\"Sales\",\"Type\":0}],\"Where\":[{\"Condition\":$condition}]}}]").encode()
+}
+
+priv fn template_region(name: str) -> str {
+    template_filters("{\"In\":{\"Expressions\":[$TEMPLATE_REGION],\"Values\":[[{\"Literal\":{\"Value\":\"'$name'\"}}]]}}")
+}
+
+priv fn template_card(name: str, filters: str) -> str {
+    let select = "{\"Name\":\"Sales.Total\",\"Measure\":{\"Expression\":{\"SourceRef\":{\"Source\":\"s\"}},\"Property\":\"Total\"}}"
+    let query = "{\"From\":[{\"Name\":\"s\",\"Entity\":\"Sales\",\"Type\":0}],\"Select\":[$select]}"
+    let config = "{\"name\":\"$name\",\"singleVisual\":{\"visualType\":\"card\",\"projections\":{\"Values\":[{\"queryRef\":\"Sales.Total\"}]},\"prototypeQuery\":$query}}"
+    "{\"filters\":$filters,\"config\":${quoted(config).encode()}}"
+}
+
+test "a template applies its filters or says why a visual has no numbers" {
+    let unknown = template_filters("{\"EndsWith\":{\"Left\":$TEMPLATE_REGION,\"Right\":{\"Literal\":{\"Value\":\"'t'\"}}}}")
+    let cards = "${template_card("filtered", template_region("West"))},${template_card("unknown", unknown)}"
+    let hidden = quoted("{\"visibility\":1}").encode()
+    let section = "{\"name\":\"s1\",\"displayName\":\"Page\",\"config\":$hidden,\"filters\":${template_region("East")},\"visualContainers\":[$cards]}"
+    let layout = "{\"filters\":${template_region("North")},\"sections\":[$section]}"
+    let document = provide {
+        std.Log.Null, std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        dv.service_migration.ArtifactPaths.Live, ArchiveReader.Live, PbixImporter.Live
+    } { imported_template([("Report/Layout", layout)])? }
+    let compiled = provide { std.Log.Null, PowerBiRenderPlanCompiler.Live } {
+        dv.service_migration.PowerBiRenderPlanCompiler.compile_native(document, dv.service_migration.CompiledModel { model: parsed_json(SAMPLE_MODEL)?, notes: [] })?
+    }
+    let page = items(compiled.presentation_ir, "pages")[0].clone()
+    assert field(page, "is_hidden").as_bool() == .Some(true)
+    let shown = items(page, "visuals")
+    assert text(field(shown[0], "properties"), "query_unavailable_reason") == ""
+    assert text(field(shown[1], "properties"), "query_unavailable_reason") == "Its data is not shown because one of its filters could not be converted."
+    let told = false
+    for note in compiled.notes { if note.contains("its condition could not be converted") { told = true } }
+    assert told
+    let query = field(items(compiled.render_plan, "visuals")[0], "query")
+    assert size_of(query, "filters") == 3
+    let applied = field(query, "filters").encode()
+    for area in ["North", "East", "West"] { assert applied.contains(area) }
+}
+
+priv fn new_format_members(order: str) -> Vec<(str, str)> {
+    [
+        ("DataModelSchema", r#"{"model":{"tables":[{"name":"Sales","columns":[{"name":"Region","dataType":"string"}],"measures":[{"name":"Total","expression":"1"}]},{"name":"Time","columns":[{"name":"Item","dataType":"string"}],"calculationGroup":{"calculationItems":[]}}]}}"#),
+        ("Report/definition/report.json", "{}"),
+        ("Report/definition/pages/pages.json", "{\"pageOrder\":[\"$order\"]}"),
+        ("Report/definition/pages/p1/page.json", r#"{"name":"p1","displayName":"Overview","width":1280,"height":720}"#),
+        ("Report/definition/pages/p1/visuals/v1/visual.json", r#"{"name":"v1","position":{"x":1,"y":2,"width":30,"height":40},"visual":{"visualType":"card","query":{"queryState":{"Values":{"projections":[{"field":{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Total"}}},{"field":{"NativeVisualCalculation":{"Language":"dax","Expression":"MOVINGAVERAGE([Total], 3)","Name":"Average"}}}]}}}}}"#),
+    ]
+}
+
+test "a template in the new report format keeps its pages" {
+    let document = provide {
+        std.Log.Null, std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        dv.service_migration.ArtifactPaths.Live, ArchiveReader.Live, PbixImporter.Live
+    } { imported_template(new_format_members("p1"))? }
+    assert field(document.metadata, "calculation_groups").encode() == r#"["Time"]"#
+    assert field(document.metadata, "visual_calculations").encode() == r#"["Average"]"#
+    let compiled = provide { std.Log.Null, PowerBiRenderPlanCompiler.Live } {
+        dv.service_migration.PowerBiRenderPlanCompiler.compile_native(document, dv.service_migration.CompiledModel { model: parsed_json(SAMPLE_MODEL)?, notes: [] })?
+    }
+    let pages = items(compiled.presentation_ir, "pages")
+    assert pages.len() == 1 && text(pages[0], "page_id") == "p1"
+    let visuals = items(compiled.render_plan, "visuals")
+    assert visuals.len() == 1
+    let selected = items(field(visuals[0], "query"), "select")
+    assert selected.len() == 1 && text(field(selected[0], "expression"), "name") == "Total"
+    let other = provide {
+        std.Log.Null, std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        dv.service_migration.ArtifactPaths.Live, ArchiveReader.Live, PbixImporter.Live
+    } { try imported_template(new_format_members("other")) }
+    assert other is .Err(problem) && problem.code == "MIGRATION_INPUT_ARCHIVE"
 }

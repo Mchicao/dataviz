@@ -1,7 +1,8 @@
 import React from 'react';
+import './summary.css';
 import { TableVisual } from '../base/additionalVisuals';
 import { columnForRef, formatScalar } from '../base/data';
-import { displayTitle, visualTypeName } from '../base/title';
+import { displayTitle, labelOf, visualTypeName } from '../base/title';
 import type { VisualProps } from '../base/types';
 import { tr } from '../../uiText';
 
@@ -13,7 +14,7 @@ export const SubstituteVisual: React.FC<VisualProps> = ({ visual, ...props }) =>
         {visual.title && visual.title !== 'multiRowCard' && <strong>{visual.title}</strong>}
         <dl>{[...columns].map(([ref, role]) => (
           <div key={ref}>
-            <dt>{ref.slice(ref.indexOf(':') + 1).split('.').at(-1)}</dt>
+            <dt>{labelOf(visual, ref)}</dt>
             <dd>{formatScalar(columnForRef(ref, role.data)[0], ref)}</dd>
           </div>
         ))}</dl>

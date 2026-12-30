@@ -103,7 +103,7 @@ fn objects(s3: &S3Settings) -> Result<SharedObjects, String> {
         "us-east-1",
         s3.allow_http,
     )
-    .map_err(|_| "Invalid object storage configuration")?;
+    .map_err(|error| format!("Invalid object storage configuration: {error}"))?;
     Ok(Arc::new(backend))
 }
 
@@ -136,20 +136,20 @@ async fn run(command: Command) -> Result<(), String> {
             let url = read_secret("DATAVIZ_ADMIN_DATABASE_URL")?;
             let store = PostgresStore::new(&url, Default::default())
                 .await
-                .map_err(|_| "Could not initialize migration store")?;
+                .map_err(|error| format!("Could not initialize migration store: {error}"))?;
             let result = store.migrate().await;
             store.close().await;
-            result.map_err(|_| "Schema migration failed")?;
+            result.map_err(|error| format!("Schema migration failed: {error}"))?;
         }
         Command::Serve(port) => {
             let settings = ServiceSettings::from_environment()?;
             let objects = objects(&settings.s3)?;
             let runtime = runtime::build_runtime(&settings.database_url, objects.clone())
                 .await
-                .map_err(|_| "Could not initialize service runtime")?;
+                .map_err(|error| format!("Could not initialize service runtime: {error}"))?;
             let state = web::build(&settings, runtime, objects)
                 .await
-                .map_err(|_| "Could not initialize API services")?;
+                .map_err(|error| format!("Could not initialize API services: {error}"))?;
             let listener = tokio::net::TcpListener::bind((
                 std::net::Ipv4Addr::UNSPECIFIED,
                 port.unwrap_or(settings.port),
@@ -159,7 +159,7 @@ async fn run(command: Command) -> Result<(), String> {
             axum::serve(listener, dataviz_service_http::build_router(state))
                 .with_graceful_shutdown(wait_for_shutdown_signal())
                 .await
-                .map_err(|_| "HTTP server failed")?;
+                .map_err(|error| format!("HTTP server failed: {error}"))?;
         }
         Command::Worker => {
             dataviz_process_sandbox::protect_credentials()
@@ -168,7 +168,7 @@ async fn run(command: Command) -> Result<(), String> {
             let objects = objects(&S3Settings::from_environment()?)?;
             let runtime = runtime::build_runtime(&url, objects.clone())
                 .await
-                .map_err(|_| "Could not initialize worker runtime")?;
+                .map_err(|error| format!("Could not initialize worker runtime: {error}"))?;
             let result = worker::run_with_shutdown(
                 &url,
                 runtime.clone(),
@@ -176,7 +176,7 @@ async fn run(command: Command) -> Result<(), String> {
                 wait_for_shutdown_signal(),
             )
             .await
-            .map_err(|_| "Worker failed");
+            .map_err(|error| format!("Worker failed: {error}"));
             runtime.store.close().await;
             result?;
         }

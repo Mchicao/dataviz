@@ -1,16 +1,11 @@
 pub mod json_ingest;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use csv_core::{ReadFieldResult, ReaderBuilder, Terminator};
-use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Number, Value, json};
+use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::fmt;
 
 pub const PROTOCOL_VERSION: u8 = 1;
-pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_IMPORT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_IMPORT_ROWS: usize = 100_000;
 pub const MAX_IMPORT_COLUMNS: usize = 128;
@@ -18,7 +13,6 @@ pub const MAX_IMPORT_SECONDS: u64 = 10;
 pub const DEFAULT_MAX_CELL_BYTES: usize = 1_048_576;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_DEADLINE_MS: u64 = MAX_IMPORT_SECONDS * 1000;
-const MAX_JSON_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -56,14 +50,6 @@ impl IngestError {
             kind: ErrorKind::Unsupported,
             code,
             message: message.into(),
-        }
-    }
-
-    fn status_str(&self) -> &'static str {
-        match self.kind {
-            ErrorKind::Budget => "budget",
-            ErrorKind::Invalid => "invalid",
-            ErrorKind::Unsupported => "unsupported",
         }
     }
 }
@@ -187,41 +173,6 @@ impl Deadline {
     fn check(&self) -> Result<(), IngestError> {
         Ok(())
     }
-}
-
-fn check_json_depth(bytes: &[u8]) -> Result<(), IngestError> {
-    let mut depth: usize = 0;
-    let mut in_str = false;
-    let mut escaped = false;
-    for &b in bytes {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'{' | b'[' => {
-                depth += 1;
-                if depth > MAX_JSON_DEPTH {
-                    return Err(IngestError::invalid(
-                        "schema_invalid",
-                        "JSON nesting depth exceeded.",
-                    ));
-                }
-            }
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 fn validate_column_name(name: &str) -> Result<(), IngestError> {
@@ -348,41 +299,6 @@ pub fn validate_schema_value(
     Ok(fields)
 }
 
-fn validate_schema_for_read(
-    raw: &Value,
-    max_columns: usize,
-) -> Result<Vec<PhysicalField>, IngestError> {
-    let items = raw
-        .as_array()
-        .ok_or_else(|| IngestError::invalid("schema_invalid", "Invalid column schema."))?;
-    if items.is_empty() || items.len() > MAX_IMPORT_COLUMNS {
-        return Err(IngestError::invalid(
-            "schema_invalid",
-            "Between 1 and 128 columns are required.",
-        ));
-    }
-    if items.len() > max_columns {
-        return Err(IngestError::budget(
-            "column_budget",
-            "CSV exceeds the import column budget.",
-        ));
-    }
-    for item in items {
-        if let Some(kind) = item
-            .as_object()
-            .and_then(|obj| obj.get("physical_type"))
-            .and_then(Value::as_str)
-            && matches!(kind, "float64" | "timestamp")
-        {
-            return Err(IngestError::unsupported(
-                "unsupported_type",
-                "Unsupported CSV column type for native ingest.",
-            ));
-        }
-    }
-    validate_schema_value(raw, max_columns)
-}
-
 fn check_strict_header_quotes(header_slice: &[u8]) -> Result<(), IngestError> {
     let mut i = 0;
     let len = header_slice.len();
@@ -450,12 +366,54 @@ fn build_csv_reader() -> csv_core::Reader {
         .build()
 }
 
+fn field_ended_in_open_quote(raw: &[u8], record_start_field: bool) -> bool {
+    let mut bytes = raw;
+    if record_start_field {
+        if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            bytes = rest;
+        }
+        while let Some((first, rest)) = bytes.split_first() {
+            if *first == b'\r' || *first == b'\n' {
+                bytes = rest;
+            } else {
+                break;
+            }
+        }
+    }
+    let Some(rest) = bytes.strip_prefix(b"\"") else {
+        return false;
+    };
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == b'"' {
+            if i + 1 < rest.len() && rest[i + 1] == b'"' {
+                i += 2;
+                continue;
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn unterminated_quote_error(strict_header: bool) -> IngestError {
+    if strict_header {
+        IngestError::invalid("csv_header_invalid", "CSV header is invalid.")
+    } else {
+        IngestError::invalid(
+            "csv_malformed",
+            "CSV is malformed or contains values incompatible with the source schema.",
+        )
+    }
+}
+
 fn read_record_csv_core(
     reader: &mut csv_core::Reader,
     data: &[u8],
     pos: &mut usize,
-    max_columns: usize,
-    max_cell_bytes: usize,
+    limits: &Limits,
+    strict_header: bool,
     fields_out: &mut Vec<(Vec<u8>, bool)>,
 ) -> Result<Option<(usize, usize, bool)>, IngestError> {
     fields_out.clear();
@@ -492,7 +450,7 @@ fn read_record_csv_core(
             let (res, nin, nout) = reader.read_field(input, &mut scratch);
             *pos += nin;
             if nout > 0 {
-                if cell.len() + nout > max_cell_bytes {
+                if cell.len() + nout > limits.max_cell_bytes {
                     return Err(IngestError::budget(
                         "cell_budget",
                         "CSV cell exceeds the import cell byte budget.",
@@ -507,7 +465,7 @@ fn read_record_csv_core(
                     }
                     let (eof_res, _, eof_nout) = reader.read_field(&[], &mut scratch);
                     if eof_nout > 0 {
-                        if cell.len() + eof_nout > max_cell_bytes {
+                        if cell.len() + eof_nout > limits.max_cell_bytes {
                             return Err(IngestError::budget(
                                 "cell_budget",
                                 "CSV cell exceeds the import cell byte budget.",
@@ -517,11 +475,17 @@ fn read_record_csv_core(
                     }
                     match eof_res {
                         ReadFieldResult::Field { record_end } => {
-                            if fields_out.len() >= max_columns {
+                            if fields_out.len() >= limits.max_columns {
                                 return Err(IngestError::budget(
                                     "column_budget",
                                     "CSV exceeds the import column budget.",
                                 ));
+                            }
+                            if field_ended_in_open_quote(
+                                &data[field_start..*pos],
+                                fields_out.is_empty(),
+                            ) {
+                                return Err(unterminated_quote_error(strict_header));
                             }
                             if record_end && *pos > record_start {
                                 let last = data[*pos - 1];
@@ -558,7 +522,7 @@ fn read_record_csv_core(
                     continue;
                 }
                 ReadFieldResult::Field { record_end } => {
-                    if fields_out.len() >= max_columns {
+                    if fields_out.len() >= limits.max_columns {
                         return Err(IngestError::budget(
                             "column_budget",
                             "CSV exceeds the import column budget.",
@@ -777,7 +741,8 @@ fn parse_decimal(raw: &str, precision: u8, scale: u8) -> Result<String, IngestEr
     if effective_exp < target_exp {
         return Err(err());
     }
-    let shift = u32::try_from(effective_exp - target_exp).map_err(|_| err())?;
+    let raw_shift = effective_exp.checked_sub(target_exp).ok_or_else(err)?;
+    let shift = u32::try_from(raw_shift).map_err(|_| err())?;
     let limit = 10_u128.pow(precision as u32);
     let mut coeff: u128 = 0;
     for &b in int_trimmed.as_bytes() {
@@ -922,14 +887,8 @@ pub fn preview_csv_bytes(body: &[u8], limits: &Limits) -> Result<PreviewResult, 
     let mut reader = build_csv_reader();
     let mut pos = 0;
     let mut raw_fields = Vec::new();
-    let Some((hdr_start, hdr_end, hdr_nl)) = read_record_csv_core(
-        &mut reader,
-        data,
-        &mut pos,
-        limits.max_columns,
-        limits.max_cell_bytes,
-        &mut raw_fields,
-    )?
+    let Some((hdr_start, hdr_end, hdr_nl)) =
+        read_record_csv_core(&mut reader, data, &mut pos, limits, true, &mut raw_fields)?
     else {
         return Err(IngestError::invalid(
             "csv_header_invalid",
@@ -969,14 +928,9 @@ pub fn preview_csv_bytes(body: &[u8], limits: &Limits) -> Result<PreviewResult, 
     }
     let col_count = schema.len();
     let mut row_count = 0usize;
-    while let Some((rec_start, rec_end, _)) = read_record_csv_core(
-        &mut reader,
-        data,
-        &mut pos,
-        limits.max_columns,
-        limits.max_cell_bytes,
-        &mut raw_fields,
-    )? {
+    while let Some((rec_start, rec_end, _)) =
+        read_record_csv_core(&mut reader, data, &mut pos, limits, false, &mut raw_fields)?
+    {
         if raw_fields.len() == 1
             && !raw_fields[0].1
             && raw_fields[0].0.is_empty()
@@ -1066,20 +1020,15 @@ pub fn visit_csv_rows(
     let mut reader = build_csv_reader();
     let mut pos = 0;
     let mut raw_fields = Vec::new();
-    let Some((_, _, hdr_nl)) = read_record_csv_core(
-        &mut reader,
-        data,
-        &mut pos,
-        limits.max_columns,
-        limits.max_cell_bytes,
-        &mut raw_fields,
-    )?
+    let Some((hdr_start, hdr_end, hdr_nl)) =
+        read_record_csv_core(&mut reader, data, &mut pos, limits, true, &mut raw_fields)?
     else {
         return Err(IngestError::invalid(
             "csv_malformed",
             "CSV is malformed or contains values incompatible with the source schema.",
         ));
     };
+    check_strict_header_quotes(&data[hdr_start..hdr_end])?;
     if !hdr_nl {
         return Err(IngestError::invalid(
             "csv_malformed",
@@ -1105,14 +1054,9 @@ pub fn visit_csv_rows(
     let mut count = 0usize;
     let mut estimated_output = 256usize;
     let col_count = schema.len();
-    while let Some((rec_start, rec_end, _)) = read_record_csv_core(
-        &mut reader,
-        data,
-        &mut pos,
-        limits.max_columns,
-        limits.max_cell_bytes,
-        &mut raw_fields,
-    )? {
+    while let Some((rec_start, rec_end, _)) =
+        read_record_csv_core(&mut reader, data, &mut pos, limits, false, &mut raw_fields)?
+    {
         let is_blank_line = raw_fields.len() == 1
             && !raw_fields[0].1
             && raw_fields[0].0.is_empty()
@@ -1162,435 +1106,4 @@ pub fn visit_csv_rows(
     }
     deadline.check()?;
     Ok(count)
-}
-
-fn parse_limits(obj: Option<&Map<String, Value>>) -> Result<Limits, IngestError> {
-    let mut limits = Limits::default();
-    let Some(map) = obj else {
-        return Ok(limits);
-    };
-    for key in map.keys() {
-        if !matches!(
-            key.as_str(),
-            "max_bytes"
-                | "max_rows"
-                | "max_columns"
-                | "max_cell_bytes"
-                | "max_output_bytes"
-                | "deadline_ms"
-        ) {
-            return Err(IngestError::invalid(
-                "protocol_invalid",
-                "Invalid limits field.",
-            ));
-        }
-    }
-    if let Some(v) = map.get("max_bytes") {
-        let n = v
-            .as_u64()
-            .and_then(|x| usize::try_from(x).ok())
-            .ok_or_else(|| IngestError::invalid("protocol_invalid", "Invalid max_bytes."))?;
-        if n == 0 || n > MAX_IMPORT_BYTES {
-            return Err(IngestError::budget("byte_budget", "Invalid max_bytes."));
-        }
-        limits.max_bytes = n;
-    }
-    if let Some(v) = map.get("max_rows") {
-        let n = v
-            .as_u64()
-            .and_then(|x| usize::try_from(x).ok())
-            .ok_or_else(|| IngestError::invalid("protocol_invalid", "Invalid max_rows."))?;
-        if n > MAX_IMPORT_ROWS {
-            return Err(IngestError::budget("row_budget", "Invalid max_rows."));
-        }
-        limits.max_rows = n;
-    }
-    if let Some(v) = map.get("max_columns") {
-        let n = v
-            .as_u64()
-            .and_then(|x| usize::try_from(x).ok())
-            .ok_or_else(|| IngestError::invalid("protocol_invalid", "Invalid max_columns."))?;
-        if n == 0 || n > MAX_IMPORT_COLUMNS {
-            return Err(IngestError::budget("column_budget", "Invalid max_columns."));
-        }
-        limits.max_columns = n;
-    }
-    if let Some(v) = map.get("max_cell_bytes") {
-        let n = v
-            .as_u64()
-            .and_then(|x| usize::try_from(x).ok())
-            .ok_or_else(|| IngestError::invalid("protocol_invalid", "Invalid max_cell_bytes."))?;
-        if n == 0 || n > MAX_IMPORT_BYTES {
-            return Err(IngestError::budget(
-                "cell_budget",
-                "Invalid max_cell_bytes.",
-            ));
-        }
-        limits.max_cell_bytes = n;
-    }
-    if let Some(v) = map.get("max_output_bytes") {
-        let n = v
-            .as_u64()
-            .and_then(|x| usize::try_from(x).ok())
-            .ok_or_else(|| IngestError::invalid("protocol_invalid", "Invalid max_output_bytes."))?;
-        if !(128..=DEFAULT_MAX_OUTPUT_BYTES).contains(&n) {
-            return Err(IngestError::budget(
-                "output_budget",
-                "Invalid max_output_bytes.",
-            ));
-        }
-        limits.max_output_bytes = n;
-    }
-    if let Some(v) = map.get("deadline_ms") {
-        let n = v
-            .as_u64()
-            .ok_or_else(|| IngestError::invalid("protocol_invalid", "Invalid deadline_ms."))?;
-        if n == 0 || n > 30_000 {
-            return Err(IngestError::budget(
-                "deadline_exceeded",
-                "Invalid deadline_ms.",
-            ));
-        }
-        limits.deadline_ms = n;
-    }
-    Ok(limits)
-}
-
-fn decode_body_base64(value: Option<&Value>, max_bytes: usize) -> Result<Vec<u8>, IngestError> {
-    let encoded = value
-        .and_then(Value::as_str)
-        .ok_or_else(|| IngestError::invalid("protocol_invalid", "Missing body_base64."))?;
-    let max_encoded_len = max_bytes.div_ceil(3) * 4;
-    if encoded.len() > max_encoded_len {
-        return Err(IngestError::budget(
-            "byte_budget",
-            "CSV exceeds the import byte budget.",
-        ));
-    }
-    let decoded = STANDARD
-        .decode(encoded.as_bytes())
-        .map_err(|_| IngestError::invalid("protocol_invalid", "Invalid body_base64."))?;
-    if decoded.len() > max_bytes {
-        return Err(IngestError::budget(
-            "byte_budget",
-            "CSV exceeds the import byte budget.",
-        ));
-    }
-    Ok(decoded)
-}
-
-fn encode_cell(cell: &CellValue) -> Value {
-    match cell {
-        CellValue::Null => Value::Null,
-        CellValue::String(s) => json!({"type": "string", "value": s}),
-        CellValue::Int64(n) => json!({"type": "int64", "value": n.to_string()}),
-        CellValue::Decimal(s) => json!({"type": "decimal", "value": s}),
-        CellValue::Boolean(b) => json!({"type": "boolean", "value": b}),
-        CellValue::Date(s) => json!({"type": "date", "value": s}),
-    }
-}
-
-fn render_error(err: &IngestError) -> Vec<u8> {
-    serde_json::to_vec(&json!({
-        "protocol": PROTOCOL_VERSION,
-        "status": err.status_str(),
-        "code": err.code,
-        "message": err.message,
-    }))
-    .unwrap_or_else(|_| b"{\"protocol\":1,\"status\":\"invalid\",\"code\":\"protocol_invalid\",\"message\":\"error\"}".to_vec())
-}
-
-struct StrictJsonSeed;
-
-impl<'de> DeserializeSeed<'de> for StrictJsonSeed {
-    type Value = Value;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(StrictJsonVisitor)
-    }
-}
-
-struct StrictJsonVisitor;
-
-impl<'de> Visitor<'de> for StrictJsonVisitor {
-    type Value = Value;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a valid JSON value without duplicate keys")
-    }
-
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-        Ok(Value::Bool(v))
-    }
-
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(Value::Number(Number::from(v)))
-    }
-
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(Value::Number(Number::from(v)))
-    }
-
-    fn visit_f64<E>(self, v: f64) -> Result<Value, E>
-    where
-        E: de::Error,
-    {
-        Number::from_f64(v)
-            .map(Value::Number)
-            .ok_or_else(|| de::Error::custom("non-finite float"))
-    }
-
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-        Ok(Value::String(v.to_owned()))
-    }
-
-    fn visit_string<E>(self, v: String) -> Result<Value, E> {
-        Ok(Value::String(v))
-    }
-
-    fn visit_none<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_some<D>(self, deserializer: D) -> Result<Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        StrictJsonSeed.deserialize(deserializer)
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(StrictJsonSeed)? {
-            items.push(item);
-        }
-        Ok(Value::Array(items))
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut obj = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if obj.contains_key(&key) {
-                return Err(de::Error::custom("duplicate object key"));
-            }
-            let val = map.next_value_seed(StrictJsonSeed)?;
-            obj.insert(key, val);
-        }
-        Ok(Value::Object(obj))
-    }
-}
-
-fn parse_strict_request_json(input: &[u8]) -> Result<Value, IngestError> {
-    let mut de = serde_json::Deserializer::from_slice(input);
-    let value = StrictJsonSeed
-        .deserialize(&mut de)
-        .map_err(|_| IngestError::invalid("protocol_invalid", "Invalid JSON request."))?;
-    de.end()
-        .map_err(|_| IngestError::invalid("protocol_invalid", "Invalid JSON request."))?;
-    Ok(value)
-}
-
-fn handle_request(input: &[u8]) -> Result<Vec<u8>, IngestError> {
-    if input.len() > MAX_REQUEST_BYTES {
-        return Err(IngestError::budget(
-            "request_budget",
-            "Request exceeds input byte budget.",
-        ));
-    }
-    check_json_depth(input)?;
-    let root = parse_strict_request_json(input)?;
-    let obj = root.as_object().ok_or_else(|| {
-        IngestError::invalid("protocol_invalid", "Request must be a JSON object.")
-    })?;
-    let protocol = obj
-        .get("protocol")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| IngestError::invalid("protocol_invalid", "Missing protocol version."))?;
-    if protocol != PROTOCOL_VERSION as u64 {
-        return Err(IngestError::unsupported(
-            "unsupported_protocol",
-            "Unsupported protocol version.",
-        ));
-    }
-    let op = obj
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or_else(|| IngestError::invalid("protocol_invalid", "Missing operation."))?;
-    let limits_obj =
-        match obj.get("limits") {
-            None => None,
-            Some(v) => Some(v.as_object().ok_or_else(|| {
-                IngestError::invalid("protocol_invalid", "Invalid limits object.")
-            })?),
-        };
-    let (bytes, max_output_bytes, output_budget_msg) = match op {
-        "validate_schema" => {
-            let limits = parse_limits(limits_obj)?;
-            for key in obj.keys() {
-                if !matches!(key.as_str(), "protocol" | "op" | "schema" | "limits") {
-                    return Err(IngestError::invalid(
-                        "protocol_invalid",
-                        "Unexpected request key.",
-                    ));
-                }
-            }
-            let raw_schema = obj
-                .get("schema")
-                .ok_or_else(|| IngestError::invalid("protocol_invalid", "Missing schema."))?;
-            let fields = validate_schema_value(raw_schema, limits.max_columns)?;
-            let out = serde_json::to_vec(&json!({
-                "protocol": PROTOCOL_VERSION,
-                "status": "ok",
-                "schema": fields,
-            }))
-            .map_err(|_| IngestError::invalid("protocol_invalid", "Serialization failed."))?;
-            (
-                out,
-                limits.max_output_bytes,
-                "CSV output exceeds the output byte budget.",
-            )
-        }
-        "preview_csv" => {
-            let limits = parse_limits(limits_obj)?;
-            for key in obj.keys() {
-                if !matches!(key.as_str(), "protocol" | "op" | "body_base64" | "limits") {
-                    return Err(IngestError::invalid(
-                        "protocol_invalid",
-                        "Unexpected request key.",
-                    ));
-                }
-            }
-            let body = decode_body_base64(obj.get("body_base64"), limits.max_bytes)?;
-            let preview = preview_csv_bytes(&body, &limits)?;
-            let out = serde_json::to_vec(&json!({
-                "protocol": PROTOCOL_VERSION,
-                "status": "ok",
-                "schema": preview.schema,
-                "row_count": preview.row_count,
-                "source_row_count": preview.source_row_count,
-            }))
-            .map_err(|_| IngestError::invalid("protocol_invalid", "Serialization failed."))?;
-            (
-                out,
-                limits.max_output_bytes,
-                "CSV output exceeds the output byte budget.",
-            )
-        }
-        "read_csv" => {
-            let limits = parse_limits(limits_obj)?;
-            for key in obj.keys() {
-                if !matches!(
-                    key.as_str(),
-                    "protocol" | "op" | "body_base64" | "schema" | "limits"
-                ) {
-                    return Err(IngestError::invalid(
-                        "protocol_invalid",
-                        "Unexpected request key.",
-                    ));
-                }
-            }
-            let raw_schema = obj
-                .get("schema")
-                .ok_or_else(|| IngestError::invalid("protocol_invalid", "Missing schema."))?;
-            let schema = validate_schema_for_read(raw_schema, limits.max_columns)?;
-            let body = decode_body_base64(obj.get("body_base64"), limits.max_bytes)?;
-            let result = read_csv_bytes(&body, &schema, &limits)?;
-            let rows_json: Vec<Vec<Value>> = result
-                .rows
-                .iter()
-                .map(|row| row.iter().map(encode_cell).collect())
-                .collect();
-            let out = serde_json::to_vec(&json!({
-                "protocol": PROTOCOL_VERSION,
-                "status": "ok",
-                "columns": result.columns,
-                "row_count": result.row_count,
-                "source_row_count": result.source_row_count,
-                "rows": rows_json,
-            }))
-            .map_err(|_| IngestError::invalid("protocol_invalid", "Serialization failed."))?;
-            (
-                out,
-                limits.max_output_bytes,
-                "CSV output exceeds the output byte budget.",
-            )
-        }
-        "prepare_json" => {
-            for key in obj.keys() {
-                if !matches!(
-                    key.as_str(),
-                    "protocol"
-                        | "op"
-                        | "json_version"
-                        | "body_base64"
-                        | "include_values"
-                        | "limits"
-                ) {
-                    return Err(IngestError::invalid(
-                        "protocol_invalid",
-                        "Unexpected request key.",
-                    ));
-                }
-            }
-            let json_version =
-                obj.get("json_version")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| {
-                        IngestError::invalid("protocol_invalid", "Missing or invalid json_version.")
-                    })?;
-            if json_version != json_ingest::JSON_PROTOCOL_VERSION as u64 {
-                return Err(IngestError::unsupported(
-                    "unsupported_json_version",
-                    "Unsupported JSON protocol version.",
-                ));
-            }
-            let include_values = obj
-                .get("include_values")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| {
-                    IngestError::invalid("protocol_invalid", "Missing or invalid include_values.")
-                })?;
-            let json_limits = json_ingest::parse_json_limits(limits_obj)?;
-            let body = json_ingest::decode_json_body_base64(
-                obj.get("body_base64"),
-                json_limits.max_bytes,
-            )?;
-            let out = json_ingest::prepare_json_response(&body, include_values, &json_limits)?;
-            (
-                out,
-                json_limits.max_output_bytes,
-                "JSON output exceeds the output byte budget.",
-            )
-        }
-        _ => {
-            return Err(IngestError::unsupported(
-                "unsupported_op",
-                "Unsupported tabular ingest operation.",
-            ));
-        }
-    };
-    if bytes.len() > max_output_bytes {
-        return Err(IngestError::budget("output_budget", output_budget_msg));
-    }
-    Ok(bytes)
-}
-
-pub fn process_bytes(input: &[u8]) -> Vec<u8> {
-    match handle_request(input) {
-        Ok(bytes) => bytes,
-        Err(err) => render_error(&err),
-    }
 }

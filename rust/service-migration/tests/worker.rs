@@ -46,6 +46,7 @@ struct FakeStore {
     persisted: Option<Value>,
     cancel_at_checkpoint: Option<usize>,
     lose_lease_on_complete: bool,
+    lose_lease_on_failure: bool,
     cancelled: AtomicBool,
 }
 
@@ -158,7 +159,7 @@ impl DurableJobStore for FakeStore {
     ) -> ServiceResult<bool> {
         self.record(format!("fail:{error_code}:{retryable}"));
         self.failures.lock().unwrap().push(error_message.to_owned());
-        Ok(self.held())
+        Ok(!self.lose_lease_on_failure && self.held())
     }
 }
 
@@ -258,13 +259,39 @@ async fn worker_retries_unexpected_failures_without_exposing_them() {
 #[tokio::test]
 async fn worker_does_not_retry_sanitized_failures() {
     let store = Arc::new(FakeStore::with_job(job("job-1", "tenant-a", "compile")));
-    let handler = ScriptedHandler::new(0, |_| Err(invalid_migration_input("Wrong file.").into()));
+    let handler = ScriptedHandler::new(0, |_| {
+        Err(
+            dataviz_service_migration::errors::migration_input_error("FORMAT", "Wrong file.")
+                .into(),
+        )
+    });
     worker(&store, handler).run_once("tenant-a").await.unwrap();
     assert_eq!(
         store.events().last().unwrap(),
-        "fail:INVALID_MIGRATION_INPUT:false"
+        "fail:MIGRATION_INPUT_FORMAT:false"
     );
     assert_eq!(*store.failures.lock().unwrap(), ["Wrong file."]);
+}
+
+#[tokio::test]
+async fn worker_reports_lease_loss_when_failure_write_is_rejected() {
+    for unexpected in [true, false] {
+        let store = Arc::new(FakeStore {
+            lose_lease_on_failure: true,
+            ..FakeStore::with_job(job("job-1", "tenant-a", "compile"))
+        });
+        let handler = ScriptedHandler::new(0, move |_| {
+            if unexpected {
+                Err(ServiceError::internal("failure").into())
+            } else {
+                Err(invalid_migration_input("Wrong file.").into())
+            }
+        });
+        assert!(lease_was_lost(
+            worker(&store, handler).run_once("tenant-a").await
+        ));
+        assert_eq!(store.failures.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]

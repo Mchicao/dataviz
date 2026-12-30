@@ -20,6 +20,7 @@ priv struct AddedColumn {
 }
 
 priv struct Lowering {
+    remaining: u64
     linker: Linker
     blended: std.BTreeMap<str, std.BTreeSet<str>>
     used: std.BTreeSet<str>
@@ -33,8 +34,8 @@ priv struct Body {
     data_type: str
 }
 
-priv fn Sheet.secondary(sheet: Sheet, reference: str) -> Option<Pill> {
-    let pill = pill_of(reference)?
+priv fn Lowering.secondary(l: Lowering, reference: str, sheet: Sheet) -> Option<Pill> {
+    let pill = pill_of(l.linker.document, reference)?
     if pill.source == sheet.primary || pill.source == "Parameters" { return .None }
     .Some(pill)
 }
@@ -50,7 +51,7 @@ priv fn own_body(metric: std.json.Value) -> Option<Body> {
     .Some(Body { expression: expression_of("measure_ref", text(metric, "name"), "", []), data_type: number_type(text(metric, "data_type"))? })
 }
 
-priv fn summarized(model: std.json.Value, pill: Pill, operation: str) -> Option<Body> {
+priv fn summarized(model: std.json.Value, pill: Pill, operation: str, mut remaining: u64) -> Option<Body> {
     if field_of(model, pill.source, pill.name) is .Some(found) {
         let data_type = text(found, "data_type")
         return .Some(Body { expression: expression_of("agg", operation, "", [column_ref(pill.source, pill.name, data_type)]), data_type })
@@ -58,7 +59,7 @@ priv fn summarized(model: std.json.Value, pill: Pill, operation: str) -> Option<
     let metric = metric_of(model, pill.source, pill.name)?
     let body = field(metric, "expression")
     let children = items(body, "children")
-    if is_kind(body, "agg") && children.len() == 1 && is_row_level(model, pill.source, children[0], 0) {
+    if is_kind(body, "agg") && children.len() == 1 && is_row_level(model, pill.source, children[0], 0, mut remaining) {
         let renamed = with(body, "name", quoted(operation))
         let owned = edit_fields(renamed, { read => with(read, "entity", quoted(pill.source)) })
         return .Some(Body { expression: owned, data_type: text(metric, "data_type") })
@@ -66,14 +67,14 @@ priv fn summarized(model: std.json.Value, pill: Pill, operation: str) -> Option<
     if operation == "sum" { own_body(metric) } else { .None }
 }
 
-priv fn pill_body(model: std.json.Value, pill: Pill) -> Option<Body> {
+priv fn pill_body(model: std.json.Value, pill: Pill, mut remaining: u64) -> Option<Body> {
     if pill.prefixes.len() != 1 { return .None }
     let prefix = pill.prefixes[0].clone()
     let body = if prefix == "usr" {
         own_body(metric_of(model, pill.source, pill.name)?)?
     } else {
         let operation = operation_of(prefix)?
-        let found = summarized(model, pill, operation)?
+        let found = summarized(model, pill, operation, mut remaining)?
         let data_type = match operation {
             "count" | "count_distinct" => "integer",
             "avg" | "median" => "decimal",
@@ -81,7 +82,7 @@ priv fn pill_body(model: std.json.Value, pill: Pill) -> Option<Body> {
         }
         Body { expression: found.expression.clone(), data_type }
     }
-    if is_aggregated(model, pill.source, body.expression, 0) { .Some(body) } else { .None }
+    if is_aggregated(model, pill.source, body.expression, 0, mut remaining) { .Some(body) } else { .None }
 }
 
 priv fn Lowering.metric(mut l: Lowering, primary: str, reference: str, pill: Pill) -> Option<str> {
@@ -122,7 +123,7 @@ priv fn source_label(document: dv.service_migration.SourceAst, name: str) -> Opt
 }
 
 priv fn Lowering.build(mut l: Lowering, primary: str, pill: Pill) -> Option<str> {
-    let body = pill_body(l.linker.model, pill)?
+    let body = pill_body(l.linker.model, pill, mut l.remaining)?
     let label = source_label(l.linker.document, pill.source)?
     let found: Option<Column> = .None
     for column in columns_of(l.linker.document, pill.source) {
@@ -174,13 +175,13 @@ priv fn Lowering.build(mut l: Lowering, primary: str, pill: Pill) -> Option<str>
 }
 
 priv fn Lowering.note(l: Lowering, reference: str, mut sheet: Sheet) {
-    let .Some(metric) = metric_of(l.linker.model, sheet.primary, logical_field_name(reference)) else { return }
+    let .Some(metric) = metric_of(l.linker.model, sheet.primary, placed_name(l.linker.document, sheet.primary, reference)) else { return }
     let .Some(entities) = l.blended.get_cloned(text(metric, "name")) else { return }
     for entity in entities.to_vec_cloned() { sheet.blended.insert(entity.clone()) }
 }
 
 priv fn Lowering.lower(mut l: Lowering, reference: str, mut sheet: Sheet) -> Option<str> {
-    let .Some(pill) = sheet.secondary(reference) else {
+    let .Some(pill) = l.secondary(reference, sheet) else {
         l.note(reference, mut sheet)
         return .None
     }
@@ -204,10 +205,10 @@ priv fn Lowering.place(mut l: Lowering, pills: std.json.Value, mut sheet: Sheet,
             continue
         }
         out.push(item.clone())
-        if sheet.secondary(reference) is .Some(pill) {
+        if l.secondary(reference, sheet) is .Some(pill) {
             sheet.refuse(if is_measure_pill(pill) { SECONDARY_MEASURE } else { SECONDARY_DIMENSION })
         } else if is_grouped && split_first(reference, ":") is .Some(parts) && (parts.0 == "none" || parts.0 == "yr") {
-            sheet.dimensions.push(Placement { prefix: parts.0.clone(), name: logical_field_name(reference) })
+            sheet.dimensions.push(Placement { prefix: parts.0.clone(), name: placed_name(l.linker.document, sheet.primary, reference) })
         }
     }
     listed(move out)
@@ -218,11 +219,29 @@ priv fn Lowering.list_measures(mut l: Lowering, pills: std.json.Value, mut sheet
     let out: Vec<std.json.Value> = []
     for item in elements(pills) {
         let reference = item.as_str() ?? ""
-        if sheet.measures.contains(reference) && sheet.secondary(reference) is .Some(pill)
+        if sheet.measures.contains(reference) && l.secondary(reference, sheet) is .Some(pill)
             && metric_of(l.linker.model, pill.source, pill.name).is_none() { continue }
         out.push(if l.lower(reference, mut sheet) is .Some(name) { quoted("[${sheet.primary}].[$name]") } else { item.clone() })
     }
     listed(move out)
+}
+
+priv fn Lowering.place_encodings(mut l: Lowering, encodings: std.json.Value, mut sheet: Sheet, is_grouped: bool) -> std.json.Value {
+    let out = encodings.clone()
+    for key in names_of(encodings) { out = with(out, key, l.place(field(encodings, key), mut sheet, is_grouped)) }
+    out
+}
+
+priv fn Lowering.place_layer(mut l: Lowering, layer: std.json.Value, mut sheet: Sheet) -> std.json.Value {
+    let out = layer.clone()
+    let encodings = field(layer, "encodings")
+    if encodings.is_object() { out = with(out, "encodings", l.place_encodings(encodings, mut sheet, false)) }
+    for key in ["axis", "target"] {
+        if !has(layer, key) { continue }
+        let placed = elements(l.place(listed([field(layer, key)]), mut sheet, false))
+        out = with(out, key, placed[0].clone())
+    }
+    out
 }
 
 priv fn Lowering.renamed(l: Lowering, owner: std.json.Value, key: str, primary: str) -> std.json.Value {
@@ -238,11 +257,14 @@ priv fn Lowering.place_shelves(mut l: Lowering, mut node: dv.service_migration.S
     }
     let encodings = field(node.attributes, "encodings")
     if encodings.is_object() {
-        for key in names_of(encodings) { encodings = with(encodings, key, l.place(field(encodings, key), mut sheet, true)) }
-        node.attributes = with(node.attributes, "encodings", encodings)
+        node.attributes = with(node.attributes, "encodings", l.place_encodings(encodings, mut sheet, true))
     }
     if has(node.attributes, "measure_values") {
         node.attributes = with(node.attributes, "measure_values", l.list_measures(field(node.attributes, "measure_values"), mut sheet))
+    }
+    let panes = field(node.attributes, "panes")
+    if size_of(panes, "layers") > 0 {
+        node.attributes = with(node.attributes, "panes", mapped(panes, "layers", { layer => l.place_layer(layer, mut sheet) }))
     }
 }
 
@@ -255,7 +277,7 @@ priv fn Lowering.name_filters(mut l: Lowering, mut node: dv.service_migration.So
             if l.lower(reference, mut sheet) is .Some(name) {
                 quoted("[${sheet.primary}].[$name]")
             } else {
-                if sheet.secondary(reference).is_some() { sheet.refuse(SECONDARY_MEASURE) }
+                if l.secondary(reference, sheet).is_some() { sheet.refuse(SECONDARY_MEASURE) }
                 item.clone()
             }
         })
@@ -280,7 +302,7 @@ priv fn Lowering.sheet(mut l: Lowering, mut node: dv.service_migration.SourceNod
         for axis in ["x-axis-name", "y-axis-name"] { node.children[i].attributes = l.renamed(node.children[i].attributes, axis, sheet.primary) }
     }
     for item in items(blend, "unplaced") {
-        let .Some(link) = pill_of(item.as_str() ?? "") else { continue }
+        let .Some(link) = pill_of(l.linker.document, item.as_str() ?? "") else { continue }
         if sheet.blended.contains(link.source) && !is_active_link(mut l.linker, sheet.primary, link, sheet.dimensions) { sheet.refuse(UNPLACED_LINK) }
     }
     for source in sheet.blended.to_vec_cloned() {
@@ -310,6 +332,7 @@ priv fn lower_sheets(document: dv.service_migration.SourceAst, model: std.json.V
     each(model, "parameters", { item => let _ = used.insert(text(item, "name")) })
     each(model, "entities", { entity => each(entity, "fields", { item => let _ = used.insert(text(item, "name")) }) })
     let l = Lowering {
+        remaining: 100_000,
         linker: linker(document, model), blended: blended_metrics(model), used, metrics: [], columns: [],
         made: std.BTreeMap.new<str, Option<str>>(),
     }

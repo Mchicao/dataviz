@@ -104,6 +104,21 @@ priv fn packaged_datasets(datasets: std.BTreeMap<str, dv.service_hydration.Mater
     out
 }
 
+priv fn fill_missing_tables(mut out: dv.service_migration.PowerBiHydration, decoded: dv.service_migration.PowerBiHydration) {
+    for source in decoded.sources {
+        if out.source(source.name).is_none() {
+            out.sources.push(source.clone())
+        } else if decoded.datasets.contains(source.name) && !out.datasets.contains(source.name) {
+            for i in 0..out.sources.len() {
+                if out.sources[i].name == source.name { out.sources[i].state = source.state.clone() }
+            }
+        }
+    }
+    for (name, dataset) in decoded.datasets.entries_cloned() {
+        if !out.datasets.contains(name) { out.datasets.insert(name.clone(), dataset.clone()) }
+    }
+}
+
 priv layer EmbeddedM.Live: dv.service_powerquery.EmbeddedM {
     fn respond(expression: str, max_output_bytes: u64) -> Vec<u8> fails { dv.service_powerquery.EmbeddedRefusal } {
         let table = dv.hyper_boundary.decode(expression) catch { problem => fail .Decode(problem.code()) }
@@ -147,17 +162,25 @@ pub layer PowerBiDatasetHydrator.Live: dv.service_migration.PowerBiDatasetHydrat
         }
         let decoded = model_hydration(output.hydration)
         let out = hydration.clone()
-        decoded.datasets.for_each { name, dataset => if !out.datasets.contains(name) { out.datasets.insert(name.clone(), dataset.clone()) } }
-        for source in decoded.sources {
-            if out.source(source.name).is_none() { out.sources.push(source.clone()) }
-        }
+        fill_missing_tables(mut out, decoded)
         if out.decoder_sha256.is_none() { out.decoder_sha256 = decoded.decoder_sha256.clone() }
         if out.decoder_versions.is_none() { out.decoder_versions = decoded.decoder_versions.clone() }
         out
     }
 }
 
+priv fn template_failure(code: dv.service_pbix.PbixRejectionCode) -> dv.service_core.ServiceError {
+    if code == .Budget { return dv.service_migration.migration_input_error("TOO_LARGE", "The report of the Power BI template exceeds the import limits.") }
+    dv.service_migration.migration_input_error("ARCHIVE", "The report of the Power BI template could not be read.")
+}
+
 pub layer PbixImporter.Live: dv.service_migration.PbixImporter needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    fn read_template_report(source: str, archive: dv.service_migration.ArchiveLimits, model: Option<dv.service_migration.SourceNode>) -> Option<dv.service_migration.TemplateReport>
+        fails { dv.service_core.ServiceError } {
+        let options = dv.service_pbix.PbixImportOptions { max_archive_files: archive.max_files, max_expanded_bytes: archive.max_expanded_bytes }
+        dv.service_pbix.import_template_report_sync(source, options, model) catch { problem => fail template_failure(problem.code) }
+    }
+
     fn import_pbix_with_security(source: str, workspace_root: str, archive: dv.service_migration.ArchiveLimits, hydration: dv.service_migration.HydrationLimits, output_dir: str) -> dv.service_migration.PowerBiImport
         fails { dv.service_migration.PbixImportFailure } {
         let options = dv.service_pbix.PbixImportOptions {

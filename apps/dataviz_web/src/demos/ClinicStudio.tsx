@@ -2,7 +2,7 @@ import { useState } from 'react';
 import AuthoringEntry from '../authoring/AuthoringEntry';
 import { createClinicDemo, CLINIC_STORAGE_KEY, clinicStorageKey } from '../authoring/clinicDemo';
 import type { ClinicLang } from './clinicData';
-import { datasetFingerprint } from '../authoring/csv';
+import { datasetFingerprint } from '../authoring/dataset';
 import { loadDraft } from '../authoring/storage';
 import { loadLocalDataset } from '../authoring/datasetStorage';
 import { getHeadVersion } from '../authoring/versioning';

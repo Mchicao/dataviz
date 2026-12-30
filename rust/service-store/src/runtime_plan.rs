@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use dataviz_pycompat::{casefold, is_printable, strip};
 use dataviz_semantic_authoring::value::{py_str, text};
-use dataviz_semantic_authoring::{SemanticModel, Target};
+use dataviz_semantic_authoring::{SemanticModel, Target, readable_label};
 use dataviz_service_core::{ServiceError, ServiceResult};
 use serde_json::{Map, Value, json};
 
@@ -17,20 +17,6 @@ const AGGREGATIONS: [&str; 7] = [
     "min",
     "max",
     "median",
-];
-const VISUAL_PROPERTIES: [&str; 12] = [
-    "shape",
-    "map_style",
-    "image",
-    "query_limit",
-    "data_reduction",
-    "custom_visual_spec",
-    "sort_by_columns",
-    "pbir_visual_type",
-    "analysis_target",
-    "shown_by_action",
-    "keep_blank_rows",
-    "display_style",
 ];
 
 fn pick(source: &Value, keys: &[&str]) -> Value {
@@ -268,13 +254,18 @@ fn semantic_request(ir: &CanonicalIr) -> Value {
     if let Some(related) = related_lookups(model) {
         request["related_lookups"] = related;
     }
+    if let Some(bridged) = dataviz_render_plan::bridged_lookups(
+        model.section(Target::Relationship).iter().filter(active),
+    ) {
+        request["bridged_lookups"] = bridged;
+    }
     request
 }
 
 fn visual_request(visual: &Value) -> Value {
     let source = &visual["properties"];
     let mut properties = Map::new();
-    for key in VISUAL_PROPERTIES {
+    for key in dataviz_render_plan::VISUAL_PROPERTIES {
         if let Some(value) = source.get(key) {
             properties.insert(key.to_owned(), value.clone());
         }
@@ -282,7 +273,7 @@ fn visual_request(visual: &Value) -> Value {
     if source.get("query_unavailable_reason").is_some() {
         properties.insert("query_unavailable_reason".to_owned(), Value::Bool(true));
     }
-    json!({
+    let mut request = json!({
         "visual_id": visual["visual_id"],
         "intent": visual["intent"],
         "title": visual["title"],
@@ -295,9 +286,16 @@ fn visual_request(visual: &Value) -> Value {
         "bindings": projected(
             visual,
             "bindings",
-            &["binding_id", "field_name", "role", "aggregation", "sort_order", "format_string"],
+            &["binding_id", "field_name", "role", "aggregation", "sort_order", "format_string", "display_name"],
         ),
-    })
+    });
+    if let Some(order) = visual["accessibility"]["tab_index"]
+        .as_i64()
+        .filter(|n| *n != 0)
+    {
+        request["tab_order"] = order.into();
+    }
+    request
 }
 
 fn presentation_request(presentation: &Value) -> Value {
@@ -458,7 +456,67 @@ fn drop_unrelated_slicer_filters(body: &mut Value, ir: &CanonicalIr) {
     }
 }
 
+fn captions(ir: &CanonicalIr) -> HashMap<String, String> {
+    let fields = ir
+        .semantic
+        .section(Target::Entity)
+        .iter()
+        .flat_map(|entity| {
+            items(entity, "fields").iter().flat_map(move |field| {
+                let name = text(field, "name");
+                [
+                    (format!("{}.{name}", text(entity, "name")), field),
+                    (name.to_owned(), field),
+                ]
+            })
+        });
+    let metrics = ir.semantic.section(Target::Metric).iter();
+    fields
+        .chain(metrics.map(|metric| (text(metric, "name").to_owned(), metric)))
+        .filter(|(_, item)| readable_label(item) != text(item, "name"))
+        .map(|(name, item)| (name, readable_label(item).to_owned()))
+        .collect()
+}
+
+fn caption<'a>(captions: &'a HashMap<String, String>, reference: &str) -> Option<&'a str> {
+    let (_, name) = reference.split_once(':')?;
+    captions
+        .get(name)
+        .or_else(|| captions.get(name.rsplit_once("__")?.0))
+        .map(String::as_str)
+}
+
+pub(crate) fn label_roles(plan: &mut Value, ir: &CanonicalIr, base: Option<&CanonicalIr>) {
+    let shown = captions(ir);
+    let before = base.map(captions).unwrap_or_default();
+    for visual in plan["visuals"].as_array_mut().into_iter().flatten() {
+        let mut labels = visual["role_labels"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let roles = visual["data_roles"].as_object().into_iter();
+        for reference in roles.flat_map(Map::values).filter_map(Value::as_str) {
+            if let Some(label) = caption(&shown, reference)
+                && labels
+                    .get(reference)
+                    .is_none_or(|saved| saved.as_str() == caption(&before, reference))
+            {
+                labels.insert(reference.to_owned(), json!(label));
+            }
+        }
+        if !labels.is_empty() {
+            visual["role_labels"] = labels.into();
+        }
+    }
+}
+
 pub fn compile_render_plan(ir: &CanonicalIr) -> ServiceResult<Value> {
+    let mut plan = compile_unlabelled(ir)?;
+    label_roles(&mut plan, ir, None);
+    Ok(plan)
+}
+
+pub(crate) fn compile_unlabelled(ir: &CanonicalIr) -> ServiceResult<Value> {
     let mut body = dataviz_render_plan::compile(&render_plan_request(ir))
         .map_err(|error| ServiceError::bad_request(error.to_string()))?;
     drop_unrelated_slicer_filters(&mut body, ir);

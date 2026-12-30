@@ -5,7 +5,10 @@ use dataviz_service_migration::source_ast::{SourceAst, SourceNode};
 use dataviz_source_semantic::MAX_NESTING;
 use serde_json::{Value, json};
 
-use super::{attr_or_empty, items, logical_field_name, nesting, parse_formula};
+use super::{
+    any_of, attr_or_empty, first_match, items, logical_field_name, name_start, nesting,
+    parse_localized_formula, with_children,
+};
 
 const SECONDARY_DIMENSION: &str = "dimension";
 const SECONDARY_MEASURE: &str = "measure";
@@ -95,14 +98,15 @@ fn wrap(expression: &mut Value) -> bool {
 
 pub(super) fn parse(node: &SourceNode, owner: &str, sources: &[&str]) -> Option<Value> {
     let formula = attr_or_empty(&node.attributes, "formula");
-    if let Some(expression) = parse_formula(&formula, &[]) {
+    let locale = attr_or_empty(&node.attributes, "workbook_locale");
+    if let Some(expression) = parse_localized_formula(&formula, &[], &locale) {
         return Some(expression);
     }
     let is_measure = attr_or_empty(&node.attributes, "role").to_lowercase() != "dimension";
     if !is_measure || !formula.contains("].[") {
         return None;
     }
-    let mut expression = parse_formula(&formula, sources)?;
+    let mut expression = parse_localized_formula(&formula, sources, &locale)?;
     edit_fields(&mut expression, &|field| {
         if field["entity"] == owner {
             field["entity"] = json!("");
@@ -173,9 +177,18 @@ fn field<'a>(model: &'a Value, entity: &str, name: &str) -> Option<&'a Value> {
 struct Owner<'a> {
     model: &'a Value,
     entity: &'a str,
+    remaining: &'a std::cell::Cell<usize>,
 }
 
 impl Owner<'_> {
+    fn visit(&self, depth: usize) -> bool {
+        if depth > MAX_NESTING || self.remaining.get() == 0 {
+            return false;
+        }
+        self.remaining.set(self.remaining.get() - 1);
+        true
+    }
+
     fn metric(&self, name: &str) -> Option<&Value> {
         list(self.model, "metrics")
             .iter()
@@ -183,7 +196,7 @@ impl Owner<'_> {
     }
 
     fn is_row_level(&self, expression: &Value, depth: usize) -> bool {
-        if depth > MAX_NESTING {
+        if !self.visit(depth) {
             return false;
         }
         let children = list(expression, "children");
@@ -212,7 +225,7 @@ impl Owner<'_> {
     }
 
     fn is_aggregated(&self, expression: &Value, depth: usize) -> bool {
-        if depth > MAX_NESTING {
+        if !self.visit(depth) {
             return false;
         }
         let children = list(expression, "children");
@@ -244,23 +257,51 @@ struct Pill {
     name: String,
 }
 
-fn pill(reference: &str) -> Option<Pill> {
+fn declares(ast: &SourceAst, source: &str, name: &str) -> bool {
+    datasources(ast)
+        .filter(|datasource| datasource.name == source)
+        .flat_map(|datasource| &datasource.children)
+        .any(|node| {
+            matches!(node.kind.as_str(), "field" | "calculation")
+                && logical_field_name(&node.name) == name
+        })
+}
+
+fn instance(ast: &SourceAst, source: &str, field: &str) -> Option<(Vec<String>, String)> {
+    let parts: Vec<&str> = field.split(':').collect();
+    let kind = (2..parts.len())
+        .rev()
+        .find(|index| matches!(parts[*index].to_lowercase().as_str(), "nk" | "ok" | "qk"))?;
+    let start = if kind == 2 {
+        1
+    } else {
+        (1..kind)
+            .find(|start| declares(ast, source, &parts[*start..kind].join(":")))
+            .unwrap_or_else(|| name_start(&parts, kind))
+    };
+    let prefixes = parts[..start].iter().map(|part| part.to_lowercase());
+    Some((prefixes.collect(), parts[start..kind].join(":")))
+}
+
+fn placed_name(ast: &SourceAst, source: &str, reference: &str) -> String {
+    let tail = reference
+        .rsplit_once("].[")
+        .map_or(reference, |(_, tail)| tail)
+        .trim_matches(['[', ']']);
+    instance(ast, source, tail).map_or_else(|| logical_field_name(reference), |(_, name)| name)
+}
+
+fn pill(ast: &SourceAst, reference: &str) -> Option<Pill> {
     let (source, field) = reference
         .strip_prefix('[')?
         .strip_suffix(']')?
         .split_once("].[")?;
-    let parts: Vec<&str> = field.split(':').collect();
-    let kind = (2..parts.len())
-        .rev()
-        .find(|index| matches!(parts[*index].to_lowercase().as_str(), "nk" | "ok" | "qk"));
-    let (prefixes, name) = match kind {
-        Some(kind) => (&parts[..kind - 1], parts[kind - 1]),
-        None => (&parts[..0], field),
-    };
+    let (prefixes, name) =
+        instance(ast, source, field).unwrap_or_else(|| (Vec::new(), field.to_owned()));
     Some(Pill {
         source: source.to_owned(),
-        prefixes: prefixes.iter().map(|part| part.to_lowercase()).collect(),
-        name: name.to_owned(),
+        prefixes,
+        name,
     })
 }
 
@@ -369,8 +410,11 @@ fn shown_as(value: &Value, aliases: &[(Value, Value)]) -> Value {
 }
 
 fn matched(read: &Value, from: &[(Value, Value)], to: &[(Value, Value)]) -> Value {
+    let choice = expression("conditional", "", "", Vec::new());
     let mut seen: Vec<&Value> = Vec::new();
-    let mut right = read.clone();
+    let mut hidden = Vec::new();
+    let mut tests = Vec::new();
+    let mut sources = Vec::new();
     let values = to.iter().map(|(key, _)| key);
     for value in values.chain(from.iter().flat_map(|(key, label)| [key, label])) {
         if seen.contains(&value) {
@@ -387,10 +431,22 @@ fn matched(read: &Value, from: &[(Value, Value)], to: &[(Value, Value)]) -> Valu
             let mut test = expression("binary", "", "", vec![read.clone(), literal(value.clone())]);
             test["op"] = json!("eq");
             test["data_type"] = json!("boolean");
-            right = expression("conditional", "", "", vec![test, literal(source), right]);
+            if source.is_null() {
+                hidden.push(test);
+            } else {
+                tests.push(test);
+                sources.push(literal(source));
+            }
         }
     }
-    right
+    let mut rest = read.clone();
+    if !hidden.is_empty() {
+        rest = with_children(&choice, vec![any_of(&hidden), literal(Value::Null), rest]);
+    }
+    tests.reverse();
+    sources.reverse();
+    sources.push(rest);
+    first_match(&choice, &tests, &sources)
 }
 
 struct Linker<'a> {
@@ -455,8 +511,8 @@ impl<'a> Linker<'a> {
             .iter()
             .flat_map(|link| list(link, "fields"))
             .filter_map(|pair| {
-                let left = pill(pair[0].as_str()?)?;
-                let right = pill(pair[1].as_str()?)?;
+                let left = pill(self.ast, pair[0].as_str()?)?;
+                let right = pill(self.ast, pair[1].as_str()?)?;
                 if left.source == primary && right.source == secondary {
                     Some((left, right))
                 } else if left.source == secondary && right.source == primary {
@@ -676,13 +732,8 @@ struct Sheet {
     unavailable: Option<&'static str>,
 }
 
-impl Sheet {
-    fn secondary(&self, reference: &str) -> Option<Pill> {
-        pill(reference).filter(|pill| pill.source != self.primary && pill.source != "Parameters")
-    }
-}
-
 struct Lowering<'a> {
+    remaining: std::cell::Cell<usize>,
     linker: Linker<'a>,
     blended: Blended,
     used: HashSet<String>,
@@ -692,6 +743,11 @@ struct Lowering<'a> {
 }
 
 impl Lowering<'_> {
+    fn secondary(&self, reference: &str, sheet: &Sheet) -> Option<Pill> {
+        pill(self.linker.ast, reference)
+            .filter(|pill| pill.source != sheet.primary && pill.source != "Parameters")
+    }
+
     fn metric(&mut self, primary: &str, reference: &str, pill: &Pill) -> Option<String> {
         let key = (primary.to_owned(), reference.to_owned());
         if let Some(known) = self.made.get(&key) {
@@ -711,6 +767,7 @@ impl Lowering<'_> {
         let owner = Owner {
             model,
             entity: source,
+            remaining: &self.remaining,
         };
         let metric = metric(model, source, &pill.name);
         let number = |data_type: &str| match data_type {
@@ -821,7 +878,7 @@ impl Lowering<'_> {
     }
 
     fn note(&self, reference: &str, sheet: &mut Sheet) {
-        let name = logical_field_name(reference);
+        let name = placed_name(self.linker.ast, &sheet.primary, reference);
         if let Some(metric) = metric(self.linker.model, &sheet.primary, &name)
             && let Some(entities) = self.blended.get(text(metric, "name"))
         {
@@ -830,7 +887,7 @@ impl Lowering<'_> {
     }
 
     fn lower(&mut self, reference: &str, sheet: &mut Sheet) -> Option<String> {
-        let Some(pill) = sheet.secondary(reference) else {
+        let Some(pill) = self.secondary(reference, sheet) else {
             self.note(reference, sheet);
             return None;
         };
@@ -850,7 +907,7 @@ impl Lowering<'_> {
             if let Some(name) = self.lower(&reference, sheet) {
                 sheet.measures.insert(reference);
                 *item = json!(name);
-            } else if let Some(pill) = sheet.secondary(&reference) {
+            } else if let Some(pill) = self.secondary(&reference, sheet) {
                 sheet.unavailable.get_or_insert(if is_measure_pill(&pill) {
                     SECONDARY_MEASURE
                 } else {
@@ -859,7 +916,7 @@ impl Lowering<'_> {
             } else if is_grouped
                 && let Some((prefix @ ("none" | "yr"), _)) = reference.split_once(':')
             {
-                let name = logical_field_name(&reference);
+                let name = placed_name(self.linker.ast, &sheet.primary, &reference);
                 sheet.dimensions.push((prefix.to_owned(), name));
             }
         }
@@ -872,7 +929,7 @@ impl Lowering<'_> {
         for item in std::mem::take(items) {
             let reference = item.as_str().unwrap_or("").to_owned();
             let is_placed_count = sheet.measures.contains(&reference)
-                && sheet.secondary(&reference).is_some_and(|pill| {
+                && self.secondary(&reference, sheet).is_some_and(|pill| {
                     metric(self.linker.model, &pill.source, &pill.name).is_none()
                 });
             if is_placed_count {
@@ -882,6 +939,21 @@ impl Lowering<'_> {
                 Some(name) => json!(format!("[{}].[{name}]", sheet.primary)),
                 None => item,
             });
+        }
+    }
+
+    fn place_layer(&mut self, layer: &mut Value, sheet: &mut Sheet) {
+        if let Some(encodings) = layer.get_mut("encodings").and_then(Value::as_object_mut) {
+            for pills in encodings.values_mut() {
+                self.place(pills, sheet, false);
+            }
+        }
+        for key in ["axis", "target"] {
+            if let Some(reference) = layer.get_mut(key) {
+                let mut pill = Value::Array(vec![reference.take()]);
+                self.place(&mut pill, sheet, false);
+                *reference = pill[0].take();
+            }
         }
     }
 
@@ -928,6 +1000,16 @@ impl Lowering<'_> {
         if let Some(pills) = node.attributes.get_mut("measure_values") {
             self.list_measures(pills, &mut sheet);
         }
+        for layer in node
+            .attributes
+            .get_mut("panes")
+            .and_then(|panes| panes.get_mut("layers"))
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            self.place_layer(layer, &mut sheet);
+        }
         for filter in node.children.iter_mut().filter(|n| n.kind == "filter") {
             if logical_field_name(&filter.name) != "Measure Names" {
                 continue;
@@ -942,7 +1024,7 @@ impl Lowering<'_> {
                 let reference = item.as_str().unwrap_or("").to_owned();
                 if let Some(name) = self.lower(&reference, &mut sheet) {
                     *item = json!(format!("[{}].[{name}]", sheet.primary));
-                } else if sheet.secondary(&reference).is_some() {
+                } else if self.secondary(&reference, &sheet).is_some() {
                     sheet.unavailable.get_or_insert(SECONDARY_MEASURE);
                 }
             }
@@ -974,7 +1056,7 @@ impl Lowering<'_> {
             }
         }
         for reference in list(&blend, "unplaced").iter().filter_map(Value::as_str) {
-            if let Some(link) = pill(reference)
+            if let Some(link) = pill(self.linker.ast, reference)
                 && sheet.blended.contains(&link.source)
                 && !self
                     .linker
@@ -1031,6 +1113,7 @@ pub(super) fn lower_sheets(ast: &SourceAst, model: &mut Value) -> Option<SourceA
         used.extend(names(entity, "fields"));
     }
     let mut lowering = Lowering {
+        remaining: std::cell::Cell::new(100_000),
         linker: Linker::new(ast, &known),
         blended: blended_metrics(&known),
         used,
@@ -1060,4 +1143,67 @@ pub(super) fn lower_sheets(ast: &SourceAst, model: &mut Value) -> Option<SourceA
         }
     }
     Some(lowered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_references_share_the_blend_budget() {
+        let leaf = expression("measure_ref", "Leaf", "", vec![]);
+        let root = expression("binary", "", "", vec![leaf.clone(), leaf]);
+        let model = json!({"metrics":[{"entity":"ds","name":"Leaf","expression":{"kind":"agg","name":"sum","children":[{"kind":"literal"}]}}]});
+        let remaining = std::cell::Cell::new(13);
+        let owner = Owner {
+            model: &model,
+            entity: "ds",
+            remaining: &remaining,
+        };
+        assert!(owner.is_aggregated(&root, 0));
+        assert!(!owner.is_aggregated(&root, 0));
+        assert!(!owner.is_row_level(&json!({"kind":"literal"}), 0));
+    }
+
+    fn chosen(expression: &Value, read: &str) -> Value {
+        let children = list(expression, "children");
+        match text(expression, "kind") {
+            "conditional" if chosen(&children[0], read) == true => chosen(&children[1], read),
+            "conditional" => chosen(&children[2], read),
+            "binary" if expression["op"] == "or" => {
+                json!(children.iter().any(|test| chosen(test, read) == true))
+            }
+            "binary" => json!(children[1]["value"] == read),
+            "field_ref" => json!(read),
+            _ => expression["value"].clone(),
+        }
+    }
+
+    #[test]
+    fn many_aliases_stay_shallow_and_read_the_same_values() {
+        let aliases = |key: &str| -> Vec<(Value, Value)> {
+            (0..60)
+                .map(|n| (json!(format!("{key}{n}")), json!(format!("Label {n}"))))
+                .collect()
+        };
+        let read = column_ref("Targets", "Region", "string");
+        let right = matched(&read, &aliases("ours"), &aliases("theirs"));
+        assert!(nesting(&right) <= 20, "{}", nesting(&right));
+        for n in [0, 1, 29, 30, 59] {
+            let ours = json!(format!("ours{n}"));
+            assert_eq!(chosen(&right, &format!("theirs{n}")), ours);
+            assert_eq!(chosen(&right, &format!("Label {n}")), ours);
+            assert_eq!(chosen(&right, &format!("ours{n}")), Value::Null);
+        }
+        assert_eq!(chosen(&right, "other"), "other");
+        walk(&right, &mut |node| {
+            if node["kind"] == "conditional" {
+                let answers = &list(node, "children")[1..];
+                let is_empty =
+                    |answer: &Value| answer["kind"] == "literal" && answer["value"].is_null();
+                assert!(!answers.iter().all(is_empty));
+            }
+        });
+        assert_eq!(matched(&read, &[], &[]), read);
+    }
 }

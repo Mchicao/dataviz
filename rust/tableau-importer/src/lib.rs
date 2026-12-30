@@ -1,14 +1,22 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use dataviz_pycompat::strip_brackets;
 use regex::Regex;
 use roxmltree::{Document, Node, ParsingOptions};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+mod accumulated;
+mod along;
+mod reference_lines;
+mod selection;
 mod sets;
 mod shares;
+mod styles;
 
+use along::{Along, Calculations, Kind, Spec};
+use selection::{CONDITION_FILTER, MIXED_FILTER, Selection};
 use shares::{Share, View};
 
 pub const PROTOCOL: &str = "dataviz.tableau_import.v1";
@@ -96,14 +104,17 @@ fn text_of<'a>(n: Node<'a, '_>) -> &'a str {
     n.text().unwrap_or("").trim()
 }
 
-fn bare(name: &str) -> &str {
-    name.trim_matches(['[', ']'])
-}
-
 fn child<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
     elements(n)
         .find(|node| tag(*node) == name && node.tag_name().namespace().is_none())
         .or_else(|| elements(n).find(|node| tag(*node) == name))
+}
+
+fn declared_week_start(datasource: Node<'_, '_>) -> Option<&'static str> {
+    let start = attr(child(datasource, "date-options")?, "start-of-week");
+    WEEKDAYS
+        .into_iter()
+        .find(|day| start.eq_ignore_ascii_case(day))
 }
 
 fn direct_text(n: Node<'_, '_>, name: &str) -> String {
@@ -161,11 +172,14 @@ fn pystr(v: &Value) -> String {
     }
 }
 
-const DATE_PARTS: [(&str, &str, &str, &str); 12] = [
+const DATE_PARTS: [(&str, &str, &str, &str); 15] = [
     ("yr", "year", "Year of", "YEAR({})"),
     ("qr", "quarter", "Quarter of", "QUARTER({})"),
     ("mn", "month", "Month of", "MONTH({})"),
     ("dy", "day", "Day of", "DAY({})"),
+    ("hr", "hour", "Hour of", "DATEPART('hour', {})"),
+    ("mi", "minute", "Minute of", "DATEPART('minute', {})"),
+    ("sc", "second", "Second of", "DATEPART('second', {})"),
     ("tyr", "year start", "Year of", "DATETRUNC('year', {})"),
     (
         "tqr",
@@ -184,6 +198,15 @@ const DATE_PARTS: [(&str, &str, &str, &str); 12] = [
     ("tdy", "date", "Day of", "DATETRUNC('day', {})"),
     ("mdy", "date", "Day of", "DATETRUNC('day', {})"),
     ("md", "date", "Day of", "DATETRUNC('day', {})"),
+];
+const WEEKDAYS: [&str; 7] = [
+    "sunday",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
 ];
 const AGGREGATED_FILTER: &str = "filters on an aggregated value are not applied";
 const JOINED_FILTER: &str = "filters that combine the members of several fields in other ways than all of them are not applied";
@@ -230,7 +253,7 @@ fn is_table_column(n: Node<'_, '_>) -> bool {
 }
 
 fn is_counted(table: Node<'_, '_>) -> bool {
-    let name = attr(table, "name").trim_matches(['[', ']']);
+    let name = strip_brackets(attr(table, "name"));
     let id = name.rsplit_once('_').map_or(name, |(_, id)| id);
     let text = table.document().input_text();
     text.contains(&format!("{id}:")) || text.contains(&format!("{id}])"))
@@ -266,6 +289,29 @@ struct Windows<'a> {
     names: HashMap<String, String>,
     positions: HashMap<(&'a str, &'a str), usize>,
     hidden: HashSet<(&'a str, &'a str)>,
+}
+
+fn is_bin_number(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && text.bytes().any(|byte| (b'1'..=b'9').contains(&byte))
+        && text.matches('.').count() < 2
+}
+
+fn bin_formula(calc: Node<'_, '_>) -> Option<String> {
+    let field = attr(calc, "formula");
+    if attr(calc, "class") != "bin" || !field.starts_with('[') {
+        return None;
+    }
+    let size = [attr(calc, "size"), attr(calc, "size-parameter")]
+        .into_iter()
+        .find(|size| is_bin_number(size) || size.starts_with('['))?;
+    let peg = attr(calc, "peg");
+    Some(if is_bin_number(peg.trim_start_matches('-')) {
+        format!("FLOOR(({field} - ({peg})) / {size}) * {size} + ({peg})")
+    } else {
+        format!("FLOOR({field} / {size}) * {size}")
+    })
 }
 
 impl<'a> Windows<'a> {
@@ -436,7 +482,11 @@ fn empty_values_formula(
 struct Parser {
     window_names: RefCell<HashMap<String, String>>,
     date_fields: RefCell<BTreeSet<(String, usize)>>,
+    datetime_columns: RefCell<HashMap<String, bool>>,
     shares: RefCell<BTreeMap<String, Share>>,
+    alongs: RefCell<BTreeMap<String, Along>>,
+    table_function: Regex,
+    attribute_call: Regex,
     unrecognized: RefCell<BTreeSet<String>>,
     date_pill: Regex,
     pill_prefix: Regex,
@@ -459,10 +509,16 @@ impl Parser {
         Ok(Self {
             window_names: RefCell::default(),
             date_fields: RefCell::default(),
+            datetime_columns: RefCell::default(),
             shares: RefCell::default(),
+            alongs: RefCell::default(),
+            table_function: re(
+                r"(?i)\b(RUNNING_[A-Z]+|WINDOW_[A-Z]+|RANK(?:_[A-Z]+)?|LOOKUP|INDEX|SIZE|FIRST|LAST|TOTAL|PREVIOUS_VALUE|(?:SCRIPT|MODEL)_[A-Z_]+)\s*\(",
+            )?,
+            attribute_call: re(r"(?i)\bATTR\s*\(\s*\[([^\[\]]+)\]\s*\)")?,
             unrecognized: RefCell::default(),
             date_pill: re(
-                r"\[(yr|qr|mn|dy|tyr|tqr|tmn|my|twk|tdy|mdy|md):([^\[\]]+?):((?:nk|ok|qk)(?::\d+)?)\]",
+                r"\[(yr|qr|mn|dy|hr|mi|sc|tyr|tqr|tmn|my|twk|tdy|mdy|md):([^\[\]]+?):((?:nk|ok|qk)(?::\d+)?)\]",
             )?,
             pill_prefix: re(r"\[([A-Za-z]+):[^\[\]]+:(?:nk|ok|qk)(?::\d+)?\]\z")?,
             visits: Cell::new(0),
@@ -604,10 +660,17 @@ impl Parser {
                 let part = DATE_PARTS.iter().position(|part| part.0 == &pill[1]);
                 match part.filter(|_| with_year || &pill[1] != "yr") {
                     Some(part) => {
+                        let name = format!("{} ({})", &pill[2], DATE_PARTS[part].1);
+                        if matches!(&pill[1], "hr" | "mi" | "sc") {
+                            let columns = self.datetime_columns.borrow();
+                            if columns.get(&pill[2]) != Some(&true) || columns.contains_key(&name) {
+                                return pill[0].to_owned();
+                            }
+                        }
                         self.date_fields
                             .borrow_mut()
                             .insert((pill[2].to_owned(), part));
-                        format!("[none:{} ({}):{}]", &pill[2], DATE_PARTS[part].1, &pill[3])
+                        format!("[none:{name}:{}]", &pill[3])
                     }
                     None => pill[0].to_owned(),
                 }
@@ -620,7 +683,7 @@ impl Parser {
             columns.iter().find(|column| {
                 column["name"]
                     .as_str()
-                    .is_some_and(|column| column.trim_matches(['[', ']']) == name)
+                    .is_some_and(|column| strip_brackets(column) == name)
             })
         };
         let mut derived = Vec::new();
@@ -657,10 +720,70 @@ impl Parser {
         Ok(derived)
     }
 
+    fn along_columns(&self, datasource: &str, columns: &[Value]) -> Result<Vec<Value>> {
+        let find = |name: &str| {
+            columns.iter().find(|column| {
+                column["name"]
+                    .as_str()
+                    .is_some_and(|column| strip_brackets(column) == name)
+            })
+        };
+        let mut derived = Vec::new();
+        for (name, along) in self.alongs.borrow().iter() {
+            let Some(source) = find(&along.base) else {
+                continue;
+            };
+            if find(name).is_some() || along.fields.iter().any(|field| find(field).is_none()) {
+                continue;
+            }
+            let given = |key: &str| {
+                source["attributes"][key]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+            };
+            let title = given("caption").unwrap_or(&along.base);
+            let is_calculation = along.kind == Kind::Calculation;
+            let copied = |key: &str, usual: &'static str| {
+                given(key)
+                    .filter(|_| is_calculation)
+                    .unwrap_or(usual)
+                    .to_owned()
+            };
+            let format = match along.kind {
+                Kind::Percent => "p0.00%",
+                Kind::Place => "",
+                Kind::Value | Kind::Calculation => given("default-format").unwrap_or(""),
+            };
+            let name = format!("[{name}]");
+            let mut attrs = Object::new();
+            attrs.insert(
+                "caption".into(),
+                json!(format!("{}{title}", along.operation)),
+            );
+            attrs.insert("datatype".into(), json!(copied("datatype", "real")));
+            if !format.is_empty() {
+                attrs.insert("default-format".into(), json!(format));
+            }
+            attrs.insert("formula".into(), json!(along.formula));
+            attrs.insert("name".into(), json!(name));
+            attrs.insert("role".into(), json!("measure"));
+            attrs.insert("type".into(), json!(copied("type", "quantitative")));
+            derived.push(self.node(
+                &["datasource", datasource, "along", &name],
+                ("calculation", "calculation"),
+                &name,
+                attrs,
+                Value::Null,
+                vec![],
+            )?);
+        }
+        Ok(derived)
+    }
+
     fn row_count(&self, n: Node<'_, '_>, datasource: &str) -> Result<Value> {
         let mut attrs = self.attrs(n)?;
         let name = attr(n, "name");
-        let caption = first(n, &["caption"], name.trim_matches(['[', ']']));
+        let caption = first(n, &["caption"], strip_brackets(name));
         attrs.insert("caption".into(), json!(format!("Count of {caption}")));
         attrs.insert("counted_table".into(), json!(caption));
         attrs.insert("datatype".into(), json!("integer"));
@@ -696,9 +819,9 @@ impl Parser {
             let (_, label, caption, formula) = DATE_PARTS[*part];
             let name = format!("[{base} ({label})]");
             let is_named = |column: &&Value, name: &str| {
-                column["name"].as_str().is_some_and(|column| {
-                    column.trim_matches(['[', ']']) == name.trim_matches(['[', ']'])
-                })
+                column["name"]
+                    .as_str()
+                    .is_some_and(|column| strip_brackets(column) == strip_brackets(name))
             };
             let Some(source) = columns.iter().find(|column| is_named(column, base)) else {
                 continue;
@@ -740,7 +863,7 @@ impl Parser {
     }
 
     fn choose_empty_values(&self, children: &mut [Value]) -> Result<()> {
-        let clean = |name: &str| name.trim_matches(['[', ']']).to_owned();
+        let clean = |name: &str| strip_brackets(name).to_owned();
         let mut columns: HashMap<(String, String), Value> = HashMap::new();
         for datasource in children.iter().filter(|n| n["kind"] == "datasource") {
             let owner = datasource["name"].as_str().unwrap_or("");
@@ -995,7 +1118,7 @@ impl Parser {
         if primaries.is_empty() {
             return Ok(Vec::new());
         }
-        let named = |c: &Value| bare(c["name"].as_str().unwrap_or("")).to_owned();
+        let named = |c: &Value| strip_brackets(c["name"].as_str().unwrap_or("")).to_owned();
         let titled = |c: &Value| match c["attributes"]["caption"].as_str().unwrap_or("").trim() {
             "" => named(c),
             caption => caption.to_owned(),
@@ -1040,7 +1163,7 @@ impl Parser {
                     .find(|n| tag(*n) == "datasource")
                     .is_some_and(|ds| attr(ds, "name") == source)
         }) {
-            let name = child(*n, "local-name").map_or("", |at| bare(text_of(at)));
+            let name = child(*n, "local-name").map_or("", |at| strip_brackets(text_of(at)));
             let datatype = child(*n, "local-type").map_or("", text_of);
             let is_shared = shared.contains(name)
                 && ["string", "boolean", "date", "datetime"].contains(&datatype);
@@ -1194,7 +1317,7 @@ impl Parser {
         for record in records {
             let [name, table, column] = ["local-name", "parent-name", "remote-name"]
                 .map(|part| direct_text(record, part).trim().to_owned());
-            let logical = bare(&name);
+            let logical = strip_brackets(&name);
             if logical.is_empty() || !table.starts_with('[') || column.is_empty() {
                 continue;
             }
@@ -1219,7 +1342,7 @@ impl Parser {
                         if key.is_empty() || value.is_empty() {
                             continue;
                         }
-                        let logical = key.trim_matches(['[', ']']);
+                        let logical = strip_brackets(key);
                         if columns.get(logical).is_some_and(|old| old != value) {
                             return Err("conflicting_bindings");
                         }
@@ -1275,7 +1398,7 @@ impl Parser {
         self.charge(128)?;
         let relation_type = attr(n, "type");
         if relation_type == "table" {
-            let name = first(n, &["name", "table"], "").trim_matches(['[', ']']);
+            let name = strip_brackets(first(n, &["name", "table"], ""));
             return Ok((!name.is_empty()).then(|| (json!({"kind": "table", "name": name}), 1)));
         }
         if !matches!(relation_type, "" | "join") {
@@ -1511,6 +1634,7 @@ impl Parser {
             let measured = short_pills(fields(attr(line, "axis-column")));
             if let ([target], [measured]) = (target.as_slice(), measured.as_slice())
                 && target != measured
+                && reference_lines::is_target(line)
             {
                 layer.insert("target".into(), json!(target));
             }
@@ -1605,28 +1729,7 @@ impl Parser {
         Ok(result)
     }
 
-    fn share_measures(
-        &self,
-        view: Node<'_, '_>,
-        attrs: &Object,
-        encodings: &[(String, Vec<String>)],
-    ) -> Vec<Value> {
-        let texts = |key: &str| -> Vec<String> {
-            attrs
-                .get(key)
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|pill| pill.as_str().map(str::to_owned))
-                .collect()
-        };
-        let mut marks = texts("unread_pills");
-        marks.extend(encodings.iter().flat_map(|(_, pills)| pills.clone()));
-        let placed = View {
-            rows: texts("rows"),
-            columns: texts("columns"),
-            marks,
-        };
+    fn share_measures(&self, view: Node<'_, '_>, placed: &View) -> Vec<Value> {
         elements(view)
             .filter(|n| tag(*n) == "datasource-dependencies")
             .flat_map(elements)
@@ -1646,12 +1749,8 @@ impl Parser {
                 let field = self
                     .refs(&self.dated(attr(calc, "ordering-field"), false))
                     .pop();
-                let share = Share::read(
-                    &pill,
-                    attr(calc, "ordering-type"),
-                    field.as_deref(),
-                    &placed,
-                )?;
+                let share =
+                    Share::read(&pill, attr(calc, "ordering-type"), field.as_deref(), placed)?;
                 let name = share.name();
                 let total = json!({"pill": pill, "measure": name});
                 self.shares.borrow_mut().insert(name, share);
@@ -1659,6 +1758,131 @@ impl Parser {
             })
             .take(MAX_LAYERS)
             .collect()
+    }
+
+    fn table_calculation(&self, calc: Node<'_, '_>) -> Spec {
+        const READ: [&str; 11] = [
+            "aggregation",
+            "diff-options",
+            "field",
+            "from",
+            "level-address",
+            "level-break",
+            "ordering-field",
+            "ordering-type",
+            "rank-options",
+            "to",
+            "type",
+        ];
+        let read = |text: &str| self.refs(&self.dated(text, false)).pop();
+        let mut spec = Spec {
+            is_plain: true,
+            ..Spec::default()
+        };
+        for found in calc.attributes() {
+            let name = found.name();
+            if ["level-address", "level-break", "ordering-field"].contains(&name) {
+                if let Some(field) = read(found.value()) {
+                    spec.attributes.insert(name.to_owned(), field);
+                }
+            } else if READ.contains(&name) || name == "window-options" {
+                spec.attributes
+                    .insert(name.to_owned(), found.value().to_owned());
+            } else {
+                spec.is_plain = false;
+            }
+        }
+        for n in elements(calc) {
+            match tag(n) {
+                "order" => spec.order.extend(read(attr(n, "field"))),
+                "address" => spec.offset = child(n, "value").map(text),
+                _ => spec.is_plain = false,
+            }
+        }
+        spec
+    }
+
+    fn along_measures(
+        &self,
+        table: Node<'_, '_>,
+        view: Node<'_, '_>,
+        placed: &View,
+        (shown, filtered): (&HashSet<String>, &HashSet<String>),
+    ) -> Result<Vec<Value>> {
+        let used: Vec<_> = elements(view)
+            .filter(|n| tag(*n) == "datasource-dependencies")
+            .flat_map(elements)
+            .collect();
+        let mut formulas = BTreeMap::new();
+        for column in used.iter().filter(|n| tag(**n) == "column") {
+            let formula = child(*column, "calculation").map_or("", |calc| attr(calc, "formula"));
+            if let Some(name) = self.refs(attr(*column, "name")).pop()
+                && !formula.is_empty()
+            {
+                formulas.insert(name, formula.to_owned());
+            }
+        }
+        let calculations = Calculations {
+            formulas,
+            functions: &self.table_function,
+            attributes: &self.attribute_call,
+        };
+        let mut filled = BTreeSet::new();
+        for range in elements(table).filter(|n| tag(*n) == "show-full-range") {
+            filled.extend(elements(range).filter_map(|n| self.refs(text_of(n)).pop()));
+        }
+        let mut found = Vec::new();
+        for n in used.iter().filter(|n| tag(**n) == "column-instance") {
+            let specs: Vec<Spec> = elements(*n)
+                .filter(|n| tag(*n) == "table-calc")
+                .map(|calc| self.table_calculation(calc))
+                .collect();
+            let Some(pill) = self.refs(attr(*n, "name")).pop().filter(|pill| {
+                !specs.is_empty() && (shown.contains(pill) || filtered.contains(pill))
+            }) else {
+                continue;
+            };
+            if found.len() == MAX_LAYERS {
+                break;
+            }
+            let is_filter = filtered.contains(&pill);
+            match Along::read(&pill, &specs, placed, &filled, &calculations, is_filter) {
+                Ok(None) => {}
+                Err(reason) => found.push(json!({"pill": pill, "reason": reason})),
+                Ok(Some(along)) => {
+                    let mut alongs = self.alongs.borrow_mut();
+                    let first = format!("{} ({})", along.base, along.label);
+                    let mut name = first.clone();
+                    let mut index = 1;
+                    while alongs.get(&name).is_some_and(|known| *known != along) {
+                        index += 1;
+                        name = format!("{first} {index}");
+                    }
+                    found.push(json!({"pill": pill, "measure": name}));
+                    alongs.insert(name, along);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn placed_view(attrs: &Object, encodings: &[(String, Vec<String>)]) -> View {
+        let texts = |key: &str| -> Vec<String> {
+            attrs
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|pill| pill.as_str().map(str::to_owned))
+                .collect()
+        };
+        let mut marks = texts("unread_pills");
+        marks.extend(encodings.iter().flat_map(|(_, pills)| pills.clone()));
+        View {
+            rows: texts("rows"),
+            columns: texts("columns"),
+            marks,
+        }
     }
 
     fn worksheet_sorts(&self, all: &[Node<'_, '_>]) -> Vec<Value> {
@@ -1805,7 +2029,13 @@ impl Parser {
         }
         if let Some(calc) = calc {
             attrs.insert("calculation".into(), self.attrs(calc)?.into());
-            if !attr(calc, "formula").is_empty() {
+            let locale = attr(n.document().root_element(), "locale");
+            if !locale.is_empty() && attr(calc, "formula").to_ascii_lowercase().contains("date") {
+                attrs.insert("workbook_locale".into(), json!(locale));
+            }
+            if let Some(formula) = bin_formula(calc) {
+                attrs.insert("formula".into(), json!(formula));
+            } else if !attr(calc, "formula").is_empty() {
                 attrs.insert("formula".into(), json!(attr(calc, "formula")));
             }
             if let Some(tc) = elements(calc).find(|n| tag(*n) == "table-calc") {
@@ -2037,8 +2267,17 @@ impl Parser {
                 }
             }
             let mut attrs = self.attrs(ds)?;
+            if let Some(start) = declared_week_start(ds) {
+                attrs.insert("week_start".into(), json!(start));
+            }
             if !drill_paths.is_empty() {
                 attrs.insert("drill_paths".into(), drill_paths.into());
+            }
+            if let Some(style_node) = child(ds, "style") {
+                let color_encodings = styles::color_encodings(style_node);
+                if !color_encodings.is_empty() {
+                    attrs.insert("color_encodings".into(), Value::Array(color_encodings));
+                }
             }
             let packaged = self.packaged(ds)?;
             let extract_files = self.extract_files(ds, &packaged)?;
@@ -2087,23 +2326,7 @@ impl Parser {
         owner_type: &str,
         idx: usize,
     ) -> Result<Vec<Value>> {
-        let is_joined = n
-            .descendants()
-            .any(|n| tag(n) == "groupfilter" && attr(n, "function") == "crossjoin");
-        if !is_joined {
-            return Ok(vec![self.filter(n, None, owner, owner_type, idx)?]);
-        }
-        let Some(parts) = joined_levels(n) else {
-            let mut kept = self.filter(n, None, owner, owner_type, idx)?;
-            if let Some(attrs) = kept["attributes"].as_object_mut()
-                && attrs.contains_key("operator")
-            {
-                attrs.remove("operator");
-                attrs.remove("values");
-                attrs.insert("manual_reason".into(), json!(JOINED_FILTER));
-            }
-            return Ok(vec![kept]);
-        };
+        let parts = joined_levels(n).unwrap_or_default();
         if parts.is_empty() {
             return Ok(vec![self.filter(n, None, owner, owner_type, idx)?]);
         }
@@ -2113,10 +2336,10 @@ impl Parser {
             .collect()
     }
 
-    fn filter(
+    fn filter<'a, 'i>(
         &self,
-        n: Node<'_, '_>,
-        part: Option<Node<'_, '_>>,
+        n: Node<'a, 'i>,
+        part: Option<Node<'a, 'i>>,
         owner: &str,
         owner_type: &str,
         idx: usize,
@@ -2137,115 +2360,13 @@ impl Parser {
         let source = source.as_str();
         let dated = self.dated(source, true);
         let name = dated.as_str();
-        let groups: Vec<_> = all
-            .iter()
-            .copied()
-            .filter(|n| tag(*n) == "groupfilter")
-            .collect();
         let prefix = self.pill_prefix.captures(source);
         let prefix = prefix.as_ref().map_or("none", |pill| &pill[1]);
-        let members = groups
-            .iter()
-            .filter(|n| attr(**n, "function") == "member" && attribute(**n, "member").is_some())
-            .map(|n| {
-                let member = self.literal(attr(*n, "member"))?;
-                Ok(dated_member(prefix, filter_literal(member)))
-            })
-            .collect::<Result<Vec<_>>>()?;
         let is_aggregated = prefix != "none" && !DATE_PARTS.iter().any(|part| part.0 == prefix);
-        if !members.is_empty() {
-            let exclusive = groups.iter().any(|n| {
-                n.attributes()
-                    .find(|a| a.name() == "ui-enumeration")
-                    .is_some_and(|a| a.value().eq_ignore_ascii_case("exclusive"))
-                    || attr(*n, "function") == "except"
-            });
-            let op = match (exclusive, members.len() == 1) {
-                (true, true) => "ne",
-                (true, false) => "not_in",
-                (false, true) => "eq",
-                (false, false) => "in",
-            };
-            attrs.insert("operator".into(), json!(op));
-            attrs.insert("values".into(), members.into());
-        }
         let range = all.iter().find(|n| tag(**n) == "range");
         let is_quantitative = attr(n, "class").eq_ignore_ascii_case("quantitative");
-        let included = first(n, &["included-values"], "in-range");
-        if is_quantitative && is_aggregated && included == "non-null" {
-            attrs.insert("operator".into(), json!("is_not_null"));
-            attrs.insert("values".into(), json!([]));
-            attrs.insert("filter_kind".into(), json!("aggregate"));
-        } else if is_quantitative && is_aggregated && !["in-range", "all"].contains(&included) {
-            attrs.insert("manual_reason".into(), json!(AGGREGATED_FILTER));
-        } else if is_quantitative && is_aggregated && included == "all" {
-            attrs.insert("filter_kind".into(), json!("aggregate"));
-        } else if (range.is_some() || is_quantitative) && (!is_quantitative || included != "all") {
-            let bound = |keys: [&str; 2]| {
-                range
-                    .and_then(|range| keys.iter().find_map(|key| attribute(*range, key)))
-                    .map(str::to_owned)
-                    .or_else(|| child(n, keys[1]).map(text))
-                    .map(|value| value.trim().to_owned())
-                    .filter(|value| !value.is_empty())
-            };
-            let lower = bound(["from", "min"]);
-            let upper = bound(["to", "max"]);
-            let op = match (&lower, &upper) {
-                (Some(_), Some(_)) => "between",
-                (Some(_), None) => "gte",
-                (None, Some(_)) => "lte",
-                _ => "",
-            };
-            if !op.is_empty() {
-                attrs.insert("operator".into(), json!(op));
-                attrs.insert(
-                    "values".into(),
-                    lower
-                        .into_iter()
-                        .chain(upper)
-                        .map(|value| self.literal(&value).map(filter_literal))
-                        .collect::<Result<Vec<_>>>()?
-                        .into(),
-                );
-                attrs.insert(
-                    "filter_kind".into(),
-                    json!(if is_aggregated { "aggregate" } else { "range" }),
-                );
-            }
-            let chooses_empty = match included {
-                "in-range-or-null" => !op.is_empty(),
-                "non-null" | "null" => true,
-                _ => false,
-            };
-            if is_quantitative && chooses_empty {
-                attrs.insert("empty_values".into(), json!(included));
-            }
-        }
-        if let Some(top) = groups.iter().find(|n| attr(**n, "function") == "end") {
-            let order = self
-                .walk(*top)?
-                .into_iter()
-                .find(|n| tag(*n) == "groupfilter" && attr(*n, "function") == "order");
-            let order_attr = |key| {
-                order
-                    .map(|o| attribute(o, key).unwrap_or("None"))
-                    .unwrap_or("")
-            };
-            attrs.insert("filter_kind".into(), json!("top_n"));
-            attrs.insert(
-                "top_n".into(),
-                json!({
-                    "end": dataviz_pycompat::py_lower(first(*top, &["end"], "top")),
-                    "count": self.literal(attr(*top, "count"))?,
-                    "units": dataviz_pycompat::py_lower(first(*top, &["units"], "records")),
-                    "direction": dataviz_pycompat::py_lower(order_attr("direction")),
-                    "expression": order_attr("expression"),
-                }),
-            );
-            attrs.insert("manual_reason".into(), json!("top_n execution pending"));
-        }
-        if first(n, &["class", "filter_type"], "").eq_ignore_ascii_case("relative-date")
+        let is_relative = first(n, &["class", "filter_type"], "")
+            .eq_ignore_ascii_case("relative-date")
             || [
                 "first-period",
                 "last-period",
@@ -2253,57 +2374,178 @@ impl Parser {
                 "period-type-v2",
             ]
             .iter()
-            .any(|k| attribute(n, k).is_some())
-        {
-            attrs.insert("filter_kind".into(), json!("relative_date"));
-            attrs.insert("relative_date".into(),json!({"first_period":attribute(n, "first-period"),"last_period":attribute(n, "last-period"),"period":attribute(n, "period-type-v2").or_else(|| attribute(n, "period-type"))}));
-            attrs.insert(
-                "manual_reason".into(),
-                json!("relative-date execution pending"),
-            );
-        }
-        for g in groups {
-            let expression = attr(g, "expression");
-            if attr(g, "function") != "filter" || expression.is_empty() {
-                continue;
+            .any(|k| attribute(n, k).is_some());
+        let selection = match self.selection(n, part, prefix)? {
+            Selection::All => Selection::All,
+            _ if is_quantitative || is_relative || range.is_some() => {
+                Selection::Unread(MIXED_FILTER)
             }
-            let mut value = expression.trim();
-            let negated = self.not.is_match(value);
-            if negated {
-                value = self
-                    .not
-                    .find(value)
-                    .map(|m| &value[m.end()..])
-                    .unwrap_or(value);
-            }
-            if value.starts_with('(') && value.ends_with(')') {
-                value = value[1..value.len() - 1].trim();
-            }
-            if let Some(captures) = self.wildcard.captures(value) {
-                let operator = match captures[1].to_uppercase().as_str() {
-                    "CONTAINS" => "contains",
-                    "STARTSWITH" => "starts_with",
-                    _ => "ends_with",
+            found => found,
+        };
+        match selection {
+            Selection::All => {
+                let included = first(n, &["included-values"], "in-range");
+                let bound = |keys: [&str; 2]| {
+                    range
+                        .and_then(|range| keys.iter().find_map(|key| attribute(*range, key)))
+                        .map(str::to_owned)
+                        .or_else(|| child(n, keys[1]).map(text))
+                        .map(|value| value.trim().to_owned())
+                        .filter(|value| !value.is_empty())
                 };
+                let lower = bound(["from", "min"]);
+                let upper = bound(["to", "max"]);
+                let included = if is_quantitative
+                    && !is_relative
+                    && included == "in-range"
+                    && lower.is_none()
+                    && upper.is_none()
+                {
+                    "non-null"
+                } else {
+                    included
+                };
+                if is_quantitative && is_aggregated && included == "non-null" {
+                    attrs.insert("operator".into(), json!("is_not_null"));
+                    attrs.insert("values".into(), json!([]));
+                    attrs.insert("filter_kind".into(), json!("aggregate"));
+                } else if is_quantitative
+                    && is_aggregated
+                    && !["in-range", "all"].contains(&included)
+                {
+                    attrs.insert("manual_reason".into(), json!(AGGREGATED_FILTER));
+                } else if is_quantitative && is_aggregated && included == "all" {
+                    attrs.insert("filter_kind".into(), json!("aggregate"));
+                } else if (range.is_some() || is_quantitative)
+                    && (!is_quantitative || included != "all")
+                {
+                    let op = match (&lower, &upper) {
+                        (Some(_), Some(_)) => "between",
+                        (Some(_), None) => "gte",
+                        (None, Some(_)) => "lte",
+                        _ => "",
+                    };
+                    if !op.is_empty() {
+                        attrs.insert("operator".into(), json!(op));
+                        attrs.insert(
+                            "values".into(),
+                            lower
+                                .into_iter()
+                                .chain(upper)
+                                .map(|value| self.literal(&value).map(filter_literal))
+                                .collect::<Result<Vec<_>>>()?
+                                .into(),
+                        );
+                        attrs.insert(
+                            "filter_kind".into(),
+                            json!(if is_aggregated { "aggregate" } else { "range" }),
+                        );
+                    }
+                    let chooses_empty = match included {
+                        "in-range-or-null" => !op.is_empty(),
+                        "non-null" | "null" => true,
+                        _ => false,
+                    };
+                    if is_quantitative && chooses_empty {
+                        attrs.insert("empty_values".into(), json!(included));
+                    }
+                }
+                if is_relative {
+                    attrs.insert("filter_kind".into(), json!("relative_date"));
+                    attrs.insert("relative_date".into(),json!({"first_period":attribute(n, "first-period"),"last_period":attribute(n, "last-period"),"period":attribute(n, "period-type-v2").or_else(|| attribute(n, "period-type"))}));
+                    attrs.insert(
+                        "manual_reason".into(),
+                        json!("relative-date execution pending"),
+                    );
+                }
+            }
+            Selection::Members(members) => {
+                let op = match (members.is_excluded, members.values.len() == 1) {
+                    (true, true) => "ne",
+                    (true, false) => "not_in",
+                    (false, true) => "eq",
+                    (false, false) => "in",
+                };
+                attrs.insert("operator".into(), json!(op));
+                attrs.insert("values".into(), members.values.into());
+            }
+            Selection::Range(low, high) => {
+                attrs.insert("operator".into(), json!("between"));
+                attrs.insert("values".into(), json!([low, high]));
                 attrs.insert(
-                    "operator".into(),
-                    json!(if negated {
-                        format!("not_{operator}")
-                    } else {
-                        operator.into()
+                    "filter_kind".into(),
+                    json!(if is_aggregated { "aggregate" } else { "range" }),
+                );
+            }
+            Selection::Top(top) => {
+                let order = self
+                    .walk(top)?
+                    .into_iter()
+                    .find(|n| tag(*n) == "groupfilter" && attr(*n, "function") == "order");
+                let order_attr = |key| {
+                    order
+                        .map(|o| attribute(o, key).unwrap_or("None"))
+                        .unwrap_or("")
+                };
+                attrs.insert("filter_kind".into(), json!("top_n"));
+                attrs.insert(
+                    "top_n".into(),
+                    json!({
+                        "end": dataviz_pycompat::py_lower(first(top, &["end"], "top")),
+                        "count": self.literal(attr(top, "count"))?,
+                        "units": dataviz_pycompat::py_lower(first(top, &["units"], "records")),
+                        "direction": dataviz_pycompat::py_lower(order_attr("direction")),
+                        "expression": order_attr("expression"),
                     }),
                 );
-                attrs.insert(
-                    "values".into(),
-                    json!([pystr(&self.literal(&captures[2])?)]),
-                );
-                attrs.insert("filter_kind".into(), json!("wildcard"));
-            } else if self.wildcard_any.is_match(expression) {
-                attrs.insert("filter_kind".into(), json!("wildcard"));
-                attrs.insert(
-                    "manual_reason".into(),
-                    json!("unparseable wildcard expression"),
-                );
+                attrs.insert("manual_reason".into(), json!("top_n execution pending"));
+            }
+            Selection::Condition(expression) => {
+                let mut value = expression.trim();
+                let negated = self.not.is_match(value);
+                if negated {
+                    value = self
+                        .not
+                        .find(value)
+                        .map(|m| &value[m.end()..])
+                        .unwrap_or(value);
+                }
+                if value.starts_with('(') && value.ends_with(')') {
+                    value = value[1..value.len() - 1].trim();
+                }
+                if let Some(captures) = self.wildcard.captures(value) {
+                    let operator = match captures[1].to_uppercase().as_str() {
+                        "CONTAINS" => "contains",
+                        "STARTSWITH" => "starts_with",
+                        _ => "ends_with",
+                    };
+                    attrs.insert(
+                        "operator".into(),
+                        json!(if negated {
+                            format!("not_{operator}")
+                        } else {
+                            operator.into()
+                        }),
+                    );
+                    attrs.insert(
+                        "values".into(),
+                        json!([pystr(&self.literal(&captures[2])?)]),
+                    );
+                    attrs.insert("filter_kind".into(), json!("wildcard"));
+                } else if self.wildcard_any.is_match(expression) {
+                    attrs.insert("filter_kind".into(), json!("wildcard"));
+                    attrs.insert(
+                        "manual_reason".into(),
+                        json!("text filters whose pattern cannot be read are not applied"),
+                    );
+                } else {
+                    attrs.insert("manual_reason".into(), json!(CONDITION_FILTER));
+                }
+            }
+            Selection::Unread(reason) => {
+                if owner_type != "datasource" || reason == JOINED_FILTER {
+                    attrs.insert("manual_reason".into(), json!(reason));
+                }
             }
         }
         self.node(
@@ -2365,6 +2607,13 @@ impl Parser {
             let name = first(ws, &["name"], &fallback);
             let mut attrs = self.attrs(ws)?;
             let mut title = name.to_owned();
+            let mut title_runs = Vec::new();
+            let page = child(ws, "table")
+                .and_then(|table| child(table, "pages"))
+                .and_then(|pages| child(pages, "column"))
+                .map(text_of)
+                .filter(|page| page.len() <= MAX_LAYER_TEXT)
+                .unwrap_or("");
             for n in self.walk(ws)?.into_iter().filter(|n| tag(*n) == "title") {
                 let mut joined = String::new();
                 let has_runs = n.descendants().any(|child| tag(child) == "run");
@@ -2394,21 +2643,19 @@ impl Parser {
                     }
                     title = trimmed.replace("<Sheet Name>", name);
                     if title.contains("<Page Name>") {
-                        let page = child(ws, "table")
-                            .and_then(|table| child(table, "pages"))
-                            .and_then(|pages| child(pages, "column"))
-                            .map_or("", text_of);
-                        let page = if page.len() > MAX_LAYER_TEXT {
-                            String::new()
-                        } else {
-                            page.to_owned()
-                        };
-                        title = title.replacen("<Page Name>", &page, MAX_LAYERS);
+                        title = title.replacen("<Page Name>", page, MAX_LAYERS);
+                    }
+                    if let Some(formatted) = child(n, "formatted-text") {
+                        title_runs = styles::formatted_runs(formatted);
+                        styles::expand_runs(&mut title_runs, name, page);
                     }
                     break;
                 }
             }
             attrs.insert("title".into(), json!(title));
+            if !title_runs.is_empty() {
+                attrs.insert("title_runs".into(), Value::Array(title_runs));
+            }
             let mut children = Vec::new();
             let mut count = 0;
             let mut encodings: Vec<(String, Vec<String>)> = Vec::new();
@@ -2428,6 +2675,8 @@ impl Parser {
                         "breakdown",
                         "bucket",
                         "calculation",
+                        "color",
+                        "color-palette",
                         "cols",
                         "column",
                         "column-instance",
@@ -2573,6 +2822,10 @@ impl Parser {
                     encodings.push(("pages".into(), pages));
                 }
                 let mut layers = self.worksheet_layers(table, &fields)?;
+                let lines = reference_lines::read(table, &fields);
+                if !lines.is_empty() {
+                    attrs.insert("reference_lines".into(), lines.into());
+                }
                 if let Some(view) = child(table, "view") {
                     let dependencies = unique(
                         elements(view)
@@ -2622,6 +2875,13 @@ impl Parser {
                 if !ws_formats.is_empty() {
                     attrs.insert("formats".into(), json!(ws_formats));
                 }
+                let mut style = child(table, "style")
+                    .map(styles::style_rules)
+                    .unwrap_or_default();
+                styles::merge_panes(table, &mut style);
+                if !style.is_empty() {
+                    attrs.insert("style".into(), Value::Object(style));
+                }
                 for shelf in ["rows", "cols"] {
                     if let Some(s) = all
                         .iter()
@@ -2651,9 +2911,39 @@ impl Parser {
                     && !attrs.contains_key("mixed_detail")
                     && let Some(view) = child(table, "view")
                 {
-                    let totals = self.share_measures(view, &attrs, &encodings);
+                    let placed = Self::placed_view(&attrs, &encodings);
+                    let totals = self.share_measures(view, &placed);
+                    let mut shown: HashSet<String> = [&placed.rows, &placed.columns, &placed.marks]
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .collect();
+                    let filtered: HashSet<String> = all
+                        .iter()
+                        .filter(|n| tag(**n) == "filter")
+                        .filter_map(|n| self.refs(attr(*n, "column")).pop())
+                        .collect();
+                    shown.extend(
+                        listed_measures
+                            .iter()
+                            .filter(|_| {
+                                shown.iter().any(|pill| {
+                                    ["Multiple Values", "Measure Values"]
+                                        .contains(&pill.trim_start_matches(':'))
+                                })
+                            })
+                            .filter_map(|pill| self.refs(pill).pop())
+                            .collect::<Vec<_>>(),
+                    );
+                    for total in &totals {
+                        shown.remove(total["pill"].as_str().unwrap_or(""));
+                    }
+                    let along = self.along_measures(table, view, &placed, (&shown, &filtered))?;
                     if !totals.is_empty() {
                         layers.insert("totals".into(), totals.into());
+                    }
+                    if !along.is_empty() {
+                        layers.insert("along".into(), along.into());
                     }
                 }
                 if !layers.is_empty() {
@@ -2791,6 +3081,9 @@ impl Parser {
                 json!({"opens_sheet": window.is_some(), "sheet": sheet, "label": label}),
             );
         }
+        if let Some(zs) = styles::zone_style(n) {
+            attrs.insert("zone_style".into(), Value::Object(zs));
+        }
         if let Some(formatted) = child(n, "formatted-text") {
             let content: String = self
                 .walk(formatted)?
@@ -2805,6 +3098,10 @@ impl Parser {
                 "text_content".into(),
                 json!(content.replace("\r\n", "\n").replace('\u{fffc}', "").trim()),
             );
+            let runs = styles::formatted_runs(formatted);
+            if !runs.is_empty() {
+                attrs.insert("text_runs".into(), Value::Array(runs));
+            }
         }
         Ok(attrs)
     }
@@ -2902,7 +3199,7 @@ impl Parser {
                         "field"
                     };
                     control.insert(key.into(), json!(target));
-                    let title = get(&["title"]);
+                    let title = get(&["title", "text_content"]);
                     control.insert(
                         "title".into(),
                         json!(if title.is_empty() { target } else { title }),
@@ -2913,6 +3210,11 @@ impl Parser {
                         && let Some(q) = self.qualified.captures(&raw)
                     {
                         control.insert("datasource".into(), json!(q[1].trim()));
+                    }
+                    for key in ["zone_style", "text_runs"] {
+                        if let Some(value) = attrs.get(key) {
+                            control.insert(key.into(), value.clone());
+                        }
                     }
                     controls.push(control.into());
                 }
@@ -3014,6 +3316,31 @@ impl Parser {
             if !nav.is_empty() {
                 attrs.insert("hierarchy_navigators".into(), nav.into());
             }
+            if let Some(formatted) = child(db, "layout-options")
+                .and_then(|options| child(options, "title"))
+                .and_then(|title| child(title, "formatted-text"))
+            {
+                let mut runs = styles::formatted_runs(formatted);
+                if !runs.is_empty() {
+                    styles::expand_runs(&mut runs, name, "");
+                    attrs.insert("title_runs".into(), runs.into());
+                }
+            }
+            let mut style = child(db, "style")
+                .map(styles::style_rules)
+                .unwrap_or_default();
+            if let Some(color) = styles::root_background(db) {
+                style
+                    .entry("dashboard")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .expect("dashboard style")
+                    .entry("background_color")
+                    .or_insert(color);
+            }
+            if !style.is_empty() {
+                attrs.insert("style".into(), Value::Object(style));
+            }
             nodes.push(self.node(
                 &["dashboard", name],
                 ("page", "dashboard"),
@@ -3070,10 +3397,12 @@ impl Parser {
                 match plain_tag(c) {
                     "activation" => {
                         attrs.insert("activation".into(), json!(attr(c, "type")));
-                        attrs.insert(
-                            "auto_clear".into(),
-                            json!(attr(c, "auto-clear").eq_ignore_ascii_case("true")),
-                        );
+                        if let Some(clear) = attribute(c, "auto-clear") {
+                            attrs.insert(
+                                "auto_clear".into(),
+                                json!(clear.eq_ignore_ascii_case("true")),
+                            );
+                        }
                     }
                     "source" => {
                         attrs.insert("source_dashboard".into(), json!(attr(c, "dashboard")));
@@ -3154,6 +3483,18 @@ impl Parser {
     }
 
     fn workbook(&self, root: Node<'_, '_>, name: &str) -> Result<Value> {
+        let all = self.walk(root)?;
+        for &node in &all {
+            if tag(node) == "column" && !attr(node, "name").is_empty() {
+                let field = strip_brackets(attr(node, "name"));
+                let datetime = attr(node, "datatype") == "datetime";
+                self.datetime_columns
+                    .borrow_mut()
+                    .entry(field.to_owned())
+                    .and_modify(|valid| *valid &= datetime)
+                    .or_insert(datetime);
+            }
+        }
         let mut children = Vec::new();
         let mut count = 0;
         let windows = Windows::read(root);
@@ -3190,13 +3531,7 @@ impl Parser {
             }
         }
         let mut dependencies: HashMap<&str, Vec<Node<'_, '_>>> = HashMap::new();
-        let all = self.walk(root)?;
         let blend_links = self.blend_links(&all);
-        let week_start = all
-            .iter()
-            .find(|n| tag(**n) == "date-options")
-            .filter(|n| attr(**n, "start-of-week").eq_ignore_ascii_case("monday"))
-            .map_or("sunday", |_| "monday");
         for n in all
             .iter()
             .copied()
@@ -3242,14 +3577,20 @@ impl Parser {
                 .ok_or("internal")?
                 .to_owned();
             let linked = self.link_columns(&all, &children, &dsname)?;
+            let week_start = children[index]["attributes"]["week_start"]
+                .as_str()
+                .unwrap_or("sunday")
+                .to_owned();
             let list = children[index]["children"]
                 .as_array_mut()
                 .ok_or("internal")?;
             list.extend(linked);
-            let derived = self.date_columns(&dsname, week_start, list)?;
+            let derived = self.date_columns(&dsname, &week_start, list)?;
             list.extend(derived);
             let shares = self.share_columns(&dsname, list)?;
             list.extend(shares);
+            let alongs = self.along_columns(&dsname, list)?;
+            list.extend(alongs);
         }
         self.choose_empty_values(&mut children)?;
         sets::read_set_values(&mut children);
@@ -3258,6 +3599,16 @@ impl Parser {
         attrs.insert("attrib".into(), self.attrs(root)?.into());
         if !blend_links.is_empty() {
             attrs.insert("blend_links".into(), blend_links.into());
+        }
+        let style = child(root, "style")
+            .map(styles::style_rules)
+            .unwrap_or_default();
+        if !style.is_empty() {
+            attrs.insert("style".into(), Value::Object(style));
+        }
+        let palettes = child(root, "preferences").map_or_else(Vec::new, styles::palettes);
+        if !palettes.is_empty() {
+            attrs.insert("palettes".into(), palettes.into());
         }
         let unrecognized = self.unrecognized.borrow();
         if !unrecognized.is_empty() {

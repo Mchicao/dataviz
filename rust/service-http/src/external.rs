@@ -18,7 +18,7 @@ fn clean(value: &Value, max: usize) -> Option<&str> {
 
 impl Context {
     pub(crate) async fn external_sources(&self, body: Body) -> ServiceResult<Response> {
-        let read = self.method == Method::GET;
+        let read = matches!(self.method, Method::GET | Method::HEAD);
         self.scope(&[if read { Scope::Read } else { Scope::Write }])?;
         let service = self
             .app

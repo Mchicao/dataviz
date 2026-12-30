@@ -14,14 +14,27 @@ export function renderPlanForPresentation(
       const metricName = metricRef ? metricRef.slice('measure:'.length) : undefined;
       const metric = model?.metrics.find((m) => m.name === metricName);
       const formatString = metric?.format_string || undefined;
+      const inline = visual.kind === 'text_box' && metricRef !== undefined;
+      const formats = (inline || visual.number_formats) && Object.fromEntries(Object.values(visual.data_roles).flatMap((ref) => {
+        const name = ref.slice(ref.indexOf(':') + 1);
+        const format = visual.number_formats?.[name]
+          ?? (ref.startsWith('measure:') ? model?.metrics.find((m) => m.name === name)?.format_string : undefined);
+        return format ? [[ref, format]] : [];
+      }));
       return {
         data_roles: visual.data_roles,
         format_string: formatString,
-        geometry: { ...visual.geometry },
+        ...(formats ? { role_formats: formats } : {}),
+        geometry: { ...visual.geometry, ...(presentation.pbi_backgrounds && { z_index: visual.layer ?? 0 }) },
+        ...(presentation.pbi_backgrounds && visual.tab_order && { tab_order: visual.tab_order }),
         kind: visual.kind,
+        ...(visual.look && { look: visual.look_title === visual.title ? visual.look : { ...visual.look, paragraphs: undefined } }),
         name: visual.name,
         page: 'Canvas',
         properties: {
+          ...visual.display_style,
+          ...(presentation.pbi_backgrounds || !/^#fff(?:fff)?$/i.test(visual.format_settings.background_color) ? { background_color: visual.format_settings.background_color } : {}),
+          show_title: visual.format_settings.show_title,
           show_category_labels: visual.format_settings?.show_category_labels ?? true,
           show_data_labels: visual.format_settings?.show_data_labels ?? true,
         },

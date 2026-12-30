@@ -1,0 +1,117 @@
+namespace dv.ast_render_plan
+
+priv const RUNNING: str = "{ALONG [Region] : RUNNING_SUM(SUM([Sales]))}"
+
+test "a refused table calculation leaves the other measure visible" {
+    let sheet = "{'panes':{'along':[{'pill':'cum:sum:Sales:qk:3','reason':'dates'}]}}"
+    let output = compile(along_sheet(RUNNING, "['[ds].[cum:sum:Sales:qk:3]','[ds].[sum:Sales:qk]']", sheet)?)?
+    assert is_only(sheet_notices(output), "measures with a table calculation over dates without data that Tableau fills in are not shown")
+    assert shown(output, "visuals/0/data_roles/x_axis") == "'measure:Sales'"
+    assert every(output, "visuals/0/query/select").len() == 2
+}
+
+priv fn along_sheet(formula: str, columns: str, sheet: str) -> std.json.Value fails { Fail } {
+    let input = sheet_request(columns, merged("{'panes':{'along':[{'pill':'cum:sum:Sales:qk:3','measure':'Running'}]}}", sheet)?)?
+    change_text(mut input, "model/metrics/+", "{'name':'Running','aggregation':'','entity':'ds'}")?
+    add_field(mut input, "Running")?
+    add_calculation(mut input, "Running", formula)?
+    input
+}
+
+priv fn along_filtered(formula: str, columns: str, pill: str, filter: str) -> std.json.Value fails { Fail } {
+    let input = along_sheet(formula, columns, "{}")?
+    change_text(mut input, "worksheets/0/filters", "[0]")?
+    change_text(mut input, "filters/0/name", "'[ds].[$pill]'")?
+    change(mut input, "filters/0/attributes", tag(filter)?)
+    compile(input)?
+}
+
+test "a table calculation shows its own measure" {
+    let output = compile(along_sheet(RUNNING, "['[ds].[cum:sum:Sales:qk:3]']", "{}")?)?
+    assert sheet_notices(output).is_empty()
+    assert every(output, "visuals/0/query/select").len() == 2
+    assert shown(output, "visuals/0/query/select/0/expression/kind") == "'measure_ref'"
+    assert shown(output, "visuals/0/query/select/0/expression/name") == "'Running'"
+    let sheet = "{'encodings':{'text':['[ds].[Multiple Values]']},'measure_values':['[ds].[sum:Sales:qk]','[ds].[cum:sum:Sales:qk:3]']}"
+    let listed = compile(along_sheet(RUNNING, "['[ds].[:Measure Names]']", sheet)?)?
+    assert sheet_notices(listed).is_empty()
+    assert dv.json.same(look(listed, "visuals/0/data_roles"), read_sample("{'y_axis':'field:Region','label':'measure:Sales','label_2':'measure:Running'}")?)
+}
+
+test "a table calculation that cannot be exact says why" {
+    let cases: Vec<(str, str)> = [
+        ("dates", TABLE_DATES),
+        ("direction", TABLE_DIRECTION),
+        ("function", TABLE_FUNCTION),
+        ("names", TABLE_NAMES),
+        ("nested", TABLE_NESTED),
+        ("recursive", TABLE_RECURSIVE),
+        ("sorted", TABLE_SORTED),
+    ]
+    for item in cases {
+        let sheet = "{'panes':{'along':[{'pill':'cum:sum:Sales:qk:3','reason':'${item.0}'}]}}"
+        let output = compile(along_sheet(RUNNING, "['[ds].[cum:sum:Sales:qk:3]']", sheet)?)?
+        assert is_only(sheet_notices(output), item.1)
+        assert look(output, "visuals/0/query").is_null()
+    }
+}
+
+test "a table calculation filter reads the calculated value" {
+    let plain = "['[ds].[sum:Sales:qk]']"
+    let pill = "cum:sum:Sales:qk:3"
+    let output = along_filtered(RUNNING, plain, pill, "{'filter_kind':'aggregate','operator':'lte','values':[900]}")?
+    assert notice(output, "filter") == ""
+    assert every(output, "visuals/0/query/filters").len() == 2
+    assert shown(output, "visuals/0/query/filters/1/op") == "'lte'"
+    assert shown(output, "visuals/0/query/filters/1/expression/name") == "'Running'"
+    assert shown(output, "visuals/0/query/filters/1/values") == "[['integer','900']]"
+    let member = along_filtered(RUNNING, plain, pill, "{'operator':'eq','values':[1]}")?
+    assert notice(member, "filter") == ""
+    let conditions = every(member, "interaction_pages/0/filters")
+    let last = conditions[conditions.len() - 1].clone()
+    assert shown(last, "operator") == "'equals'" && shown(last, "target_field") == "'measure:ds.Running'"
+    let several = along_filtered(RUNNING, plain, pill, "{'operator':'in','values':[1,2]}")?
+    assert notice(several, "filter") == ""
+    assert shown(several, "visuals/0/query/filters/0/op") == "'is_not_null'"
+    assert shown(several, "visuals/0/query/filters/1/values") == "[['integer','1'],['integer','2']]"
+    let choices: Vec<(str, str, u64)> = [("ne", "3", 1), ("eq", "true", 2), ("eq", "'Top'", 2)]
+    for item in choices {
+        let chosen = along_filtered(RUNNING, plain, pill, "{'operator':'${item.0}','values':[${item.1}]}")?
+        assert notice(chosen, "filter") == ""
+        let filters = every(chosen, "visuals/0/query/filters")
+        assert filters.len() == item.2 && shown(filters[filters.len() - 1], "op") == "'${item.0}'"
+    }
+    let empty = along_filtered(RUNNING, plain, pill, "{'operator':'in','values':[1,null]}")?
+    assert notice(empty, "filter") == AGGREGATED_FILTER
+    assert every(empty, "visuals/0/query/filters").is_empty()
+}
+
+priv fn share_filtered(formula: str, pill: str, filter: str) -> std.json.Value fails { Fail } {
+    let panes = "{'panes':{'along':[{'pill':'cum:sum:Sales:qk:3','measure':'Running'}],'totals':[{'pill':'pcto:sum:Sales:qk:4','measure':'Running'}]}}"
+    let input = along_sheet(formula, "['$pill']", panes)?
+    change_text(mut input, "worksheets/0/filters", "[0]")?
+    change_text(mut input, "filters/0/name", "'[ds].[$filter]'")?
+    change(mut input, "filters/0/attributes", tag("{'filter_kind':'aggregate','operator':'gte','values':[5]}")?)
+    compile(input)?
+}
+
+test "a share keeps its total under a table calculation filter" {
+    let running = "cum:sum:Sales:qk:3"
+    let along = share_filtered("{ALONG [Region] : SUM([Sales]) / TOTAL(SUM([Sales]))}", running, running)?
+    assert notice(along, "filter") == ""
+    let fixed = "SUM([Sales]) / {EXCLUDE [Region] : SUM([Sales])}"
+    let total = share_filtered(fixed, "pcto:sum:Sales:qk:4", running)?
+    assert sheet_notices(total).is_empty()
+    assert notice(total, "filter") == ""
+    assert notice(share_filtered(fixed, "pcto:sum:Sales:qk:4", "sum:Sales:qk")?, "filter") == AGGREGATED_FILTER
+}
+
+test "a value filter runs before a table calculation" {
+    let along = "['[ds].[cum:sum:Sales:qk:3]']"
+    let filter = "{'filter_kind':'aggregate','operator':'gte','values':[5]}"
+    let output = along_filtered(RUNNING, along, "sum:Sales:qk", filter)?
+    assert notice(output, "filter") == ""
+    assert shown(output, "visuals/0/query/filters/1/expression/name") == "'Sales'"
+    let share = "{ALONG [Region] : SUM([Sales]) / TOTAL(SUM([Sales]))}"
+    assert notice(along_filtered(share, along, "sum:Sales:qk", filter)?, "filter") == AGGREGATED_FILTER
+}

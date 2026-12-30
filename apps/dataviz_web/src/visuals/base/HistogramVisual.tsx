@@ -6,6 +6,7 @@ import {
   ACCENT_COLOR, AXIS_TEXT, ChartFrame, EmptyVisual, chartSummary, formatAxis, formatDetail, maxOf, minOf, niceMax, roleColumn, roleLabel, tr, useVisualMeta,
 } from './chartPrimitives';
 import { MUTED_OPACITY, PlotAxes, familyRole, isNumber, markSelection } from './markPrimitives';
+import { mirrored } from './visualLook';
 
 interface Bin {
   count: number;
@@ -83,8 +84,9 @@ export const HistogramVisual: React.FC<VisualProps> = (props) => {
   const tickText = (tick: number) => (ready ? formatAxis(tick, countRef, countFormat) : formatScalar(tick));
   const left = Math.max(38, maxOf(ticks.map((tick) => tickText(tick).length)) * 6.2 + 16);
   const innerWidth = width - left - right;
-  const xAt = (value: number) => left + ((value - first) / span) * innerWidth;
-  const yAt = (count: number) => baseline - (Math.max(0, count) / max) * (baseline - top);
+  const axes = visual.look?.axes;
+  const xAt = mirrored((value) => left + ((value - first) / span) * innerWidth, left + width - right, axes?.category?.reversed);
+  const yAt = mirrored((count) => baseline - (Math.max(0, count) / max) * (baseline - top), top + baseline, axes?.value?.reversed);
   const slots = Math.round(span / step);
   const labelStride = Math.max(1, Math.ceil(slots / Math.max(1, Math.floor(innerWidth / 58))));
   const marks = Array.from({ length: Math.floor(slots / labelStride) + 1 }, (_, index) => first + index * labelStride * step);
@@ -104,7 +106,8 @@ export const HistogramVisual: React.FC<VisualProps> = (props) => {
     >
       <PlotAxes bottom={baseline} fontSize={fontSize} left={left} right={width - right} top={top} y={{ at: yAt, format: tickText, ticks }} />
       {bins.map((bin, index) => {
-        const x = xAt(bin.from);
+        const [from, to] = [xAt(bin.from), xAt(bin.from + step)];
+        const [end, zero] = [yAt(bin.count), yAt(0)];
         const range = `${edge(bin.from)} – ${edge(bin.from + step)}`;
         return (
           <rect
@@ -113,11 +116,11 @@ export const HistogramVisual: React.FC<VisualProps> = (props) => {
             data-histogram-count={bin.count}
             fill={ACCENT_COLOR}
             fillOpacity={selection.muted(bin.row) ? MUTED_OPACITY : undefined}
-            height={Math.max(bin.count > 0 ? 1 : 0, baseline - yAt(bin.count))}
+            height={Math.max(bin.count > 0 ? 1 : 0, Math.abs(zero - end))}
             key={bin.from}
-            width={Math.max(1, xAt(bin.from + step) - x - 1)}
-            x={x + 0.5}
-            y={yAt(bin.count)}
+            width={Math.max(1, Math.abs(to - from) - 1)}
+            x={Math.min(from, to) + 0.5}
+            y={Math.min(end, zero)}
             {...selection.attrs(ready?.start, bin.row, range)}
           >
             <title>{`${range}: ${countText(bin.count)} ${ready ? roleLabel(visual, countRef) : tr('valores', 'values')}`}</title>

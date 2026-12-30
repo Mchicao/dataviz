@@ -15,10 +15,15 @@ export function useVisualWindow(first: InterpretedVisual, paging?: VisualWindow)
   const more = paging && state !== 'done' && (merged ? true : paging.hasMore ?? length === paging.limit);
 
   const firstColumn = Object.values(first.roles)[0]?.data;
+  const shownColumn = useRef(firstColumn);
   useLayoutEffect(() => {
     setMerged(undefined);
     setState('idle');
-    if (container.current) {container.current.scrollTop = 0;}
+    const sameRows = Array.isArray(firstColumn) && Array.isArray(shownColumn.current)
+      && firstColumn.length === shownColumn.current.length
+      && firstColumn.every((value, index) => value === (shownColumn.current as unknown[])[index]);
+    shownColumn.current = firstColumn;
+    if (container.current && !sameRows) {container.current.scrollTop = 0;}
     return () => {
       pending.current?.abort();
       pending.current = null;
@@ -57,5 +62,5 @@ export function useVisualWindow(first: InterpretedVisual, paging?: VisualWindow)
       {state === 'error' ? tr('Reintentar carga de filas', 'Retry loading rows') : tr('Cargar más filas', 'Load more rows')}
     </button>}
   </div>;
-  return { footer, onScroll, visual };
+  return { footer, loadMore: more ? () => {void next();} : undefined, onScroll, visual };
 }

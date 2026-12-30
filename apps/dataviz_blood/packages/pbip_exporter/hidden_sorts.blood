@@ -1,0 +1,96 @@
+namespace dv.pbip_exporter
+
+priv struct HiddenSort {
+    metric: Metric
+    direction: str
+}
+
+priv fn sorted_name(expr: Expression) -> Option<(str, bool)> {
+    if expr.kind == "measure_ref" || expr.kind == "field_ref" { return .Some((expr.name.clone(), expr.kind == "measure_ref")) }
+    for child in expr.children {
+        if sorted_name(child) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn Export.sort_measure(x: Export, shown: Vec<str>, expr: Expression) -> Option<Metric> {
+    if shown.is_empty() || !is_aggregated(expr) || contains_window(expr) { return .None }
+    let .Some((name, is_measure)) = sorted_name(expr) else { return .None }
+    let entity = ""
+    if is_measure {
+        let .Some(metric) = x.metric_named(name) else { return .None }
+        entity = metric.entity.clone()
+    } else {
+        let .Some(field) = x.owned_field(name) else { return .None }
+        entity = field.0.clone()
+    }
+    let translated: Option<Translation> = try formula_to_dax(expr, entity, "")
+    let .Some(found) = translated else { return .None }
+    if found.dax == "BLANK()" || !found.loss.is_empty() { return .None }
+    let empty = std.text.join(["ISBLANK(${bracket_column(measure)})" for measure in shown], " && ")
+    .Some(Metric {
+        name: "$name order", expression: expr.clone(), entity, data_type: "decimal", format_string: "", hidden: true,
+        written: [Written { dax: "IF($empty, BLANK(), ${found.dax})" }],
+    })
+}
+
+priv fn Export.sort_measures(mut x: Export, visual: Visual) -> Vec<HiddenSort> {
+    let out: Vec<HiddenSort> = []
+    let hidden = values(visual.properties, "hidden_sorts")
+    if hidden.is_empty() || is_unreadable(visual) { return out }
+    let notes = x.approximations.clone()
+    let bindings = x.resolve_bindings(visual)
+    x.approximations = notes
+    let kind = if visual_type(visual, bindings) is .Some(found) { found.name } else { "" }
+    let columns = [binding.name.clone() for binding in bindings if binding.kind == "column"]
+    let is_sorted = bindings.any(|binding| !binding.sort_order.is_empty())
+    if !is_cartesian(kind) || (is_sorted && columns.len() < 2) { return out }
+    let shown: Vec<str> = []
+    for binding in bindings {
+        if binding.kind == "measure" && !has_text(shown, binding.name) { shown.push(binding.name.clone()) }
+    }
+    for sort in hidden {
+        let .Some(metric) = x.sort_measure(shown, build_expression(any_value(sort, "expression"))) else { return out }
+        out.push(HiddenSort { metric, direction: text(sort, "direction", "") })
+    }
+    out
+}
+
+pub fn Export.write_hidden_sorts(mut x: Export, mut view: Presentation) {
+    let taken = x.taken_names()
+    let known = std.BTreeMap.new<str, str>()
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            let visual = view.pages[p].visuals[v].clone()
+            for sort in x.sort_measures(visual) {
+                let metric = sort.metric.clone()
+                let dax = metric.written[0].dax.clone()
+                let name = known.get_cloned(dax) ?? ""
+                if name.is_empty() {
+                    name = metric.name.clone()
+                    if !taken.claim(dv.pycompat.casefold(name)) { name = unused_name(name, mut taken) }
+                    metric.name = name.clone()
+                    x.model.metrics.push(metric)
+                    known.insert(dax, name.clone())
+                }
+                let place = view.pages[p].visuals[v].bindings.len()
+                view.pages[p].visuals[v].bindings.push(Binding {
+                    binding_id: "${visual.visual_id}::order_$place", field_name: name, role: "tooltip",
+                    sort_order: sort.direction.clone(), position: place.to_i64(),
+                })
+            }
+        }
+    }
+}
+
+priv fn loses_sort(document: std.json.Value, visual: Visual) -> bool {
+    if !any_value(visual.properties, "hidden_sorts").is_array() { return false }
+    let hidden = values(visual.properties, "hidden_sorts")
+    let definition = any_value(any_value(any_value(document, "visual"), "query"), "sortDefinition")
+    let written = [text(any_value(any_value(sort, "field"), "Measure"), "Property", "") for sort in values(definition, "sort")]
+    let kept: u64 = 0
+    for binding in visual.bindings {
+        if binding.binding_id.starts_with("${visual.visual_id}::order_") && has_text(written, binding.field_name) { kept += 1 }
+    }
+    hidden.is_empty() || kept < hidden.len()
+}

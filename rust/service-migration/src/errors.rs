@@ -33,6 +33,14 @@ pub fn invalid_migration_input(message: impl Into<String>) -> ServiceError {
     ServiceError::new(message, 422, "INVALID_MIGRATION_INPUT")
 }
 
+pub fn migration_input_error(reason: &str, message: impl Into<String>) -> ServiceError {
+    ServiceError::new(message, 422, format!("MIGRATION_INPUT_{reason}"))
+}
+
+pub fn is_migration_input(code: &str) -> bool {
+    code == "INVALID_MIGRATION_INPUT" || code.starts_with("MIGRATION_INPUT_")
+}
+
 pub fn invalid_migration_source() -> ServiceError {
     invalid_migration_input("The migration input is invalid.")
 }

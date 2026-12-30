@@ -1,5 +1,7 @@
 namespace dv.validate_pbip_output
 
+priv const DECORATIVE_VISUALS: [str; 5] = ["actionButton", "bookmarkNavigator", "pageNavigator", "shape", "textbox"]
+
 @derive(Copy)
 priv struct Tally {
     projections: u64
@@ -10,6 +12,7 @@ priv struct Tally {
 priv struct BindingReport {
     errors: Vec<str>
     expected_empty: Vec<str>
+    has_inventory: bool
 }
 
 priv fn text_at(value: std.json.Value, path: [str]) -> Option<str> {
@@ -26,42 +29,128 @@ priv fn object_at(value: std.json.Value, key: str) -> Option<std.json.Value> {
 priv fn column_target(column: std.json.Value) -> Option<(str, str)> {
     let .Some(entity) = text_at(column, ["Expression", "SourceRef", "Entity"]) else { return .None }
     let .Some(property) = text_at(column, ["Property"]) else { return .None }
-    if entity.is_empty() || property.is_empty() { .None } else { .Some((entity, property)) }
+    if dv.pycompat.strip(entity).is_empty() || dv.pycompat.strip(property).is_empty() { .None } else { .Some((entity, property)) }
 }
 
 priv fn field_target(field: std.json.Value) -> Option<(str, str)> {
-    if object_at(field, "Measure") is .Some(measure) { return column_target(measure) }
-    if object_at(field, "Aggregation") is .Some(aggregation) {
-        let .Some(expression) = object_at(aggregation, "Expression") else { return .None }
-        let .Some(column) = object_at(expression, "Column") else { return .None }
-        return column_target(column)
+    for key in ["Measure", "Column"] {
+        if field.get_view(key) is .Some(reference) { return column_target(reference) }
     }
-    let .Some(column) = object_at(field, "Column") else { return .None }
-    column_target(column)
+    if field.get_view("HierarchyLevel") is .Some(level) {
+        let .Some(name) = text_at(level, ["Level"]) else { return .None }
+        if dv.pycompat.strip(name).is_empty() { return .None }
+        let .Some(expression) = level.get_view("Expression") else { return .None }
+        let .Some(hierarchy) = expression.get_view("Hierarchy") else { return .None }
+        let .Some(source) = hierarchy.get_view("Expression") else { return .None }
+        if source.get_view("PropertyVariationSource") is .Some(variation) { return column_target(variation) }
+        if text_at(source, ["SourceRef", "Entity"]) is .Some(entity) {
+            return if dv.pycompat.strip(entity).is_empty() { .None } else { .Some((entity, name)) }
+        }
+        return field_target(source)
+    }
+    if field.get_view("Expression") is .Some(expression) { return field_target(expression) }
+    let .Object { values, .. } = field else { return .None }
+    if values.len() == 1 { field_target(values.get(0)) } else { .None }
 }
 
-priv fn check_projection(role: str, projection: std.json.Value, objects: std.BTreeSet<str>, mut tally: Tally) {
-    tally.projections += 1
+priv fn check_projection(
+    role: str,
+    projection: std.json.Value,
+    objects: std.BTreeSet<str>,
+    has_inventory: bool,
+    mut tally: Tally,
+) {
     let field = object_at(projection, "field") ?? std.json.Value.Null
     if role == "Series" && field.get_view("Column").is_none() { tally.invalid_series += 1 }
-    let .Some(target) = field_target(field) else { return }
+    let .Some(target) = field_target(field) else {
+        tally.broken += 1
+        return
+    }
+    tally.projections += 1
+    if !has_inventory { return }
     if !objects.contains("${target.0}.${dv.pycompat.lower(target.1)}") { tally.broken += 1 }
 }
 
-priv fn check_visual(visual: std.json.Value, objects: std.BTreeSet<str>, mut tally: Tally) {
+priv fn check_visual(visual: std.json.Value, objects: std.BTreeSet<str>, has_inventory: bool, mut tally: Tally) {
     let .Some(query) = object_at(visual, "query") else { return }
     let .Some(.Object { keys, values }) = query.get_view("queryState") else { return }
     for i in 0..keys.len() {
         let role = keys.get(i).clone()
         let .Some(.List { items }) = values.get(i).get_view("projections") else { continue }
-        for j in 0..items.len() { check_projection(role, items.get(j), objects, mut tally) }
+        for j in 0..items.len() { check_projection(role, items.get(j), objects, has_inventory, mut tally) }
     }
 }
 
+priv fn reference_key(reference: std.json.Value, sources: std.json.Value) -> Option<str> {
+    let .Some(property) = text_at(reference, ["Property"]) else { return .None }
+    let .Some(expression) = reference.get_view("Expression") else { return .None }
+    let .Some(source) = expression.get_view("SourceRef") else { return .None }
+    if source.get_view("Schema").is_some() { return .None }
+    let name = dv.pycompat.lower(property)
+    if text_at(source, ["Entity"]) is .Some(entity) { return .Some("$entity.$name") }
+    let .Some(alias) = text_at(source, ["Source"]) else { return .None }
+    let .List { items } = sources else { return .None }
+    for i in 0..items.len() {
+        if text_at(items.get(i), ["Name"]) != .Some(alias.clone()) { continue }
+        let .Some(entity) = text_at(items.get(i), ["Entity"]) else { return .None }
+        return .Some("$entity.$name")
+    }
+    .None
+}
+
+priv fn missing_references(
+    node: std.json.Value,
+    sources: std.json.Value,
+    objects: std.BTreeSet<str>,
+    mut missing: std.BTreeSet<str>,
+) {
+    if node is .List { items } {
+        for i in 0..items.len() { missing_references(items.get(i), sources, objects, mut missing) }
+    }
+    let .Object { keys, values } = node else { return }
+    let scope = if node.get_view("From") is .Some(own) { own.to_owned() } else { sources.clone() }
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        if key == "Column" || key == "Measure" {
+            if reference_key(values.get(i), scope) is .Some(target) {
+                if !objects.contains(target) { let _ = missing.insert(target) }
+            }
+        }
+        missing_references(values.get(i), scope, objects, mut missing)
+    }
+}
+
+priv fn missing_outside_projections(document: std.json.Value, visual: std.json.Value, objects: std.BTreeSet<str>) -> u64 {
+    let missing = std.BTreeSet.new<str>()
+    if visual is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i).clone() != "query" { missing_references(values.get(i), .Null, objects, mut missing) }
+        }
+    }
+    let query = object_at(visual, "query") ?? std.json.Value.Null
+    if query.get_view("sortDefinition") is .Some(sort) { missing_references(sort, .Null, objects, mut missing) }
+    if document.get_view("filterConfig") is .Some(filters) { missing_references(filters, .Null, objects, mut missing) }
+    missing.len()
+}
+
+priv fn has_picture(visual: std.json.Value) -> bool {
+    if (text_at(visual, ["visualType"]) ?? "") != "image" { return false }
+    let objects = object_at(visual, "objects") ?? std.json.Value.Null
+    for place in [("general", "imageUrl"), ("image", "imageUrl"), ("image", "sourceFile")] {
+        let .Some(.List { items }) = objects.get_view(place.0) else { continue }
+        if items.len() == 0 { continue }
+        let properties = object_at(items.get(0), "properties") ?? std.json.Value.Null
+        if properties.get_view(place.1) is .Some(source) {
+            if !source.is_null() { return true }
+        }
+    }
+    false
+}
+
 priv fn check_bindings(project: Project, pages: Vec<Page>) -> BindingReport {
-    let report = BindingReport { errors: [], expected_empty: [] }
     let objects = model_objects(project.semantic_model)
-    if objects.is_empty() { return report }
+    let has_inventory = !objects.is_empty()
+    let report = BindingReport { errors: [], expected_empty: [], has_inventory }
     let allowed: std.BTreeSet<str> = std.BTreeSet.new<str>()
     if project.expected_empty_pages is .Some(names) {
         for name in names { let _ = allowed.insert(name.clone()) }
@@ -75,10 +164,11 @@ priv fn check_bindings(project: Project, pages: Vec<Page>) -> BindingReport {
             let .Some(document) = embedded_json(snapshot.content) else { continue }
             if !document.is_object() { continue }
             let visual = object_at(document, "visual") ?? std.json.Value.Null
-            if (text_at(visual, ["visualType"]) ?? "") == "textbox" { continue }
+            if DECORATIVE_VISUALS.any(|kind| kind == (text_at(visual, ["visualType"]) ?? "")) { continue }
             tally.projections = 0
-            check_visual(visual, objects, mut tally)
-            if tally.projections > 0 { continue }
+            check_visual(visual, objects, has_inventory, mut tally)
+            if has_inventory { tally.broken += missing_outside_projections(document, visual, objects) }
+            if tally.projections > 0 || has_picture(visual) { continue }
             if page.display_name.is_empty() || !allowed.contains(page.normalized_display_name) {
                 empty += 1
             } else if !report.expected_empty.contains(page.display_name) {

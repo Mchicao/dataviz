@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useMemo, useState } from 'react';
 import type { ParameterDomain, ParameterValue, Scalar } from '../../runtime/types';
 import type { VisualProps } from './types';
-import { columnForRef, datePartText, getRole, scalarForRef } from './data';
+import { columnForRef, datePartText, formatAxisValue, formatScalar, getRole, roleFormat, scalarForRef } from './data';
 import { ENCODED_OPTION_PREFIX, encodedOperands, readableSelection, savedSelection, slicerOptionId, slicerValuesId } from './slicerIds';
 import { NumberRange, SlicerButtons, SlicerDropdown, SlicerList } from './SlicerStyles';
 import { tr } from '../../uiText';
@@ -28,7 +28,7 @@ function slicerRangeId(from: string, to: string): string {
 }
 
 function slicerMode(values: string[], ranged: boolean): SlicerMode {
-  if (ranged && values.length > 1 && values.every((value) => ISO_DATE.test(value))) {return 'date';}
+  if (ranged && values.length && values.every((value) => ISO_DATE.test(value))) {return 'date';}
   if (values.length <= COMPACT_SELECT_LIMIT) {return 'select';}
   if (values.every((value) => ISO_DATE.test(value))) {return 'date';}
   return 'search';
@@ -116,11 +116,81 @@ function ParameterControl({ title, current, domain, onChange }: {
   return <label className="dv-slicer" aria-label={title}><span title={title}>{title}</span>{control}</label>;
 }
 
-export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue: storedValue = '', onFilterChange, onParameterChange }) => {
+function useSlicerWindow(paging: VisualProps['paging'], ref: string, initial: Scalar[], range: boolean, title: string) {
+  const [page, setPage] = useState<{ first: object; values: Scalar[]; offset: number; more: boolean; term: string }>();
+  const [search, setSearch] = useState('');
+  const [status, setStatus] = useState<'loading' | 'error'>();
+  const active = React.useRef<AbortController | null>(null);
+  const partial = paging?.hasMore ?? (paging && paging.first.slicer_mode !== 'range' && initial.length === paging.spec.query?.limit);
+  const select = paging?.spec.query?.select;
+  const expression: { kind?: string; data_type?: string } | undefined = Array.isArray(select) ? select[0]?.expression : undefined;
+  const sample = initial.find((value) => value !== null);
+  const remote = Boolean(partial && !range && expression?.kind === 'field_ref' && typeof sample === 'string'
+    && !/^\d{4}-\d{2}-\d{2}(?:T|$)/.test(sample) && !['decimal', 'number', 'integer'].includes(expression.data_type ?? ''));
+  const term = remote ? search.trim() : '';
+  const current = page?.first === paging?.first && page?.term === term ? page : undefined;
+  const values = current?.values ?? (term ? [] : initial);
+  const offset = current?.offset ?? 0;
+  const more = current?.more ?? (!term && partial);
+  const size = Math.min(paging?.limit ?? 200, initial.length, 200);
+  const load = (start: number) => {
+    if (!paging) {return;}
+    const { first, spec } = paging;
+    const controller = new AbortController();
+    active.current?.abort();
+    active.current = controller;
+    setStatus('loading');
+    const filters = Array.isArray(spec.query?.filters) ? spec.query.filters : [];
+    const request = range ? { ...spec, selection_mode: 'range' as const }
+      : { ...spec, query: { ...spec.query, limit: size,
+        ...(term && { filters: [...filters, { expression, op: 'contains', values: [term] }] }) } };
+    void paging.load(request, start, controller.signal).then(({ data, hasMore }) => {
+      if (controller.signal.aborted) {return;}
+      const next = columnForRef(ref, data[ref]);
+      if (range && data.slicer_mode !== 'range') {setStatus('error'); return;}
+      setPage({ first, values: next, offset: start, more: hasMore, term });
+      setStatus(undefined);
+    }).catch(() => {if (!controller.signal.aborted) {setStatus('error');}});
+  };
+  const legacy = range && paging && paging.first.slicer_mode !== 'range' && more;
+  useEffect(() => {
+    setStatus(term ? 'loading' : undefined);
+    if (legacy) {load(0);}
+    const timer = term ? window.setTimeout(() => load(0), 300) : undefined;
+    return () => {window.clearTimeout(timer); active.current?.abort();};
+  }, [paging?.first, legacy, term]);
+  const busy = status === 'loading';
+  const label = tr('Buscar en todos los valores', 'Search all values');
+  const navigation = paging && (remote || more || offset > 0) && (
+    <div>
+      {remote && <input className="dv-slicer-search" aria-label={`${title}. ${label}`} placeholder={label} type="search"
+        value={search} onChange={(event) => {
+          const next = event.currentTarget.value;
+          if (next.trim() !== term) {setPage(undefined);}
+          setSearch(next);
+        }} />}
+      {busy && <span role="status">{tr('Cargando…', 'Loading…')}</span>}
+      {term && current && !values.length && <span role="status">{tr('Sin resultados', 'No matches')}</span>}
+      {status === 'error' && <span role="alert">{tr('Error al cargar valores', 'Failed to load values')}</span>}
+      {offset > 0 && <button disabled={busy} type="button" onClick={() => load(Math.max(0, offset - size))}>{tr('Anteriores', 'Previous')}</button>}
+      {more && <button disabled={busy} type="button" onClick={() => load(range ? 0 : offset + values.length)}>
+        {range ? tr('Cargar límites', 'Load bounds') : tr('Más valores', 'More values')}
+      </button>}
+    </div>
+  );
+  return { values, navigation, remote };
+}
+
+export const SlicerVisual: React.FC<VisualProps> = ({ visual, paging, filterValue: storedValue = '', onFilterChange, onParameterChange }) => {
   const filterValue = readableSelection(storedValue);
   const title = displayTitle(visual.title, visual.name);
   const role = getRole(visual, ['filter_target', 'value']);
-  const values = role ? columnForRef(role.ref, role.data) : [];
+  const initial = role ? columnForRef(role.ref, role.data) : [];
+  const style = visual.slicer_style;
+  const declaredMode = visual.selection_mode;
+  const range = style === 'range' || declaredMode === 'range' || (!style && !declaredMode && initial.length > COMPACT_SELECT_LIMIT
+    && initial.every((value) => value === null || ISO_DATE.test(String(value))));
+  const { values, navigation, remote } = useSlicerWindow(role?.ref.startsWith('field:') ? paging : undefined, role?.ref ?? '', initial, range, title);
   const parameterValue = role?.ref.startsWith('parameter:')
     ? scalarForRef(role.ref, role.data)
     : null;
@@ -129,6 +199,11 @@ export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue: store
     () => new Map(values.flatMap((value) => value === null ? [] : [[slicerOptionId(value), value] as const])),
     [values],
   );
+  const shown = visual.roles.label;
+  const details = shown && new Map(initial.map((value, row) => {
+    const amount = columnForRef(shown.ref, shown.data)[row] ?? null;
+    return [value, typeof amount === 'number' ? formatAxisValue(amount, roleFormat(visual, shown.ref) ?? '#,##0.##') : formatScalar(amount)];
+  }));
   const options = useMemo(() => {
     const byLabel = new Map<string, string>();
     for (const [id, value] of operands) {
@@ -140,9 +215,8 @@ export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue: store
     return byLabel;
   }, [operands, role?.ref, visual.labels]);
   const labels = useMemo(() => [...options.keys()], [options]);
-  const declaredMode = visual.selection_mode;
   const ranged = declaredMode === undefined || declaredMode === 'range';
-  const mode = slicerMode(labels, declaredMode === 'range');
+  const mode = slicerMode(labels, range);
   const enabled = Boolean(onFilterChange && role?.ref.startsWith('field:'));
   const savedRange = mode === 'date' && ranged ? saved?.range : undefined;
   const effectiveValue = saved
@@ -176,15 +250,18 @@ export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue: store
     ? undefined
     : tr('Este parámetro es de solo lectura.', 'This parameter is read-only.');
 
+  if (range && navigation) {return navigation;}
   if (role?.ref.startsWith('field:') && visual.roles.value?.ref.startsWith('parameter:')) {
     const selected = new Set(columnForRef(visual.roles.value.ref, visual.roles.value.data));
     return (
       <fieldset className="dv-slicer-list" disabled={!enabled} style={{ boxSizing: 'border-box', margin: 0, maxHeight: '100%', minWidth: 0, overflow: 'auto' }}>
         <legend>{title}</legend>
+        {navigation}
         {[...options].map(([label, id]) => (
-          <label key={id} style={{ display: 'block' }}>
+          <label className="dv-slicer-option" key={id} title={label}>
             <input checked={selected.has(operands.get(id) ?? null)} type="checkbox"
-              onChange={() => onFilterChange?.(visual, id, operands.get(id) ?? null)} /> {label}
+              onChange={() => onFilterChange?.(visual, id, operands.get(id) ?? null)} />
+            <span>{label}</span>
           </label>
         ))}
       </fieldset>
@@ -198,8 +275,8 @@ export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue: store
       onChange={onParameterChange && ((value) => onParameterChange(visual, value))} title={title} />;
   }
 
-  const style = visual.slicer_style;
-  const numbers = style === 'range' ? [...operands.values()].filter((value) => typeof value === 'number') : [];
+  const numbers = range ? [...operands.values()].flatMap((value) =>
+    typeof value === 'number' || (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) ? [Number(value)] : []) : [];
   const kept = note || (several ? unlisted : '');
   const cleared = kept && <ClearSaved enabled={enabled} note={kept} onClear={() => onFilterChange?.(visual, '', null)} text={`${kept} ✕`} />;
   if (numbers.length > 0 && numbers.length === operands.size) {
@@ -213,14 +290,14 @@ export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue: store
       </NumberRange>
     );
   }
-  if (style === 'list' || style === 'buttons' || (style === 'dropdown' && declaredMode === 'multi')) {
+  if (navigation || style === 'list' || style === 'buttons' || (style === 'dropdown' && declaredMode === 'multi')) {
     const chosen = saved ? [] : encodedOperands(effectiveValue);
     const known = new Map([...operands, ...chosen.map((value) => [slicerOptionId(value), value] as const)]);
     const labelOf = new Map([...options].map(([label, id]) => [id, label]));
     const Choices = style === 'list' ? SlicerList : style === 'buttons' ? SlicerButtons : SlicerDropdown;
     return (
-      <Choices enabled={enabled} multi={declaredMode === 'multi'} selected={new Set(chosen.map(slicerOptionId))} title={title}
-        items={[...known].map(([id, value]) => ({ id, label: (labelOf.get(id) ?? String(value)).replace(MIDNIGHT, '') }))}
+      <Choices navigation={navigation} remote={remote} enabled={enabled} multi={declaredMode === 'multi'} selected={new Set(chosen.map(slicerOptionId))} title={title}
+        items={[...known].map(([id, value]) => ({ detail: details?.get(value), id, label: (labelOf.get(id) ?? visual.labels?.[String(value)] ?? String(value)).replace(MIDNIGHT, '') }))}
         onChoose={(ids) => {
           const values = ids.flatMap((id) => known.get(id) ?? []);
           if (values.length > 1) {onFilterChange?.(visual, slicerValuesId(values), { in: values });}

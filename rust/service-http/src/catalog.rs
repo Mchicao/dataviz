@@ -77,7 +77,8 @@ impl Context {
                 .filter(|s| !s.is_empty());
             let mut payload =
                 json!({"source_key":source,"source_name":name,"display_name":display});
-            if source_key(&p.tenant_id, self.project(), &p.id, source)? {
+            let own_upload = source_key(&p.tenant_id, self.project(), &p.id, source)?;
+            if own_upload {
                 payload["source_actor_id"] = json!(p.id);
             }
             let (job, created) = store
@@ -93,7 +94,7 @@ impl Context {
                 .await?;
             if job.tenant_id != p.tenant_id
                 || job.project_id != self.project()
-                || job.version_id != self.version()
+                || (job.version_id != self.version() && (created || !own_upload))
             {
                 return Err(denied());
             }

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 import React from 'react';
 import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
@@ -34,5 +36,33 @@ describe('CartesianVisual — labels beside horizontal bars', () => {
       const width = (label.textContent ?? '').length * Number(label.getAttribute('font-size')) * 0.55;
       expect(Number(label.getAttribute('x')) + width).toBeLessThanOrEqual(chartWidth);
     }
+  });
+
+  it('hides the labels of a bar that brings its own label field', () => {
+    const base = barVisual();
+    const labelled = { ...base, roles: { ...base.roles, label: { data: ['high', 'low', 'mid'], ref: 'field:Grade' } } } as InterpretedVisual;
+    const shown = (visual: InterpretedVisual) => {
+      const { container } = render(<CartesianVisual variant="bar" visual={visual} />);
+      return [...container.querySelectorAll('text')].map((node) => node.textContent).filter((text) => ['high', 'low', 'mid'].includes(text ?? ''));
+    };
+    expect(shown(labelled)).toHaveLength(3);
+    expect(shown({ ...labelled, properties: { show_data_labels: false } })).toEqual([]);
+  });
+});
+
+describe('chart titles the author hides', () => {
+  it.each([
+    ['dv-visual', 'src/report/report.css'],
+    ['dv-editable-visual', 'src/authoring/canvasVisuals.css'],
+  ])('disappear inside %s', (className, stylesheet) => {
+    const { container } = render(<>
+      <style>{readFileSync(stylesheet, 'utf8')}</style>
+      {['true', 'false'].map((shown) => (
+        <div className={className} data-show-title={shown} key={shown}>
+          <CartesianVisual variant="bar" visual={barVisual()} />
+        </div>
+      ))}
+    </>);
+    expect([...container.querySelectorAll('h3')].map((title) => getComputedStyle(title).display)).toEqual(['flex', 'none']);
   });
 });

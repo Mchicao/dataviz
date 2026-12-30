@@ -28,6 +28,8 @@ test "filter and highlight actions reach the sheets they name" {
     let elsewhere = compile(action_request("{'command':'tsc:tsl-filter','command_target':'Missing'}")?)?
     assert notice(elsewhere, "action") == FILTER_ACTION
     assert applied(elsewhere, "filter").is_empty()
+    assert shown(elsewhere, "interaction_pages/0/cross_filters/0/behavior") == "'none'"
+    assert shown(elsewhere, "interaction_pages/0/cross_filters/0/target_visual_ids") == "[]"
     let brushed = compile(action_request("{'command':'tsc:brush','command_field_captions':'Area'}")?)?
     assert notice(brushed, "action") == ""
     assert applied(brushed, "highlight").len() == 1
@@ -38,6 +40,93 @@ test "filter and highlight actions reach the sheets they name" {
     assert applied(unknown, "highlight").is_empty()
     let unplaced = compile(action_request("{'command':'tsc:tsl-filter','source_worksheet':'Gone'}")?)?
     assert notice(unplaced, "action") == UNPLACED_ACTION
+}
+
+test "filter actions say when their fields or clearing are lost" {
+    let cases: Vec<(str, str, u64)> = [
+        ("{'command_special_fields':'all'}", "", 1),
+        ("{'command_field_captions':'Area'}", "", 1),
+        ("{'command_field_captions':'City'}", FIELDS_ACTION, 0),
+        ("{'command_field_captions':'Area,City'}", FIELDS_ACTION, 0),
+        ("{'command_special_fields':'dates'}", FIELDS_ACTION, 0),
+        ("{'auto_clear':true}", "", 1),
+        ("{'auto_clear':false}", CLEARED_ACTION, 1),
+        ("{'activation':'on-hover'}", CLICKED_ACTION, 1),
+    ]
+    for item in cases {
+        let output = compile(action_request(merged("{'command':'tsc:tsl-filter'}", item.0)?)?)?
+        assert notice(output, "action") == item.1
+        assert applied(output, "filter").len() == item.2
+    }
+    let brushed = compile(action_request("{'command':'tsc:brush','activation':'on-hover'}")?)?
+    assert notice(brushed, "action") == CLICKED_ACTION
+    assert applied(brushed, "highlight").len() == 1
+}
+
+priv fn excluding(sheet: str, exclude: str) -> u64 fails { Fail } {
+    let input = action_request("{'command':'tsc:tsl-filter','command_exclude':'$exclude'}")?
+    change(mut input, "worksheets/1/name", text_json(sheet))
+    change(mut input, "dashboards/0/zones/1/name", text_json(sheet))
+    applied(compile(input)?, "filter").len()
+}
+
+test "excluded sheets keep their commas and spaces" {
+    for sheet in ["Other", "Sales, by month", " Other "] {
+        assert excluding(sheet, sheet)? == 0
+        assert excluding(sheet, "First,$sheet,Last")? == 0
+        assert excluding(sheet, "Sales,Else")? == 1
+    }
+}
+
+test "a filter action on a page with one sheet has no rule" {
+    let input = action_request("{'command':'tsc:tsl-filter'}")?
+    assert shown(compile(input)?, "interaction_pages/0/cross_filters/0/target_visual_ids") == "['Dash::Other']"
+    let first = look(input, "dashboards/0/zones/0")
+    change(mut input, "dashboards/0/zones", list_json([first]))
+    assert shown(compile(input)?, "interaction_pages/0/cross_filters") == "[]"
+    let excluded = compile(action_request("{'command':'tsc:tsl-filter','command_exclude':'Other'}")?)?
+    assert every(excluded, "interaction_pages/0/cross_filters").len() == 1
+    assert shown(excluded, "interaction_pages/0/cross_filters/0/target_visual_ids") == "[]"
+    assert shown(excluded, "interaction_pages/0/cross_filters/0/behavior") == "'none'"
+}
+
+test "unsupported filters leave only explicit targets active" {
+    let mixed = action_request("{'command':'tsc:tsl-filter','command_field_captions':'City'}")?
+    let third = look(mixed, "worksheets/1")
+    change(mut third, "name", text_json("Third"))
+    change(mut mixed, "worksheets/+", third)
+    change(mut mixed, "dashboards/0/zones/+", object_json([("name", text_json("Third")), ("attributes", tag(PLACED)?)]))
+    let valid = look(action_request("{'command':'tsc:tsl-filter','command_target':'Other'}")?, "actions/0")
+    change(mut valid, "name", text_json("[Action2]"))
+    change(mut mixed, "actions/+", valid)
+    let combined = every(compile(mixed)?, "interaction_pages/0/cross_filters")
+    assert combined.len() == 2
+    assert shown(combined[0], "source_visual_id") == "'Dash::Sheet'"
+    assert shown(combined[0], "behavior") == "'none'"
+    assert shown(combined[0], "target_visual_ids") == "[]"
+    assert shown(combined[1], "source_visual_id") == "'Dash::Sheet'"
+    assert shown(combined[1], "behavior") == "'filter'"
+    assert shown(combined[1], "target_visual_ids") == "['Dash::Other']"
+}
+
+priv fn controlled(input: std.json.Value, control: str) -> str fails { Fail } {
+    let changed = input.clone()
+    change(mut changed, "dashboards/0/attributes", tag("{'controls':[$control]}")?)
+    let output = compile(changed)?
+    let edges = [text_at(item, "target") ?? "" for item in every(output, "interactions") if is_text_at(item, "source", "Dash::control_0")]
+    let targets = shown(output, "interaction_pages/0/filters/0/target_visual_ids")
+    if shown(object_json([("edges", text_list(edges))]), "edges") == targets { targets } else { "different targets" }
+}
+
+test "a control only filters the sheets that have its filter" {
+    let input = action_request("{'command':'tsc:brush'}")?
+    change_text(mut input, "worksheets/1/filters", "[]")?
+    assert controlled(input, "{'field':'Region'}")? == "['Dash::Sheet']"
+    for control in ["{'parameter':'Zone'}", "{'field':'Sales'}", "{'field':'Region','set_parameter':'Chosen'}"] {
+        assert controlled(input, control)? == "['Dash::Sheet','Dash::Other']"
+    }
+    change_text(mut input, "worksheets/1/filters", "[0]")?
+    assert controlled(input, "{'field':'Region'}")? == "['Dash::Sheet','Dash::Other']"
 }
 
 priv fn opened(link: str) -> std.json.Value fails { Fail } {
@@ -73,7 +162,8 @@ test "parameter actions read the selected mark" {
     assert shown(applied(total, "set_parameter")[0], "values/2/1") == "'measure:Sales'"
     for item in [("[ds].[avg:Sales:qk]", "{}"), ("[other].[none:Region:nk]", "{}"), ("[ds].[none:City:nk]", "{}"), ("[ds].[none:Region:nk]", "{'aggregation':'count'}"), ("[ds].[none:Region:nk]", "{'activation':'on-hover'}")] {
         let kept = parameter_change(item.0, item.1)?
-        assert notice(kept, "action") != ""
+        let reason = if item.1.contains("activation") { HOVER_ACTION } else { PARAMETER_ACTION }
+        assert notice(kept, "action") == reason
         assert applied(kept, "set_parameter").is_empty()
     }
 }
@@ -85,9 +175,15 @@ test "set actions read the selected mark" {
     let action = applied(output, "set_members")[0].clone()
     assert shown(action, "data_role") == "'parameter:Chosen'"
     assert shown(action, "values/2/1") == "'field:Region'"
-    let kept = compile(action_request(base.replace("exclude-all", "include-all"))?)?
-    assert notice(kept, "action") == SET_ACTION
-    assert applied(kept, "set_members").is_empty()
+    assert shown(action, "values/3/1") == "'assign'"
+    assert shown(action, "values/4/1") == "'exclude-all'"
+    for lost in [base.replace("exclude-all", "include-all"), base.replace("[ds]", "[other]")] {
+        let input = action_request(lost)?
+        change_text(mut input, "datasources/+", OTHER)?
+        let kept = compile(input)?
+        assert notice(kept, "action") == SET_ACTION
+        assert applied(kept, "set_members").is_empty()
+    }
 }
 
 priv fn add_dashboard(mut input: std.json.Value, name: str, zones: str) fails { Fail } {

@@ -15,7 +15,7 @@ pub fn TableauLimits.validate(limits: TableauLimits) fails { dv.service_core.Ser
 }
 
 priv fn read_workbook(path: str) -> str needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
-    try { std.sys.Fs.read_text(path)? } catch { _ => fail invalid_migration_input("The Tableau workbook must be UTF-8 XML.") }
+    try { std.sys.Fs.read_text(path)? } catch { _ => fail migration_input_error("ENCODING", "The Tableau workbook must be UTF-8 XML.") }
 }
 
 priv fn total_cells(datasets: std.BTreeMap<str, MaterializedDataset>) -> u64 {
@@ -81,7 +81,8 @@ pub fn handle_tableau(run: JobRun, limits: TableauLimits) -> JobCompletion
     let results = mark_live_visuals(materialize_visuals(split.executable, counted.semantic_model, datasets)?, split.live)?
     results = with_diagnostics(results, missing_data(workbook, package.data_root, document, datasets))
     results = with_row_limits(results, items_of(results, "row_limited"))
-    results = report_omitted_columns(datasets, report_unmigrated(compilation.capability_report, titles, results))
+    results = report_unformatted(document, counted.semantic_model, titles, report_unmigrated(compilation.capability_report, titles, results))
+    results = report_omitted_columns(datasets, results)
     results = report_unrecognized(document, with_diagnostics(with_diagnostics(results, counted.warnings), kept.warnings))
     let filtered = report_ignored_filters(filters, datasets, compilation.capability_report, results)
     let serving = serving_metadata(document, datasets)
@@ -100,6 +101,8 @@ pub fn handle_tableau(run: JobRun, limits: TableauLimits) -> JobCompletion
         "not_generated_row_level_security"
     } else if total_cells(datasets) > MAX_EXPORT_CELLS {
         "not_generated_large_data"
+    } else if job.job_type != JOB_TYPE_TABLEAU_TO_PBIP {
+        "not_requested"
     } else {
         "generated"
     }
@@ -107,40 +110,38 @@ pub fn handle_tableau(run: JobRun, limits: TableauLimits) -> JobCompletion
     let reported_results = detached.results.clone()
     let project: Vec<PbipFile> = []
     if export_status == "generated" {
-        project = PbipProjectBuilder.build_project(PbipProjectRequest {
+        let version = ExportedVersion {
             semantic_model: detached.semantic_model.clone(),
-            datasets: datasets.clone(),
-            origin: "tableau",
             presentation: detached.presentation.clone(),
             interaction: detached.interaction.clone(),
+            render_plan: counted.render_plan.clone(),
+            datasets: datasets.clone(),
             display_name,
-            relationship_strategy: tableau_relationship_strategy(document, datasets),
-        }) catch {
+        }
+        let built = build_version(version, "tableau", tableau_relationship_strategy(document, datasets), titles, .Migration) catch {
             problem => {
-                if problem.code != "INVALID_MIGRATION_INPUT" { fail problem }
+                if !is_migration_input(problem.code) { fail problem }
                 export_status = "not_generated_unsupported"
-                []
+                BuiltProject { files: [], changes: [not_migrated(EXPORT_REFUSED)] }
             }
         }
-        reported_results = if export_status == "generated" {
-            report_unexported(detached.semantic_model, detached.presentation, reported_results)
-        } else {
-            with_diagnostics(reported_results, [not_migrated(EXPORT_REFUSED)])
-        }
+        project = built.files.clone()
+        reported_results = with_diagnostics(reported_results, built.changes)
     }
     let warnings = lasting(items_of(reported_results, "diagnostics"))
     let credential_scan = imported.report.to_value()
     let files: Vec<StagedFile> = [
-        StagedFile { path: "neutral/source_ast.json", content: document.to_json()? },
-        StagedFile { path: "neutral/semantic_model.json", content: sorted_json(detached.semantic_model, CONTRACT_JSON)? },
-        StagedFile { path: "neutral/capability_report.json", content: sorted_json(filtered.capability_report, CONTRACT_JSON)? },
-        StagedFile { path: "neutral/presentation_ir.json", content: sorted_json(detached.presentation, CONTRACT_JSON)? },
-        StagedFile { path: "neutral/interaction_ir.json", content: sorted_json(detached.interaction, CONTRACT_JSON)? },
-        StagedFile { path: "neutral/render_plan.json", content: sorted_json(counted.render_plan, ASCII_JSON)? },
-        StagedFile { path: "neutral/runtime_results.json", content: sorted_json(reported_results, ASCII_JSON)? },
-        StagedFile { path: "neutral/security_scan.json", content: sorted_json(credential_scan, ASCII_JSON)? },
+        staged_text("neutral/source_ast.json", document.to_json()?),
+        staged_text("neutral/semantic_model.json", sorted_json(detached.semantic_model, CONTRACT_JSON)?),
+        staged_text("neutral/capability_report.json", sorted_json(filtered.capability_report, CONTRACT_JSON)?),
+        staged_text("neutral/presentation_ir.json", sorted_json(detached.presentation, CONTRACT_JSON)?),
+        staged_text("neutral/interaction_ir.json", sorted_json(detached.interaction, CONTRACT_JSON)?),
+        staged_text("neutral/render_plan.json", sorted_json(counted.render_plan, ASCII_JSON)?),
+        staged_text("neutral/runtime_results.json", sorted_json(reported_results, ASCII_JSON)?),
+        staged_text("neutral/security_scan.json", sorted_json(credential_scan, ASCII_JSON)?),
     ]
-    for file in project { files.push(StagedFile { path: "pbip/${file.relative_path}", content: file.content.clone() }) }
+    for file in project { files.push(staged_text("pbip/${file.relative_path}", file.content)) }
+    for file in exported_images(project, images) { files.push(StagedFile { path: "pbip/${file.path}", content: file.content.clone() }) }
     let keys = stage_artifacts(job, files)?
     CheckpointWriter.checkpoint(run, staged_step(keys.len()))?
     let result = Members.new()

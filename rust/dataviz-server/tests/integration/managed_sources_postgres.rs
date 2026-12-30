@@ -3,14 +3,16 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use dataviz_server::{
-    adapters::FreshnessJobStore,
+    adapters::{FreshnessJobStore, ManagedTabularImportExecutor, PostgresStoreAdapter},
+    managed_sources::managed_service,
     runtime::build_runtime,
     settings::{S3Settings, ServiceSettings},
     web,
 };
 use dataviz_service_catalog::blank_project_triple;
 use dataviz_service_core::{
-    MemoryObjects, Principal, Project, Scope, ServiceResult, Tenant, Version,
+    MemoryObjects, Permission, Principal, Project, Scope, ServiceError, ServiceResult, Tenant,
+    TenantTransaction, Version,
 };
 use dataviz_service_http::{
     ImportAuthorization, PreparationResult, TabularImport, TokenVerifier, build_router,
@@ -21,15 +23,18 @@ use dataviz_service_migration::{
     dataset::{DatasetColumn, MaterializedDataset},
 };
 use dataviz_service_sources::{
-    InsertRunOutcome, MissedRunPolicy, PgTabularRefreshRepository, RunFailure,
-    TabularRefreshRepository, TabularRefreshRun, TabularRefreshRunStatus, TabularRefreshSchedule,
-    refresh_run_id,
+    AlwaysAuthorized, AuthorizeGuard, Authorizer, CancelGuard, CredentialRef, ImportFinalizer,
+    InsertRunOutcome, MissedRunPolicy, NeverCancelled, PgTabularRefreshRepository, PhysicalField,
+    PhysicalType, PostgresConfig, PostgresImportParams, PostgresSourceProfile, PrincipalResolver,
+    ResourceRef, RunFailure, SourceDirectory, TabularRefreshRepository, TabularRefreshRun,
+    TabularRefreshRunStatus, TabularRefreshRunner, TabularRefreshSchedule, TypedTable,
+    import_idempotency_key, refresh_run_id,
 };
 use dataviz_service_store::{JobRequest, Materialization, PostgresStore, StoreOptions};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -570,6 +575,57 @@ fn pending_run(schedule: &TabularRefreshSchedule, now: DateTime<Utc>) -> Tabular
     }
 }
 
+async fn fail_a_run(
+    repository: &PgTabularRefreshRepository,
+    schedule: &TabularRefreshSchedule,
+    minutes: i64,
+    now: DateTime<Utc>,
+) -> TestResult {
+    let tenant = schedule.tenant_id.as_str();
+    let mut due = schedule.clone();
+    due.next_due_at += TimeDelta::minutes(minutes);
+    repository.insert_run(&pending_run(&due, now)).await?;
+    let (run, lease) = repository
+        .claim_run(tenant, now, 60)
+        .await?
+        .ok_or("failing run was not claimed")?;
+    let failure = RunFailure {
+        code: "SOURCE_UNAVAILABLE",
+        message: "stopped",
+        retryable: false,
+        now,
+    };
+    assert!(
+        repository
+            .fail_run(tenant, &run.id, &lease, failure)
+            .await?
+    );
+    let failed = repository
+        .get_schedule(tenant, &schedule.id)
+        .await?
+        .ok_or("schedule was not stored")?;
+    assert_eq!(
+        failed.last_failure_code.as_deref(),
+        Some("SOURCE_UNAVAILABLE")
+    );
+    Ok(())
+}
+
+async fn assert_failure_is_cleared(
+    repository: &PgTabularRefreshRepository,
+    schedule: &TabularRefreshSchedule,
+) -> TestResult {
+    let stored = repository
+        .get_schedule(&schedule.tenant_id, &schedule.id)
+        .await?
+        .ok_or("schedule was not stored")?;
+    assert_eq!(stored.last_success_rows, Some(42));
+    assert!(stored.last_failure_at.is_none());
+    assert!(stored.last_failure_code.is_none());
+    assert!(stored.last_failure_message.is_none());
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn refresh_runs_lease_retry_and_complete() -> TestResult {
@@ -635,6 +691,28 @@ async fn refresh_runs_lease_retry_and_complete() -> TestResult {
     assert_eq!(runs[0].source_rows, Some(42));
     let schedules = repository.list_schedules(tenant, None, 10).await?;
     assert_eq!(schedules[0].last_success_rows, Some(42));
+
+    fail_a_run(&repository, &schedule, 1, retry_at).await?;
+    let mut due = schedule.clone();
+    due.next_due_at += TimeDelta::minutes(2);
+    repository.insert_run(&pending_run(&due, now)).await?;
+    let (recovered, lease) = repository
+        .claim_run(tenant, retry_at, 60)
+        .await?
+        .ok_or("recovering run was not claimed")?;
+    assert!(
+        repository
+            .complete_run(
+                tenant,
+                &recovered.id,
+                &lease,
+                retry_at,
+                &seed.version,
+                Some(42)
+            )
+            .await?
+    );
+    assert_failure_is_cleared(&repository, &schedule).await?;
     store.close().await;
     seed.owner.close().await;
     Ok(())
@@ -650,6 +728,7 @@ async fn a_lagging_worker_clock_keeps_its_lease_until_the_import_commits() -> Te
     let lagging = Utc::now().with_nanosecond(0).ok_or("invalid time")? - TimeDelta::hours(2);
     let schedule = refresh_schedule(tenant, &seed.project, lagging);
     repository.upsert_schedule(&schedule).await?;
+    fail_a_run(&repository, &schedule, -1, Utc::now()).await?;
     repository
         .insert_run(&pending_run(&schedule, lagging))
         .await?;
@@ -680,7 +759,299 @@ async fn a_lagging_worker_clock_keeps_its_lease_until_the_import_commits() -> Te
         .ok_or("run was not stored")?;
     assert_eq!(finished.status, TabularRefreshRunStatus::Succeeded);
     assert_eq!(finished.source_rows, Some(42));
+    assert_failure_is_cleared(&repository, &schedule).await?;
     store.close().await;
+    seed.owner.close().await;
+    Ok(())
+}
+
+fn editor(tenant: &str) -> Principal {
+    Principal {
+        id: "editor".into(),
+        issuer: "https://auth.dataviz.test".into(),
+        tenant_id: tenant.into(),
+        audiences: Default::default(),
+        scopes: BTreeSet::from([Scope::Read, Scope::Write]),
+        roles: Default::default(),
+        email: None,
+        expires_at: Utc::now() + TimeDelta::hours(1),
+    }
+}
+
+struct Members;
+
+#[async_trait]
+impl Authorizer for Members {
+    async fn authorize(&self, _: &Principal, _: Permission, _: &ResourceRef) -> ServiceResult<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl PrincipalResolver for Members {
+    async fn resolve(&self, tenant_id: &str, _: &str) -> ServiceResult<Principal> {
+        Ok(editor(tenant_id))
+    }
+}
+
+struct Warehouse {
+    profile: PostgresSourceProfile,
+    units: Mutex<Vec<i64>>,
+}
+
+#[async_trait]
+impl SourceDirectory for Warehouse {
+    fn available(&self, _: &str, _: &str, _: &str) -> ServiceResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
+    fn resolve(&self, _: &str, _: &str, _: &str, _: &str) -> ServiceResult<PostgresSourceProfile> {
+        Ok(self.profile.clone())
+    }
+
+    async fn read(
+        &self,
+        _: &PostgresSourceProfile,
+        schema: &[PhysicalField],
+        _: usize,
+        _: Arc<dyn AuthorizeGuard>,
+        _: Arc<dyn CancelGuard>,
+    ) -> ServiceResult<TypedTable> {
+        let units = self.units.lock().unwrap().clone();
+        let batch = RecordBatch::try_from_iter_with_nullable([(
+            "units",
+            Arc::new(Int64Array::from(units)) as ArrayRef,
+            false,
+        )])
+        .map_err(ServiceError::internal)?;
+        TypedTable::from_batches("warehouse", schema.to_vec(), vec![batch])
+    }
+}
+
+struct FinishRun {
+    run: TabularRefreshRun,
+    lease: String,
+}
+
+#[async_trait]
+impl ImportFinalizer for FinishRun {
+    async fn finalize(
+        &self,
+        tx: &TenantTransaction,
+        version: &Version,
+        source_rows: Option<usize>,
+    ) -> ServiceResult<()> {
+        PgTabularRefreshRepository::finalize_import(
+            tx,
+            &self.run,
+            &self.lease,
+            version,
+            source_rows,
+        )
+        .await
+    }
+}
+
+struct KeepRun;
+
+#[async_trait]
+impl ImportFinalizer for KeepRun {
+    async fn finalize(
+        &self,
+        _: &TenantTransaction,
+        _: &Version,
+        _: Option<usize>,
+    ) -> ServiceResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_unchanged_scheduled_refresh_keeps_the_current_version() -> TestResult {
+    let seed = seed().await?;
+    let tenant = seed.tenant.as_str();
+    let project = seed.project.as_str();
+    let objects = Arc::new(MemoryObjects::default());
+    let runtime = build_runtime(&seed.restricted, objects.clone()).await?;
+    let service = managed_service(
+        &runtime,
+        Arc::new(PostgresStoreAdapter::new(runtime.store.clone())),
+        objects.clone(),
+    );
+    let observations = ArtifactSourceObservations::new(objects);
+    let principal = editor(tenant);
+    let profile = PostgresSourceProfile {
+        tenant_id: tenant.into(),
+        project_id: project.into(),
+        profile_id: "warehouse".into(),
+        label: "Warehouse".into(),
+        allowed_principals: BTreeSet::from(["editor".to_owned()]),
+        config: PostgresConfig::new(
+            "warehouse.example.com",
+            5432,
+            "sales",
+            "reader",
+            CredentialRef::new("warehouse")?,
+            5.0,
+            "verify-full",
+        )?,
+        schema_name: "public".into(),
+        table_name: "orders".into(),
+        projection: vec![PhysicalField::new("units", PhysicalType::Int64, false)],
+        max_rows: 1000,
+        max_bytes: 1024 * 1024,
+        max_seconds: 5.0,
+    };
+    let source = profile.source_id()?;
+    let warehouse = Arc::new(Warehouse {
+        profile,
+        units: Mutex::new(vec![3, 7]),
+    });
+    let import = async |mode: &str,
+                        key: &str,
+                        base: (i64, String),
+                        finalizer: Option<Arc<dyn ImportFinalizer>>| {
+        service
+            .import_tabular_postgres(PostgresImportParams {
+                tenant_id: tenant,
+                project_id: project,
+                directory: warehouse.clone(),
+                profile_id: "warehouse",
+                mode,
+                principal_id: "editor",
+                base_version: base.0,
+                base_checksum: &base.1,
+                idempotency_key: key,
+                authorize: Arc::new(AlwaysAuthorized),
+                cancel: Arc::new(NeverCancelled),
+                finalizer,
+            })
+            .await
+    };
+    let repository = Arc::new(PgTabularRefreshRepository::new(
+        runtime.store.database().clone(),
+    ));
+    let head = async || -> ServiceResult<(i64, String)> {
+        repository
+            .project_head(tenant, project)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("Project", project))
+    };
+    let seen = async |version: &str| {
+        observations
+            .read(&principal, project, version, &source)
+            .await
+    };
+
+    let imported = import("import", "import", head().await?, None).await?;
+    let first_check = seen(&imported.version.id)
+        .await?
+        .ok_or("the import was not observed")?;
+    assert_eq!(first_check.checked_at, imported.version.created_at);
+
+    let now = Utc::now().with_nanosecond(0).ok_or("invalid time")?;
+    let mut schedule = refresh_schedule(tenant, project, now - TimeDelta::hours(1));
+    schedule.expected_source_id = source.clone();
+    repository.upsert_schedule(&schedule).await?;
+    let runner = TabularRefreshRunner::new(
+        repository.clone(),
+        warehouse.clone(),
+        Arc::new(Members),
+        Arc::new(Members),
+        Arc::new(ManagedTabularImportExecutor::new(
+            service.clone(),
+            warehouse.clone(),
+        )),
+        true,
+    );
+    let refresh = async |minute: i64| -> Result<TabularRefreshRun, Box<dyn std::error::Error>> {
+        let mut due = schedule.clone();
+        due.next_due_at += TimeDelta::minutes(minute);
+        repository.insert_run(&pending_run(&due, now)).await?;
+        Ok(runner
+            .run_once(tenant)
+            .await?
+            .ok_or("run was not claimed")?)
+    };
+
+    let unchanged = refresh(1).await?;
+    assert_eq!(unchanged.status, TabularRefreshRunStatus::Succeeded);
+    assert_eq!(unchanged.source_rows, Some(2));
+    assert_eq!(
+        unchanged.draft_version_id.as_ref(),
+        Some(&imported.version.id)
+    );
+    assert_eq!(head().await?.0, 2);
+    let second_check = seen(&imported.version.id)
+        .await?
+        .ok_or("the refresh was not observed")?;
+    assert!(second_check.checked_at > first_check.checked_at);
+
+    let key = import_idempotency_key(&unchanged.id)?;
+    let base = repository
+        .import_base(tenant, project, &key)
+        .await?
+        .ok_or("the refresh was not recorded")?;
+    let replay = import("refresh", &key, base, Some(Arc::new(KeepRun))).await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.version.id, imported.version.id);
+    assert_eq!(
+        seen(&imported.version.id).await?.as_ref(),
+        Some(&second_check)
+    );
+
+    warehouse.units.lock().unwrap().push(9);
+    let changed = refresh(2).await?;
+    assert_eq!(changed.status, TabularRefreshRunStatus::Succeeded);
+    assert_eq!(changed.source_rows, Some(3));
+    assert_ne!(changed.draft_version_id, unchanged.draft_version_id);
+    assert_eq!(head().await?.0, 3);
+
+    let again = refresh(3).await?;
+    assert_eq!(again.status, TabularRefreshRunStatus::Succeeded);
+    assert_eq!(again.draft_version_id, changed.draft_version_id);
+    assert_eq!(head().await?.0, 3);
+
+    let mut due = schedule.clone();
+    due.next_due_at += TimeDelta::minutes(4);
+    repository.insert_run(&pending_run(&due, now)).await?;
+    let (run, lease) = repository
+        .claim_run(tenant, Utc::now(), 60)
+        .await?
+        .ok_or("run was not claimed")?;
+    let tx = runtime.store.transaction(tenant).await?;
+    tx.execute(
+        "UPDATE tabular_refresh_runs SET lease_expires_at=clock_timestamp() - interval '1 second'
+         WHERE tenant_id=$1 AND id=$2",
+        &[&tenant, &run.id],
+    )
+    .await?;
+    tx.commit().await?;
+    let key = import_idempotency_key(&run.id)?;
+    let late = import(
+        "refresh",
+        &key,
+        head().await?,
+        Some(Arc::new(FinishRun { run, lease })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(late.code, "TABULAR_BUDGET_EXCEEDED");
+    let tx = runtime.store.transaction(tenant).await?;
+    let recorded = tx
+        .query_opt(
+            "SELECT 1 FROM authoring_mutations WHERE tenant_id=$1 AND idempotency_key=$2",
+            &[&tenant, &key],
+        )
+        .await?;
+    tx.commit().await?;
+    assert!(recorded.is_none());
+    assert_eq!(head().await?.0, 3);
+
+    let manual = import("refresh", "manual", head().await?, None).await?;
+    assert_eq!(manual.version.version_number, 4);
+    runtime.store.close().await;
     seed.owner.close().await;
     Ok(())
 }

@@ -3,12 +3,87 @@ namespace dv.replay
 priv const MAX_CORPUS_BYTES: u64 = 268435456
 priv const MAX_REQUEST_BYTES: u64 = 268435456
 
+priv fn is_int_text(s: str) -> bool {
+    !s.contains(".") && !s.contains("e") && !s.contains("E")
+}
+
+priv fn exact_int_of_f64(value: f64) -> Option<str> {
+    if !value.is_finite() { return .None }
+    if value == 0.0 { return .Some("0") }
+    let bits = value.to_bits()
+    let neg = (bits >> 63) != 0
+    let exp_bits = (bits >> 52) & 0x7ff
+    if exp_bits < 1023 { return .None }
+    let mantissa = (1u64 << 52) | (bits & ((1u64 << 52) - 1))
+    if exp_bits < 1075 {
+        let shift = (1075 - exp_bits).to_u32()
+        let mask = (1u64 << shift) - 1
+        if (mantissa & mask) != 0 { return .None }
+        let v = mantissa >> shift
+        return .Some(if neg { "-$v" } else { "$v" })
+    }
+    let shift = exp_bits - 1075
+    let text = std.bigint.BigInt.from_u64(mantissa).shl(shift).to_str()
+    .Some(if neg { "-$text" } else { text })
+}
+
+priv fn int_matches_float(int_text: str, float_text: str) -> bool {
+    let .Ok(y) = try std.num.parse_f64(float_text) else { return false }
+    if !y.is_finite() { return false }
+    if y == 0.0 {
+        if y.to_bits() == 0 { return int_text == "0" }
+        return int_text == "-0"
+    }
+    exact_int_of_f64(y) == Option.Some(int_text.clone())
+}
+
+priv fn same_number(a: str, b: str) -> bool {
+    if a == b { return true }
+    let a_int = is_int_text(a)
+    let b_int = is_int_text(b)
+    if a_int && b_int { return false }
+    if !a_int && !b_int {
+        let left = try std.num.parse_f64(a)
+        let right = try std.num.parse_f64(b)
+        if left is .Ok(x) {
+            if right is .Ok(y) { return x.to_bits() == y.to_bits() }
+        }
+        return false
+    }
+    if a_int { int_matches_float(a, b) } else { int_matches_float(b, a) }
+}
+
+priv fn same_value(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value: x } => b is .Bool { value: y } && x == y,
+        .Number { value: x } => b is .Number { value: y } && same_number(x.text, y.text),
+        .Str { value: x } => b is .Str { value: y } && x == y,
+        .List { items: x } => {
+            let .List { items: y } = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !same_value(x.get(i), y.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !same_value(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}
+
 priv fn answers_match(actual: str, expected: str) -> bool {
     if actual == expected { return true }
     let left = try std.json.decode_value_bytes(actual, std.json.MAX_VALUE_DEPTH)
     let right = try std.json.decode_value_bytes(expected, std.json.MAX_VALUE_DEPTH)
     if left is .Ok(a) {
-        if right is .Ok(b) { return dv.json.same(a, b) }
+        if right is .Ok(b) { return same_value(a, b) }
     }
     false
 }
@@ -72,4 +147,14 @@ pub fn serve(run: fn([u8]) -> std.bytes.Bytes) -> u8 needs { std.sys.Fs, std.sys
             1
         }
     }
+}
+
+test "replay compares large integers exactly while keeping numeric and key-order equivalence" {
+    assert answers_match(r#"{"a":1,"b":1.50}"#, r#"{"b":1.5,"a":1}"#)
+    assert answers_match(r#"{"z":[9007199254740992.0,9007199254740993]}"#, r#"{"z":[9007199254740992,9007199254740993]}"#)
+    assert !answers_match(r#"{"z":[9007199254740992]}"#, r#"{"z":[9007199254740993]}"#)
+    assert !answers_match(r#"{"z":[-9007199254740992]}"#, r#"{"z":[-9007199254740993]}"#)
+    assert !answers_match(r#"{"z":9007199254740993}"#, r#"{"z":9007199254740992.0}"#)
+    assert !answers_match(r#"{"z":1000000000000000000000000000000}"#, r#"{"z":1000000000000000000000000000001}"#)
+    assert !answers_match(r#"{"z":-0.0}"#, r#"{"z":0}"#)
 }

@@ -1,3 +1,5 @@
+import { isRecord } from '../base/guards';
+
 const CUSTOM_VISUAL_SPEC_SCHEMA_VERSION = '1.0.0';
 export const CUSTOM_VISUAL_SPEC_SCHEMA_VERSION_V2 = '2.0.0';
 
@@ -63,9 +65,7 @@ export interface CustomVisualSpec {
   selection?: { role: CanonicalLayerRole };
 }
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+export { isRecord };
 
 function check(valid: unknown, field: string): asserts valid {
   if (!valid) {throw new Error(`custom_visual_spec: ${field} inválido`);}

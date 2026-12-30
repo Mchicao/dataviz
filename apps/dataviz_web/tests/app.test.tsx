@@ -8,10 +8,8 @@ import {
   deduplicateCompactReplicas,
   geometryBounds,
   interactionIRFromPlan,
-  queryEndpointForRuntime,
-  resultsFromDataset,
 } from '../src/app';
-import { buildLivenessManifest } from '../src/runtime/liveness';
+import { queryEndpointForRuntime, resultsFromDataset } from '../src/runtime/queryBody';
 import { RENDER_PLAN_SCHEMA_VERSION } from '../src/runtime/types';
 import type { RuntimePayload } from '../src/app';
 
@@ -359,6 +357,37 @@ describe('production DataVIZ app shell', () => {
     expect(screen.queryByRole('button', { name: 'Cargar más filas' })).toBeNull();
   });
 
+  it('asks for the totals of a matrix in one request with the filters of the viewer', async () => {
+    const { plan, results } = sourcePayload('Orders');
+    const expression = (name: string) => ({ kind: 'field_ref', name });
+    const select = ['Region', 'City', 'Margin'].map((name) => ({ alias: name, expression: name === 'Margin' ? { kind: 'measure_ref', name } : expression(name) }));
+    const initialPayload: RuntimePayload = {
+      plan: { ...plan, visuals: [plan.visuals[1], {
+        name: 'orders', kind: 'matrix', page: 'Details', totals: { columns: [], rows: [0, 1] },
+        data_roles: { row: 'field:Region', row_2: 'field:City', value: 'measure:Margin' },
+        query: { from_datasource: 'orders', group_by: [expression('Region'), expression('City')], limit: null, select },
+      }] },
+      results: { ...results, visuals: { filter: results.visuals.filter, orders: { 'field:City': ['Arica'], 'field:Region': ['North'], 'measure:Margin': [0.5] } } },
+    };
+    let share = 0.2;
+    const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => Response.json({
+      results: JSON.parse(String(init?.body)).queries.map(({ group_by }: { group_by: unknown[] }) => ({
+        dataset: { has_more: false, rows: [{ City: 'Arica', Margin: share + group_by.length, Region: 'North' }] }, status: 200,
+      })),
+    }));
+    render(<App initialPayload={initialPayload} versionId="v1" fetchImpl={fetchImpl as unknown as typeof fetch} />);
+    await screen.findByText('1.2');
+    expect(screen.getByText('0.2')).toBeTruthy();
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    share = 0.3;
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'Technology' } });
+    await screen.findByText('1.3');
+    expect(screen.getByText('0.3')).toBeTruthy();
+    const { queries } = JSON.parse(String(fetchImpl.mock.calls.at(-1)![1]?.body));
+    expect(queries.map(({ group_by }: { group_by: unknown[] }) => group_by.length)).toEqual([0, 1]);
+    for (const { filters } of queries) {expect(filters).toMatchObject([{ expression: { name: 'Category' }, values: ['Technology'] }]);}
+  });
+
   it('resets source-owned UI when a replacement plan reuses page and visual IDs', () => {
     const first = sourcePayload('First source');
     const { rerender } = render(<App initialPayload={first} />);
@@ -570,7 +599,7 @@ describe('production DataVIZ app shell', () => {
     )).toEqual({ 'measure:Sales:USD': 0 });
   });
 
-  it('derives page interactions and a per-visual liveness manifest', () => {
+  it('derives page interactions from RenderPlan visuals', () => {
     const plan = {
       schema_version: '2.1.0',
       visuals: [
@@ -584,32 +613,6 @@ describe('production DataVIZ app shell', () => {
     expect(interactionIRFromPlan(plan).pages?.map((page) => page.page_id)).toEqual([
       'Overview',
       'Details',
-    ]);
-    expect(buildLivenessManifest(plan, {
-      schema_version: '2.0.0',
-      visuals: {
-        chart: { value: [10, 20] },
-        conditional: {},
-        footer: { values: Array.from({ length: 150 }, (_, index) => index) },
-        note: {},
-        rows: { values: Array.from({ length: 150 }, (_, index) => index) },
-      },
-    })).toEqual([
-      {
-        error: '', mark_count: 2, policy: 'requires_marks', row_count: 2, visual_id: 'chart',
-      },
-      {
-        error: '', mark_count: 1, policy: 'decorative', row_count: 0, visual_id: 'note',
-      },
-      {
-        error: '', mark_count: 100, policy: 'requires_marks', row_count: 150, visual_id: 'rows',
-      },
-      {
-        error: '', mark_count: 1, policy: 'decorative', row_count: 150, visual_id: 'footer',
-      },
-      {
-        error: '', mark_count: 0, policy: 'allows_empty_state', row_count: 0, visual_id: 'conditional',
-      },
     ]);
   });
 

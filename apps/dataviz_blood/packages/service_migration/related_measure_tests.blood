@@ -55,6 +55,48 @@ test "a sheet of one related table shows only its rows" {
     assert text_of(filters[0], "op") == "ne" && canonical(member(filters[0], "values")) == "[null]"
 }
 
+priv fn doubling(levels: u64, root: str, nested: bool) -> str {
+    let metrics = "{\"name\":\"C0\",\"entity\":\"ds\",\"expression\":$root}"
+    for level in 1..levels + 1 {
+        let before = level - 1
+        let body = "{\"kind\":\"binary\",\"op\":\"add\",\"children\":[{\"kind\":\"measure_ref\",\"name\":\"C$before\"},{\"kind\":\"measure_ref\",\"name\":\"C$before\"}]}"
+        let expression = if nested { "{\"kind\":\"agg\",\"name\":\"avg\",\"children\":[$body]}" } else { body }
+        metrics = "$metrics,{\"name\":\"C$level\",\"entity\":\"ds\",\"expression\":$expression}"
+    }
+    metrics
+}
+
+priv fn counted_chain(model: str, plan: str) -> CountedOnce fails { BadJson } {
+    let datasets = related_datasets([])
+    let tables = related_tables_of(RELATED_WORKBOOK, related_document("{}"), datasets)
+    count_related_once(parse_json(model)?, parse_json(plan)?, empty_object(), tables, datasets, no_titles())
+}
+
+test "chained calculations are read once per depth" {
+    let main = r#"{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Monto"}]}"#
+    let meta = r#"{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Meta"}]}"#
+    let metrics = "${doubling(34, main, false)},{\"name\":\"Meta\",\"entity\":\"ds\",\"expression\":$meta}"
+    let model = "{\"metrics\":[$metrics],\"entities\":[{\"name\":\"ds\",\"fields\":[{\"name\":\"Región\",\"expression\":null},{\"name\":\"Monto\",\"expression\":null},{\"name\":\"Meta\",\"expression\":null}]}]}"
+    let plan = r#"{"visuals":[{"name":"chain","title":"chain","query":{"from_datasource":"ds","group_by":[{"kind":"field_ref","name":"Región"}],"filters":[],"select":[{"alias":"c","expression":{"kind":"measure_ref","name":"C34"}},{"alias":"m","expression":{"kind":"measure_ref","name":"Meta"}}]}}]}"#
+    let counted = counted_chain(model, plan)?
+    assert counted.warnings.is_empty()
+    let shapes = ["${text_of(metric, "name")}=${expression_shape(member(metric, "expression"))}" for metric in items_of(counted.semantic_model, "metrics")]
+    assert shapes.len() == 36
+    assert shapes[0] == "C0=sum(Monto)" && shapes[34] == "C34=add(C33,C33)" && shapes[35] == "Meta=sum(fixed(min(Meta),Región (Metas)))"
+    let selected = items_of(member(items_of(counted.render_plan, "visuals")[0], "query"), "select")
+    assert expression_shape(member(selected[0], "expression")) == "C34"
+}
+
+test "a calculation beyond the output budget is refused" {
+    let related = r#"{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Meta"}]}"#
+    let wide = r#"{"kind":"agg","name":"avg","children":[{"kind":"func","name":"f","children":[{"kind":"measure_ref","name":"C13"},{"kind":"measure_ref","name":"C13"},{"kind":"measure_ref","name":"C13"},{"kind":"measure_ref","name":"C13"},{"kind":"measure_ref","name":"C13"}]}]}"#
+    let metrics = "${doubling(13, related, true)},{\"name\":\"Wide\",\"entity\":\"ds\",\"expression\":$wide}"
+    let model = "{\"metrics\":[$metrics],\"entities\":[{\"name\":\"ds\",\"fields\":[{\"name\":\"Monto\",\"expression\":null},{\"name\":\"Meta\",\"expression\":null}]}]}"
+    let counted = counted_chain(model, r#"{"visuals":[]}"#)?
+    assert [text_of(metric, "name") for metric in items_of(counted.semantic_model, "metrics")] == ["C$i" for i in 0..14]
+    assert [text_of(warning, "message") for warning in counted.warnings] == ["Not migrated from Tableau: a calculation that adds up values of a related table is too large to rewrite (Wide)."]
+}
+
 test "tables that are not related change nothing" {
     assert related_tables_of(RELATED_WORKBOOK.replace("object-graph", "other-graph"), related_document("{}"), related_datasets([])).is_empty()
     assert related_tables_of(RELATED_WORKBOOK, related_document("{}"), materialized([])).is_empty()
@@ -68,6 +110,20 @@ test "extracts record the table of each column" {
     }
     assert tables.len() == 1 && tables[0].name == "Mapper" && tables[0].key == .Some("Región (Metas)")
     assert tables[0].fields.to_vec_cloned() == ["Meta", "Región (Metas)"]
+}
+
+test "the end with unique keys is a related table" {
+    let edges = RELATED_WORKBOOK.split("</relationship>")
+    let one = "${edges[0]}</relationship>${edges[2]}"
+    let marked = one.replace("<first-end-point object-id='V_1'", "<first-end-point object-id='V_1' unique-key='true'")
+    let document = related_document(r#"{"federation":{"kind":"table","name":"v"}}"#)
+    for (workbook, related) in [(one, "Metas"), (marked, "Ventas")] {
+        let .Some(tables) = related_tables_of(workbook, document, related_datasets([])).get_cloned("ds") else {
+            assert false
+            return
+        }
+        assert tables[0].name == related
+    }
 }
 
 test "the base relation of the workbook is not a related table" {

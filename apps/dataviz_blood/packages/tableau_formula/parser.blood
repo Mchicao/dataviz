@@ -165,7 +165,7 @@ priv fn if_expr(mut p: Parser) -> Node fails { Fail } {
 }
 
 priv fn case_expr(mut p: Parser) -> Node fails { Fail } {
-    let selector = expression(mut p)?
+    let selector = operand(mut p)?
     if !keyword_at(mut p, "WHEN") { fail .Unsupported }
     spend(mut p)?
     let branches: Vec<Branch> = []
@@ -178,7 +178,8 @@ priv fn case_expr(mut p: Parser) -> Node fails { Fail } {
     let tests: Vec<Branch> = []
     for item in move branches {
         let subject = selector.clone()
-        tests.push(Branch { condition: binary(mut p, "eq", move subject, item.condition)?, value: item.value })
+        let key = valued(mut p, item.condition)?
+        tests.push(Branch { condition: compared(mut p, "eq", move subject, move key)?, value: item.value })
     }
     choices(mut p, move tests, move fallback)?
 }
@@ -216,10 +217,10 @@ priv fn listed(mut p: Parser, tested: Node) -> Node fails { Fail } {
     if !eat(mut p, '(') { fail .Unsupported }
     let tests: Vec<Node> = []
     loop {
-        let option = expression(mut p)?
+        let option = operand(mut p)?
         if is_null(option) { fail .Unsupported }
         let subject = tested.clone()
-        tests.push(binary(mut p, "eq", move subject, move option)?)
+        tests.push(compared(mut p, "eq", move subject, move option)?)
         if !eat(mut p, ',') { break }
     }
     if !eat(mut p, ')') { fail .Unsupported }
@@ -266,12 +267,15 @@ priv fn comparison(mut p: Parser) -> Node fails { Fail } {
     let left = sum_expr(mut p)?
     if keyword_at(mut p, "IN") {
         spend(mut p)?
-        return listed(mut p, left)?
+        let tested = valued(mut p, move left)?
+        return listed(mut p, tested)?
     }
     let .Some(op) = comparison_operator(mut p) else { return left }
     spend(mut p)?
     let right = sum_expr(mut p)?
-    binary(mut p, op, move left, move right)?
+    let before = valued(mut p, move left)?
+    let after = valued(mut p, move right)?
+    compared(mut p, op, move before, move after)?
 }
 
 priv fn sum_expr(mut p: Parser) -> Node fails { Fail } {
@@ -281,7 +285,9 @@ priv fn sum_expr(mut p: Parser) -> Node fails { Fail } {
         if c != '+' && c != '-' { break }
         p.pos += 1
         spend(mut p)?
-        let right = product(mut p)?
+        let next_term = product(mut p)?
+        let right = valued(mut p, move next_term)?
+        left = valued(mut p, move left)?
         let op = if c == '-' { "sub" } else if is_text(left) || is_text(right) { "concat" } else { "add" }
         left = binary(mut p, op, move left, move right)?
     }
@@ -292,11 +298,14 @@ priv fn product(mut p: Parser) -> Node fails { Fail } {
     let left = unary_expr(mut p)?
     loop {
         let c = peek(mut p)
-        if c != '*' && c != '/' { break }
+        if c != '*' && c != '/' && c != '%' { break }
         p.pos += 1
         spend(mut p)?
-        let right = unary_expr(mut p)?
-        left = binary(mut p, if c == '*' { "mul" } else { "div" }, move left, move right)?
+        let next_factor = unary_expr(mut p)?
+        let right = valued(mut p, move next_factor)?
+        left = valued(mut p, move left)?
+        let op = if c == '*' { "mul" } else if c == '%' { "mod" } else { "div" }
+        left = binary(mut p, op, move left, move right)?
     }
     left
 }
@@ -312,7 +321,8 @@ priv fn unary_inner(mut p: Parser) -> Node fails { Fail } {
     if peek(mut p) == '-' && !signed_number_next(p) {
         p.pos += 1
         spend(mut p)?
-        let inner = unary_expr(mut p)?
+        let negated = unary_expr(mut p)?
+        let inner = valued(mut p, move negated)?
         return unary(mut p, "neg", move inner)?
     }
     if keyword_at(mut p, "NOT") {
@@ -404,8 +414,10 @@ priv fn name_atom(mut p: Parser) -> Node fails { Fail } {
     enter(mut p)?
     let args: Vec<Node> = []
     if !eat(mut p, ')') {
-        args.push(expression(mut p)?)
-        while eat(mut p, ',') { args.push(expression(mut p)?) }
+        let first = expression(mut p)?
+        if function != "iif" { first = valued(mut p, move first)? }
+        args.push(move first)
+        while eat(mut p, ',') { args.push(operand(mut p)?) }
         if !eat(mut p, ')') { fail .Unsupported }
     }
     p.nest -= 1
@@ -472,22 +484,33 @@ priv fn lod_expr(mut p: Parser) -> Node fails { Fail } {
     spend(mut p)?
     let start = p.pos
     let kind = std.text.ascii_lower_str(ident_here(mut p) ?? "")
-    if kind != "fixed" && kind != "include" && kind != "exclude" {
+    let is_along = kind == "along"
+    if kind != "fixed" && kind != "include" && kind != "exclude" && !is_along {
         p.pos = start
-        let body = expression(mut p)?
+        let body = operand(mut p)?
         if !eat(mut p, '}') { fail .Unsupported }
         p.nest -= 1
         return named(mut p, "lod", "fixed", [body])?
     }
     let fields: Vec<Node> = []
     if peek(mut p) != ':' {
-        fields.push(expression(mut p)?)
-        while eat(mut p, ',') { fields.push(expression(mut p)?) }
+        fields.push(operand(mut p)?)
+        while eat(mut p, ',') { fields.push(operand(mut p)?) }
     }
-    if !eat(mut p, ':') { fail .Unsupported }
-    let children: Vec<Node> = [expression(mut p)?]
+    let addressed = fields.len()
+    if is_along && keyword_at(mut p, "EVERY") {
+        fields.push(operand(mut p)?)
+        while eat(mut p, ',') { fields.push(operand(mut p)?) }
+    }
+    if !eat(mut p, ':') || (is_along && (p.is_along || addressed == 0)) { fail .Unsupported }
+    if is_along { p.is_along = true }
+    let children: Vec<Node> = [operand(mut p)?]
     if !eat(mut p, '}') { fail .Unsupported }
     p.nest -= 1
     children.append_move(move fields)
+    if is_along {
+        p.is_along = false
+        return window(mut p, "along:$addressed", move children)?
+    }
     named(mut p, "lod", kind, move children)?
 }

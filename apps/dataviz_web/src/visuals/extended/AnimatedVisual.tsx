@@ -51,7 +51,7 @@ export function AnimatedVisual({ chart: Chart, ...props }: VisualProps & { chart
       <div style={{ flex: '1 1 0', minHeight: 0 }}>
         <Chart
           {...props}
-          onDataSelect={onDataSelect && ((_, ref, value, row) => onDataSelect(visual, ref, value, row === undefined ? undefined : kept[row]))}
+          onDataSelect={onDataSelect && ((_, ref, value, row, ...extra) => onDataSelect(visual, ref, value, row === undefined ? undefined : kept[row], ...extra))}
           visual={shown}
         />
       </div>

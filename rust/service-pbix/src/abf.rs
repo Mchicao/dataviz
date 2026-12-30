@@ -1,10 +1,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Deref;
 
 use ripbi_xpress9::Decoder as Xpress9Decoder;
 
-use crate::error::{DecodeBudget, MEMORY_CAP_BYTES, PbixModelError, PbixResult};
+use crate::error::{DecodeBudget, PbixModelError, PbixResult, Reserved};
 use crate::xpress8;
 
 const SINGLE_THREAD_SIG: &str = "This backup was created using XPress9 compression.";
@@ -29,11 +30,27 @@ pub struct FileLogEntry {
 
 #[derive(Debug)]
 pub struct AbfDataModel {
-    pub buffer: Vec<u8>,
+    pub buffer: Reserved<Vec<u8>>,
     pub file_log: Vec<FileLogEntry>,
     file_index: HashMap<String, usize>,
     pub error_code: bool,
     pub apply_compression: bool,
+}
+
+pub enum AbfMember<'a> {
+    Stored(&'a [u8]),
+    Unpacked(Reserved<Vec<u8>>),
+}
+
+impl Deref for AbfMember<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Stored(bytes) => bytes,
+            Self::Unpacked(bytes) => bytes,
+        }
+    }
 }
 
 impl AbfDataModel {
@@ -57,15 +74,7 @@ impl AbfDataModel {
         })
     }
 
-    pub fn has_file(&self, file_name: &str) -> bool {
-        self.file_index.contains_key(file_name)
-    }
-
-    pub fn get_slice<'a>(
-        &'a self,
-        file_name: &str,
-        budget: &DecodeBudget,
-    ) -> PbixResult<Cow<'a, [u8]>> {
+    pub fn get_slice(&self, file_name: &str, budget: &DecodeBudget) -> PbixResult<AbfMember<'_>> {
         budget.check_deadline()?;
         let idx = *self
             .file_index
@@ -93,9 +102,9 @@ impl AbfDataModel {
             let expected = usize::try_from(entry.size_from_log)
                 .map_err(|_| PbixModelError::budget("MemoryError"))?;
             let decoded = xpress8::decompress_chunked(raw_slice, expected, budget)?;
-            Ok(Cow::Owned(decoded))
+            Ok(AbfMember::Unpacked(decoded))
         } else {
-            Ok(Cow::Borrowed(raw_slice))
+            Ok(AbfMember::Stored(raw_slice))
         }
     }
 }
@@ -185,8 +194,8 @@ fn read_exact_bounded<R: Read>(
     reader: &mut R,
     len: usize,
     budget: &DecodeBudget,
-) -> PbixResult<Vec<u8>> {
-    let _res = budget.reserve_memory(len)?;
+) -> PbixResult<Reserved<Vec<u8>>> {
+    let memory = budget.reserve_memory(len)?;
     let mut out = vec![0u8; len];
     let mut filled = 0usize;
     while filled < len {
@@ -200,131 +209,94 @@ fn read_exact_bounded<R: Read>(
         }
         filled += n;
     }
-    Ok(out)
+    Ok(memory.hold(out))
+}
+
+fn append_chunk<R: Read>(
+    reader: &mut R,
+    pos: &mut u64,
+    total_size: u64,
+    decoder: &mut Xpress9Decoder,
+    out: &mut Reserved<Vec<u8>>,
+    budget: &DecodeBudget,
+) -> PbixResult<()> {
+    budget.check_deadline()?;
+    let plain = read_u32_le(reader)?;
+    let packed = read_u32_le(reader)?;
+    *pos = pos
+        .checked_add(8 + u64::from(packed))
+        .filter(|&end| end <= total_size)
+        .ok_or_else(|| PbixModelError::invalid("data_model_truncated"))?;
+    let plain = usize::try_from(plain).map_err(|_| PbixModelError::budget("MemoryError"))?;
+    let packed = usize::try_from(packed).map_err(|_| PbixModelError::budget("MemoryError"))?;
+    out.grow(plain, budget)?;
+    let compressed = read_exact_bounded(reader, packed, budget)?;
+    let start = out.len();
+    out.try_reserve(plain)
+        .map_err(|_| PbixModelError::budget("MemoryError"))?;
+    out.resize(start + plain, 0);
+    decoder
+        .decode_chunk(&compressed, &mut out[start..])
+        .map_err(|_| PbixModelError::invalid("RuntimeError"))?;
+    Ok(())
 }
 
 fn decompress_stream<R: Read + Seek>(
     reader: &mut R,
     total_size: u64,
     budget: &DecodeBudget,
-) -> PbixResult<Vec<u8>> {
-    let cap = budget.memory_cap().min(MEMORY_CAP_BYTES);
-    match detect_compression(reader, total_size)? {
+) -> PbixResult<Reserved<Vec<u8>>> {
+    let kind = detect_compression(reader, total_size)?;
+    let start = match kind {
+        CompressionKind::Uncompressed => 0,
+        _ => COMPRESSED_SIG_LEN as u64,
+    };
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|_| PbixModelError::invalid("data_model_read"))?;
+    let new_decoder = || Xpress9Decoder::new().map_err(|_| PbixModelError::budget("MemoryError"));
+    let mut pos = start;
+    let mut out = budget.reserve_memory(0)?.hold(Vec::new());
+    match kind {
         CompressionKind::Uncompressed => {
-            let size = usize::try_from(total_size)
-                .ok()
-                .filter(|&s| s <= cap)
-                .ok_or_else(|| PbixModelError::budget("MemoryError"))?;
-            reader
-                .seek(SeekFrom::Start(0))
-                .map_err(|_| PbixModelError::invalid("data_model_read"))?;
-            read_exact_bounded(reader, size, budget)
+            let size =
+                usize::try_from(total_size).map_err(|_| PbixModelError::budget("MemoryError"))?;
+            return read_exact_bounded(reader, size, budget);
         }
         CompressionKind::SingleThreaded => {
-            reader
-                .seek(SeekFrom::Start(COMPRESSED_SIG_LEN as u64))
-                .map_err(|_| PbixModelError::invalid("data_model_read"))?;
-            let mut pos = COMPRESSED_SIG_LEN as u64;
-            let mut out = Vec::new();
-            let mut decoder =
-                Xpress9Decoder::new().map_err(|_| PbixModelError::budget("MemoryError"))?;
+            let mut decoder = new_decoder()?;
             while pos < total_size {
-                budget.check_deadline()?;
-                let uncomp_u32 = read_u32_le(reader)?;
-                let comp_u32 = read_u32_le(reader)?;
-                pos = pos
-                    .checked_add(8)
-                    .ok_or_else(|| PbixModelError::invalid("data_model_truncated"))?;
-                let comp_len =
-                    usize::try_from(comp_u32).map_err(|_| PbixModelError::budget("MemoryError"))?;
-                let uncomp_len = usize::try_from(uncomp_u32)
-                    .map_err(|_| PbixModelError::budget("MemoryError"))?;
-                if pos
-                    .checked_add(comp_u32 as u64)
-                    .is_none_or(|e| e > total_size)
-                {
-                    return Err(PbixModelError::invalid("data_model_truncated"));
-                }
-                let next_total = out
-                    .len()
-                    .checked_add(uncomp_len)
-                    .filter(|&t| t <= cap)
-                    .ok_or_else(|| PbixModelError::budget("MemoryError"))?;
-                let compressed = read_exact_bounded(reader, comp_len, budget)?;
-                pos += comp_u32 as u64;
-                let start = out.len();
-                out.try_reserve(uncomp_len)
-                    .map_err(|_| PbixModelError::budget("MemoryError"))?;
-                out.resize(next_total, 0);
-                decoder
-                    .decode_chunk(&compressed, &mut out[start..next_total])
-                    .map_err(|_| PbixModelError::invalid("RuntimeError"))?;
+                append_chunk(reader, &mut pos, total_size, &mut decoder, &mut out, budget)?;
             }
-            Ok(out)
         }
         CompressionKind::MultiThreaded => {
-            reader
-                .seek(SeekFrom::Start(COMPRESSED_SIG_LEN as u64))
-                .map_err(|_| PbixModelError::invalid("data_model_read"))?;
             let main_chunks = read_u64_le(reader)?;
             let prefix_chunks = read_u64_le(reader)?;
             let prefix_threads = read_u64_le(reader)?;
             let main_threads = read_u64_le(reader)?;
             let _chunk_uncomp = read_u64_le(reader)?;
-            let mut pos = (COMPRESSED_SIG_LEN + 40) as u64;
-            if prefix_threads > MAX_CHUNK_GROUPS
-                || main_threads > MAX_CHUNK_GROUPS
-                || prefix_chunks > MAX_CHUNK_GROUPS
-                || main_chunks > MAX_CHUNK_GROUPS
+            pos += 40;
+            if [prefix_threads, main_threads, prefix_chunks, main_chunks]
+                .iter()
+                .any(|&count| count > MAX_CHUNK_GROUPS)
             {
                 return Err(PbixModelError::budget("MemoryError"));
             }
-            let mut out = Vec::new();
             for (threads, chunks) in [(prefix_threads, prefix_chunks), (main_threads, main_chunks)]
             {
                 if chunks == 0 {
                     continue;
                 }
                 for _ in 0..threads {
-                    let mut decoder =
-                        Xpress9Decoder::new().map_err(|_| PbixModelError::budget("MemoryError"))?;
+                    let mut decoder = new_decoder()?;
                     for _ in 0..chunks {
-                        budget.check_deadline()?;
-                        let uncomp_u32 = read_u32_le(reader)?;
-                        let comp_u32 = read_u32_le(reader)?;
-                        pos = pos
-                            .checked_add(8)
-                            .ok_or_else(|| PbixModelError::invalid("data_model_truncated"))?;
-                        if pos
-                            .checked_add(comp_u32 as u64)
-                            .is_none_or(|e| e > total_size)
-                        {
-                            return Err(PbixModelError::invalid("data_model_truncated"));
-                        }
-                        let comp_len = usize::try_from(comp_u32)
-                            .map_err(|_| PbixModelError::budget("MemoryError"))?;
-                        let uncomp_len = usize::try_from(uncomp_u32)
-                            .map_err(|_| PbixModelError::budget("MemoryError"))?;
-                        let next_total = out
-                            .len()
-                            .checked_add(uncomp_len)
-                            .filter(|&t| t <= cap)
-                            .ok_or_else(|| PbixModelError::budget("MemoryError"))?;
-                        let compressed = read_exact_bounded(reader, comp_len, budget)?;
-                        pos += comp_u32 as u64;
-                        let start = out.len();
-                        out.try_reserve(uncomp_len)
-                            .map_err(|_| PbixModelError::budget("MemoryError"))?;
-                        out.resize(next_total, 0);
-                        decoder
-                            .decode_chunk(&compressed, &mut out[start..next_total])
-                            .map_err(|_| PbixModelError::invalid("RuntimeError"))?;
+                        append_chunk(reader, &mut pos, total_size, &mut decoder, &mut out, budget)?;
                     }
                 }
             }
-            Ok(out)
         }
     }
+    Ok(out)
 }
 
 struct XmlElement {

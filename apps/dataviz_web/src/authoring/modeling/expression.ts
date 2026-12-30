@@ -794,9 +794,9 @@ function inferRowFormulaType(expression: Expression, model: SemanticModel, entit
       if (first.family === 'number' || first.family === 'boolean') {mismatch('DATE_ADD()', first);}
       return first.family === 'temporal' ? first : UNKNOWN_TYPE;
     }
-    if (name === 'date_trunc') {
-      if (first.family === 'number' || first.family === 'boolean') {mismatch('DATE_TRUNC()', first);}
-      return { dataType: 'date', family: 'temporal' };
+    if (name === 'date_trunc' || name === 'parse_date' || name === 'parse_datetime') {
+      if (first.family === 'number' || first.family === 'boolean') {mismatch(`${name.toUpperCase()}()`, first);}
+      return { dataType: name === 'parse_datetime' ? 'datetime' : 'date', family: 'temporal' };
     }
     if (TEXT_RESULT_FUNCS.has(name)) {return TEXT_TYPE;}
     if (name === 'is_blank' || name === 'contains') {return BOOLEAN_TYPE;}

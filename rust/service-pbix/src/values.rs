@@ -1,18 +1,21 @@
 use std::sync::Arc;
 
 use arrow_array::builder::StringBuilder;
-use arrow_array::{ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray};
+use arrow_array::{ArrayRef, BooleanArray, Float64Array, Int64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Utc};
 use dataviz_service_core::time::{push_micros, push_seconds};
 
-use crate::error::{PbixModelError, PbixResult};
+use crate::error::{DecodeBudget, MemoryReservation, PbixModelError, PbixResult, Reserved};
 use crate::schema::decode_scaled_value;
 use crate::vertipaq::{
     ColumnDecodeMode, ColumnDecoder, DictionaryValues, XM_DATA_ID_NULL, XM_FIRST_DATA_ID,
 };
 
 const EXCEL_EPOCH_UNIX_SECS: i128 = -2_209_161_600;
+const ROW_BYTES: usize = 9;
+const SCRATCH_ROW_BYTES: usize = 16;
+const DATE_TEXT_BYTES: usize = 26;
 const MICROS_PER_SEC: i128 = 1_000_000;
 const MICROS_PER_DAY: i128 = 86_400 * MICROS_PER_SEC;
 const MICROS_PER_DAY_F64: f64 = 86_400_000_000.0;
@@ -95,74 +98,13 @@ fn unix_micros_from_days_i64(days: i64) -> i128 {
     EXCEL_EPOCH_UNIX_SECS * MICROS_PER_SEC + i128::from(days) * MICROS_PER_DAY
 }
 
-pub fn is_valid_naive_temporal(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() < 19 {
-        return false;
-    }
-    if bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
-        return false;
-    }
-    let digit_slice = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    let (year_s, month_s, day_s, hour_s, min_s, sec_s) = (
-        &value[0..4],
-        &value[5..7],
-        &value[8..10],
-        &value[11..13],
-        &value[14..16],
-        &value[17..19],
-    );
-    if !digit_slice(year_s)
-        || !digit_slice(month_s)
-        || !digit_slice(day_s)
-        || !digit_slice(hour_s)
-        || !digit_slice(min_s)
-        || !digit_slice(sec_s)
-    {
-        return false;
-    }
-    if bytes.len() > 19 {
-        if bytes[19] != b'.' {
-            return false;
-        }
-        let frac = &value[20..];
-        if frac.is_empty() || frac.len() > 9 || !digit_slice(frac) {
-            return false;
-        }
-    }
-    let (Ok(year), Ok(month), Ok(day)) = (
-        year_s.parse::<i32>(),
-        month_s.parse::<u32>(),
-        day_s.parse::<u32>(),
-    ) else {
-        return false;
-    };
-    if !(1..=9999).contains(&year) {
-        return false;
-    }
-    let (Ok(hour), Ok(min), Ok(sec)) = (
-        hour_s.parse::<u32>(),
-        min_s.parse::<u32>(),
-        sec_s.parse::<u32>(),
-    ) else {
-        return false;
-    };
-    NaiveDate::from_ymd_opt(year, month, day).is_some()
-        && NaiveTime::from_hms_opt(hour, min, sec).is_some()
-}
-
 fn datetime_column(
     ids: &[Option<u64>],
     whole_days: &mut bool,
     unix_micros: impl Fn(u64) -> PbixResult<Option<i128>>,
 ) -> PbixResult<ArrayRef> {
-    let mut values = StringBuilder::with_capacity(ids.len(), ids.len() * 19);
-    let mut text = String::with_capacity(26);
+    let mut values = StringBuilder::with_capacity(ids.len(), ids.len() * DATE_TEXT_BYTES);
+    let mut text = String::with_capacity(DATE_TEXT_BYTES);
     for id in ids {
         let Some(micros) = id.map_or(Ok(None), &unix_micros)? else {
             *whole_days = false;
@@ -177,15 +119,52 @@ fn datetime_column(
     Ok(Arc::new(values.finish()))
 }
 
-fn dictionary_value<T>(dict: &[T], id: Option<u64>) -> PbixResult<Option<&T>> {
-    let Some(id) = id.filter(|&id| id != XM_DATA_ID_NULL) else {
+fn bad_value() -> PbixModelError {
+    PbixModelError::invalid("invalid_row_value")
+}
+
+fn finite(value: f64) -> PbixResult<f64> {
+    if !value.is_finite() {
+        return Err(bad_value());
+    }
+    Ok(if value == 0.0 { 0.0 } else { value })
+}
+
+fn dictionary_value<T>(dict: &[T], id: u64) -> PbixResult<Option<&T>> {
+    if id == XM_DATA_ID_NULL {
         return Ok(None);
-    };
+    }
     id.checked_sub(XM_FIRST_DATA_ID)
         .and_then(|index| usize::try_from(index).ok())
         .and_then(|index| dict.get(index))
         .map(Some)
-        .ok_or_else(|| PbixModelError::invalid("invalid_row_value"))
+        .ok_or_else(bad_value)
+}
+
+fn text_value(dict: &[String], id: Option<u64>) -> PbixResult<Option<&str>> {
+    let text = id.map_or(Ok(None), |id| dictionary_value(dict, id))?;
+    Ok(text.map(String::as_str))
+}
+
+fn decode_rows<T>(
+    ids: &[Option<u64>],
+    value: impl Fn(u64) -> PbixResult<Option<T>>,
+) -> PbixResult<Vec<Option<T>>> {
+    let mut values = Vec::with_capacity(ids.len());
+    for id in ids {
+        values.push(id.map_or(Ok(None), &value)?);
+    }
+    Ok(values)
+}
+
+fn dictionary_rows<T, U>(
+    ids: &[Option<u64>],
+    dict: &[T],
+    value: impl Fn(&T) -> PbixResult<U>,
+) -> PbixResult<Vec<Option<U>>> {
+    decode_rows(ids, |id| {
+        dictionary_value(dict, id)?.map(&value).transpose()
+    })
 }
 
 pub(crate) fn materialize_column_slice(
@@ -193,218 +172,159 @@ pub(crate) fn materialize_column_slice(
     kind: &str,
     ids: &[Option<u64>],
     whole_day_flag: &mut bool,
+    budget: &DecodeBudget,
+) -> PbixResult<Reserved<ArrayRef>> {
+    let mut memory = budget.reserve_memory(ids.len().saturating_mul(ROW_BYTES))?;
+    let _scratch = budget.reserve_memory(ids.len().saturating_mul(SCRATCH_ROW_BYTES))?;
+    let array = column_array(decoder, kind, ids, whole_day_flag, &mut memory, budget)?;
+    Ok(memory.hold(array))
+}
+
+fn column_array(
+    decoder: &ColumnDecoder,
+    kind: &str,
+    ids: &[Option<u64>],
+    whole_day_flag: &mut bool,
+    memory: &mut MemoryReservation,
+    budget: &DecodeBudget,
 ) -> PbixResult<ArrayRef> {
     match kind {
         "int64" => {
-            let mut values = Vec::with_capacity(ids.len());
-            match &decoder.mode {
-                ColumnDecodeMode::None => {
-                    values.resize(ids.len(), None);
-                }
+            let values = match &decoder.mode {
+                ColumnDecodeMode::None => vec![None; ids.len()],
                 ColumnDecodeMode::Dictionary(DictionaryValues::Integers(dict)) => {
-                    for id_opt in ids {
-                        values.push(dictionary_value(dict, *id_opt)?.copied());
-                    }
+                    dictionary_rows(ids, dict, |&value| Ok(value))?
                 }
                 ColumnDecodeMode::Hidx {
                     base_id,
                     magnitude,
                     scaled,
-                } => {
-                    for id_opt in ids {
-                        let Some(id) = *id_opt else {
-                            values.push(None);
-                            continue;
-                        };
-                        if let Some(offset) = *scaled {
-                            values.push(Some(decode_scaled_value(id, offset)?));
-                        } else {
-                            let val = (id as f64 + *base_id) / *magnitude;
-                            if !val.is_finite() || val.fract() != 0.0 {
-                                return Err(PbixModelError::invalid("invalid_row_value"));
-                            }
-                            if val < (i64::MIN as f64) || val >= (i64::MAX as f64) {
-                                return Err(PbixModelError::invalid("invalid_row_value"));
-                            }
-                            values.push(Some(val as i64));
-                        }
+                } => decode_rows(ids, |id| {
+                    if let Some(offset) = *scaled {
+                        return decode_scaled_value(id, offset).map(Some);
                     }
-                }
-                _ => return Err(PbixModelError::invalid("invalid_row_value")),
-            }
+                    let value = (id as f64 + *base_id) / *magnitude;
+                    if !value.is_finite()
+                        || value.fract() != 0.0
+                        || value < (i64::MIN as f64)
+                        || value >= (i64::MAX as f64)
+                    {
+                        return Err(bad_value());
+                    }
+                    Ok(Some(value as i64))
+                })?,
+                _ => return Err(bad_value()),
+            };
             Ok(Arc::new(Int64Array::from(values)))
         }
         "double" => {
-            let mut values = Vec::with_capacity(ids.len());
-            match &decoder.mode {
-                ColumnDecodeMode::None => {
-                    values.resize(ids.len(), None);
-                }
+            let values = match &decoder.mode {
+                ColumnDecodeMode::None => vec![None; ids.len()],
                 ColumnDecodeMode::Dictionary(DictionaryValues::Floats(dict)) => {
-                    for id_opt in ids {
-                        let v = match dictionary_value(dict, *id_opt)?.copied() {
-                            None => None,
-                            Some(f) if f.is_finite() => Some(if f == 0.0 { 0.0 } else { f }),
-                            Some(_) => return Err(PbixModelError::invalid("invalid_row_value")),
-                        };
-                        values.push(v);
-                    }
+                    dictionary_rows(ids, dict, |&value| finite(value))?
                 }
                 ColumnDecodeMode::Dictionary(DictionaryValues::Integers(dict)) => {
-                    for id_opt in ids {
-                        let value = dictionary_value(dict, *id_opt)?;
-                        values.push(value.map(|&n| {
-                            let f = n as f64;
-                            if f == 0.0 { 0.0 } else { f }
-                        }));
-                    }
+                    dictionary_rows(ids, dict, |&value| Ok(value as f64))?
                 }
                 ColumnDecodeMode::Hidx {
                     base_id, magnitude, ..
-                } => {
-                    for id_opt in ids {
-                        let Some(id) = *id_opt else {
-                            values.push(None);
-                            continue;
-                        };
-                        let f = (id as f64 + *base_id) / *magnitude;
-                        if !f.is_finite() {
-                            return Err(PbixModelError::invalid("invalid_row_value"));
-                        }
-                        values.push(Some(if f == 0.0 { 0.0 } else { f }));
-                    }
-                }
-                _ => return Err(PbixModelError::invalid("invalid_row_value")),
-            }
+                } => decode_rows(ids, |id| {
+                    finite((id as f64 + *base_id) / *magnitude).map(Some)
+                })?,
+                _ => return Err(bad_value()),
+            };
             Ok(Arc::new(Float64Array::from(values)))
         }
         "decimal" => {
-            let mut values = Vec::with_capacity(ids.len());
-            match &decoder.mode {
-                ColumnDecodeMode::None => {
-                    values.resize(ids.len(), None);
-                }
+            let values = match &decoder.mode {
+                ColumnDecodeMode::None => vec![None; ids.len()],
                 ColumnDecodeMode::Dictionary(DictionaryValues::Integers(dict)) => {
-                    for id_opt in ids {
-                        let v = match dictionary_value(dict, *id_opt)?.copied() {
-                            None => None,
-                            Some(raw) => Some(currency_f64(i128::from(raw))?),
-                        };
-                        values.push(v);
-                    }
+                    dictionary_rows(ids, dict, |&raw| currency_f64(i128::from(raw)))?
                 }
                 ColumnDecodeMode::Dictionary(DictionaryValues::Floats(dict)) => {
-                    for id_opt in ids {
-                        let v = match dictionary_value(dict, *id_opt)?.copied() {
-                            None => None,
-                            Some(f) if f.is_finite() => {
-                                let scaled = f / 10_000.0;
-                                if !scaled.is_finite() {
-                                    return Err(PbixModelError::invalid("invalid_row_value"));
-                                }
-                                Some(if scaled == 0.0 { 0.0 } else { scaled })
-                            }
-                            Some(_) => return Err(PbixModelError::invalid("invalid_row_value")),
-                        };
-                        values.push(v);
-                    }
+                    dictionary_rows(ids, dict, |&value| finite(value / 10_000.0))?
                 }
                 ColumnDecodeMode::Hidx {
                     base_id,
                     magnitude,
                     scaled,
-                } => {
-                    for id_opt in ids {
-                        let Some(id) = *id_opt else {
-                            values.push(None);
-                            continue;
-                        };
-                        if let Some(offset) = *scaled {
-                            let raw = decode_scaled_value(id, offset)?;
-                            values.push(Some(currency_f64(i128::from(raw))?));
-                        } else if *magnitude == 1.0 && base_id.fract() == 0.0 {
-                            let raw = i128::from(id) + (*base_id as i128);
-                            values.push(Some(currency_f64(raw)?));
-                        } else {
-                            let scaled = (id as f64 + *base_id) / *magnitude / 10_000.0;
-                            if !scaled.is_finite() {
-                                return Err(PbixModelError::invalid("invalid_row_value"));
-                            }
-                            values.push(Some(if scaled == 0.0 { 0.0 } else { scaled }));
-                        }
-                    }
-                }
-                _ => return Err(PbixModelError::invalid("invalid_row_value")),
-            }
+                } => decode_rows(ids, |id| {
+                    let value = if let Some(offset) = *scaled {
+                        currency_f64(i128::from(decode_scaled_value(id, offset)?))
+                    } else if *magnitude == 1.0 && base_id.fract() == 0.0 {
+                        currency_f64(i128::from(id) + (*base_id as i128))
+                    } else {
+                        finite((id as f64 + *base_id) / *magnitude / 10_000.0)
+                    };
+                    value.map(Some)
+                })?,
+                _ => return Err(bad_value()),
+            };
             Ok(Arc::new(Float64Array::from(values)))
         }
         "boolean" => {
-            let mut values = Vec::with_capacity(ids.len());
-            match &decoder.mode {
-                ColumnDecodeMode::None => {
-                    values.resize(ids.len(), None);
-                }
+            let values = match &decoder.mode {
+                ColumnDecodeMode::None => vec![None; ids.len()],
                 ColumnDecodeMode::Dictionary(DictionaryValues::Integers(dict)) => {
-                    for id_opt in ids {
-                        values.push(dictionary_value(dict, *id_opt)?.map(|&n| n != 0));
-                    }
+                    dictionary_rows(ids, dict, |&value| Ok(value != 0))?
                 }
                 ColumnDecodeMode::Hidx {
                     base_id, magnitude, ..
-                } => {
-                    for id_opt in ids {
-                        let Some(id) = *id_opt else {
-                            values.push(None);
-                            continue;
-                        };
-                        let val = (id as f64 + *base_id) / *magnitude;
-                        if !val.is_finite() {
-                            return Err(PbixModelError::invalid("invalid_row_value"));
-                        }
-                        values.push(Some(val != 0.0));
-                    }
-                }
-                _ => return Err(PbixModelError::invalid("invalid_row_value")),
-            }
+                } => decode_rows(ids, |id| {
+                    let value = finite((id as f64 + *base_id) / *magnitude)?;
+                    Ok(Some(value != 0.0))
+                })?,
+                _ => return Err(bad_value()),
+            };
             Ok(Arc::new(BooleanArray::from(values)))
         }
         "string" => {
-            let mut values: Vec<Option<&str>> = Vec::with_capacity(ids.len());
-            match &decoder.mode {
-                ColumnDecodeMode::None => {
-                    values.resize(ids.len(), None);
-                }
-                ColumnDecodeMode::Dictionary(DictionaryValues::Strings(dict)) => {
-                    for id_opt in ids {
-                        values.push(dictionary_value(dict, *id_opt)?.map(String::as_str));
-                    }
-                }
-                _ => return Err(PbixModelError::invalid("invalid_row_value")),
+            let dict = match &decoder.mode {
+                ColumnDecodeMode::None => &[][..],
+                ColumnDecodeMode::Dictionary(DictionaryValues::Strings(dict)) => dict.as_slice(),
+                _ => return Err(bad_value()),
+            };
+            let mut bytes = 0usize;
+            for id in ids {
+                bytes = bytes.saturating_add(text_value(dict, *id)?.map_or(0, str::len));
             }
-            Ok(Arc::new(StringArray::from(values)))
+            if i32::try_from(bytes).is_err() {
+                return Err(PbixModelError::budget("MemoryError"));
+            }
+            memory.grow(bytes, budget)?;
+            let mut values = StringBuilder::with_capacity(ids.len(), bytes);
+            for id in ids {
+                values.append_option(text_value(dict, *id)?);
+            }
+            Ok(Arc::new(values.finish()))
         }
-        "dateTime" => match &decoder.mode {
-            ColumnDecodeMode::None => datetime_column(ids, whole_day_flag, |_| Ok(None)),
-            ColumnDecodeMode::Dictionary(DictionaryValues::Floats(dict)) => {
-                datetime_column(ids, whole_day_flag, |id| {
-                    dictionary_value(dict, Some(id))?
-                        .map(|&days| unix_micros_from_days_f64(days))
-                        .transpose()
-                })
+        "dateTime" => {
+            memory.grow(ids.len().saturating_mul(DATE_TEXT_BYTES), budget)?;
+            match &decoder.mode {
+                ColumnDecodeMode::None => datetime_column(ids, whole_day_flag, |_| Ok(None)),
+                ColumnDecodeMode::Dictionary(DictionaryValues::Floats(dict)) => {
+                    datetime_column(ids, whole_day_flag, |id| {
+                        dictionary_value(dict, id)?
+                            .map(|&days| unix_micros_from_days_f64(days))
+                            .transpose()
+                    })
+                }
+                ColumnDecodeMode::Dictionary(DictionaryValues::Integers(dict)) => {
+                    datetime_column(ids, whole_day_flag, |id| {
+                        Ok(
+                            dictionary_value(dict, id)?
+                                .map(|&days| unix_micros_from_days_i64(days)),
+                        )
+                    })
+                }
+                ColumnDecodeMode::Hidx {
+                    base_id, magnitude, ..
+                } => datetime_column(ids, whole_day_flag, |id| {
+                    unix_micros_from_days_f64((id as f64 + *base_id) / *magnitude).map(Some)
+                }),
+                _ => Err(bad_value()),
             }
-            ColumnDecodeMode::Dictionary(DictionaryValues::Integers(dict)) => {
-                datetime_column(ids, whole_day_flag, |id| {
-                    Ok(dictionary_value(dict, Some(id))?
-                        .map(|&days| unix_micros_from_days_i64(days)))
-                })
-            }
-            ColumnDecodeMode::Hidx {
-                base_id, magnitude, ..
-            } => datetime_column(ids, whole_day_flag, |id| {
-                unix_micros_from_days_f64((id as f64 + *base_id) / *magnitude).map(Some)
-            }),
-            _ => Err(PbixModelError::invalid("invalid_row_value")),
-        },
+        }
         _ => Err(PbixModelError::invalid("invalid_table_schema")),
     }
 }
@@ -412,7 +332,9 @@ pub(crate) fn materialize_column_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::HydrationLimits;
     use crate::schema::ScaledOffset;
+    use arrow_array::StringArray;
 
     #[test]
     fn exact_currency_division_matches_the_decimal_text() {
@@ -427,15 +349,50 @@ mod tests {
         }
     }
 
+    fn budget(max_memory_bytes: usize) -> DecodeBudget {
+        DecodeBudget::new(&HydrationLimits {
+            max_memory_bytes,
+            ..HydrationLimits::default()
+        })
+        .unwrap()
+    }
+
     fn materialized(mode: ColumnDecodeMode, kind: &str, ids: &[u64]) -> PbixResult<ArrayRef> {
+        let budget = budget(1 << 20);
         let decoder = ColumnDecoder {
             column_name: "A".to_owned(),
             data_type: 0,
             mode,
             segments: Vec::new(),
+            _memory: budget.reserve_memory(0)?,
         };
         let ids: Vec<Option<u64>> = ids.iter().copied().map(Some).collect();
-        materialize_column_slice(&decoder, kind, &ids, &mut true)
+        let array = materialize_column_slice(&decoder, kind, &ids, &mut true, &budget)?;
+        Ok(array.into_parts().0)
+    }
+
+    #[test]
+    fn repeated_text_is_charged_before_it_is_copied() {
+        let texts = || DictionaryValues::Strings(vec!["x".repeat(1 << 16)]);
+        let rows = |count| vec![Some(XM_FIRST_DATA_ID); count];
+        let decode = |count: usize, cap: usize| {
+            let budget = budget(cap);
+            let decoder = ColumnDecoder {
+                column_name: "A".to_owned(),
+                data_type: 0,
+                mode: ColumnDecodeMode::Dictionary(texts()),
+                segments: Vec::new(),
+                _memory: budget.reserve_memory(0).unwrap(),
+            };
+            let made =
+                materialize_column_slice(&decoder, "string", &rows(count), &mut true, &budget);
+            let held = budget.current_allocated();
+            (made.map(|array| array.len()).map_err(|e| e.detail), held)
+        };
+        assert_eq!(decode(4, 1 << 20), (Ok(4), 4 * (65_536 + ROW_BYTES)));
+        let refused = Err(Some("MemoryError".to_owned()));
+        assert_eq!(decode(16, 1 << 20), (refused.clone(), 0));
+        assert_eq!(decode(1 << 15, usize::MAX), (refused, 0));
     }
 
     fn decimals(mode: ColumnDecodeMode, ids: &[u64]) -> Vec<Option<f64>> {
@@ -526,7 +483,7 @@ mod tests {
         let build = |days: &[f64], ids: &[Option<u64>]| {
             let mut whole = true;
             let array = datetime_column(ids, &mut whole, |id| {
-                dictionary_value(days, Some(id))?
+                dictionary_value(days, id)?
                     .map(|&days| unix_micros_from_days_f64(days))
                     .transpose()
             })?;

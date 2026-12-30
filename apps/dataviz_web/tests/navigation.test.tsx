@@ -3,7 +3,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import { App, interactionIRFromPlan } from '../src/app';
-import { derivePageDrills, hierarchyFilterValue, hierarchyLevelsForVisual, pageNavWindow, visualAtHierarchyLevel } from '../src/interactions';
+import {
+  derivePageDrills,
+  hierarchyLevelsForVisual,
+  pageNavWindow,
+  visualAtHierarchyLevel,
+} from '../src/interactions/navigation';
+import { hierarchyFilterValue } from '../src/visuals/advanced/navigatorContract';
 import { RENDER_PLAN_SCHEMA_VERSION } from '../src/runtime/types';
 import type { VisualSpec } from '../src/runtime/types';
 
@@ -148,6 +154,55 @@ describe('visualAtHierarchyLevel ? reagrupaci?n ejecutable', () => {
       { alias: 'Sub-Category', expression: { kind: 'field_ref', name: 'Sub-Category' } },
     ]);
     expect(query.filters).toEqual([{ expression: { kind: 'field_ref', name: 'Region' }, op: 'eq', values: ['West'] }]);
+  });
+
+  it('rewrites sort_by keys that reference removed hierarchy levels', () => {
+    const base: VisualSpec = {
+      data_roles: { x_axis: 'measure:Sales', y_axis: 'field:Category', y_axis_2: 'field:Sub-Category' },
+      kind: 'bar',
+      name: 'product',
+      query: {
+        from_datasource: 'Orders',
+        group_by: [
+          { entity: 'Orders', kind: 'field_ref', name: 'Category' },
+          { entity: 'Orders', kind: 'field_ref', name: 'Sub-Category' },
+        ],
+        select: [
+          { alias: 'Sales', expression: { kind: 'measure_ref', name: 'Sales' } },
+          { alias: 'Cat', expression: { entity: 'Orders', kind: 'field_ref', name: 'Category' } },
+          { alias: 'Sub-Category', expression: { entity: 'Orders', kind: 'field_ref', name: 'Sub-Category' } },
+        ],
+        sort_by: [
+          { direction: 'desc', expression: { kind: 'measure_ref', name: 'Sales' } },
+          { direction: 'asc', expression: { entity: 'Orders', kind: 'field_ref', name: 'Category' } },
+          { direction: 'desc', expression: { entity: 'Orders', kind: 'field_ref', name: 'Sub-Category' } },
+        ],
+      },
+    };
+
+    const atLevel0 = visualAtHierarchyLevel(base, ['Category', 'Sub-Category'], 0).query as Record<string, unknown>;
+    expect(atLevel0.sort_by).toEqual([
+      { direction: 'desc', expression: { kind: 'measure_ref', name: 'Sales' } },
+      { direction: 'asc', expression: { entity: 'Orders', kind: 'field_ref', name: 'Category' } },
+    ]);
+
+    const atLevel1 = visualAtHierarchyLevel(base, ['Category', 'Sub-Category'], 1).query as Record<string, unknown>;
+    expect(atLevel1.sort_by).toEqual([
+      { direction: 'desc', expression: { kind: 'measure_ref', name: 'Sales' } },
+      { direction: 'desc', expression: { entity: 'Orders', kind: 'field_ref', name: 'Sub-Category' } },
+    ]);
+
+    const topOnly: VisualSpec = {
+      ...base,
+      query: {
+        ...base.query,
+        sort_by: [{ direction: 'asc', expression: { kind: 'field_ref', name: 'Cat' } }],
+      },
+    };
+    const drilledTopOnly = visualAtHierarchyLevel(topOnly, ['Category', 'Sub-Category'], 1).query as Record<string, unknown>;
+    expect(drilledTopOnly.sort_by).toEqual([
+      { direction: 'asc', expression: { entity: 'Orders', kind: 'field_ref', name: 'Sub-Category' } },
+    ]);
   });
 });
 
@@ -300,6 +355,9 @@ describe('App — controles de navegación sin causa muerta', () => {
                     { alias: 'Category', expression: { kind: 'field_ref', name: 'Category' } },
                     { alias: 'Sub-Category', expression: { kind: 'field_ref', name: 'Sub-Category' } },
                   ],
+                  sort_by: [
+                    { direction: 'asc', expression: { kind: 'field_ref', name: 'Category' } },
+                  ],
                 },
               }],
             },
@@ -325,6 +383,7 @@ describe('App — controles de navegación sin causa muerta', () => {
         { alias: 'Sales', expression: { kind: 'measure_ref', name: 'Sales' } },
         { alias: 'Sub-Category', expression: { kind: 'field_ref', name: 'Sub-Category' } },
       ]);
+      expect(body.sort_by).toEqual([{ direction: 'asc', expression: { kind: 'field_ref', name: 'Sub-Category' } }]);
     } finally {
       globalThis.fetch = originalFetch;
     }

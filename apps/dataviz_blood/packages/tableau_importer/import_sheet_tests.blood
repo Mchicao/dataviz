@@ -1,5 +1,10 @@
 namespace dv.tableau_importer
 
+test "date calculations keep the workbook locale" {
+    let doc = imported("<workbook locale='en_GB'><datasources><datasource name='T'><column name='[Day]' datatype='date'><calculation class='tableau' formula='DATE([s])'/></column></datasource></datasources></workbook>")
+    assert shown(named(doc, "[Day]"), "attributes/workbook_locale") == "\"en_GB\""
+}
+
 priv fn sheet(table: str) -> std.json.Value {
     at(named(imported("<workbook><worksheets><worksheet name='W'><table>$table</table></worksheet></worksheets></workbook>"), "W"), "attributes")
 }
@@ -36,6 +41,15 @@ test "dashboard buttons name the sheet they open" {
     assert shown(named(doc, "3"), "attributes/button") == "{\"opens_sheet\":true,\"sheet\":null,\"label\":null}"
     assert shown(named(doc, "4"), "attributes/button/opens_sheet") == "false"
     assert shown(named(doc, "[A1]"), "attributes/navigation_targets") == "[\"Detail\"]"
+}
+
+test "auto clear is optional" {
+    for item in [("", "null"), ("auto-clear='true'", "true"), ("auto-clear='false'", "false")] {
+        let doc = imported("<workbook><actions><action name='[A1]'><activation type='on-select' ${item.0}/></action></actions></workbook>")
+        let attrs = at(named(doc, "[A1]"), "attributes")
+        assert shown(attrs, "auto_clear") == item.1
+        if item.0.is_empty() { assert attrs.get_view("auto_clear").is_none() }
+    }
 }
 
 test "every dashboard action is imported with its options" {
@@ -122,8 +136,8 @@ test "wildcard filters keep their operator and text" {
     assert read("CONTAINS([A], &quot;x&quot;)") == "\"contains\" [\"x\"] null"
     assert read(" not (startswith( STR([A]) , &apos;a\\&apos;b&apos; ))") == "\"not_starts_with\" [\"a'b\"] null"
     assert read("ENDſWITH([A],&quot;1&quot;)") == "\"ends_with\" [\"1\"] null"
-    assert read("CONTAINS(LOWER([A]), &quot;x&quot;)") == "null null \"unparseable wildcard expression\""
-    assert read("xCONTAINS([A], &quot;x&quot;)") == "null null null"
+    assert read("CONTAINS(LOWER([A]), &quot;x&quot;)") == "null null \"text filters whose pattern cannot be read are not applied\""
+    assert read("xCONTAINS([A], &quot;x&quot;)") == "null null \"filters that keep the members that meet a condition are not applied\""
 }
 
 test "sheets keep the order set by hand" {
@@ -136,6 +150,39 @@ test "sheet titles drop run markers and name their sheet and page" {
     let doc = imported("<workbook><worksheets><worksheet name='Trend'><layout-options><title><formatted-text>\n        <run>&lt;</run>\n        <run>Sheet Name</run>\n        <run>&gt;, &lt;Page Name&gt;</run>\n        <run>\u{c6}&#10;</run><run>\u{c6} </run><run>\u{c6}r\u{f8}</run></formatted-text></title></layout-options>\n        <table><view/><pages><column>[ds].[yr:Day:ok]</column></pages></table></worksheet></worksheets></workbook>")
     assert (at(named(doc, "Trend"), "attributes/title").as_str() ?? "") == "Trend, [ds].[yr:Day:ok]\n \u{c6}r\u{f8}"
     assert shown(named(doc, "Trend"), "attributes/encodings") == "{\"pages\":[\"yr:Day:ok\"]}"
+}
+
+test "worksheets keep their reference lines" {
+    let line = "<reference-line axis-column='[ds].[sum:Sales:qk]'"
+    let sales = "value-column='[ds].[sum:Sales:qk]'/>"
+    let goal = "value-column='[ds].[sum:Goal:qk]'/>"
+    let band = "$line formula='average' scope='per-cell' value-column='[ds].[sum:Goal:qk]'><reference-line-value/></reference-line>"
+    let style = "<style><style-rule element='refline'><format attr='stroke-color' value='#112233'/><format attr='line-pattern-only' id='a' value='dotted'/><format attr='line-visibility' id='b' value='off'/><format attr='stroke-color' id='c' value='#00000000'/></style-rule></style>"
+    let first = "$line formula='average' id='a' label='Avg: &lt;Value&gt;' label-type='custom' scope='per-table' $sales"
+    let second = "$line formula='constant' id='b' label-type='automatic' paired-id='c' scope='per-pane' value='975.0' $sales"
+    let third = "$line formula='constant' id='c' label-type='none' scope='per-pane' value='#2016-12-15#' $sales"
+    let fourth = "$line formula='median' label-type='automatic' scope='per-cell' value-column='[Parameters].[Parameter 1]'/>"
+    let fifth = "$line formula='total' label-type='value' scope='per-table' $goal"
+    let sixth = "$line boxplot-whisker-type='standard' formula='quantiles' scope='per-cell' $sales"
+    let read = sheet("$style<panes><pane>$first$second$third$fourth$fifth$sixth$band</pane></panes>")
+    let expected: Vec<(str, str)> = [
+        ("0/axis", "\"sum:Sales:qk\""), ("0/value", "\"sum:Sales:qk\""), ("0/formula", "\"average\""), ("0/scope", "\"table\""),
+        ("0/label", "\"Avg: <Value>\""), ("0/color", "\"#112233\""), ("0/style", "\"dotted\""), ("0/hidden", "null"), ("0/paired", "null"),
+        ("1/constant", "975.0"), ("1/scope", "\"pane\""), ("1/label", "\"<Value>\""), ("1/hidden", "true"), ("1/paired", "true"),
+        ("2/constant", "\"#2016-12-15#\""), ("2/label", "null"), ("2/color", "null"), ("2/hidden", "true"),
+        ("3/parameter", "\"[Parameter 1]\""), ("3/value", "null"), ("3/scope", "\"cell\""), ("3/label", "\"<Computation>\""),
+        ("4/value", "\"sum:Goal:qk\""), ("4/formula", "\"total\""), ("4/label", "\"<Value>\""),
+        ("5/boxplot", "true"), ("5/band", "true"), ("5/formula", "null"),
+        ("6/band", "true"), ("6/formula", "null"), ("6/boxplot", "null"), ("7", "null"),
+    ]
+    for (path, value) in expected { assert shown(read, "reference_lines/$path") == value }
+    assert shown(read, "panes/layers/0/target") == "\"sum:Goal:qk\""
+    assert shown(sheet("<panes><pane>$line formula='average' scope='per-table' $goal</pane></panes>"), "panes") == "null"
+    let many = ""
+    for _ in 0..70 { many = "$many<reference-line formula='average'/>" }
+    let kept = sheet("<panes><pane>$many</pane></panes>")
+    assert shown(kept, "reference_lines/64") == "{}"
+    assert shown(kept, "reference_lines/65") == "null"
 }
 
 test "worksheets keep how their marks are layered" {
@@ -199,10 +246,125 @@ priv fn formulas(doc: std.json.Value) -> str {
 
 test "percents of the total and row counts become measures" {
     let doc = imported(SHARES)
-    assert formulas(doc) == "\"[Orders_1]\" \"Count of Orders\" \"1\";\"[Sales (sum share over Region)]\" \"% of Total Revenue\" \"SUM([Sales]) / {EXCLUDE [Region] : SUM([Sales])}\";"
+    assert formulas(doc) == "\"[Orders_1]\" \"Count of Orders\" \"1\";\"[Sales (sum share over Region)]\" \"% of Total Revenue\" \"SUM([Sales]) / {EXCLUDE [Region] : SUM([Sales])}\";\"[Sales (sum % of total along Region every Kind)]\" \"% of Total Revenue\" \"{ALONG [Region] EVERY [Kind] : SUM([Sales]) / TOTAL(SUM([Sales]))\\n}\";"
     assert shown(named(doc, "Share"), "attributes/panes/totals") == "[{\"pill\":\"pcto:sum:Sales:qk\",\"measure\":\"Sales (sum share over Region)\"}]"
-    assert shown(named(doc, "Split"), "attributes/panes/totals") == "null"
+    assert shown(named(doc, "Split"), "attributes/panes") == "{\"along\":[{\"pill\":\"pcto:sum:Sales:qk\",\"measure\":\"Sales (sum % of total along Region every Kind)\"}]}"
     assert shown(named(doc, "Count"), "attributes/columns") == "[\"usr:Orders_1:qk\"]"
+}
+
+priv fn table_book(rows: str, columns: str, marks: str, instances: str, more: str) -> std.json.Value {
+    let fields = "<column name='[Sales]' caption='Revenue' datatype='real' role='measure' type='quantitative'/><column name='[Region]' datatype='string' role='dimension' type='nominal'/><column name='[Kind]' datatype='string' role='dimension' type='nominal'/><column name='[Day]' caption='Order Date' datatype='date' role='dimension' type='ordinal'/><column name='[Calc]' caption='Named' datatype='real' role='measure' type='quantitative'><calculation class='tableau' formula='SUM([Sales])'/></column>"
+    let view = "<view><datasources><datasource name='ds'/></datasources><datasource-dependencies datasource='ds'>$instances</datasource-dependencies></view>"
+    let shelves = "<panes><pane><encodings>$marks</encodings></pane></panes><rows>$rows</rows><cols>$columns</cols>"
+    imported("<workbook><datasources><datasource name='ds'>$fields</datasource></datasources><worksheets><worksheet name='Table'><table>$view$more$shelves</table></worksheet></worksheets></workbook>")
+}
+
+priv const RUNNING: str = "cum:sum:Sales:qk:3"
+
+test "lines address existing quarters unless the domain is filled" {
+    let calc = quick_instance(RUNNING, "<table-calc aggregation='Sum' type='CumTotal' ordering-type='Rows'/>")
+    let doc = table_book("[ds].[none:Region:nk]", "[ds].[tqr:Day:qk]", SHOWN_RUNNING, calc, "")
+    assert formulas(doc).contains("{ALONG [Day (quarter start)] : RUNNING_SUM(SUM([Sales]))")
+    let filled = "<show-full-range><column>[ds].[Day]</column></show-full-range>"
+    assert along_of(table_book("[ds].[none:Region:nk]", "[ds].[tqr:Day:qk]", SHOWN_RUNNING, calc, filled)).contains("dates")
+}
+priv const SHOWN_RUNNING: str = "<text column='[ds].[cum:sum:Sales:qk:3]'/>"
+
+priv fn quick_instance(pill: str, calculation: str) -> str {
+    "<column-instance column='[Sales]' derivation='Sum' name='[$pill]' pivot='key' type='quantitative'>$calculation</column-instance>"
+}
+
+priv fn along_of(doc: std.json.Value) -> str { shown(named(doc, "Table"), "attributes/panes/along") }
+
+priv fn check_quick(pill: str, attributes: str, body: str, label: str, caption: str) {
+    let calculation = "<table-calc ordering-type='Columns' $attributes"
+    let doc = table_book("[ds].[none:Region:nk]", "", "<text column='[ds].[$pill]'/>", quick_instance(pill, calculation), "")
+    let name = "Sales (sum $label along Region)"
+    assert along_of(doc) == "[{\"pill\":\"$pill\",\"measure\":\"$name\"}]"
+    let scope = "ALONG [Region] : $body"
+    let found = named(doc, "[$name]")
+    let formula = "{"
+    formula.push(scope)
+    formula.push("\n}")
+    assert (at(found, "attributes/caption").as_str() ?? "") == caption
+    assert (at(found, "attributes/formula").as_str() ?? "") == formula
+}
+
+test "quick table calculations become measures with their own formula" {
+    let previous = "LOOKUP(ZN(SUM([Sales])), -1)"
+    let change = "ZN(SUM([Sales])) - $previous"
+    let address = "<address><value>-1</value></address></table-calc>"
+    check_quick(RUNNING, "aggregation='Sum' type='CumTotal'/>", "RUNNING_SUM(SUM([Sales]))", "running sum", "Running total of Revenue")
+    check_quick("diff:sum:Sales:qk:3", "diff-options='Relative' type='Difference'>$address", change, "difference -1", "Difference in Revenue")
+    check_quick("pcdf:sum:Sales:qk:3", "diff-options='Relative' type='PctDiff'>$address", "($change) / ABS($previous)", "% difference -1", "% Difference in Revenue")
+    check_quick("rank:sum:Sales:qk:3", "rank-options='Unique,Descending' type='Rank'/>", "RANK_UNIQUE(SUM([Sales]), 'desc')", "unique rank desc", "Rank of Revenue")
+    check_quick(
+        "win:sum:Sales:qk:3", "aggregation='Avg' from='-2' to='0' type='WindowTotal' window-options='IncludeCurrent'/>",
+        "WINDOW_AVG(SUM([Sales]), -2, 0)", "window avg -2 to 0", "Moving calculation of Revenue",
+    )
+}
+
+priv fn check_scope(rows: str, columns: str, marks: str, ordering: str, scope: str) {
+    let calculation = "<table-calc aggregation='Sum' type='CumTotal' $ordering"
+    let found = formulas(table_book(rows, columns, marks, quick_instance(RUNNING, calculation), ""))
+    assert found.contains("ALONG $scope : RUNNING_SUM(SUM([Sales]))")
+}
+
+test "a table calculation runs along the dimensions it addresses" {
+    let area = "[ds].[none:Region:nk]"
+    let kind = "[ds].[none:Kind:nk]"
+    let both = "($area / $kind)"
+    let dates = "([ds].[yr:Day:ok] / [ds].[qr:Day:ok])"
+    check_scope(both, "", SHOWN_RUNNING, "ordering-type='Columns'/>", "[Region], [Kind]")
+    check_scope(both, "", SHOWN_RUNNING, "ordering-type='ColumnInPane'/>", "[Kind]")
+    check_scope(area, kind, SHOWN_RUNNING, "ordering-type='Rows'/>", "[Kind] EVERY [Region]")
+    check_scope(area, kind, SHOWN_RUNNING, "ordering-field='[ds].[Region]' ordering-type='Field'/>", "[Region] EVERY [Kind]")
+    check_scope(area, "", "<color column='$kind'/>$SHOWN_RUNNING", "ordering-type='Rows'/>", "[Kind]")
+    check_scope(both, "", SHOWN_RUNNING, "ordering-type='Field'><order field='$kind'/><order field='$area'/></table-calc>", "[Kind], [Region]")
+    check_scope(
+        both, "", SHOWN_RUNNING,
+        "level-address='$area' ordering-type='Field'><order field='$area'/><order field='$kind'/></table-calc>",
+        "[Region] EVERY [Kind]",
+    )
+    check_scope("", dates, SHOWN_RUNNING, "ordering-field='[ds].[yr:Day:ok]' ordering-type='Field'/>", "YEAR([Day])")
+    check_scope("", dates, SHOWN_RUNNING, "ordering-field='[ds].[Day]' ordering-type='Field'/>", "YEAR([Day]), [Day (quarter)]")
+}
+
+priv fn calculated_table(formula: str) -> std.json.Value { filtered_table(formula, "") }
+
+priv fn filtered_table(formula: str, filter: str) -> std.json.Value {
+    let column = "<column name='[Calc]' caption='Named' datatype='real' role='measure' type='quantitative'><calculation class='tableau' formula='$formula'/></column><column-instance column='[Calc]' derivation='User' name='[usr:Calc:qk]' pivot='key' type='quantitative'><table-calc ordering-type='Columns'/></column-instance>"
+    table_book("[ds].[none:Region:nk]", "", "<text column='[ds].[usr:Calc:qk]'/>", column, filter)
+}
+
+test "a calculated field keeps its table functions and its direction" {
+    let doc = calculated_table("SUM([Sales]) - LOOKUP(SUM([Sales]), -1)")
+    assert along_of(doc) == "[{\"pill\":\"usr:Calc:qk\",\"measure\":\"Calc (table along Region)\"}]"
+    assert formulas(doc).contains("\"[Calc (table along Region)]\" \"Named\" \"{ALONG [Region] : SUM([Sales]) - LOOKUP(SUM([Sales]), -1)")
+    assert along_of(calculated_table("WINDOW_SUM(SUM([Sales]))")) == "null"
+    let filter = "<filter class='quantitative' column='[ds].[usr:Calc:qk]' included-values='in-range'><min>5</min></filter>"
+    assert along_of(filtered_table("WINDOW_SUM(SUM([Sales]))", filter)) == "[{\"pill\":\"usr:Calc:qk\",\"measure\":\"Calc (table along Region)\"}]"
+    let guard = "{ALONG [Region] : IF RUNNING_COUNT(SUM([Sales])) = INDEX() THEN"
+    assert formulas(calculated_table("PREVIOUS_VALUE(0) + SUM([Sales])")).contains("$guard 0 + RUNNING_SUM(SUM([Sales])) END")
+    assert formulas(calculated_table("SUM([Sales]) * PREVIOUS_VALUE(1)")).contains("$guard 1 * RUNNING_PRODUCT(SUM([Sales])) END")
+    assert along_of(calculated_table("MAX(PREVIOUS_VALUE(0), SUM([Sales]))")) == "[{\"pill\":\"usr:Calc:qk\",\"reason\":\"recursive\"}]"
+    assert along_of(calculated_table("WINDOW_STDEV(SUM([Sales]))")) == "[{\"pill\":\"usr:Calc:qk\",\"reason\":\"function\"}]"
+}
+
+priv fn check_refused(rows: str, columns: str, marks: str, ordering: str, more: str, reason: str) {
+    let calculation = "<table-calc aggregation='Sum' type='CumTotal' $ordering"
+    let doc = table_book(rows, columns, marks, quick_instance(RUNNING, calculation), more)
+    assert along_of(doc) == "[{\"pill\":\"$RUNNING\",\"reason\":\"$reason\"}]"
+    assert !formulas(doc).contains("ALONG")
+}
+
+test "a table calculation that cannot be exact keeps its reason" {
+    let area = "[ds].[none:Region:nk]"
+    let filled = "<show-full-range><column>[ds].[Day]</column></show-full-range>"
+    check_refused(area, "", SHOWN_RUNNING, "ordering-type='Rows'/>", "", "direction")
+    check_refused(area, "[ds].[:Measure Names]", "<text column='[ds].[Multiple Values]'/>$SHOWN_RUNNING", "ordering-type='Rows'/>", "", "names")
+    check_refused(area, "", SHOWN_RUNNING, "ordering-type='Columns'><sort direction='DESC'/></table-calc>", "", "sorted")
+    check_refused("[ds].[tqr:Day:ok]", "", SHOWN_RUNNING, "ordering-type='Columns'/>", filled, "dates")
 }
 
 test "only used tables are counted and related tables are not one table" {
@@ -228,11 +390,11 @@ test "data sources name the extract they use and the columns it records" {
     assert extract_facts(TWO_EXTRACTS.replace("[Cost [USD]]]", "[Name]"), "extract_column_bindings") == "null"
 }
 
-priv const SHOWN_SETS: str = r#"<workbook><datasources><datasource name='ds'><column name='[Region]' datatype='string' role='dimension'/><group name='[Listed]' caption='Listed set'><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;O&apos;Neil \&quot;A\&quot;&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='%null%'/></groupfilter></group><group name='[Empty]' caption='Empty set'><groupfilter function='empty-level' member='[none:Region:nk]'/></group><group name='[Others]' caption='Others set'><groupfilter function='except'><groupfilter function='level-members' level='[none:Region:nk]'/><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;East&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;West&quot;'/></groupfilter></groupfilter></group><group name='[Unused]' caption='Unused set'><groupfilter function='member' level='[none:Region:nk]' member='&quot;East&quot;'/></group><group name='[Dated]' caption='Dated set'><groupfilter function='member' level='[yr:Day:ok]' member='2020'/></group><group name='[Large]' caption='Large set'><groupfilter function='filter' expression='SUM([n]) &gt; [Parameters].[limit]'><groupfilter function='level-members' level='[none:Region:nk]'/></groupfilter></group></datasource></datasources><worksheets><worksheet name='W'><table><view><datasources><datasource name='ds'/></datasources><filter class='categorical' column='[ds].[io:Listed:nk]'><groupfilter function='member' level='[io:Listed:nk]' member='true'/></filter></view><panes><pane><encodings><color column='[ds].[io:Empty:nk]'/><shape column='[ds].[io:Large:nk]'/><lod column='[ds].[io:Dated:nk]'/></encodings></pane></panes><rows>[ds].[io:Others:nk]</rows></table></worksheet></worksheets></workbook>"#
+priv const SHOWN_SETS: str = r#"<workbook><datasources><datasource name='ds'><column name='[Region]' datatype='string' role='dimension'/><group name='[Listed]' caption='Listed set'><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;O&apos;Neil \&quot;A\&quot;&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='%null%'/></groupfilter></group><group name='[Empty]' caption='Empty set'><groupfilter function='empty-level' member='[none:Region:nk]'/></group><group name='[Others]' caption='Others set'><groupfilter function='except'><groupfilter function='level-members' level='[none:Region:nk]'/><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;East&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;West&quot;'/></groupfilter></groupfilter></group><group name='[All]' caption='All set'><groupfilter function='level-members' level='[none:Region:nk]'/></group><group name='[Unused]' caption='Unused set'><groupfilter function='member' level='[none:Region:nk]' member='&quot;East&quot;'/></group><group name='[Dated]' caption='Dated set'><groupfilter function='member' level='[yr:Day:ok]' member='2020'/></group><group name='[Large]' caption='Large set'><groupfilter function='filter' expression='SUM([n]) &gt; [Parameters].[limit]'><groupfilter function='level-members' level='[none:Region:nk]'/></groupfilter></group></datasource></datasources><worksheets><worksheet name='W'><table><view><datasources><datasource name='ds'/></datasources><filter class='categorical' column='[ds].[io:Listed:nk]'><groupfilter function='member' level='[io:Listed:nk]' member='true'/></filter></view><panes><pane><encodings><color column='[ds].[io:Empty:nk]'/><shape column='[ds].[io:Large:nk]'/><lod column='[ds].[io:Dated:nk]'/><size column='[ds].[io:All:nk]'/></encodings></pane></panes><rows>[ds].[io:Others:nk]</rows></table></worksheet></worksheets></workbook>"#
 
 test "sets with fixed members can be shown as in or out" {
     let doc = imported(SHOWN_SETS)
-    for name in ["Listed", "Empty", "Others"] {
+    for name in ["Listed", "Empty", "Others", "All"] {
         let set = named(doc, "[$name]")
         assert shown(set, "kind") == "\"parameter\"" && shown(set, "origin_tag") == "\"set\""
         let values = named(doc, "[$name (In/Out)]")
@@ -247,6 +409,113 @@ test "sets with fixed members can be shown as in or out" {
     assert shown(named(doc, "[Large]"), "kind") == "\"calculation\""
     for name in ["Unused", "Dated", "Large"] { assert named(doc, "[$name (In/Out)]").is_null() }
     let sheet = shown(doc, "root/children/1")
-    for pill in ["io:Listed (In/Out):nk", "io:Empty (In/Out):nk", "io:Others (In/Out):nk", "io:Large:nk"] { assert sheet.contains(pill) }
+    for pill in ["io:Listed (In/Out):nk", "io:Empty (In/Out):nk", "io:Others (In/Out):nk", "io:All (In/Out):nk", "io:Large:nk"] { assert sheet.contains(pill) }
     for pill in ["io:Large (In/Out):nk", "io:Dated (In/Out):nk"] { assert !sheet.contains(pill) }
+}
+
+priv const STYLED: str = "<workbook><preferences><color-palette name='Brand' type='regular'><color>#abcdef</color><color>#123456</color></color-palette><color-palette type='regular'><color>#ffffff</color></color-palette></preferences><style><style-rule element='all'><format attr='font-family' value='Arial'/></style-rule></style><worksheets><worksheet name='W'><layout-options><title><formatted-text><run bold='true' fontalignment='1' fontcolor='#dc561b'>&lt;Sheet Name&gt;</run><run>&#10;</run><run>more</run></formatted-text></title></layout-options><table><view/><style><style-rule element='mark'><encoding attr='color' field='[ds].[none:Region:nk]' palette='Brand' type='palette'><map to='#ff0000'><bucket>&quot;East&quot;</bucket><bucket>%null%</bucket></map></encoding><encoding attr='color' field='[ds].[sum:Sales:qk]' type='interpolated'/></style-rule><style-rule element='axis'><format attr='display' class='0' field='[ds].[sum:Sales:qk]' scope='rows' value='false'/><format attr='title' class='0' field='[ds].[sum:Sales:qk]' scope='rows' value=''/></style-rule><style-rule element='worksheet'><format attr='font-size' value='14'/><format attr='font-size' scope='rows' value='9'/></style-rule></style><panes><pane y-axis-name='[ds].[sum:Sales:qk]'><style><style-rule element='mark'><format attr='mark-color' value='#59a14f'/></style-rule></style></pane></panes></table></worksheet><worksheet name='Plain'><table><view/></table></worksheet></worksheets><dashboards><dashboard name='D'><layout-options><title><formatted-text><run>&lt;Sheet Name&gt;</run></formatted-text></title></layout-options><zones><zone id='1' name='Root' type-v2='layout-basic'><zone id='2' name='Note' type-v2='text'><formatted-text><run fontsize='20'>Note</run></formatted-text><zone-style><format attr='border-color' value='#000000'/><format attr='border-style' value='solid'/><format attr='border-width' value='2'/><format attr='margin' value='4'/><format attr='margin-top' value='0'/><format attr='background-color' value='#dfedeb'/></zone-style></zone><zone id='3' name='Bare' type-v2='text'><zone-style><format attr='border-color' value='#000000'/><format attr='border-style' value='none'/><format attr='border-width' value='2'/></zone-style></zone><zone-style><format attr='background-color' value='#f0f0f0ff'/></zone-style></zone></zones></dashboard></dashboards></workbook>"
+
+test "styles the workbook declares reach the source" {
+    let doc = imported(STYLED)
+    assert shown(doc, "root/attributes/palettes") == r##"[{"name":"Brand","colors":["#ABCDEF","#123456"]}]"##
+    assert shown(doc, "root/attributes/style") == r##"{"all":{"font_family":"Arial"}}"##
+    let styled = at(named(doc, "W"), "attributes")
+    assert at(styled, "title_runs").len() == 2
+    assert shown(styled, "title_runs/0") == r##"{"bold":true,"color":"#DC561B","align":"center","text":"W"}"##
+    assert at(styled, "title_runs/1/text").as_str() == .Some("\nmore")
+    assert shown(styled, "style/worksheet") == r##"{"font_size_pt":14.0}"##
+    assert shown(styled, "style/axis") == r##"{"[ds].[sum:Sales:qk]":{"show":false,"title":""}}"##
+    assert shown(styled, "style/color_encodings") == r##"[{"field":"[ds].[none:Region:nk]","type":"palette","palette":"Brand","map":{"East":"#FF0000"}}]"##
+    assert shown(styled, "style/pane_colors") == r##"{"[ds].[sum:Sales:qk]":"#59A14F"}"##
+    assert shown(styled, "style/mark_color") == "null"
+    let page = at(named(doc, "D"), "attributes")
+    assert shown(page, "title_runs") == r##"[{"text":"D"}]"##
+    assert shown(page, "style") == r##"{"dashboard":{"background_color":"#F0F0F0"}}"##
+    let note = at(named(doc, "Note"), "attributes")
+    assert shown(note, "text_runs") == r##"[{"font_size_pt":20.0,"text":"Note"}]"##
+    assert shown(note, "zone_style") == r##"{"background_color":"#DFEDEB","border_width_px":2.0,"border_color":"#000000","margin":[0.0,4.0,4.0,4.0]}"##
+}
+
+priv const TURNED: str = "<workbook><worksheets><worksheet name='W'><table><view/><style><style-rule element='axis'><encoding attr='space' class='0' field='[ds].[sum:Rank:qk]' field-type='quantitative' reverse='true' scope='rows' type='space'/><encoding attr='space' class='1' field='[ds].[sum:Rank:qk]' fold='true' reverse='true' scope='rows' type='space'/><encoding attr='space' class='0' field='[ds].[sum:Sales:qk]' reverse='false' scope='cols' type='space'/><encoding attr='space' class='0' field='[ds].[sum:Both:qk]' reverse='true' scope='cols' type='space'/><encoding attr='space' class='0' field='[ds].[sum:Both:qk]' reverse='true' scope='rows' type='space'/></style-rule><style-rule element='mark'><encoding attr='color' field='[ds].[sum:Sales:qk]' reverse='true' type='interpolated'/></style-rule></style><panes>PANES</panes></table></worksheet></worksheets></workbook>"
+
+priv fn line_pane(axis: str, mark: str, shape: str) -> str {
+    let format = if shape.is_empty() { "" } else { "<format attr='line-interpolation' value='$shape'/>" }
+    "<pane$axis><mark class='$mark'/><style><style-rule element='mark'>$format</style-rule></style></pane>"
+}
+
+test "reversed axes and line shapes reach the source" {
+    let left = " y-axis-name='[ds].[a]'"
+    let right = " y-axis-name='[ds].[b]'"
+    let cases: Vec<(str, str)> = [
+        (line_pane("", "Line", "step"), "\"step\""),
+        (line_pane("", "Automatic", "step"), "\"step\""),
+        (line_pane("", "Area", "Other"), "\"other\""),
+        (line_pane("", "Line", "linear"), "null"),
+        (line_pane("", "Line", ""), "null"),
+        (line_pane("", "Bar", "step"), "null"),
+        ("${line_pane("", "Line", "step")}${line_pane(left, "Bar", "step")}${line_pane(right, "Line", "")}", "null"),
+        ("${line_pane("", "Automatic", "")}${line_pane(left, "Bar", "")}${line_pane(right, "Line", "step")}", "\"step\""),
+        ("${line_pane(left, "Line", "")}${line_pane(right, "Line", "step")}", "\"mixed\""),
+    ]
+    for (panes, expected) in cases {
+        let styled = at(named(imported(TURNED.replace("PANES", panes)), "W"), "attributes")
+        assert shown(styled, "style/line_interpolation") == expected
+        assert shown(styled, "style/axis") == r##"{"[ds].[sum:Rank:qk]":{"reversed":"rows","reversed_second":true},"[ds].[sum:Both:qk]":{"reversed":""}}"##
+    }
+}
+
+priv const RANGED: str = "<workbook><worksheets><worksheet name='W'><table><view/><style><style-rule element='axis'><encoding attr='space' class='0' field='[ds].[sum:Rank:qk]' include-zero='false' type='space'/><encoding attr='space' class='0' field='[ds].[sum:Sales:qk]' range-type='fixed' min='700.0' max='1200.0' type='space'/><encoding attr='space' class='0' field='[ds].[tdy:Day:qk]' range-type='fixed' min='#2020-01-01#' type='space'/><encoding attr='space' class='1' field='[ds].[sum:Both:qk]' include-zero='false' type='space'/><encoding attr='space' class='0' field='[ds].[sum:Open:qk]' range-type='independent' min='1' type='space'/></style-rule><style-rule element='label'><format attr='text-format' field='[ds].[sum:Sales:qk]' value='c&quot;$$&quot;#,##0,K'/><format attr='text-format' class='1' field='[ds].[sum:Both:qk]' value='n0'/><format attr='text-format' value='n0'/><format attr='text-align' field='[ds].[sum:Rank:qk]' value='right'/></style-rule></style><panes>PANES</panes></table></worksheet></worksheets></workbook>"
+
+priv fn label_pane(axis: str, labels: str) -> str {
+    let format = if labels.is_empty() { "" } else { "<format attr='mark-labels-show' value='$labels'/>" }
+    "<pane$axis><mark class='Line'/><style><style-rule element='mark'>$format</style-rule></style></pane>"
+}
+
+test "axis ranges and mark labels reach the source" {
+    let left = " y-axis-name='[ds].[a]'"
+    let right = " y-axis-name='[ds].[b]'"
+    let cases: Vec<(str, str)> = [
+        (label_pane("", "true"), "\"all\""),
+        (label_pane("", "false"), "null"),
+        (label_pane("", ""), "null"),
+        ("${label_pane("", "")}${label_pane(left, "true")}${label_pane(right, "true")}", "\"all\""),
+        ("${label_pane("", "true")}${label_pane(left, "true")}${label_pane(right, "")}", "\"some\""),
+    ]
+    for (panes, expected) in cases {
+        let styled = at(named(imported(RANGED.replace("PANES", panes)), "W"), "attributes")
+        assert shown(styled, "style/mark_labels") == expected
+        assert shown(styled, "style/axis") == r##"{"[ds].[sum:Rank:qk]":{"include_zero":false},"[ds].[sum:Sales:qk]":{"start":700.0,"end":1200.0,"format":"c\"$\"#,##0,K"},"[ds].[sum:Open:qk]":{"independent":true}}"##
+    }
+}
+
+priv const SPECIAL: str = "<workbook><worksheets><worksheet name='W'><table><view/><style><style-rule element='axis'><encoding attr='space' class='0' field='[ds].[sum:Zero:qk]' include-zero='false' type='space'/></style-rule><style-rule element='table'><format attr='omit-on-special' value='true'/><format attr='omit-on-special' field='[ds].[sum:Zero:qk]' value='false'/><format attr='break-on-special' field='[ds].[sum:Zero:qk]' value='false'/><format attr='omit-on-special' field='[ds].[sum:Join:qk]' value='true'/><format attr='break-on-special' field='[ds].[sum:Join:qk]' value='false'/><format attr='omit-on-special' field='[ds].[sum:Gap:qk]' value='true'/><format attr='break-on-special' field='[ds].[sum:Gap:qk]' value='true'/><format attr='show-null-value-warning' field='[ds].[sum:Gap:qk]' value='false'/><format attr='omit-on-special' field='[ds].[sum:Count:qk]' value='true'/><format attr='break-on-special' field='[ds].[sum:Count:qk]' value='true'/><format attr='show-null-value-warning' field='[ds].[sum:Count:qk]' value='true'/></style-rule></style><panes/></table></worksheet></worksheets></workbook>"
+
+test "the way to draw missing values reaches the source" {
+    let style = at(named(imported(SPECIAL), "W"), "attributes/style/axis")
+    assert shown(style, "[ds].[sum:Zero:qk]/missing") == "\"zero\""
+    assert shown(style, "[ds].[sum:Zero:qk]/include_zero") == "false"
+    assert shown(style, "[ds].[sum:Join:qk]/missing") == "\"connect\""
+    assert shown(style, "[ds].[sum:Gap:qk]/missing") == "\"break\""
+    assert shown(style, "[ds].[sum:Count:qk]/missing") == "\"count\""
+}
+
+test "sources without styles stay without them" {
+    let doc = imported(STYLED)
+    for name in ["Plain", "Bare"] {
+        let attrs = at(named(doc, name), "attributes")
+        for key in ["style", "title_runs", "zone_style", "text_runs"] { assert attrs.get_view(key).is_none() }
+    }
+}
+
+test "bins group their values by the saved size" {
+    let cases: Vec<(str, str)> = [
+        ("size='2' peg='0'", "FLOOR([n] / 2) * 2"),
+        ("size='0.5' peg='-1.5'", "FLOOR(([n] - (-1.5)) / 0.5) * 0.5 + (-1.5)"),
+        ("size-parameter='[Parameters].[P]'", "FLOOR([n] / [Parameters].[P]) * [Parameters].[P]"),
+        ("size='x'", "[n]"),
+    ]
+    for (size, expected) in cases {
+        let doc = imported("<workbook><datasources><datasource name='S'><column name='[n (bin)]' datatype='integer' role='dimension'><calculation class='bin' formula='[n]' $size/></column></datasource></datasources></workbook>")
+        assert shown(named(doc, "[n (bin)]"), "attributes/formula") == "\"$expected\""
+    }
 }

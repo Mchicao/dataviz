@@ -8,7 +8,7 @@ use roxmltree::{Document, Node};
 use serde_json::{Value, json};
 
 use crate::dataset::Datasets;
-use crate::notices::listed;
+use crate::notices::{OLD_EXTRACT, listed};
 use crate::powerbi_runtime::warning;
 use crate::source_ast::{SourceAst, SourceNode};
 use crate::tableau_xml::{attr, bare, brackets, children, datasource_name};
@@ -216,7 +216,11 @@ impl<'a, 'i> Files<'a, 'i> {
     ) -> Option<(Value, Vec<Value>)> {
         let edges = related_tables(object_graph(datasource)?, connection)?;
         let ends = edges.first()?.tables.iter().map(String::as_str);
-        let root = leaf.into_iter().chain(ends).find(|table| {
+        let many = match edges.as_slice() {
+            [edge] => many_end(edge.unique).map(|end| edge.tables[end].as_str()),
+            _ => None,
+        };
+        let root = many.into_iter().chain(leaf).chain(ends).find(|table| {
             edges
                 .iter()
                 .all(|edge| edge.tables.iter().any(|name| name == table))
@@ -295,6 +299,20 @@ pub(crate) fn operands<'a, 'i>(expression: Node<'a, 'i>) -> Option<[&'a str; 2]>
         .then(|| [attr(*left, "op"), attr(*right, "op")])
 }
 
+pub(crate) fn unique_ends(relationship: Node<'_, '_>) -> [bool; 2] {
+    ["first-end-point", "second-end-point"].map(|tag| {
+        children(relationship, tag)
+            .next()
+            .is_some_and(|end| attr(end, "unique-key") == "true")
+    })
+}
+
+pub(crate) fn many_end(unique: [bool; 2]) -> Option<usize> {
+    unique
+        .contains(&true)
+        .then(|| unique.iter().position(|is_unique| !is_unique))?
+}
+
 fn join_of(node: Node<'_, '_>, left: Value, right: Value) -> Option<Value> {
     let kind = match attr(node, "join").to_ascii_lowercase().as_str() {
         "" => "inner".to_owned(),
@@ -333,6 +351,7 @@ struct Edge {
     tables: [String; 2],
     fields: [String; 2],
     keys: [String; 2],
+    unique: [bool; 2],
 }
 
 fn related_tables(graph: Node<'_, '_>, connection: Node<'_, '_>) -> Option<Vec<Edge>> {
@@ -367,6 +386,7 @@ fn related_tables(graph: Node<'_, '_>, connection: Node<'_, '_>) -> Option<Vec<E
                 tables: [endpoint("first-end-point")?, endpoint("second-end-point")?],
                 fields: [field(left), field(right)],
                 keys: [left.to_owned(), right.to_owned()],
+                unique: unique_ends(edge),
             })
         })
         .collect()
@@ -560,27 +580,30 @@ pub(crate) fn missing_data(
     }
     let mut warnings = Vec::new();
     if !old.is_empty() {
-        warnings.push(format!(
-            "Not migrated from Tableau: data in the old .tde extract format ({}). Open the workbook in a current version of Tableau, refresh the extracts, save it and import it again.",
-            listed(&old)
+        warnings.push(warning(
+            OLD_EXTRACT,
+            format!(
+                "Not migrated from Tableau: data in the old .tde extract format ({}). Open the workbook in a current version of Tableau, refresh the extracts, save it and import it again.",
+                listed(&old)
+            ),
         ));
     }
+    let mut not_migrated = |message| {
+        warnings.push(warning("TABLEAU_FEATURE_NOT_MIGRATED", message));
+    };
     if !unclear.is_empty() {
-        warnings.push(format!(
+        not_migrated(format!(
             "Not migrated from Tableau: data sources with several packaged extracts where the workbook does not name one ({}). Their visuals show no data.",
             listed(&unclear)
         ));
     }
     if !unreadable.is_empty() {
-        warnings.push(format!(
+        not_migrated(format!(
             "Not migrated from Tableau: packaged data that could not be read ({}). Its visuals show no data.",
             listed(&unreadable)
         ));
     }
     warnings
-        .into_iter()
-        .map(|message| warning("TABLEAU_FEATURE_NOT_MIGRATED", message))
-        .collect()
 }
 
 #[cfg(test)]
@@ -795,6 +818,36 @@ mod tests {
     }
 
     #[test]
+    fn the_end_with_repeated_keys_is_the_root() {
+        let first = "<first-end-point object-id='A'";
+        let second = "<second-end-point object-id='B'";
+        let marked = |workbook: &str, end: &str| {
+            workbook.replace(
+                end,
+                &format!("{end} guaranteed-value='true' unique-key='true'"),
+            )
+        };
+        for (workbook, leaf, root) in [
+            (marked(WORKBOOK, second), "two.txt", "one.txt"),
+            (marked(WORKBOOK, first), "one.txt", "two.txt"),
+            (
+                marked(&marked(WORKBOOK, first), second),
+                "two.txt",
+                "two.txt",
+            ),
+        ] {
+            let (folder, mut ast) = packaged();
+            ast.root.children[4]
+                .attributes
+                .insert("federation".into(), json!({"kind": "table", "name": leaf}));
+            attach(&workbook, folder.path(), &mut ast);
+            let federation = &ast.root.children[4].attributes["federation"];
+            assert_eq!(federation["root"]["name"], root);
+            assert_ne!(federation["lookups"][0]["table"], root);
+        }
+    }
+
+    #[test]
     fn data_sources_without_data_are_named() {
         let (root, ast) = packaged();
         let notices = missing_data(WORKBOOK, root.path(), &ast, &Datasets::new());
@@ -802,6 +855,8 @@ mod tests {
             .iter()
             .filter_map(|notice| notice["message"].as_str())
             .collect();
+        assert_eq!(notices[0]["code"], OLD_EXTRACT);
+        assert_eq!(notices[1]["code"], "TABLEAU_FEATURE_NOT_MIGRATED");
         assert_eq!(
             messages,
             [

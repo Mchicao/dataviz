@@ -1,12 +1,18 @@
 namespace dv.render_plan
 
+priv fn is_sort_key(alias: str) -> bool {
+    if !alias.starts_with("__sort_") || alias == "__sort_" { return false }
+    for i in "__sort_".len()..alias.len() { if !std.text.is_ascii_digit(alias.byte(i)) { return false } }
+    true
+}
+
 pub fn blank_rules(query: std.json.Value, native_type: str, keeps_blank_rows: bool) -> std.json.Value {
     let out = query.clone()
     if native_type.is_empty() || native_type == "keyDriversVisual" || native_type == "decompositionTreeVisual" || native_type == "qnaVisual" { return out }
     let groups = array(query, "group_by")
     let measured = false
     for item in array(query, "select") {
-        let is_group = text(item, "alias").starts_with("__sort_")
+        let is_group = is_sort_key(text(item, "alias"))
         for group in groups { if equal(group, member_copy(item, "expression")) { is_group = true } }
         if !is_group { measured = true }
     }
@@ -15,17 +21,69 @@ pub fn blank_rules(query: std.json.Value, native_type: str, keeps_blank_rows: bo
     out
 }
 
+priv const SHOWN_PARTS: [str; 3] = ["show_category_labels", "show_data_labels", "show_title"]
+
+priv fn is_color_code(color: str) -> bool {
+    if color == "transparent" { return true }
+    if (color.len() != 7 && color.len() != 9) || !color.starts_with("#") { return false }
+    for i in 1..color.len() { if !std.text.is_ascii_hexdigit(color.byte(i)) { return false } }
+    true
+}
+
+priv fn no_totals(is_unavailable: bool) -> std.json.Value {
+    let out = members()
+    put(mut out, "rows", empty_list())
+    put(mut out, "columns", empty_list())
+    if is_unavailable { put(mut out, "unavailable", .Bool { value: true }) }
+    finish(move out)
+}
+
+priv fn exact_totals(query: std.json.Value, asked: std.json.Value) -> std.json.Value {
+    let groups = array(query, "group_by")
+    let is_measured = false
+    for item in array(query, "select") {
+        let is_group = is_sort_key(text(item, "alias"))
+        for group in groups { if equal(group, member_copy(item, "expression")) { is_group = true } }
+        if !is_group { is_measured = true }
+    }
+    if !is_measured || groups.is_empty() || (array(asked, "rows").is_empty() && array(asked, "columns").is_empty()) { return no_totals(false) }
+    let filters: Vec<std.json.Value> = []
+    for filter in array(query, "filters") { filters.push(filter.clone()) }
+    if reads_rows_only(filters) { asked.clone() } else { no_totals(true) }
+}
+
+pub fn loses_totals(visual: std.json.Value) -> bool { is_true(member_copy(visual, "totals"), "unavailable") }
+
+priv fn check_totals(totals: std.json.Value) fails { Failure } {
+    closed(totals, ["rows", "columns"], ["row_position"])?
+    if !names_one(totals, "row_position", ["top", "bottom"]) { fail failure("row subtotal position") }
+    for axis in ["rows", "columns"] {
+        let .List { .. } = member_copy(totals, axis) else { fail failure("totals") }
+        let next: u64 = 0
+        for level in array(totals, axis) {
+            let .Some(found) = level.as_u64() else { fail failure("totals") }
+            if found < next || found >= 64 { fail failure("totals") }
+            next = found + 1
+        }
+    }
+}
+
 pub fn apply_display(mut visual: std.json.Value, properties: std.json.Value) {
     if text(properties, "pbir_visual_type") == "lineStackedColumnComboChart" { set_member(mut visual, "stacked", .Bool { value: true }) }
     let style = member_copy(properties, "display_style")
-    for key in ["slicer_style", "selection_mode", "second_axis", "horizontal", "connect_by"] {
+    for key in ["slicer_style", "selection_mode", "second_axis", "horizontal", "connect_by", "cell_formats"] {
         if style.get_view(key) is .Some(value) { set_member(mut visual, key, value.to_owned()) }
     }
-    if style.get_view("show_category_labels") is .Some(value) {
-        let shown = members()
-        put(mut shown, "show_category_labels", value.to_owned())
-        set_member(mut visual, "properties", finish(move shown))
+    if style.get_view("totals") is .Some(asked) {
+        let totals = exact_totals(member_copy(visual, "query"), asked.to_owned())
+        set_member(mut visual, "totals", totals)
     }
+    let shown = members()
+    for key in SHOWN_PARTS { if style.get_view(key) is .Some(value) { put(mut shown, key, value.to_owned()) } }
+    for key in ["background_color", "text_color", "font_size_pt", "bold", "italic", "text_align", "vertical_align"] {
+        if style.get_view(key) is .Some(value) { put(mut shown, key, value.to_owned()) }
+    }
+    if shown.keys.len() > 0 { set_member(mut visual, "properties", finish(move shown)) }
 }
 
 priv fn names_one(style: std.json.Value, key: str, names: Vec<str>) -> bool {
@@ -33,14 +91,63 @@ priv fn names_one(style: std.json.Value, key: str, names: Vec<str>) -> bool {
     names.contains(value.as_str() ?? "")
 }
 
+priv fn is_solid(color: str) -> bool { color.len() == 7 && is_color_code(color) }
+
+priv fn check_cell_formats(formats: std.json.Value) fails { Failure } {
+    let .Object { keys, values } = formats else { fail failure("cell formats") }
+    if keys.len() == 0 || keys.len() > 256 { fail failure("cell formats") }
+    for i in 0..keys.len() {
+        let field = keys.get(i)
+        let named = (field.starts_with("field:") && field.len() > 6) || (field.starts_with("measure:") && field.len() > 8)
+        let format = values.get(i)
+        closed(format, [], ["bars", "scale"])?
+        if !named || field.contains("\r") || field.contains("\n") || format.len() == 0 { fail failure("cell format") }
+        if format.get_view("bars") is .Some(entry) {
+            let bars = entry.to_owned()
+            closed(bars, ["positive"], ["negative", "reverse"])?
+            if !is_solid(text(bars, "positive")) || (bars.get_view("negative").is_some() && !is_solid(text(bars, "negative"))) { fail failure("cell bars") }
+            if bars.get_view("reverse").is_some() { require_bool(bars, "reverse")? }
+        }
+        if format.get_view("scale") is .Some(entry) {
+            let scale = entry.to_owned()
+            closed(scale, ["min", "max"], ["null_as_zero"])?
+            if !is_solid(text(scale, "min")) || !is_solid(text(scale, "max")) { fail failure("cell scale") }
+            if scale.get_view("null_as_zero").is_some() { require_bool(scale, "null_as_zero")? }
+        }
+    }
+}
+
 priv fn check_display_style(style: std.json.Value) fails { Failure } {
-    closed(style, [], ["slicer_style", "selection_mode", "show_category_labels", "second_axis", "horizontal", "connect_by"])?
+    closed(style, [], ["slicer_style", "selection_mode", "show_category_labels", "show_data_labels", "show_title", "background_color", "second_axis", "horizontal", "connect_by", "font_family", "underline", "title_background_color", "color", "text_color", "font_size_pt", "bold", "italic", "text_align", "vertical_align", "totals", "cell_formats"])?
+    if style.get_view("totals") is .Some(totals) { check_totals(totals.to_owned())? }
+    if style.get_view("cell_formats") is .Some(formats) { check_cell_formats(formats.to_owned())? }
     let axis = member_copy(style, "second_axis")
     if !axis.is_null() { closed(axis, [], ["show", "start", "end"])? }
-    let shown = member_copy(style, "show_category_labels")
     let second = member_copy(axis, "show")
     let valid = names_one(style, "slicer_style", ["dropdown", "list", "buttons", "range"]) && names_one(style, "selection_mode", ["single", "multi", "range"])
-        && (shown.is_null() || shown.as_bool().is_some()) && (second.is_null() || second.as_bool().is_some())
+        && (second.is_null() || second.as_bool().is_some())
+    for key in SHOWN_PARTS {
+        let shown = member_copy(style, key)
+        if !shown.is_null() && shown.as_bool().is_none() { valid = false }
+    }
+    if style.get_view("background_color").is_some() && !is_color_code(text(style, "background_color")) { valid = false }
+    if style.get_view("title_background_color").is_some() && !is_color_code(text(style, "title_background_color")) { valid = false }
+    for key in ["text_color", "color"] {
+        if style.get_view(key).is_none() { continue }
+        if !is_solid(text(style, key)) { valid = false }
+    }
+    if style.get_view("font_family") is .Some(font) {
+        let size = (font.as_str() ?? "").len()
+        if size == 0 || size > 128 { valid = false }
+    }
+    if style.get_view("font_size_pt").is_some() {
+        let size = member_copy(style, "font_size_pt").as_f64() ?? 0.0
+        if !(size >= 1.0 && size <= 400.0) { valid = false }
+    }
+    for key in ["bold", "italic", "underline"] {
+        if style.get_view(key).is_some() && member_copy(style, key).as_bool().is_none() { valid = false }
+    }
+    if !names_one(style, "text_align", ["left", "center", "right"]) || !names_one(style, "vertical_align", ["top", "middle", "bottom"]) { valid = false }
     for key in ["start", "end"] {
         let limit = member_copy(axis, key)
         if !limit.is_null() && limit.as_f64().is_none() { valid = false }

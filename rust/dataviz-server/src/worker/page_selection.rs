@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use dataviz_pycompat::{casefold, strip};
 use dataviz_service_core::ServiceResult;
 use dataviz_service_migration::{
-    errors::invalid_migration_input,
+    errors::migration_input_error,
     ports::{SourceAstCompilation, SourceAstCompiler},
     source_ast::SourceAst,
 };
@@ -59,7 +59,8 @@ fn page_key(name: &str) -> String {
 
 fn requested_keys(pages: &[String]) -> ServiceResult<Vec<String>> {
     if pages.is_empty() {
-        return Err(invalid_migration_input(
+        return Err(migration_input_error(
+            "PAGES",
             "Page selection requires at least one page name.",
         ));
     }
@@ -67,7 +68,10 @@ fn requested_keys(pages: &[String]) -> ServiceResult<Vec<String>> {
     for page in pages {
         let key = page_key(page);
         if key.is_empty() {
-            return Err(invalid_migration_input("Page names must not be blank."));
+            return Err(migration_input_error(
+                "PAGES",
+                "Page names must not be blank.",
+            ));
         }
         if !keys.contains(&key) {
             keys.push(key);
@@ -119,15 +123,18 @@ impl Selection {
         if matched.is_empty() {
             let wanted: Vec<&str> = requested.iter().map(|name| strip(name)).collect();
             let available: Vec<&str> = all_pages.iter().map(|page| text(page, "name")).collect();
-            return Err(invalid_migration_input(format!(
-                "None of the requested pages exist in the workbook: {}. Available pages: {}.",
-                wanted.join(", "),
-                if available.is_empty() {
-                    "(none)".to_owned()
-                } else {
-                    available.join(", ")
-                }
-            )));
+            return Err(migration_input_error(
+                "PAGES",
+                format!(
+                    "None of the requested pages exist in the workbook: {}. Available pages: {}.",
+                    wanted.join(", "),
+                    if available.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        available.join(", ")
+                    }
+                ),
+            ));
         }
         let pages: HashSet<String> = matched
             .iter()
@@ -214,7 +221,8 @@ impl Selection {
             navigations.retain(|navigation| {
                 let trigger = text(navigation, "trigger_source_id");
                 (trigger.is_empty() || self.has_visual(trigger))
-                    && !self.page_is_dangling(navigation, "target_page_id")
+                    && (navigation["kind"] == "bookmark"
+                        || !self.page_is_dangling(navigation, "target_page_id"))
             });
         }
     }
@@ -348,6 +356,7 @@ mod tests {
                              "target_page_id": "Main"},
                             {"action_id": "n3", "trigger_source_id": "Main::Overview",
                              "target_page_id": null, "target_url": "example.test"},
+                            {"action_id":"saved", "kind":"bookmark", "trigger_source_id":"Main::Overview", "target_page_id":"Detail"},
                         ],
                     },
                     {"page_id": "Résumé", "selections": [], "filters": [], "cross_filters": [],
@@ -408,7 +417,7 @@ mod tests {
         let before = compilation.presentation_ir.clone();
         let error = filter_compilation(&mut compilation, &pages(names)).unwrap_err();
         assert_eq!(compilation.presentation_ir, before);
-        assert_eq!(error.code, "INVALID_MIGRATION_INPUT");
+        assert_eq!(error.code, "MIGRATION_INPUT_PAGES");
         error
     }
 
@@ -479,7 +488,11 @@ mod tests {
         assert_eq!(page["drills"][1]["drill_through_page_id"], "Main");
         assert_eq!(ids(&page["tooltips"], "tooltip_id"), ["t1"]);
         assert_eq!(page["tooltips"][0]["target_page_id"], Value::Null);
-        assert_eq!(ids(&page["navigations"], "action_id"), ["n2", "n3"]);
+        assert_eq!(
+            ids(&page["navigations"], "action_id"),
+            ["n2", "n3", "saved"]
+        );
+        assert_eq!(page["navigations"][2]["target_page_id"], "Detail");
         assert_eq!(ids(&result.render_plan["interactions"], "name"), ["a", "d"]);
         assert_eq!(
             ids(

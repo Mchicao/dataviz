@@ -1,17 +1,27 @@
 namespace dv.ast_render_plan
 
-priv fn charted(mark: str, sheet: str) -> std.json.Value fails { Fail } {
+test "line labels define the mark grain" {
+    for item in [("Line", "line"), ("Area", "area")] {
+        assert chart_problem(item.0, "{'rows':['sum:Sales:qk'],'columns':['yr:Order Date:ok'],'encodings':{'label':['none:City:nk']}}", item.1, "{'x_axis':'field:Order Date','y_axis':'measure:Sales','detail':'field:City'}")? == ""
+    }
+}
+
+priv fn compiled(mark: str, sheet: str) -> std.json.Value fails { Fail } {
     let input = sample(merged("{'datasources':['ds']}", sheet)?, PLACED, "{}")?
     change(mut input, "worksheets/0/mark", text_json(mark))
     change_text(mut input, "worksheets/0/filters", "[]")?
-    change_text(mut input, "model/metrics", "[{'name':'Sales','aggregation':'sum','entity':'ds'},{'name':'Goal','aggregation':'sum','entity':'ds'},{'name':'Fall','aggregation':'','entity':'ds'},{'name':'Climb','aggregation':'','entity':'ds'},{'name':'Climbing Share','aggregation':'','entity':'ds'}]")?
+    change_text(mut input, "model/metrics", "[{'name':'Sales','aggregation':'sum','entity':'ds'},{'name':'Goal','aggregation':'sum','entity':'ds'},{'name':'Fall','aggregation':'','entity':'ds'},{'name':'Climb','aggregation':'','entity':'ds'},{'name':'Climbing Share','aggregation':'','entity':'ds'},{'name':'Goal Share','aggregation':'','entity':'ds'},{'name':'Mean Share','aggregation':'','entity':'ds'}]")?
     change(mut input, "datasources/0/fields/+", object_json([("name", text_json("[Order Date]")), ("attributes", tag("{'datatype':'date'}")?), ("unnamed", list_json([]))]))
-    for name in ["Goal", "City", "Point", "Fall", "Climb", "Climbing Share"] { add_field(mut input, name)? }
+    for name in ["Goal", "City", "Point", "Fall", "Climb", "Climbing Share", "Goal Share", "Mean Share"] { add_field(mut input, name)? }
     add_calculation(mut input, "Fall", "-SUM([Sales])")?
     add_calculation(mut input, "Climb", "RUNNING_SUM(SUM([Sales]))")?
     add_calculation(mut input, "Climbing Share", "RUNNING_SUM(SUM([Sales])) / TOTAL(SUM([Sales]))")?
-    look(compile(input)?, "visuals/0")
+    add_calculation(mut input, "Goal Share", "RUNNING_SUM(SUM([Sales])) / TOTAL(SUM([Goal]))")?
+    add_calculation(mut input, "Mean Share", "RUNNING_SUM(AVG([Sales])) / TOTAL(AVG([Sales]))")?
+    compile(input)?
 }
+
+priv fn charted(mark: str, sheet: str) -> std.json.Value fails { Fail } { look(compiled(mark, sheet)?, "visuals/0") }
 
 priv fn chart_problem(mark: str, sheet: str, kind: str, roles: str) -> str fails { Fail } {
     let visual = charted(mark, sheet)?
@@ -20,6 +30,11 @@ priv fn chart_problem(mark: str, sheet: str, kind: str, roles: str) -> str fails
     if found != kind || shown(visual, "query") == "null" { return "$mark $sheet: $found, ${shown(visual, "query").len()}" }
     let wanted = read_sample(roles)?
     if dv.json.same(look(visual, "data_roles"), wanted) { "" } else { "$mark $sheet: ${shown(visual, "data_roles")}" }
+}
+
+test "map marks over one measure are points of a chart" {
+    assert chart_problem("Multipolygon", "{'rows':['sum:Sales:qk','sum:Sales:qk'],'columns':['qr:Order Date:ok'],'encodings':{'color':['none:City:nk'],'geometry':['Geometry (generated)']},'panes':{'dual':true,'layers':[{'mark':'Multipolygon','encodings':{'color':['none:City:nk']}},{'mark':'Multipolygon','axis':'sum:Sales:qk','encodings':{'color':['none:City:nk'],'geometry':['Geometry (generated)']}},{'mark':'Line','axis':'sum:Sales:qk','encodings':{'color':['none:City:nk']}}]}}", "line", "{'x_axis':'field:Order Date','y_axis':'measure:Sales','color':'field:City'}")? == ""
+    assert chart_problem("Multipolygon", "{'rows':['sum:Sales:qk'],'columns':['none:Region:nk'],'encodings':{'color':['none:City:nk'],'geometry':['Geometry (generated)']}}", "circle_view", "{'x_axis':'field:Region','value':'measure:Sales','color':'field:City'}")? == ""
 }
 
 test "bars follow the shelf of their measure and stack their colours" {
@@ -78,14 +93,30 @@ test "floating bars are a schedule or a waterfall" {
     assert chart_problem("GanttBar", "{'rows':['sum:Sales:qk'],'columns':['none:Region:nk']}", "circle_view", "{'x_axis':'field:Region','value':'measure:Sales'}")? == ""
 }
 
+test "only the steps of a running total are a waterfall" {
+    for item in [("usr:Fall:qk", true), ("sum:Sales:qk", true), ("sum:Goal:qk", false), ("usr:Climb:qk", false), ("none:City:nk", false)] {
+        let visual = charted("GanttBar", "{'rows':['cum:sum:Sales:qk'],'columns':['none:Region:nk'],'encodings':{'size':['${item.0}']}}")?
+        assert is_text_at(visual, "kind", "waterfall") == item.1
+        assert look(visual, "query").is_null() != item.1
+    }
+}
+
+test "a share of another total is not a pareto" {
+    for item in [("sum:Sales:qk", "usr:Climbing Share:qk", true), ("sum:Sales:qk", "usr:Goal Share:qk", false), ("sum:Goal:qk", "usr:Goal Share:qk", false), ("avg:Sales:qk", "usr:Mean Share:qk", false)] {
+        let visual = charted("Bar", "{'rows':['${item.0}','${item.1}'],'columns':['none:Region:nk'],'panes':{'layers':[{'mark':'Bar','axis':'${item.0}'},{'mark':'Line','axis':'${item.1}'}],'dual':true}}")?
+        assert is_text_at(visual, "kind", "pareto") == item.2
+    }
+}
+
 test "reference lines draw bullets and boxes" {
+    assert chart_problem("Automatic", "{'rows':['sum:Sales:qk'],'columns':['none:Region:nk'],'encodings':{'color':['sum:Goal:qk']},'panes':{'layers':[{'mark':'Automatic','target':'sum:Goal:qk'}]}}", "bullet", "{'x_axis':'field:Region','y_axis':'measure:Sales','color':'measure:Goal','target_metric':'measure:Goal'}")? == ""
     assert chart_problem("Automatic", "{'rows':['none:Region:nk'],'columns':['sum:Sales:qk'],'encodings':{'lod':['sum:Goal:qk']},'panes':{'layers':[{'mark':'Automatic','target':'sum:Goal:qk'}]}}", "bullet", "{'x_axis':'field:Region','y_axis':'measure:Sales','target_metric':'measure:Goal'}")? == ""
     assert chart_problem("Automatic", "{'rows':['sum:Sales:qk'],'columns':['none:Region:nk'],'panes':{'layers':[{'mark':'Automatic','target':'sum:Goal:qk'}]}}", "bullet", "{'x_axis':'field:Region','y_axis':'measure:Sales','target_metric':'measure:Goal'}")? == ""
     assert chart_problem("Circle", "{'rows':['sum:Sales:qk'],'columns':['none:Region:nk'],'encodings':{'lod':['none:City:nk']},'panes':{'layers':[{'mark':'Circle','boxplot':true}]}}", "box_plot", "{'x_axis':'field:Region','y_axis':'measure:Sales','detail':'field:City'}")? == ""
 }
 
 test "bins with a count are a histogram" {
-    assert chart_problem("Automatic", "{'rows':['sum:Sales:qk'],'columns':['none:Sales (bin):qk'],'panes':{'bins':['Sales (bin)']}}", "histogram", "{'x_axis':'field:Sales (bin)','y_axis':'measure:Sales'}")? == ""
+    assert chart_problem("Automatic", "{'rows':['cnt:Sales:qk'],'columns':['none:Sales (bin):qk'],'panes':{'bins':['Sales (bin)']}}", "histogram", "{'x_axis':'field:Sales (bin)','y_axis':'measure:Sales'}")? == ""
     assert chart_problem("Automatic", "{'rows':['sum:Sales:qk'],'columns':['none:Sales (bin):qk'],'encodings':{'color':['none:City:nk']},'panes':{'bins':['Sales (bin)']}}", "stacked_column", "{'x_axis':'field:Sales (bin)','y_axis':'measure:Sales','color':'field:City'}")? == ""
 }
 
@@ -109,6 +140,8 @@ test "listed measures stay on their axis" {
 test "polygons and densities know whether they are on a map" {
     assert chart_problem("Polygon", "{'rows':['sum:Goal:qk'],'columns':['sum:Sales:qk'],'encodings':{'lod':['none:Region:nk'],'path':['none:Point:ok'],'color':['none:City:nk']}}", "polygon", "{'x_axis':'measure:Sales','y_axis':'measure:Goal','series':'field:Region','path':'field:Point','color':'field:City'}")? == ""
     assert chart_problem("Polygon", "{'rows':['Latitude (generated)'],'columns':['Longitude (generated)'],'encodings':{'lod':['none:Region:nk']}}", "map", "{'detail':'field:Region'}")? == ""
+    assert chart_problem("Multipolygon", "{'rows':['Latitude (generated)'],'columns':['Longitude (generated)'],'encodings':{'lod':['none:Region:nk'],'geometry':['Geometry (generated)']}}", "map", "{'detail':'field:Region'}")? == ""
+    assert chart_problem("Multipolygon", "{'encodings':{'lod':['none:Region:nk'],'geometry':['Geometry (generated)']}}", "map", "{'detail':'field:Region'}")? == ""
     assert chart_problem("Heatmap", "{'rows':['sum:Goal:qk'],'columns':['sum:Sales:qk'],'encodings':{'size':['avg:Sales:qk']}}", "density", "{'x_axis':'measure:Sales','y_axis':'measure:Goal','size':'measure:Sales__avg'}")? == ""
     assert chart_problem("Heatmap", "{'rows':['Latitude (generated)'],'columns':['Longitude (generated)'],'encodings':{'lod':['none:Region:nk']}}", "map density", "{'detail':'field:Region'}")? == ""
 }
@@ -196,7 +229,8 @@ test "chosen measures keep their order and lose only what cannot be calculated" 
         ("['[ds].[sum:Sales:qk]','[ds].[sum:Goal:qk]']", "{'y_axis':'field:Region','label':'measure:Goal','label_2':'measure:Sales'}", "supported", "null"),
         ("['[ds].[cum:sum:Sales:qk]']", "{'y_axis':'field:Region'}", "manual", "'$LISTED_MEASURES'"),
     ] {
-        let input = sample("{'rows':['none:Region:nk'],'columns':[':Measure Names'],'encodings':{'text':['Multiple Values']},'datasources':['ds'],'sorts':[{'kind':'manual','column':'[ds].[:Measure Names]','direction':'ASC','values':['~[ds].[sum:Goal:qk]~','~[ds].[sum:Sales:qk]~']}]}", PLACED, "{'operator':'in','values':${item.0}}")?
+        let operator = if item.0.contains(",") { "in" } else { "eq" }
+        let input = sample("{'rows':['none:Region:nk'],'columns':[':Measure Names'],'encodings':{'text':['Multiple Values']},'datasources':['ds'],'sorts':[{'kind':'manual','column':'[ds].[:Measure Names]','direction':'ASC','values':['~[ds].[sum:Goal:qk]~','~[ds].[sum:Sales:qk]~']}]}", PLACED, "{'operator':'$operator','values':${item.0}}")?
         change(mut input, "filters/0/name", text_json("[ds].[:Measure Names]"))
         change_text(mut input, "model/metrics", "[{'name':'Sales','aggregation':'sum','entity':'ds'},{'name':'Goal','aggregation':'sum','entity':'ds'}]")?
         add_field(mut input, "Goal")?
@@ -228,4 +262,139 @@ test "every visual has its own name" {
 
 test "a measure written without its type is a value" {
     assert chart_problem("Bar", "{'rows':['Sales'],'columns':['Region']}", "column", "{'x_axis':'field:Region','y_axis':'measure:Sales'}")? == ""
+}
+
+priv fn turned(pill: str, scope: str) -> str { "'axis':{'$pill':{'reversed':'$scope'}}" }
+
+test "axes and lines keep the direction and shape of the source" {
+    let sales = "sum:Sales:qk"
+    let goal = "sum:Goal:qk"
+    let date = "none:Order Date (month start):qk"
+    let bars = "'rows':['$sales'],'columns':['none:Region:nk']"
+    let line = "'rows':['$sales'],'columns':['$date']"
+    let bins = "'rows':['$sales'],'columns':['none:Sales (bin):qk'],'panes':{'bins':['Sales (bin)']}"
+    let two = "'rows':['$sales','$goal'],'columns':['$date']"
+    let points = "'rows':['$sales'],'columns':['$goal'],'encodings':{'lod':['none:City:nk']}"
+    let layered = "$two,'panes':{'dual':true,'layers':[{'mark':'Bar','axis':'$sales'},{'mark':'Line','axis':'$goal'}]}"
+    let split = "'rows':['$sales','$sales'],'columns':['$date'],'encodings':{'color':['none:City:nk']},'panes':{'dual':true,'layers':[{'mark':'Bar','axis':'$sales'},{'mark':'Line','axis':'$sales','encodings':{'color':['none:City:nk']}}]}"
+    let last = "'axis':{'$sales':{'reversed_second':true}}"
+    let value = "{'value':{'reversed':true}}"
+    let category = "{'category':{'reversed':true}}"
+    let second = "{'second':{'reversed':true}}"
+    let first = "{'second':{'reversed':false},'value':{'reversed':true}}"
+    let cases: Vec<(str, str, str, str, str)> = [
+        ("Bar", bars.clone(), turned(sales, "rows"), value.clone(), ""),
+        ("Bar", "'rows':['none:Region:nk'],'columns':['$sales']", turned(sales, "cols"), value.clone(), ""),
+        ("Line", line.clone(), turned(date, "cols"), category.clone(), ""),
+        ("Bar", bins.clone(), turned(sales, "rows"), value.clone(), ""),
+        ("Bar", bins.clone(), turned("none:Sales (bin):qk", "cols"), category.clone(), ""),
+        ("Line", "'rows':['cum:sum:Sales:qk:3'],'columns':['$date'],'panes':{'along':[{'pill':'cum:sum:Sales:qk:3','measure':'Climb'}]}", turned("[ds].[cum:sum:Sales:qk:3]", "rows"), value.clone(), ""),
+        ("Line", line.clone(), turned(goal, "rows"), "null", ""),
+        ("Line", two.clone(), turned(sales, "rows"), first.clone(), ""),
+        ("Line", two.clone(), turned(goal, "rows"), second.clone(), ""),
+        ("Automatic", layered.clone(), turned(goal, "rows"), second.clone(), ""),
+        ("Automatic", layered.replace("'dual':true", "'dual':true,'synchronized':true"), turned(sales, "rows"), value.clone(), ""),
+        ("Automatic", layered.replace("'Bar'", "'Area'"), turned(sales, "rows"), first.clone(), ""),
+        ("Automatic", split.clone(), turned(sales, "rows"), first.clone(), ""),
+        ("Automatic", split.clone(), last.clone(), second.clone(), ""),
+        ("Bar", bars.clone(), last.clone(), "null", LOST_DIRECTION.clone()),
+        ("Circle", points.clone(), turned(goal, "cols"), category.clone(), ""),
+        ("Circle", points.clone(), turned(sales, "rows"), value.clone(), ""),
+        ("Circle", bars.clone(), turned(sales, "rows"), value.clone(), ""),
+        ("Pie", bars.clone(), turned(sales, "rows"), "null", LOST_DIRECTION.clone()),
+        ("Line", line.clone(), "'line_interpolation':'mixed'", "null", LOST_LINE_SHAPE.clone()),
+        ("Line", line.clone(), "'line_interpolation':'other'", "null", LOST_LINE_SHAPE.clone()),
+        ("Bar", bars.clone(), "'line_interpolation':'step'", "null", ""),
+    ]
+    for (mark, sheet, style, expected, notice) in cases {
+        let output = compiled(mark, "{$sheet,'style':{$style}}")?
+        let drawn = look(output, "presentation_pages/0/visuals/0")
+        assert shown(drawn, "properties/axes") == expected
+        assert shown(drawn, "properties/line_type") == "null"
+        let notices = [text_at(item, "reason") ?? "" for item in every(output, "capabilities") if is_text_at(item, "kind", "worksheet") && is_text_at(item, "status", "unsupported")]
+        assert notices.len() == (if notice.is_empty() { 0 } else { 1 })
+        for reason in notices { assert reason == notice }
+    }
+    let stepped = compiled("Line", "{$line,'style':{'line_interpolation':'step'}}")?
+    assert shown(stepped, "presentation_pages/0/visuals/0/properties/line_type") == "'step_after'"
+}
+
+test "axis ranges labels and shared axes reach the look" {
+    let sales = "sum:Sales:qk"
+    let goal = "sum:Goal:qk"
+    let date = "none:Order Date (month start):qk"
+    let fixed = "{'start':'decimal 700.0','end':'decimal 1200.0'}"
+    let open = "{'include_zero':false}"
+    let line = "'rows':['$sales'],'columns':['$date']"
+    let two = "'rows':['$sales','$goal'],'columns':['$date']"
+    let listed = "'rows':['Multiple Values'],'columns':['$date'],'measure_values':['$sales','$goal']"
+    let dual = "$two,'panes':{'dual':true,'layers':[{'mark':'Line','axis':'$sales'},{'mark':'Line','axis':'$goal'}]}"
+    let mixed = "$two,'panes':{'layers':[{'mark':'Line','axis':'$sales'},{'mark':'Bar','axis':'$goal'}]}"
+    let crossed = "'rows':['none:Region:nk','sum:Goal:ok','$sales'],'columns':['$date']"
+    let alone = "{'independent':true,'show':false}"
+    let cases: Vec<(str, str, str, str, str)> = [
+        ("Line", line.clone(), "'axis':{'$sales':{'format':'p0.0%','independent':true,'show':false}}", "axis_ranges", "{'y_axis':{'format':'0.0%'}}"),
+        ("Line", line.clone(), "'axis':{'$sales':{'format':'*0.0 pts'}}", "axis_ranges", "{'y_axis':{'format':''}}"),
+        ("Line", crossed.clone(), "'axis':{'$sales':$alone}", "axis_ranges", "{'y_axis_3':$alone}"),
+        ("Line", crossed, "", "row_values", "['y_axis_2']"),
+        ("Line", line.clone(), "", "row_values", "null"),
+        ("Line", dual.clone(), "", "shared_axis", "['y_axis','y_axis_2']"),
+        ("Line", dual, "", "panel_marks", "null"),
+        ("Line", mixed, "", "panel_marks", "{'y_axis_2':'column'}"),
+        ("Line", line.clone(), "'axis':{'$sales':$fixed}", "axis_ranges/y_axis/start", "700.0"),
+        ("Line", line.clone(), "'axis':{'$sales':$fixed}", "axis_ranges/y_axis/end", "1200.0"),
+        ("Line", two.clone(), "'axis':{'$goal':$open}", "axis_ranges", "{'y_axis_2':$open}"),
+        ("Line", two.clone(), "'axis':{'$goal':$open}", "shared_axis", "null"),
+        ("Line", listed.clone(), "'axis':{'Multiple Values':$open}", "axis_ranges", "{'y_axis':$open,'y_axis_2':$open}"),
+        ("Line", listed.clone(), "'axis':{'Multiple Values':$open}", "shared_axis", "['y_axis','y_axis_2']"),
+        ("Line", line.clone(), "'axis':{'$sales':{'missing':'break'}}", "axis_ranges", "{'y_axis':{'missing':'break'}}"),
+        ("Pie", line.clone(), "'axis':{'$sales':$fixed}", "axis_ranges", "null"),
+        ("Line", line.clone(), "'mark_labels':'all'", "display_style/show_data_labels", "true"),
+        ("Line", two.clone(), "'mark_labels':'some'", "partial_labels", "true"),
+        ("Line", two.clone(), "'mark_labels':'some'", "display_style", "null"),
+        ("Line", "$line,'encodings':{'text':['$goal']}", "'mark_labels':'all'", "display_style", "null"),
+    ]
+    for (mark, sheet, style, path, expected) in cases {
+        let output = compiled(mark, "{$sheet,'style':{$style}}")?
+        assert shown(output, "presentation_pages/0/visuals/0/properties/$path") == expected
+    }
+    let labelled = compiled("Line", "{$line,'style':{'mark_labels':'all'}}")?
+    assert shown(labelled, "visuals/0/properties/show_data_labels") == "true"
+}
+
+test "reference lines keep what they measure and tell the rest" {
+    let own = "'axis':'sum:Sales:qk','value':'sum:Sales:qk'"
+    let bars = "'rows':['none:Region:nk'],'columns':['sum:Sales:qk']"
+    let paneled = "'rows':['none:City:nk','sum:Sales:qk'],'columns':['none:Order Date:qk']"
+    let average = "$own,'formula':'average','scope':'table'"
+    let constant = "$own,'formula':'constant','constant':'decimal 975.0','scope':'pane'"
+    let mean = "'compute':'average','measure':'measure:Sales','scope':'table'"
+    let ends = "'axis':'value','axis_measure':'measure:Sales'"
+    let plain = "[{$mean,$ends,'show_label':false}]"
+    let fixed = "[{'compute':'constant','value':975.0,'scope':'table',$ends,'show_label':false}]"
+    let cases: Vec<(str, str, str, str, str)> = [
+        ("Bar", bars.clone(), "$average,'label':'Avg: <Value> <Field Name>','color':'#112233','style':'dotted'", "[{$mean,$ends,'show_label':true,'label':'Avg: <Value> Sales','color':'#112233','style':'dotted'}]", ""),
+        ("Bar", bars.clone(), average.replace("'table'", "'pane'"), plain.clone(), ""),
+        ("Bar", bars.clone(), average.replace("'table'", "'cell'"), "null", LOST_LINE.clone()),
+        ("Bar", bars.clone(), average.replace("'average'", "'total'"), plain.replace("'average'", "'sum'"), ""),
+        ("Bar", bars.clone(), constant.clone(), fixed.clone(), ""),
+        ("Bar", bars.clone(), "$constant,'paired':true", fixed.clone(), LOST_SHADE.clone()),
+        ("Bar", bars.clone(), constant.replace("'decimal 975.0'", "'#2016-12-15#'"), "null", LOST_LINE.clone()),
+        ("Bar", bars.clone(), "$average,'hidden':true", "null", ""),
+        ("Bar", bars.clone(), "'axis':'sum:Sales:qk','band':true,'scope':'table'", "null", LOST_BAND.clone()),
+        ("Bar", "$bars,'unread_pills':['none:City:nk']", average.clone(), "null", LOST_LINE.clone()),
+        ("Bar", "$bars,'encodings':{'lod':['sum:Goal:qk']}", average.replace("'value':'sum:Sales:qk'", "'value':'sum:Goal:qk'"), plain.replace("'measure':'measure:Sales'", "'measure':'measure:Goal'"), ""),
+        ("Bar", bars.clone(), average.replace("'value':'sum:Sales:qk'", "'value':'sum:Goal:qk'"), "null", LOST_LINE.clone()),
+        ("Circle", "$bars,'encodings':{'lod':['none:City:nk']}", average.replace("'table'", "'cell'"), plain.replace("'table'", "'cell'"), ""),
+        ("Line", paneled.clone(), average.replace("'table'", "'pane'"), "null", LOST_LINE.clone()),
+        ("Line", paneled.clone(), average.clone(), plain.clone(), ""),
+        ("Pie", bars.clone(), average.clone(), "null", LOST_LINE.clone()),
+    ]
+    for (mark, sheet, line, expected, notice) in cases {
+        let output = compiled(mark, "{$sheet,'reference_lines':[{$line}]}")?
+        assert shown(look(output, "presentation_pages/0/visuals/0"), "properties/reference_lines") == expected
+        let notices = [text_at(item, "reason") ?? "" for item in every(output, "capabilities") if is_text_at(item, "kind", "worksheet") && is_text_at(item, "status", "unsupported")]
+        assert notices.len() == (if notice.is_empty() { 0 } else { 1 })
+        for reason in notices { assert reason == notice }
+    }
 }

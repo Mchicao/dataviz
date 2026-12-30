@@ -114,6 +114,13 @@ test.each([
   ['lte', [5], '≤ 5'],
   ['between', [2, 8], '2 – 8'],
   ['relative_date', ['last', 3, 'month', false], 'Últimos 3 meses'],
+  ['relative_date', ['periods', 0, 'day', 0], 'Hoy'],
+  ['relative_date', ['periods', -6, 'day', 0], 'Últimos 7 días'],
+  ['relative_date', ['periods', 0, 'day', 2], 'Próximos 3 días'],
+  ['relative_date', ['periods', -2, 'calendar_quarter', -1], 'Últimos 2 trimestres calendario'],
+  ['relative_date', ['periods', 1, 'calendar_week_monday', 1], 'Próxima semana de lunes a domingo'],
+  ['relative_date', ['periods', -2, 'calendar_month', 1], 'meses calendario -2 a +1'],
+  ['relative_date', ['periods', -2, 'calendar_year', -2], 'año calendario -2'],
 ])('a saved %s selection is named and can be cleared', async (op, values, label) => {
   const { last } = mount(dashboard('Code', ['A', 'B', 'C'], { target: [region, on('Code', op, ...values)] }));
   const slicer = screen.getByRole('combobox') as HTMLSelectElement;
@@ -205,6 +212,55 @@ test('declared rule values pick the saved selection and reject other filters', (
   expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('');
 });
 
+test('a stale bookmark restores only applicable values and targets with one notice', async () => {
+  const data = payload('Category', ['A', 'B'], null);
+  const bookmarks = [{
+    id: 'mixed', name: 'Mixed', target_page_id: 'Main', parameter_states: { Legacy: 1 },
+    navigator_selections: { nav_internal: 'x' },
+    active_filters: {
+      slicer: { filter_id: 'slicer', is_interactive_slicer: true, target_field: 'Category', operator: 'in', values: ['A', 'Obsolete', 42], target_visual_ids: ['target', 'removed'] },
+      old: { filter_id: 'old', target_field: 'Vanished', operator: 'equals', values: ['x'] },
+    },
+  }];
+  const { sent } = mount({ ...data, plan: { ...data.plan, bookmarks } });
+  fireEvent.click(await screen.findByRole('button', { name: 'Marcadores personales' }));
+  fireEvent.click(await screen.findByRole('option', { name: /Mixed/ }));
+  const notice = screen.getByText(/Obsolete/, { selector: '.dv-report-notice span' });
+  for (const name of ['Category', '42', 'un parámetro', 'un visual', 'un filtro', 'un navegador']) {expect(notice.textContent).toContain(name);}
+  for (const id of ['Legacy', 'removed', 'Vanished', 'nav_internal', 'slicer']) {expect(notice.textContent).not.toContain(id);}
+  await waitFor(() => expect(sent.at(-1)?.map(({ values }) => values)).toEqual([['West'], ['A']]));
+});
+
+test('a deleted bookmark page cannot redirect its filters to the current page', async () => {
+  const data = payload('Category', ['A', 'B'], null);
+  const bookmarks = [{ id: 'missing', name: 'Lost page', target_page_id: 'ReportSection2', active_filters: {
+    old: { filter_id: 'old', scope: 'page', target_field: 'Category', operator: 'equals', values: ['B'] },
+    implicit: { filter_id: 'implicit', target_field: 'Category', operator: 'equals', values: ['B'] },
+  } }];
+  const metadata = { page_titles: { ReportSection2: 'Ventas anteriores' } };
+  const { sent } = mount({ ...data, plan: { ...data.plan, bookmarks, metadata } });
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'A' } });
+  await waitFor(() => expect(sent).toHaveLength(1));
+  fireEvent.click(screen.getByRole('button', { name: 'Marcadores personales' }));
+  fireEvent.click(await screen.findByRole('option', { name: /Lost page/ }));
+  expect(document.querySelector('.dv-report-notice span')?.textContent).toContain('Ventas anteriores');
+  await waitFor(() => expect(sent).toHaveLength(2));
+  expect(sent[1].map(({ values }) => values)).toEqual([['West'], ['A']]);
+  expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('A');
+});
+
+test('a limited list of slicer options cannot disprove a bookmark value', async () => {
+  const data = payload('Category', ['A'], null);
+  const bookmarks = [{ id: 'limited', name: 'Limited', target_page_id: 'Main', active_filters: {
+    slicer: { filter_id: 'slicer', is_interactive_slicer: true, target_field: 'Category', operator: 'equals', values: ['B'], target_visual_ids: ['target'] },
+  } }];
+  const { sent } = mount({ plan: { ...data.plan, bookmarks }, results: { ...data.results, row_limited: ['slicer'] } });
+  fireEvent.click(await screen.findByRole('button', { name: 'Marcadores personales' }));
+  fireEvent.click(await screen.findByRole('option', { name: /Limited/ }));
+  await waitFor(() => expect(sent.at(-1)?.map(({ values }) => values)).toEqual([['West'], ['B']]));
+  expect(document.querySelector('.dv-report-notice')).toBeNull();
+});
+
 test('a bookmark brings back a saved selection with its own label', async () => {
   const { last } = mount(dashboard('Code', ['A', 'B', 'C'], { target: [region, on('Code', 'not_in', 'A', 'B')] }));
   const slicer = screen.getByRole('combobox') as HTMLSelectElement;
@@ -216,4 +272,48 @@ test('a bookmark brings back a saved selection with its own label', async () => 
   fireEvent.click(screen.getByRole('option', { name: /Saved view/ }));
   await expect(last(2)).resolves.toEqual([['Region', 'eq', ['West']], ['Code', 'not_in', ['A', 'B']]]);
   expect(slicer.selectedOptions[0].text).toBe('≠ A, B');
+});
+
+test.each([
+  ['every visual', { resets_data: true }, true],
+  ['the slicer', { reset_visuals: ['slicer'], resets_data: true }, true],
+  ['another visual', { reset_visuals: ['target'], resets_data: true }, false],
+  ['no data', {}, false],
+])('a bookmark that covers %s decides whether the saved default returns', async (_name, parameters, returns) => {
+  const data = payload('Order Date (year)', [2019, 2020, 2021], [2020]);
+  const button: VisualSpec = { geometry: { height: 40, width: 100, x: 0, y: 0 }, kind: 'custom_visual', name: 'reset', page: 'Main', title: 'Reset' };
+  const navigations = [{ action_id: 'reset', kind: 'bookmark', parameters, target_page_id: 'Main', trigger_source_id: 'reset' }];
+  const { last, sent } = mount({ ...data, plan: { ...data.plan, metadata: { interaction_ir: { pages: [{ navigations, page_id: 'Main' }] }, origin: 'power_bi' }, visuals: [...data.plan.visuals, button] } });
+  const slicer = screen.getByRole('combobox') as HTMLSelectElement;
+  const press = () => fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+  press();
+  expect(sent).toHaveLength(0);
+  fireEvent.change(slicer, { target: { value: [...slicer.options].find(({ text }) => text === '2021')!.value } });
+  await expect(last(1)).resolves.toContainEqual(['Order Date (year)', 'eq', [2021]]);
+  press();
+  expect(slicer.selectedOptions[0].text).toBe(returns ? '2020' : '2021');
+  if (returns) {await expect(last(2)).resolves.toEqual([['Region', 'eq', ['West']], ['Order Date (year)', 'eq', [2020]]]);}
+  press();
+  expect(sent).toHaveLength(returns ? 2 : 1);
+});
+
+test('a clear button empties every slicer and an apply button says why it is off', async () => {
+  const data = payload('Order Date (year)', [2019, 2020, 2021], [2020]);
+  const button = (name: string, title: string): VisualSpec => ({ geometry: { height: 40, width: 100, x: 0, y: 0 }, kind: 'custom_visual', name, page: 'Main', title });
+  const navigations = ['clear', 'apply'].map((name) => ({ action_id: name, kind: `${name}_filters`, target_page_id: null, trigger_source_id: name }));
+  const visuals = [...data.plan.visuals, button('clear', 'Clear'), button('apply', 'Apply')];
+  const { last, sent } = mount({ ...data, plan: { ...data.plan, metadata: { interaction_ir: { pages: [{ navigations, page_id: 'Main' }] }, origin: 'power_bi' }, visuals } });
+  const slicer = screen.getByRole('combobox') as HTMLSelectElement;
+  const clear = screen.getByRole('button', { name: 'Clear' });
+  fireEvent.click(clear);
+  await expect(last(1)).resolves.toEqual([['Region', 'eq', ['West']]]);
+  expect(slicer.value).toBe('');
+  fireEvent.change(slicer, { target: { value: [...slicer.options].find(({ text }) => text === '2021')!.value } });
+  await expect(last(2)).resolves.toContainEqual(['Order Date (year)', 'eq', [2021]]);
+  fireEvent.click(clear);
+  await expect(last(3)).resolves.toEqual([['Region', 'eq', ['West']]]);
+  const apply = screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement;
+  expect(apply.disabled).toBe(true);
+  expect(apply.title).toBe('Las segmentaciones ya se aplican al elegir un valor');
+  expect(sent).toHaveLength(3);
 });

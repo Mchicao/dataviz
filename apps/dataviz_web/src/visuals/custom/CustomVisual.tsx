@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import type { Scalar } from '../../runtime/types';
 import type { VisualProps } from '../base/types';
 import { columnForRef } from '../base/data';
-import { AXIS_TEXT, GRID_COLOR, typeScaleFor, useMeasuredSize } from '../base/chartPrimitives';
+import { AXIS_TEXT, GRID_COLOR, roleLabel, selectAttrs, typeScaleFor, useChartMarks, useMeasuredSize } from '../base/chartPrimitives';
+import { axisTitle, memberColor, mirrored, stepped } from '../base/visualLook';
 import { displayTitle } from '../base/title';
-import { CUSTOM_RENDER_BUDGET_UNITS, estimateActualCost, uniqueRolesForSpec } from './spec';
+import { CUSTOM_RENDER_BUDGET_UNITS, estimateActualCost, parseCustomVisualSpec, uniqueRolesForSpec } from './spec';
 import type { ArcLayer, CanonicalLayerRole, CustomAxis, CustomVisualLayer, CustomVisualSpec, Side } from './spec';
 import { costWarnings } from './costWarnings';
 import { tr } from '../../uiText';
@@ -42,9 +43,11 @@ function include(domain: Domain, start: number, end: number) {
   domain.high = Math.max(domain.high, start, end);
 }
 
-function prepareChart(spec: CustomVisualSpec, columns: Columns, count: number, roles: VisualProps['visual']['roles']) {
+function prepareChart(spec: CustomVisualSpec, columns: Columns, count: number, visual: VisualProps['visual']) {
   const domains = { left: { low: 0, high: 0 }, right: { low: 0, high: 0 } };
+  const { look } = visual;
   const palette = palettes[spec.palette ?? 'categorical'];
+  const listed = look?.color_palette ?? palette;
   const labels: Scalar[] = [];
   const categories = new Map<Scalar, number>();
   const colors = new Map<Scalar, string>();
@@ -63,7 +66,7 @@ function prepareChart(spec: CustomVisualSpec, columns: Columns, count: number, r
     const bands: number[] = [];
     const xs = layer.x_role && columns[layer.x_role];
     const ys = columns[layer.y_role] ?? [];
-    const measure = roles[layer.y_role]?.ref.replace(/^(field|measure):/, '') ?? layer.y_role;
+    const measure = roleLabel(visual, visual.roles[layer.y_role]?.ref) || layer.y_role;
     const series = 'series_role' in layer && layer.series_role ? columns[layer.series_role] : undefined;
     const colorBy = layer.color ? undefined : 'color_role' in layer && layer.color_role ? columns[layer.color_role] : series;
     const sizes = 'size_role' in layer && layer.size_role ? columns[layer.size_role] : undefined;
@@ -109,7 +112,7 @@ function prepareChart(spec: CustomVisualSpec, columns: Columns, count: number, r
         if (stacked) {totals[band] = end;}
         include(domain, start, end);
         const category = colorBy?.[row] ?? null;
-        if (colorBy && !colors.has(category)) {colors.set(category, palette[colors.size % palette.length]);}
+        if (colorBy && !colors.has(category)) {colors.set(category, memberColor(look, category) ?? listed[colors.size % listed.length]);}
         const fill = (colorBy && colors.get(category)) ?? color;
         const name = category ?? measure;
         legend.set(String(name), fill);
@@ -129,6 +132,7 @@ function prepareChart(spec: CustomVisualSpec, columns: Columns, count: number, r
 interface Plot {
   left: number;
   right: number;
+  bandAt: (band: number) => number;
   bandWidth: number;
   y: (value: number) => number;
   font: number;
@@ -142,21 +146,13 @@ function selectionProps(props: VisualProps, columns: Columns, row: number, tip: 
   const ref = visual.roles[role]?.ref;
   const value = columns[role]?.[row];
   if (!ref || (typeof value !== 'string' && typeof value !== 'number')) {return;}
-  const select = () => onDataSelect(visual, ref, value, row);
-  return {
-    'aria-label': tip,
-    'aria-pressed': selectedFieldRef === ref && selectedValue === value,
-    cursor: 'pointer',
-    onClick: select,
-    onKeyDown: (event: React.KeyboardEvent<SVGElement>) => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        select();
-      }
-    },
-    role: 'button',
-    tabIndex: 0,
-  };
+  const selected = selectedFieldRef === ref && selectedValue === value;
+  return selectAttrs(() => onDataSelect(visual, ref, value, row), tip, {
+    key: String(value),
+    pressed: selected,
+    rawLabel: true,
+    selected,
+  });
 }
 
 function rule(plot: Plot, start: number, end: number, y: number, color: string, label?: string,
@@ -175,9 +171,10 @@ function drawTrack(
   layer: BoundLayer, runs: Datum[][], plot: Plot, columns: Columns, props: VisualProps,
   group: number, groups: number, maxSize: number,
 ) {
-  const { left, right, y, bandWidth, font, format } = plot;
+  const { left, right, y, bandAt, bandWidth, font, format } = plot;
+  const shape = props.visual.look?.line_type;
   const width = bandWidth * 0.76 / groups;
-  const x = (d: Datum) => left + (d.band + 0.5) * bandWidth + (group + 0.5 - groups / 2) * width;
+  const x = (d: Datum) => bandAt(d.band) + bandWidth / 2 + (group + 0.5 - groups / 2) * width;
   const path = layer.mark === 'line' || layer.mark === 'area';
   const points = (path && layer.show_points) || layer.mark === 'point';
   const labelRole = 'label_role' in layer && layer.label_role;
@@ -188,10 +185,10 @@ function drawTrack(
   let count = 0;
   for (const run of runs) {
     if (path && run.length > 1) {
-      const top = run.map((d) => `${x(d)},${y(d.end)}`).join(' ');
+      const top = stepped(run.map((d) => [x(d), y(d.end)] as const), shape).join(' ');
       const color = run[0].color;
       if (layer.mark === 'area') {
-        const bottom = run.map((d) => `${x(d)},${y(d.start)}`).reverse().join(' ');
+        const bottom = stepped(run.map((d) => [x(d), y(d.start)] as const), shape).reverse().join(' ');
         marks.push(<polygon key={`fill-${run[0].row}`} fill={color} fillOpacity="0.26" points={`${top} ${bottom}`} />);
       }
       marks.push(<polyline key={`line-${run[0].row}`} fill="none" points={top} stroke={color}
@@ -215,7 +212,7 @@ function drawTrack(
       let mark: React.ReactNode;
       let visible = true;
       if (layer.mark === 'rule') {
-        const start = layer.x_role ? left + d.band * bandWidth : left;
+        const start = layer.x_role ? bandAt(d.band) : left;
         mark = rule(plot, start, layer.x_role ? start + bandWidth : right, cy, color, layer.label, actions, tip);
       } else if (layer.mark === 'bar' || layer.mark === 'rect') {
         mark = <rect className={layer.mark === 'bar' ? 'dv-bar' : 'dv-interval'} x={cx - width * 0.46}
@@ -287,7 +284,8 @@ function labelInk(fill: string) {
 }
 
 function polarContent(layers: ArcLayer[], columns: Columns, props: VisualProps, width: number, height: number) {
-  const palette = palettes[props.visual.custom_spec?.palette ?? 'categorical'];
+  const { look } = props.visual;
+  const palette = look?.color_palette ?? palettes[props.visual.custom_spec?.palette ?? 'categorical'];
   const colors = new Map<Scalar, string>();
   const legend = new Map<string, string>();
   const font = Math.max(10, Math.min(13, width / 30, height / 20));
@@ -295,7 +293,7 @@ function polarContent(layers: ArcLayer[], columns: Columns, props: VisualProps, 
   const band = (Math.min(width, plotHeight) / 2 - 3) / layers.length;
   let markCount = 0;
   const rings = layers.map((layer, index) => {
-    const measure = props.visual.roles[layer.theta_role]?.ref.replace(/^(field|measure):/, '') ?? layer.theta_role;
+    const measure = roleLabel(props.visual, props.visual.roles[layer.theta_role]?.ref) || layer.theta_role;
     const inner = (index + (layer.inner_radius ?? 0)) * band;
     const outer = (index + 1) * band;
     const radius = (inner + outer) / 2;
@@ -314,7 +312,7 @@ function polarContent(layers: ArcLayer[], columns: Columns, props: VisualProps, 
       const end = cumulative / total * turn;
       if (end <= start) {return null;}
       const category = columns[layer.color_role]?.[row] ?? null;
-      const fill = layer.color ?? colors.get(category) ?? palette[colors.size % palette.length];
+      const fill = layer.color ?? colors.get(category) ?? memberColor(look, category) ?? palette[colors.size % palette.length];
       if (!layer.color) {colors.set(category, fill);}
       const name = String(category ?? '—');
       legend.set(layer.color && layers.length > 1 ? measure : name, fill);
@@ -351,23 +349,29 @@ function chartContent(spec: CustomVisualSpec, columns: Columns, count: number, p
   if (spec.layers.every((layer) => layer.mark === 'arc')) {
     return polarContent(spec.layers, columns, props, width, height);
   }
-  const { domains, labels, layers, legend } = prepareChart(spec, columns, count, props.visual.roles);
+  const { domains, labels, layers, legend } = prepareChart(spec, columns, count, props.visual);
   const dual = spec.layers.some((layer) => layer.axis === 'right');
   const sides: Side[] = dual ? ['left', 'right'] : ['left'];
   const font = Math.min(12, Math.max(8, Math.min(width / 40, height / 26)));
-  const top = spec.axes?.left?.title || spec.axes?.right?.title ? font * 2.8 : font * 1.6;
-  const baseline = height - font * 4;
+  const { category: names, second, value: numbers } = props.visual.look?.axes ?? {};
+  const bottomTitle = axisTitle(names);
+  const sideTitle = { left: spec.axes?.left?.title ?? axisTitle(numbers), right: spec.axes?.right?.title };
+  const top = sideTitle.left || sideTitle.right ? font * 2.8 : font * 1.6;
+  const baseline = height - font * (bottomTitle ? 5.2 : 4);
   const tickCount = Math.max(1, Math.min(5, Math.floor((baseline - top) / 42)));
   const axis = (side: Side) => {
     const { low, high } = domains[side];
     const span = high - low || 1;
     const { format } = new Intl.NumberFormat('en-US', axisFormats[spec.axes?.[side]?.format ?? 'number']);
-    const y = (value: number) => baseline - (value - low) / span * (baseline - top);
+    const y = mirrored((value) => baseline - (value - low) / span * (baseline - top), top + baseline, (side === 'right' ? second?.reversed : undefined) ?? numbers?.reversed);
     const values = Array.from({ length: tickCount + 1 }, (_, i) => low + span * (i / tickCount));
     if (low < 0 && high > 0 && tickCount > 1) {
-      values[Math.round(-low / span * tickCount)] = 0;
+      const zeroIndex = Math.round(-low / span * tickCount);
+      if (zeroIndex > 0 && zeroIndex < tickCount) {
+        values[zeroIndex] = 0;
+      }
     }
-    const ticks = values.map((value) => ({ value, text: format(value) }));
+    const ticks = values.map((value) => ({ value, text: side === 'left' && numbers?.show === false ? '' : format(value) }));
     const margin = Math.min(width * 0.27, font * (1 + 0.62 * Math.max(...ticks.map((tick) => tick.text.length))));
     return { y, ticks, margin, format };
   };
@@ -375,20 +379,23 @@ function chartContent(spec: CustomVisualSpec, columns: Columns, count: number, p
   const left = axes.left.margin;
   const right = width - (dual ? axes.right.margin : font * 1.5);
   const bandWidth = (right - left) / Math.max(1, labels.length);
+  const bandAt = (band: number) => left + (names?.reversed ? labels.length - 1 - band : band) * bandWidth;
   const stride = Math.max(1, Math.ceil(5 * font / bandWidth));
   let markCount = 0;
   const rendered = layers.map((item, index) => {
     const layer = item.constant ?? item.layer;
-    const plot = { ...axes[layer.axis ?? 'left'], font, bandWidth, left, right };
+    const plot = { ...axes[layer.axis ?? 'left'], font, bandAt, bandWidth, left, right };
     const { color } = item;
     let elements: React.ReactNode;
     if (item.constant) {
-      const y = plot.y(item.end);
+      const from = plot.y(item.start);
+      const to = plot.y(item.end);
+      const y = Math.min(from, to);
       const { label } = item.constant;
       markCount++;
       elements = item.constant.mark === 'rule' ? rule(plot, left, right, y, color, label) : (
         <>
-          <rect x={left} width={right - left} y={y} height={plot.y(item.start) - y} fill={color} fillOpacity="0.16" />
+          <rect x={left} width={right - left} y={y} height={Math.abs(from - to)} fill={color} fillOpacity="0.16" />
           {label && <text x={left + 4} y={y + font} fill={color} fontSize={font}>{label}</text>}
         </>
       );
@@ -408,7 +415,7 @@ function chartContent(spec: CustomVisualSpec, columns: Columns, count: number, p
       {sides.map((side) => {
         const { ticks, y, margin } = axes[side];
         const isLeft = side === 'left';
-        const title = spec.axes?.[side]?.title;
+        const title = sideTitle[side];
         return (
           <g key={side} data-axis={side} fontSize={font} fill={AXIS_TEXT}>
             {title && <text x={isLeft ? left : right} y={font} textAnchor={isLeft ? 'start' : 'end'}>
@@ -419,32 +426,49 @@ function chartContent(spec: CustomVisualSpec, columns: Columns, count: number, p
                 {isLeft && <line x1={left} x2={right} y1={y(value)} y2={y(value)}
                   stroke={GRID_COLOR} strokeDasharray={value === 0 ? undefined : '3 3'} />}
                 <text x={isLeft ? left - 5 : right + 5} y={y(value)} textAnchor={isLeft ? 'end' : 'start'}
-                  dominantBaseline="central" fontSize={Math.min(font, (margin - 6) / (text.length * 0.6))}>{text}</text>
+                  dominantBaseline="central" fontSize={Math.min(font, (margin - 6) / (Math.max(1, text.length) * 0.6))}>{text}</text>
               </g>
             ))}
           </g>
         );
       })}
-      {labels.map((label, index) => index % stride === 0 && label !== null && (
-        <text key={index} x={left + (index + 0.5) * bandWidth} y={baseline + font * 1.6}
+      {names?.show !== false && labels.map((label, index) => index % stride === 0 && label !== null && (
+        <text key={index} x={bandAt(index) + bandWidth / 2} y={baseline + font * 1.6}
           textAnchor="middle" fill={AXIS_TEXT} fontSize={font}>
           {truncateLabel(String(label), Math.min(18, Math.floor(bandWidth * stride / (font * 0.67))))}
         </text>
       ))}
       {rendered}
-      {drawLegend(legend, width, baseline + font * 3.4, font)}
+      {bottomTitle && <text data-axis-title="bottom" fill={AXIS_TEXT} fontSize={font} textAnchor="middle" x={(left + right) / 2} y={baseline + font * 3}>{bottomTitle}</text>}
+      {drawLegend(legend, width, height - font * 0.6, font)}
     </>
   );
   return { content, markCount };
 }
 
-export const CustomVisual: React.FC<VisualProps> = (props) => {
+function validSpec(payload: unknown): CustomVisualSpec | undefined {
+  try {
+    return parseCustomVisualSpec(payload);
+  } catch {
+    return undefined;
+  }
+}
+
+export const CustomVisual: React.FC<VisualProps> = (given) => {
+  const spec = useMemo(() => validSpec(given.visual.custom_spec), [given.visual.custom_spec]);
+  const { onDataSelect: select } = given;
+  const props: VisualProps = {
+    ...given,
+    onDataSelect: select && ((_, ref, value, index) => select(given.visual, ref, value, index)),
+    visual: { ...given.visual, custom_spec: spec },
+  };
   const { visual } = props;
   const frame = useMeasuredSize();
+  const svgRef = React.useRef<SVGSVGElement>(null);
   const [approvedCostSignature, setApprovedCostSignature] = useState<string | null>(null);
-  const spec: CustomVisualSpec | undefined = visual.custom_spec;
   const title = displayTitle(visual.title, visual.name);
   const sid = `dvc-${visual.name.replaceAll(/[^a-zA-Z0-9_-]/g, '_')}`;
+  useChartMarks(svgRef, { defaultRole: 'img', descId: `${sid}-desc`, hintId: `${sid}-hint`, labelId: `${sid}-title` });
 
   if (!spec) {
     return (
@@ -532,18 +556,17 @@ export const CustomVisual: React.FC<VisualProps> = (props) => {
       style={frameStyle()}
     >
       <h3 style={headingStyle(typeScale)}>
-        <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{title}</span>
+        <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }} title={title}>{title}</span>
         {truncated && (
           <span className="dv-custom-limit">{`${tr('Límite', 'Limit')} · ${dataPoints} ${tr('de', 'of')} ${sourceCount} ${tr('filas', 'rows')}`}</span>
         )}
       </h3>
       <svg
+        ref={svgRef}
         width="100%"
         height="100%"
         viewBox={`0 0 ${width} ${height}`}
-        role={spec.selection && props.onDataSelect ? 'group' : 'img'}
         style={{ display: 'block', flex: '1 1 auto', minHeight: 0, minWidth: 0 }}
-        aria-labelledby={`${sid}-title ${sid}-desc`}
       >
         <title id={`${sid}-title`}>{`${title} (custom)`}</title>
         <desc id={`${sid}-desc`}>

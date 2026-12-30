@@ -1,0 +1,75 @@
+namespace dv.service_pbix
+
+priv const THEME_STATIC_PREFIX: str = "report/staticresources/"
+
+priv fn read_theme_from_archive(
+    archive: PbixArchive,
+    index_by_path: std.BTreeMap<str, u64>,
+    candidates: Vec<str>,
+) -> Option<std.json.Value> {
+    for rel in candidates {
+        let key = std.text.ascii_lower_str("$THEME_STATIC_PREFIX$rel")
+        let .Some(idx) = index_by_path.get_cloned(key) else { continue }
+        let .Ok(raw) = try read_archive_json(archive, idx) else { continue }
+        let .Ok(decoded) = try decode_layout_bytes(raw.view_of()) else { continue }
+        let .Ok(doc) = try parse_json_text(decoded.text) else { continue }
+        if doc.is_object() { return .Some(doc) }
+    }
+    .None
+}
+
+priv fn theme_collection_and_packages(
+    legacy_layout: Option<str>,
+    root: dv.service_migration.SourceNode,
+) -> Option<(std.json.Value, std.json.Value)> {
+    if legacy_layout is .Some(text) {
+        let .Ok(doc) = try parse_json_text(text) else { return .None }
+        let raw_cfg = field_of(doc, "config")
+        let cfg = if raw_cfg.as_str() is .Some(encoded) {
+            let .Ok(parsed) = try parse_json_text(encoded) else { return .None }
+            parsed
+        } else {
+            raw_cfg
+        }
+        let collection = field_of(cfg, "themeCollection")
+        if !collection.is_object() { return .None }
+        return .Some((collection, field_of(doc, "resourcePackages")))
+    }
+    if root.children.is_empty() { return .None }
+    let report = root.children[0].clone()
+    for child in report.children {
+        if child.origin_tag != "report_config" { continue }
+        let .Some(cfg) = child.raw_payload else { return .None }
+        let collection = field_of(cfg, "themeCollection")
+        if !collection.is_object() { return .None }
+        return .Some((collection, field_of(cfg, "resourcePackages")))
+    }
+    .None
+}
+
+priv fn attach_report_theme(
+    archive: PbixArchive,
+    mut root: dv.service_migration.SourceNode,
+    legacy_layout: Option<str>,
+) {
+    let .Some(pair) = theme_collection_and_packages(legacy_layout, root) else { return }
+    let collection = pair.0
+    let packages = pair.1
+    let index_by_path = std.BTreeMap.new<str, u64>()
+    for i in 0..archive.entries.len() {
+        let entry: view ZipEntry = archive.entries[i]
+        if entry.size > MAX_JSON_BYTES { continue }
+        let normalized = std.text.ascii_lower_str(entry.name().replace("\\", "/"))
+        if normalized.starts_with(THEME_STATIC_PREFIX) && normalized.ends_with(".json") && !index_by_path.contains(normalized) {
+            index_by_path.insert(normalized, i)
+        }
+    }
+    let paths = dv.core_pbi_analyzers.report_theme_paths(collection, packages)
+    let base_doc = read_theme_from_archive(archive, index_by_path, paths.0)
+    let custom_doc = read_theme_from_archive(archive, index_by_path, paths.1)
+    let .Some(theme) = dv.core_pbi_analyzers.merge_report_theme(text_field(field_of(collection, "baseTheme"), "name"), base_doc, custom_doc) else { return }
+    if !root.children.is_empty() {
+        let existing = root.children[0].raw_payload.clone() ?? empty_object()
+        root.children[0].raw_payload = .Some(with_entry(existing, "pbix_theme", theme))
+    }
+}

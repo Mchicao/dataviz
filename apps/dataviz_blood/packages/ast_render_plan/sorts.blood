@@ -44,10 +44,13 @@ priv fn default_sort(c: Compiler, attrs: Py, roles: Vec<Role>, query: Query) -> 
 }
 
 priv fn axis_of(roles: Vec<Role>, dimension: std.json.Value) -> Option<bool> {
-    let .Some(name) = text_at(dimension, "name") else { return .None }
-    for role in roles {
-        if role.reference != "field:$name" { continue }
-        if axis_role(role.name) is .Some(axis) { return .Some(axis.vertical) }
+    let .Some(name) = group_name(dimension) else { return .None }
+    let level = if is_text_at(dimension, "kind", "func") { "year" } else { "value" }
+    for reference in ["field:${name}__$level", "field:$name"] {
+        for role in roles {
+            if role.reference != reference { continue }
+            if axis_role(role.name) is .Some(axis) { return .Some(axis.vertical) }
+        }
     }
     .None
 }
@@ -75,8 +78,18 @@ priv fn sort_aggregate(using: str) -> Option<str> {
     match prefix {
         "cnt" | "count" => .Some("count"),
         "cntd" | "ctd" => .Some("count_distinct"),
+        "med" | "median" => .Some("median"),
         "sum" | "avg" | "min" | "max" | "usr" => .Some(prefix.clone()),
         _ => .None,
+    }
+}
+
+priv fn reads_fixed_value(c: Compiler, name: str, metric: str, aggregate: str, query: Query) -> bool {
+    match aggregate {
+        "usr" => true,
+        "sum" if metric == "include" => true,
+        "sum" | "avg" | "min" | "max" | "median" => metric == "lod" && !is_finer(c, name, query),
+        _ => false,
     }
 }
 
@@ -99,12 +112,15 @@ priv fn measure_sort(c: Compiler, sort: Py, roles: Vec<Role>, query: Query) -> O
     for other in query.group_by {
         if !dv.json.same(other, dimension) && (kind == "computed" || axis_of(roles, other) != axis) { others.push(other.clone()) }
     }
-    let is_plain = others.is_empty() && aggregate != "usr" && is_known_field(c.lookups, source, field) && formula_of(c, field).is_none()
+    let is_plain = others.is_empty() && aggregate != "usr" && is_known_field(c.lookups, source, field) && formula_in(c, field, source).is_none()
     let total = MeasureKey { index, key: SortKey { expression: expression_of("agg", aggregate, "", [expression("field_ref", field, "")]), direction: direction.clone() } }
     let .Some(name) = resolve_measure(c, field, source) else { return if is_plain { .Some(total) } else { .None } }
     let metric = metric_of(c, name)
     let measure = expression("measure_ref", name, "")
-    if metric == "lod" || metric == "include" { return .Some(MeasureKey { index, key: SortKey { expression: measure, direction } }) }
+    if metric == "lod" || metric == "include" {
+        if !reads_fixed_value(c, name, metric, aggregate, query) { return .None }
+        return .Some(MeasureKey { index, key: SortKey { expression: measure, direction } })
+    }
     if aggregate != "usr" && metric != aggregate { return if is_plain { .Some(total) } else { .None } }
     let outside: Vec<std.json.Value> = [measure.clone()]
     for other in others { outside.push(other.clone()) }
@@ -113,12 +129,29 @@ priv fn measure_sort(c: Compiler, sort: Py, roles: Vec<Role>, query: Query) -> O
     .Some(MeasureKey { index, key: SortKey { expression: expression_of("lod", "exclude", "", outside), direction } })
 }
 
+priv fn unescaped(quoted: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < quoted.len() {
+        if quoted.byte(i) != '\\' || (quoted.byte(i + 1) != '"' && quoted.byte(i + 1) != '\\') {
+            i += 1
+            continue
+        }
+        out.push(quoted[start..i])
+        start = i + 1
+        i += 2
+    }
+    out.push(quoted[start..])
+    out
+}
+
 priv fn listed_value(bucket: str) -> Option<std.json.Value> {
     if bucket == "%null%" { return .Some(list_json([text_json("null"), .Null])) }
     if bucket == "true" || bucket == "false" { return .Some(list_json([text_json("boolean"), bool_json(bucket == "true")])) }
     if bucket.len() > 1 && bucket.starts_with("\"") && bucket.ends_with("\"") {
         let inner = bucket[1..bucket.len() - 1].clone()
-        return .Some(list_json([text_json("string"), text_json(inner.replace("\\\"", "\""))]))
+        return .Some(list_json([text_json("string"), text_json(unescaped(inner))]))
     }
     let digits = strip_prefix(bucket, "-") ?? bucket
     if !has_only_digits(digits) || digits.len() > 15 || (digits.len() > 1 && digits.starts_with("0")) { return .None }
@@ -139,7 +172,11 @@ priv fn manual_sort(c: Compiler, sort: Py, query: Query) -> Option<MeasureKey> {
     if maybe_text_at(sort, "kind") != .Some("manual") { return .None }
     let column = dv.pycompat.strip(text_or(sort, "column") catch { Fail { .. } => return .None })
     let listed = texts_at(sort, "values") catch { Fail { .. } => return .None }
-    let buckets = [bucket.clone() for bucket in listed if bucket != "%all%"]
+    let buckets: Vec<std.json.Value> = []
+    for bucket in listed {
+        if bucket == "%all%" { continue }
+        if listed_value(bucket) is .Some(value) { buckets.push(value.clone()) }
+    }
     if column.is_empty() || buckets.is_empty() || is_foreign(column, query.datasource) { return .None }
     let .Some(index) = sorted_dimension(c, column, query) else { return .None }
     let dimension = query.group_by[index].clone()
@@ -149,8 +186,7 @@ priv fn manual_sort(c: Compiler, sort: Py, query: Query) -> Option<MeasureKey> {
     let at = buckets.len()
     while at > 0 {
         at -= 1
-        let .Some(value) = listed_value(buckets[at]) else { return .None }
-        let is_here = ranked("binary", "eq", nothing, [dimension.clone(), literal_of(value)])
+        let is_here = ranked("binary", "eq", nothing, [dimension.clone(), literal_of(buckets[at])])
         let place = literal_of(list_json([text_json("integer"), text_json("$at")]))
         rank = ranked("conditional", "", nothing, [is_here, place, rank])
     }
@@ -174,6 +210,42 @@ priv fn push_sorted(mut out: Vec<SortKey>, keys: Vec<MeasureKey>, query: Query, 
 priv fn has_key(keys: Vec<MeasureKey>, index: u64) -> bool {
     for key in keys {
         if key.index == index { return true }
+    }
+    false
+}
+
+priv fn has_unread_bucket(sort: Py) -> bool {
+    if maybe_text_at(sort, "kind") != .Some("manual") { return false }
+    let listed = texts_at(sort, "values") catch { Fail { .. } => return true }
+    for bucket in listed {
+        if bucket != "%all%" && listed_value(bucket).is_none() { return true }
+    }
+    false
+}
+
+priv fn grouped_at(c: Compiler, column: str, query: Query) -> Option<u64> {
+    let name = lookup_field(c.lookups, .Some(query.datasource.clone()), logical(column))
+    for i in 0..query.group_by.len() {
+        if group_name(query.group_by[i]) == .Some(name.clone()) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn loses_a_sort(c: Compiler, attrs: Py, roles: Vec<Role>, query: Query) -> bool {
+    if query.group_by.is_empty() { return false }
+    let kept = std.BTreeSet.new<u64>()
+    for sort in items_at(attrs, "sorts") {
+        let raw: Option<str> = try text_or(sort, "column")
+        let column = dv.pycompat.strip(raw ?? "")
+        if maybe_text_at(sort, "kind") == .Some("alphabetic") || is_foreign(column, query.datasource) { continue }
+        if grouped_at(c, column, query) is .Some(index) {
+            if kept.contains(index) { continue }
+        } else if !column.is_empty() {
+            continue
+        }
+        let .Some(key) = sheet_sort(c, sort, roles, query) else { return true }
+        if has_unread_bucket(sort) { return true }
+        kept.insert(key.index)
     }
     false
 }

@@ -36,24 +36,6 @@ priv fn select_roles(c: Compiler, bindings: Bindings, mut query: Query) -> bool 
     true
 }
 
-priv fn ranked_expression(c: Compiler, source: std.json.Value, datasource: str) -> std.json.Value {
-    if !is_text_at(source, "kind", "agg") || !has_one_child(source) { return source.clone() }
-    let child = first_child(source)
-    if !is_text_at(child, "kind", "field_ref") { return source.clone() }
-    let .Some(resolved) = resolve_measure(c, text_at(child, "name") ?? "", .Some(datasource.clone())) else { return source.clone() }
-    expression("measure_ref", resolved, "")
-}
-
-priv fn has_one_child(source: std.json.Value) -> bool {
-    let .Some(children) = source.get_view("children") else { return false }
-    children.len() == 1
-}
-
-priv fn is_smaller_limit(current: Option<str>, top: str) -> bool {
-    let .Some(known) = current else { return true }
-    known.len() > top.len() || (known.len() == top.len() && known > top)
-}
-
 priv fn blended_entity(filter: SourceFilter, datasource: str, blended: Vec<str>) -> str {
     let .Some(found) = qualified_full(dv.pycompat.strip(filter.name)) else { return "" }
     if found.source != datasource && holds_text(blended, found.source) { found.source.clone() } else { "" }
@@ -67,49 +49,99 @@ priv fn ranking_of(filter: SourceFilter) -> Option<Clause> fails { Fail } {
     }
 }
 
-priv fn apply_filter(c: Compiler, filter: SourceFilter, blended: Vec<str>, mut query: Query) fails { Fail } {
+priv fn chooses_a_date_part(filter: SourceFilter) -> bool {
+    let prefixes = pill_prefixes(filter.name)
+    if prefixes.is_empty() { return false }
+    let prefix = prefixes[0].clone()
+    match prefix {
+        "dy" | "mn" | "qr" | "wk" | "yr" => true,
+        _ => is_date_level(prefix),
+    }
+}
+
+priv fn apply_filter(c: Compiler, filter: SourceFilter, blended: Vec<str>, mut query: Query, mut work: u64) fails { Fail } {
     let entity = blended_entity(filter, query.datasource, blended)
     let owner = if entity.is_empty() { query.datasource.clone() } else { entity.clone() }
     let field = exact_field(c.lookups, .Some(owner), filter.logical) ?? filter.logical.clone()
     let context = lower(text_or(filter.attrs, "context")?) == "true"
-    if relative_bounds(c.request.today, filter.attrs)? is .Some(bounds) {
-        query.filters.push(Predicate { op: "gte", target: expression("field_ref", field, entity), values: [tagged("string", bounds.low)], context })
-        query.filters.push(Predicate { op: "lt", target: expression("field_ref", field, entity), values: [tagged("string", bounds.end)], context })
-        return
-    }
-    if ranking_of(filter)? is .Some(clause) {
-        query.sort_by.push(SortKey { expression: ranked_expression(c, clause.expression, query.datasource), direction: clause.direction.clone() })
-        if is_smaller_limit(query.limit, clause.limit) { query.limit = .Some(clause.limit.clone()) }
+    if relative_values(c, filter, mut work)? is .Some(window) {
+        query.filters.push(Predicate { op: "relative_date", target: expression("field_ref", field, entity), values: window.clone(), context })
         return
     }
     if is_aggregate_filter(filter)? { return }
     let operator = text_or(filter.attrs, "operator")?
     let values = items_at(filter.attrs, "values")
-    if !is_predicate_op(operator) || values.is_empty() || is_virtual(filter.logical) { return }
+    if !is_predicate_op(operator) || values.is_empty() || is_virtual(filter.logical) || chooses_a_date_part(filter) { return }
     query.filters.push(Predicate { op: operator, target: expression("field_ref", field, entity), values: [encode(value) for value in values], context })
 }
 
 priv fn visual_query(c: Compiler, attrs: Py, bindings: Bindings, filters: Vec<u64>, forecast: bool, mut work: u64) -> Option<Query> fails { Fail } {
     let datasource = worksheet_datasource(c, attrs)? ?? ""
     if datasource.is_empty() || bindings.roles.is_empty() { return .None }
-    let query = Query { datasource, select: [], filters: [], group_by: [], sort_by: [], limit: .None, aggregate_filters: [] }
+    let query = Query { datasource, select: [], filters: [], group_by: [], sort_by: [], aggregate_filters: [] }
     if !select_roles(c, bindings, mut query) { return .None }
+    for item in bindings.alongs.refused { query.omitted.push(item.reference.clone()) }
     let blended = texts_at(attrs, "blended_sources")?
     for index in filters {
         spend(mut work, 1)?
-        apply_filter(c, c.request.filters[index], blended, mut query)?
+        apply_filter(c, c.request.filters[index], blended, mut query, mut work)?
     }
-    if query.sort_by.is_empty() { query.sort_by = worksheet_sort(c, attrs, bindings.roles, query) }
+    query.has_lost_sort = loses_a_sort(c, attrs, bindings.roles, query)
+    query.sort_by = worksheet_sort(c, attrs, bindings.roles, query)
     if query.sort_by.is_empty() { query.sort_by = default_sort(c, attrs, bindings.roles, query) }
-    if forecast { return .Some(query) }
+    if forecast {
+        query.lost_forecast = lost_forecast(c, bindings, query.datasource)
+        return .Some(query)
+    }
     for index in filters {
         let filter = c.request.filters[index].clone()
-        if !is_aggregate_filter(filter)? || !keeps_the_view_detail(c, attrs, query)? { continue }
-        let .Some(predicates) = aggregate_predicates(c, filter, query.datasource)? else { continue }
+        if ranking(c, attrs, bindings.alongs, index, filters, query, mut work)? is .Some(predicate) {
+            query.filters.push(predicate.clone())
+            query.aggregate_filters.push(index)
+            continue
+        }
+        if !is_aggregate_filter(filter)? { continue }
+        let is_kept = if listed_for(bindings.alongs.measures, filter.name).is_some() {
+            keeps_every_group(c, attrs, bindings, query)?
+        } else {
+            keeps_the_view_detail(c, attrs, bindings.alongs, query, mut work)?
+        }
+        if !is_kept { continue }
+        let .Some(predicates) = aggregate_predicates(c, filter, bindings.alongs, query.datasource, mut work)? else { continue }
         for predicate in predicates { query.filters.push(predicate.clone()) }
         query.aggregate_filters.push(index)
     }
     .Some(query)
+}
+
+priv fn ranks_before(c: Compiler, index: u64, filters: Vec<u64>) -> bool fails { Fail } {
+    let name = c.request.filters[index].logical.clone()
+    for position in filters {
+        if position == index { continue }
+        let other = c.request.filters[position].clone()
+        if ranking_of(other)?.is_some() { return false }
+        let is_applied = is_set(other.attrs, "operator") || is_map_at(other.attrs, "relative_date")
+        let is_context = lower(text_or(other.attrs, "context")?) == "true"
+        if is_applied && !is_context && other.logical != name && !is_virtual(other.logical) && !is_aggregate_filter(other)? { return false }
+    }
+    true
+}
+
+priv fn is_ranked_count(limit: str) -> bool { limit.len() < 5 || limit == "10000" }
+
+priv fn ranking(
+    c: Compiler, attrs: Py, alongs: Alongs, index: u64, filters: Vec<u64>, query: Query, mut work: u64,
+) -> Option<Predicate> fails { Fail } {
+    let filter = c.request.filters[index].clone()
+    let .Some(clause) = ranking_of(filter)? else { return .None }
+    let prefixes = pill_prefixes(filter.name)
+    if clause.direction != "desc" || !is_ranked_count(clause.limit) || (!prefixes.is_empty() && prefixes[0] != "none") { return .None }
+    if qualified_full(dv.pycompat.strip(filter.name)) is .Some(found) && found.source != query.datasource { return .None }
+    if !texts_at(attrs, "blended_sources")?.is_empty() || !keeps_the_view_detail(c, attrs, alongs, query, mut work)? || !ranks_before(c, index, filters)? { return .None }
+    let key = expression("field_ref", lookup_field(c.lookups, .Some(query.datasource.clone()), filter.logical), "")
+    let .Some(value) = ranked_value(c, clause.expression, query.datasource, mut work)? else { return .None }
+    if !holds(query.group_by, key) { return .None }
+    .Some(Predicate { op: "lte", target: expression_of("modify", "rank_desc", "", [key, value]), values: [tagged("integer", clause.limit)] })
 }
 
 priv fn is_finer(c: Compiler, metric: str, query: Query) -> bool {
@@ -127,10 +159,12 @@ priv fn is_finer(c: Compiler, metric: str, query: Query) -> bool {
     false
 }
 
-priv fn is_unread(c: Compiler, name: str) -> bool {
+priv fn is_unread(c: Compiler, name: str, query: Option<Query>) -> bool {
     if c.request.metrics.contains(name) { return false }
+    let datasource: Option<str> = .None
+    if query is .Some(found) && source_field(c, found.datasource, name).is_some() { datasource = .Some(found.datasource.clone()) }
     for calculation in c.request.calculations {
-        if calculation.logical == name && calculation.unsupported.is_some() { return true }
+        if calculation.unsupported.is_some() && defines(c, calculation, name, datasource) { return true }
     }
     false
 }
@@ -142,7 +176,7 @@ priv fn unavailable_reason(c: Compiler, bindings: Bindings, query: Option<Query>
         if c.request.metrics.contains(entry.1.name) && bindings.projections.contains("measure:$alias") { return .Some(PILL_ROWS) }
     }
     for entry in bindings.projections.entries_cloned() {
-        if entry.0.starts_with("field:") && is_unread(c, entry.1.name) { return .Some(UNREAD_CALCULATION) }
+        if entry.0.starts_with("field:") && is_unread(c, entry.1.name, query) { return .Some(UNREAD_CALCULATION) }
     }
     let .Some(found) = query else { return .None }
     for metric in bindings.fixed {

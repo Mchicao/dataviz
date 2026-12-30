@@ -4,9 +4,10 @@ import type { VisualProps } from './types';
 import { addition, withRowTotals } from './RowTotals';
 import { formatAxisValue, formatScalar, getRole, roleFormat } from './data';
 import { markTooltip } from './markTooltip';
-import { inkOn, textOf } from './markPrimitives';
+import { MUTED_OPACITY, inkOn, markSelection, textOf } from './markPrimitives';
+import { paintOf } from './visualLook';
 import { displayTitle } from './title';
-import { AXIS_TEXT, roleByNames, roleColumn, roleLabel, visualSid, tr } from './chartPrimitives';
+import { AXIS_TEXT, roleByNames, roleColumn, roleLabel, useChartMarks, visualSid, tr } from './chartPrimitives';
 
 export interface CircularVisualProps extends VisualProps {
   variant: 'pie' | 'donut';
@@ -23,7 +24,8 @@ function circularRoles(visual: InterpretedVisual) {
   return { nameRole, valueRole };
 }
 
-const CircularPlot: React.FC<CircularVisualProps> = ({ visual, variant }) => {
+const CircularPlot: React.FC<CircularVisualProps> = (props) => {
+  const { visual, variant } = props;
   const title = displayTitle(visual.title, visual.name);
   const { nameRole, valueRole } = circularRoles(visual);
   const format = roleFormat(visual, valueRole?.ref);
@@ -31,12 +33,17 @@ const CircularPlot: React.FC<CircularVisualProps> = ({ visual, variant }) => {
   const labels = roleColumn(nameRole);
   const values = roleColumn(valueRole);
   const slices = values
-    .map((value, index) => ({
-      label: nameRole ? textOf(labels[index]) : roleLabel(visual, valueRole?.ref),
+    .map((value, row) => ({
+      label: nameRole ? textOf(labels[row]) : roleLabel(visual, valueRole?.ref),
+      row,
       value: typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0,
     }))
     .filter((slice) => slice.value > 0);
   const sid = visualSid(visual.name);
+  const svgRef = React.useRef<SVGSVGElement>(null);
+  useChartMarks(svgRef, { defaultRole: 'img', descId: `${sid}-desc`, hintId: `${sid}-hint`, labelId: `${sid}-title` });
+  const selection = markSelection(props);
+  const paint = paintOf(visual.look, sliceColor);
 
   const properties = visual.properties ?? {};
   const showDataLabels = properties.show_data_labels !== false;
@@ -92,7 +99,7 @@ const CircularPlot: React.FC<CircularVisualProps> = ({ visual, variant }) => {
                     width: 7,
                     height: 7,
                     borderRadius: '50%',
-                    backgroundColor: sliceColor(index),
+                    backgroundColor: paint(index, slice.label),
                     flexShrink: 0,
                   }}
                 />
@@ -105,11 +112,10 @@ const CircularPlot: React.FC<CircularVisualProps> = ({ visual, variant }) => {
       )}
       <div style={{ flex: '1 1 auto', minHeight: 0, minWidth: 0, width: '100%', position: 'relative' }}>
         <svg
+          ref={svgRef}
           preserveAspectRatio="xMidYMid meet"
-          role="img"
           style={{ display: 'block', height: '100%', minHeight: 0, minWidth: 0, width: '100%' }}
           viewBox="0 0 200 200"
-          aria-labelledby={`${sid}-title ${sid}-desc`}
           {...markTooltip}
         >
           <title id={`${sid}-title`}>{`${title} (${variant})`}</title>
@@ -133,11 +139,13 @@ const CircularPlot: React.FC<CircularVisualProps> = ({ visual, variant }) => {
               }))
             ));
 
+            const muted = selection.muted(slice.row);
             return (
-              <g key={`${lbl}-${index}`}>
+              <g key={`${lbl}-${slice.row}`} {...selection.attrs(nameRole, slice.row, lbl)}>
                 <path
                   d={arcPath(cx, cy, radius, start, end)}
-                  fill={sliceColor(index)}
+                  fill={paint(index, slice.label)}
+                  opacity={muted ? MUTED_OPACITY : undefined}
                   stroke="#ffffff"
                   strokeWidth={1}
                   aria-label={`${lbl}: ${fmtSliceVal(slice.value)}`}
@@ -149,9 +157,10 @@ const CircularPlot: React.FC<CircularVisualProps> = ({ visual, variant }) => {
                     x={spot.at[0]}
                     y={spot.at[1]}
                     dominantBaseline="central"
-                    fill={inkOn(sliceColor(index))}
+                    fill={inkOn(paint(index, slice.label))}
                     fontSize={size}
                     fontWeight="700"
+                    opacity={muted ? MUTED_OPACITY : undefined}
                     style={{ pointerEvents: 'none' }}
                     textAnchor="middle"
                   >
@@ -161,7 +170,7 @@ const CircularPlot: React.FC<CircularVisualProps> = ({ visual, variant }) => {
               </g>
             );
           })}
-          {variant === 'donut' && <circle cx={cx} cy={cy} r={donutHole} fill="#ffffff" />}
+          {variant === 'donut' && <circle cx={cx} cy={cy} r={donutHole} fill="var(--dv-surface, #ffffff)" />}
           {variant === 'donut' && adds && (
             <>
               <text

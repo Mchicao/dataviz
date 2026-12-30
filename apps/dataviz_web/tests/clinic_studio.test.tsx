@@ -37,7 +37,7 @@ test('reopens the existing public demo draft with its edits and matching dataset
   expect(screen.getByRole('button', { name: /^Cambios / })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Editar My saved dashboard' })).toBeTruthy();
   expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
-  expect(screen.queryByText(/dataset local no está disponible/)).toBeNull();
+  expect(screen.queryByTestId('dataset-missing-banner')).toBeNull();
   expect(screen.getByRole('link', { name: 'Vista' }).getAttribute('href')).toContain(`localDraft=${CLINIC_STORAGE_KEY}`);
   studio.unmount();
   render(<LocalViewerEntry localVersion="2" storageKey={CLINIC_STORAGE_KEY} />);

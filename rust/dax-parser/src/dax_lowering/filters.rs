@@ -1,5 +1,5 @@
 use super::context::{
-    OUTER, ScalarType, aggregate, and_filter, calculated, children, distinct_values, equal,
+    AMONG, OUTER, ScalarType, aggregate, and_filter, calculated, children, distinct_values, equal,
     is_field, is_literal, is_predicate, listing, measure, modified, named, node_from_value,
     nullable, numeric, one, outer_free_fields, scalar_type, shaped, supported_scope, true_node,
     unwrap_outer,
@@ -213,7 +213,9 @@ fn clash(inner: &Value, outer: &Value) -> bool {
             ("replacing" | "cleared", "reset_rows" | "replacing" | "kept")
             | ("kept" | "restored", "replacing" | "kept") => false,
             ("kept", "reset_rows") => outer["op"] == "" || owned(inner, &outer["name"]),
-            ("ALL" | "ALLSELECTED", "reset_rows") => everything || inner["name"] == outer["name"],
+            ("ALL" | "ALLSELECTED", "reset_rows") => {
+                everything || outer["name"] == "" || inner["name"] == outer["name"]
+            }
             ("ALL" | "ALLSELECTED", "replacing" | "kept") => {
                 everything || owned(outer, &inner["name"])
             }
@@ -250,6 +252,11 @@ fn combined(dependent: Vec<Node>) -> Lowered<Option<Node>> {
 }
 
 fn settled(layers: &mut Vec<Node>, mut outer: Node) -> Lowered<Node> {
+    let everything = |layer: &Node| kind(&layer.value) == "ALL" && layer.value["name"] == "";
+    if kind(&outer.value) == "replacing" && layers.iter().any(everything) {
+        layers.retain(|layer| !matches!(kind(&layer.value), "ALL" | "cleared"));
+        return named("reset_rows", "", vec![child(&outer.value, 0)?]);
+    }
     let used = columns(&outer.value);
     let whole = |layer: &Value| {
         kind(layer) == "ALL" && used.iter().all(|field| field["entity"] == layer["name"])
@@ -486,8 +493,23 @@ pub(super) fn rebased(value: Node, active: usize) -> Lowered<Node> {
     Ok(result)
 }
 
+pub(super) fn among(column: Node, table: &Value) -> Lowered<Node> {
+    let [given]: [Value; 1] = row_columns(table)
+        .try_into()
+        .map_err(|_| Fail::Unsupported)?;
+    let exact = matches!(
+        scalar_type(&given),
+        Some(ScalarType::Integer | ScalarType::Date)
+    );
+    if !exact || !is_field(&column) || scalar_type(&column.value) != scalar_type(&given) {
+        return Err(Fail::Unsupported);
+    }
+    modified(AMONG, "", vec![column, rows_of(table, 0)?])
+}
+
 fn row_predicate(value: &Value, rows: bool) -> Lowered<Value> {
     match kind(value) {
+        "modify" if value["name"] == AMONG => Err(Fail::Unsupported),
         "field_ref" if rows => placed("row_value", value),
         "modify" if value["name"] == OUTER => placed("outer_context", &children(value)[0]),
         "modify" if !is_scalar(value) => placed("outer_context", value),

@@ -243,7 +243,7 @@ fn text_edges_and_font_injection_stay_escaped() {
     );
     assert_eq!(
         digest(&compiled.captions_vtt),
-        "b14ca0f59feed30fe18dcfca017f1ba149c86a4e452550a12883c6a36dc98266"
+        "20209cedd7f2bbc7c5fb0a14c37ea2104ef084ff4412734098486665fd061e8d"
     );
     assert_eq!(
         digest(&compiled.manifest_json),

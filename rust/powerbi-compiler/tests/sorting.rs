@@ -158,6 +158,30 @@ fn visuals_follow_the_sort_columns_and_the_stacking_of_the_source() {
 }
 
 #[test]
+fn sorting_by_a_column_does_not_move_it() {
+    let bindings = "Values=Kind Values=Total Values=Other";
+    let output = answer("tableEx", bindings, "2 desc");
+    let shown = output["presentation"]["pages"][0]["visuals"][0]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|binding| {
+            let id = binding["binding_id"].as_str().unwrap();
+            format!(
+                "{} {}",
+                id.rsplit("::").next().unwrap(),
+                binding["field_name"].as_str().unwrap()
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        shown,
+        ["value_0 Kind", "value_2_1 Total", "value_3_2 Other"]
+    );
+    assert_eq!(drawn("tableEx", bindings, "2 desc"), "table Other desc");
+}
+
+#[test]
 fn an_unconverted_sort_or_tooltip_keeps_the_visual_and_a_note() {
     let tooltip = answer(
         "clusteredBarChart",
@@ -202,6 +226,18 @@ fn authored_styles_reach_the_visual() {
         ),
         (
             "slicer",
+            "Values=Kind",
+            r#"{"data.mode":"'Basic'","header.show":"false"}"#,
+            r#"{"slicer_style":"list","selection_mode":"multi","show_title":false}"#,
+        ),
+        (
+            "slicer",
+            "Values=Kind",
+            r#"{"data.mode":"'Basic'","header.show":"true"}"#,
+            r#"{"slicer_style":"list","selection_mode":"multi"}"#,
+        ),
+        (
+            "slicer",
             "Values=Day",
             r#"{"data.mode":"'Relative'"}"#,
             r#"{}"#,
@@ -243,8 +279,188 @@ fn authored_styles_reach_the_visual() {
         if let Some(labels) = visual["properties"].get("show_category_labels") {
             found["labels"] = labels.clone();
         }
+        if let Some(shown) = visual["properties"].get("show_title") {
+            found["show_title"] = shown.clone();
+        }
         let expected: Value = serde_json::from_str(expected).unwrap();
         assert_eq!(found, expected, "{native} {style}");
+    }
+}
+
+#[test]
+fn inverted_axes_and_step_lines_reach_the_page() {
+    let entry = |properties: &[(&str, &str)], selector: Value| {
+        let properties: serde_json::Map<String, Value> = properties
+            .iter()
+            .map(|(name, value)| {
+                (
+                    (*name).to_owned(),
+                    json!({"expr": {"Literal": {"Value": value}}}),
+                )
+            })
+            .collect();
+        json!({"properties": properties, "selector": selector})
+    };
+    let series = json!({"metadata": "Total"});
+    let both = json!({"valueAxis.invertAxis": "true", "categoryAxis.invertAxis": "true"});
+    let step = entry(&[("lineChartType", "'step'")], Value::Null);
+    let after = entry(
+        &[
+            ("lineChartType", "'step'"),
+            ("interpolationStep", "'after'"),
+        ],
+        Value::Null,
+    );
+    let own = entry(&[("lineChartType", "'step'")], series);
+    let smooth = entry(&[("lineChartType", "'smooth'")], Value::Null);
+    let old = entry(&[("stepped", "true")], Value::Null);
+    let turned = json!({"category": {"reversed": true}, "value": {"reversed": true}});
+    let columns = "Category=Kind Y=Total";
+    let combined = "Category=Kind Y=Total Y2=Other";
+    let combo = "lineClusteredColumnComboChart";
+    for (native, bindings, style, axes, shape, has_note) in [
+        (
+            "clusteredBarChart",
+            columns,
+            both.clone(),
+            turned.clone(),
+            Value::Null,
+            false,
+        ),
+        (
+            "lineChart",
+            columns,
+            both.clone(),
+            turned,
+            Value::Null,
+            false,
+        ),
+        (
+            "clusteredBarChart",
+            columns,
+            json!({"valueAxis.invertAxis": "false"}),
+            Value::Null,
+            Value::Null,
+            false,
+        ),
+        (
+            "waterfallChart",
+            columns,
+            both.clone(),
+            json!({"value": {"reversed": true}}),
+            Value::Null,
+            false,
+        ),
+        ("pieChart", columns, both, Value::Null, Value::Null, false),
+        (
+            combo,
+            combined,
+            json!({"valueAxis.invertAxis": "true"}),
+            json!({"value": {"reversed": true}, "second": {"reversed": false}}),
+            Value::Null,
+            false,
+        ),
+        (
+            combo,
+            combined,
+            json!({"valueAxis.invertAxis": "true", "valueAxis.secShow": "false"}),
+            json!({"value": {"reversed": true}}),
+            Value::Null,
+            false,
+        ),
+        (
+            "lineChart",
+            columns,
+            json!({"lineStyles": [step]}),
+            Value::Null,
+            json!("step_center"),
+            false,
+        ),
+        (
+            "areaChart",
+            columns,
+            json!({"lineStyles": [after]}),
+            Value::Null,
+            json!("step_after"),
+            false,
+        ),
+        (
+            combo,
+            combined,
+            json!({"lineStyles": [old]}),
+            Value::Null,
+            json!("step_center"),
+            false,
+        ),
+        (
+            "lineChart",
+            columns,
+            json!({"lineStyles": [own]}),
+            Value::Null,
+            Value::Null,
+            true,
+        ),
+        (
+            "lineChart",
+            columns,
+            json!({"lineStyles": [smooth]}),
+            Value::Null,
+            Value::Null,
+            true,
+        ),
+        (
+            "clusteredBarChart",
+            columns,
+            json!({"lineStyles": [step]}),
+            Value::Null,
+            Value::Null,
+            false,
+        ),
+    ] {
+        let output = answer_with(native, bindings, "", &format!(r#","pbix_style":{style}"#));
+        let properties = &output["presentation"]["pages"][0]["visuals"][0]["properties"];
+        assert_eq!(properties["axes"], axes, "{native} {style}");
+        assert_eq!(properties["line_type"], shape, "{native} {style}");
+        let is_noted = output["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str() == Some("p::v: part of its line types is not kept"));
+        assert_eq!(is_noted, has_note, "{native} {style}");
+    }
+}
+
+#[test]
+fn bookmark_ignores_deleted_visuals_and_keeps_live_toggles() {
+    let output = answer_with(
+        "bookmarkNavigator",
+        "Category=Kind",
+        "",
+        r#","pbix_navigator":[{"kind":"bookmark","label":"Mixed","visibility":{"shown":["old"],"hidden":["v","gone"]}},{"kind":"bookmark","label":"Deleted","target_page":"lost"}]"#,
+    );
+    let found = &output["interaction"]["pages"][0]["navigations"];
+    assert_eq!(
+        found[0]["parameters"],
+        json!({"label":"Mixed","hide":["p::v"],"show":[]})
+    );
+    assert_eq!(found[1]["target_page_id"], "lost");
+}
+
+#[test]
+fn bookmark_reset_names_the_visuals_of_the_page_it_opens() {
+    let output = answer_with(
+        "bookmarkNavigator",
+        "Category=Kind",
+        "",
+        r#","pbix_navigator":[{"kind":"bookmark","label":"All","resets_data":true},{"kind":"bookmark","label":"Here","resets_data":true,"reset_visuals":["v"]},{"kind":"bookmark","label":"There","target_page":"q","resets_data":true,"reset_visuals":["v"]}]"#,
+    );
+    let found = &output["interaction"]["pages"][0]["navigations"];
+    assert_eq!(
+        found[0]["parameters"],
+        json!({"label":"All","resets_data":true})
+    );
+    for (index, visual) in [(1, "p::v"), (2, "q::v")] {
+        assert_eq!(found[index]["parameters"]["reset_visuals"], json!([visual]));
     }
 }
 
@@ -266,13 +482,28 @@ fn a_bookmark_navigator_lists_its_convertible_bookmarks() {
     );
     assert_eq!(found[1]["action_id"], "p::v::bookmark_3");
     assert_eq!(found[1]["parameters"]["label"], "Show");
-    assert!(
-        output["notes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|note| { note == "p::v: PBIX action not lowered: bookmark changes data state" })
-    );
+    assert!(output["notes"].as_array().unwrap().iter().any(|note| {
+        note == "p::v: its action could not be converted (bookmark changes data state)"
+    }));
+}
+
+#[test]
+fn slicer_buttons_keep_their_action() {
+    for kind in ["clear_filters", "apply_filters"] {
+        let extra = format!(
+            r#","pbix_action":{{"kind":"{kind}","target_page":null,"fields":[],"reason":null}}"#
+        );
+        let output = answer_with("actionButton", "Category=Kind", "", &extra);
+        assert_eq!(
+            output["interaction"]["pages"][0]["navigations"],
+            json!([{
+                "action_id": "p::v::action", "trigger_source_id": "p::v", "kind": kind,
+                "target_page_id": null, "target_url": null, "parameters": {},
+            }])
+        );
+        let told = output["notes"].to_string().contains("applies all slicers");
+        assert_eq!(told, kind == "apply_filters");
+    }
 }
 
 #[test]
@@ -393,6 +624,90 @@ fn template_projections_keep_their_aggregate() {
     }
 }
 
+fn label_of(output: &Value, field: &str) -> Value {
+    let page = &output["presentation"]["pages"][0]["visuals"][0];
+    let bindings = page["bindings"].as_array().unwrap();
+    let found = bindings.iter().find(|item| item["field_name"] == field);
+    found.unwrap()["display_name"].clone()
+}
+
+#[test]
+fn a_field_renamed_in_a_visual_keeps_its_new_name() {
+    let mut classic: Value = serde_json::from_str(
+        &REQUEST
+            .replace("NATIVE", "columnChart")
+            .replace("BINDINGS", r#"{"kind":"Column","entity":"Region","property":"Kind","aggregation":null,"role":"Category"},{"kind":"Measure","entity":"Sales","property":"Total","aggregation":null,"role":"Y","display_name":"Total Profit"}"#)
+            .replace("ORDER", ""),
+    )
+    .unwrap();
+    let output = compiled(&classic);
+    assert_eq!(label_of(&output, "Total"), "Total Profit");
+    assert_eq!(label_of(&output, "Kind"), Value::Null);
+    for name in [" ".to_owned(), "x".repeat(1025)] {
+        classic["nodes"][11]["r"]["pbix_bindings"][1]["display_name"] = json!(name);
+        assert_eq!(label_of(&compiled(&classic), "Total"), Value::Null);
+    }
+    let field = |kind: &str, entity: &str, name: &str| json!({kind:{"Expression":{"SourceRef":{"Entity":entity}},"Property":name}});
+    let mut current = template_request("columnChart", Value::Null);
+    current["nodes"][11]["r"] = json!({"visual":{"visualType":"columnChart","query":{"queryState":{
+        "Category":{"projections":[{"field":field("Column", "Region", "Kind"),"queryRef":"Region.Kind","displayName":"Type of region"}]},
+        "Y":{"projections":[{"field":field("Measure", "Sales", "Total"),"queryRef":"Sales.Total","displayName":"Total Profit"},
+            {"field":field("Measure", "Sales", "Other"),"queryRef":"Sales.Other"}]}}}}});
+    let output = compiled(&current);
+    assert_eq!(label_of(&output, "Kind"), "Type of region");
+    assert_eq!(label_of(&output, "Total"), "Total Profit");
+    assert_eq!(label_of(&output, "Other"), Value::Null);
+}
+
+fn button_slicer(measure: &str) -> Value {
+    let field = |kind: &str, entity: &str, name: &str| json!({kind:{"Expression":{"SourceRef":{"Entity":entity}},"Property":name}});
+    let mut request = template_request("advancedSlicerVisual", Value::Null);
+    request["nodes"][11]["r"] = json!({"visual":{"visualType":"advancedSlicerVisual",
+        "objects":{"image":[{"properties":{"image":{"expr":field("Measure", "Sales", "Other")}}}]},
+        "query":{"queryState":{
+            "Label":{"projections":[{"field":field("Measure", "Sales", measure),"queryRef":"x"}]},
+            "Values":{"projections":[{"field":field("Column", "Region", "Kind"),"queryRef":"Region.Kind"}]}},
+            "sortDefinition":{"sort":[{"field":field("Measure", "Sales", measure),"direction":"Descending"}],"isDefaultSort":true}}}});
+    compiled(&request)
+}
+
+#[test]
+fn buttons_show_a_value_and_follow_its_order() {
+    let told = |output: &Value, text: &str| {
+        let notes = output["notes"].as_array().unwrap();
+        notes.contains(&json!(format!("p::v: {text}")))
+    };
+    let output = button_slicer("Total");
+    let visual = &output["body"]["visuals"][0];
+    assert_eq!(
+        role_expressions(visual),
+        BTreeMap::from([
+            ("filter_target".to_owned(), "Kind".to_owned()),
+            ("label".to_owned(), "Total".to_owned())
+        ])
+    );
+    let sort = &visual["query"]["sort_by"][0];
+    assert_eq!(
+        (named(&sort["expression"]), &sort["direction"]),
+        ("Total".to_owned(), &json!("desc"))
+    );
+    assert!(told(&output, "the picture on each button is not shown"));
+    let output = button_slicer("Mixed");
+    let visual = &output["body"]["visuals"][0];
+    assert_eq!(
+        role_expressions(visual),
+        BTreeMap::from([("filter_target".to_owned(), "Kind".to_owned())])
+    );
+    assert!(told(
+        &output,
+        "the value Mixed on each button cannot be calculated, so the buttons only show their names"
+    ));
+    assert!(told(
+        &output,
+        "the values are not in the order of the original report"
+    ));
+}
+
 #[test]
 fn a_template_aggregate_reads_its_table_and_not_a_measure_of_the_same_name() {
     let mut request = template_request(
@@ -468,5 +783,430 @@ fn a_saved_slicer_selection_filters_only_the_visuals_it_reaches() {
         let saved = &output["interaction"]["pages"][0]["filters"];
         assert_eq!(saved.as_array().unwrap().len(), 1);
         assert_eq!(saved[0]["values"], json!(["West"]));
+    }
+}
+
+#[test]
+fn only_the_pages_the_author_hid_are_hidden_from_readers() {
+    for (raw, expected) in [
+        (Value::Null, false),
+        (json!({"type": "Drillthrough"}), false),
+        (json!({"visibility": "AlwaysVisible"}), false),
+        (json!({"visibility": "HiddenInViewMode"}), true),
+        (json!({"type": "Tooltip"}), false),
+    ] {
+        let request = REQUEST
+            .replace("NATIVE", "card")
+            .replace(
+                "BINDINGS",
+                r#"{"kind":"Measure","entity":"Sales","property":"Total","aggregation":null,"role":"Values"}"#,
+            )
+            .replace("ORDER", "");
+        let mut request: Value = serde_json::from_str(&request).unwrap();
+        request["nodes"][10]["r"] = raw.clone();
+        let output = compiled(&request);
+        let page = &output["presentation"]["pages"][0];
+        assert_eq!(page["is_hidden"], expected, "{raw}");
+    }
+}
+
+#[test]
+fn tab_order_follows_groups_and_breaks_ties_by_position() {
+    for nested in [false, true] {
+        for excluded in [false, true] {
+            let mut request = template_request("card", Value::Null);
+            let nodes = request["nodes"].as_array_mut().unwrap();
+            let sample = nodes[11].clone();
+            nodes.truncate(11);
+            nodes[10]["c"] = json!([11, 12, 13, 14, 15, 16, 17]);
+            for (id, parent, x, y, tab) in [
+                ("right", "inner", 8, 1, json!(0)),
+                ("left", "inner", 1, 1, json!(0)),
+                ("inner", "outer", 0, 0, json!(9)),
+                ("first", "", 30, 30, json!(2)),
+                ("outer", "", 0, 0, json!(if excluded { -7 } else { 1 })),
+                ("bottom", "", 0, 2, json!("bad")),
+                ("top", "", 1, 1, Value::Null),
+            ] {
+                let mut node = sample.clone();
+                let kind = if matches!(id, "inner" | "outer") {
+                    "visualGroup"
+                } else {
+                    "card"
+                };
+                node["i"] = json!(id);
+                node["a"] = json!({"visual_type":kind,"visual_id":id,"projections":null});
+                let mut position = json!({"x":x,"y":y});
+                if !tab.is_null() {
+                    position["tabOrder"] = tab;
+                }
+                node["r"] = if nested {
+                    json!({"position":position})
+                } else {
+                    position
+                };
+                if !parent.is_empty() {
+                    node["r"]["parentGroupName"] = json!(parent);
+                }
+                nodes.push(node);
+            }
+            let output = compiled(&request);
+            let expected = if excluded {
+                [-1, -1, -1, 1, -1, 7, 6]
+            } else {
+                [5, 4, 3, 1, 2, 7, 6]
+            };
+            for (i, order) in expected.into_iter().enumerate() {
+                let visual = &output["presentation"]["pages"][0]["visuals"][i];
+                assert_eq!(visual["accessibility"]["tab_index"], order);
+                assert_eq!(visual["is_visible"], true);
+                assert_eq!(output["body"]["visuals"][i]["tab_order"], order);
+            }
+        }
+    }
+}
+
+#[test]
+fn grouped_visuals_move_stack_and_hide_with_their_group() {
+    for is_nested in [false, true] {
+        for (hidden, visible) in [
+            (Value::Null, vec!["chart", "outer", "inner", "low", "high"]),
+            (json!(true), vec!["chart"]),
+        ] {
+            let mut request = template_request("card", Value::Null);
+            let nodes = request["nodes"].as_array_mut().unwrap();
+            let sample = nodes[11].clone();
+            nodes.truncate(11);
+            nodes[10]["c"] = json!([11, 12, 13, 14, 15]);
+            for (id, native, parent, z, x) in [
+                ("high", "card", "inner", 1000, 5),
+                ("low", "card", "inner", 0, 7),
+                ("inner", "visualGroup", "outer", 0, 10),
+                ("chart", "card", "", 3000, 3),
+                ("outer", "visualGroup", "", 7000, 100),
+            ] {
+                let mut node = sample.clone();
+                node["i"] = json!(id);
+                node["a"] = json!({"visual_type": native, "visual_id": id, "projections": null});
+                node["r"] = if is_nested {
+                    json!({"position": {"z": z, "tabOrder": 1, "x": x, "y": 2 * x}})
+                } else {
+                    json!({"z": z, "tabOrder": 1, "x": x, "y": 2 * x})
+                };
+                if !parent.is_empty() {
+                    node["r"]["parentGroupName"] = json!(parent);
+                }
+                if id == "outer" {
+                    node["r"]["isHidden"] = hidden.clone();
+                }
+                nodes.push(node);
+            }
+            let output = compiled(&request);
+            let visuals = output["presentation"]["pages"][0]["visuals"]
+                .as_array()
+                .unwrap();
+            let layers: Vec<u64> = visuals
+                .iter()
+                .map(|visual| visual["geometry"]["z_index"].as_u64().unwrap())
+                .collect();
+            assert_eq!(layers, [4, 3, 2, 0, 1], "{is_nested}");
+            let places: Vec<(f64, f64)> = visuals
+                .iter()
+                .map(|visual| {
+                    let place = &visual["geometry"];
+                    (place["x"].as_f64().unwrap(), place["y"].as_f64().unwrap())
+                })
+                .collect();
+            let on_the_page = if is_nested {
+                [115.0, 117.0, 110.0, 3.0, 100.0]
+            } else {
+                [5.0, 7.0, 10.0, 3.0, 100.0]
+            };
+            assert_eq!(places, on_the_page.map(|x| (x, 2.0 * x)), "{is_nested}");
+            let mut shown: Vec<(u64, &str)> = visuals
+                .iter()
+                .filter(|visual| visual["is_visible"] == true)
+                .map(|visual| {
+                    let id = visual["visual_id"].as_str().unwrap();
+                    (
+                        visual["geometry"]["z_index"].as_u64().unwrap(),
+                        id.strip_prefix("p::").unwrap(),
+                    )
+                })
+                .collect();
+            shown.sort_unstable();
+            let shown: Vec<&str> = shown.into_iter().map(|(_, id)| id).collect();
+            assert_eq!(shown, visible, "{is_nested}");
+        }
+    }
+}
+
+#[test]
+fn analytics_lines_are_drawn_or_told() {
+    let total =
+        json!({"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Total"}});
+    let literal = |value: &str| json!({"expr":{"Literal":{"Value":value}}});
+    let computed = |function: u64| {
+        json!({"properties":{
+            "value":{"expr":{"Aggregation":{"Expression":{"SelectRef":{"ExpressionName":"Sales.Total"}},"Function":function}}},
+            "displayName":literal("'It''s average'"),"dataLabelShow":literal("true"),"dataLabelText":literal("'ValueAndName'"),
+            "lineColor":{"solid":{"color":literal("'#D95F02'")}},"style":literal("'dotted'")
+        }})
+    };
+    let constant = json!({"properties":{"value":literal("50.5D")}});
+    let read = |native: &str, bindings: &str, objects: Value| {
+        let format = json!({"fields":{"Sales.Total":total},"objects":objects});
+        let output = answer_with(native, bindings, "", &format!(r#","pbix_format":{format}"#));
+        let visual = output["presentation"]["pages"][0]["visuals"][0].clone();
+        (
+            visual["properties"]["reference_lines"].clone(),
+            output.to_string().contains("analytics lines is not shown"),
+        )
+    };
+    let average = json!({"native":true,"scope":"table","axis":"value","compute":"average","measure":"measure:Total",
+        "show_label":true,"label":"It's average <Value>","color":"#D95F02","style":"dotted"});
+    let fixed = json!({"native":true,"scope":"table","axis":"value","compute":"constant","value":50.5,
+        "show_label":false,"style":"dashed"});
+    let one = "Category=Name Y=Total";
+    let column = "clusteredColumnChart";
+    let both = json!({"referenceLine":[computed(1)],"y1AxisReferenceLine":[constant.clone()]});
+    assert_eq!(read(column, one, both), (json!([average, fixed]), false));
+    let average = json!({"referenceLine":[computed(1)]});
+    let split = "Category=Name Series=Day Y=Total";
+    assert_eq!(read(column, split, average.clone()), (Value::Null, true));
+    let hovered = |bindings: &str| read(column, bindings, average.clone());
+    let own = hovered("Category=Name Y=Total Tooltips=Other");
+    assert_eq!(
+        (own.0[0]["measure"].as_str(), own.1),
+        (Some("measure:Total"), false)
+    );
+    let other = hovered("Category=Name Y=Other Tooltips=Total");
+    assert_eq!(other, (Value::Null, true));
+    assert_eq!(
+        read("tableEx", "Values=Total", average),
+        (Value::Null, true)
+    );
+    for lost in [
+        json!({"referenceLine":[computed(5)]}),
+        json!({"trend":[{"properties":{"show":literal("true")}}]}),
+        json!({"xAxisReferenceLine":[constant]}),
+    ] {
+        assert_eq!(
+            read(column, one, lost.clone()),
+            (Value::Null, true),
+            "{lost}"
+        );
+    }
+    let off = json!({"trend":[{"properties":{"show":literal("false")}}]});
+    assert_eq!(read(column, one, off), (Value::Null, false));
+}
+
+#[test]
+fn formatting_rules_name_fields_instead_of_query_columns() {
+    let total =
+        json!({"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Total"}});
+    let color = |value: Value| json!({"solid":{"color":{"expr":value}}});
+    let average = |field: Value| json!({"value":{"expr":{"Aggregation":{"Expression":{"SelectRef":field},"Function":1}}}});
+    let format = |metadata: &str| {
+        json!({
+            "fields": {"Sales.Total": total},
+            "objects": {
+                "values": [
+                    {"properties":{"backColor":color(total.clone()),"fontColor":color(json!({"ThemeDataColor":{"ColorId":1,"Percent":0}}))},
+                     "selector":{"metadata":metadata}},
+                ],
+                "referenceLine": [
+                    {"properties":average(json!({"ExpressionName":"Sales.Total"})),"selector":{"metadata":"Sales.Total","id":"1"}},
+                    {"properties":{"show":{"expr":{"Literal":{"Value":"false"}}}}}
+                ]
+            }
+        })
+        .to_string()
+    };
+    let read = |metadata: &str| {
+        let extra = format!(r#","pbix_format":{}"#, format(metadata));
+        answer_with("tableEx", "Values=Total", "", &extra)
+    };
+    let kept = |output: &Value| {
+        output["presentation"]["pages"][0]["visuals"][0]["properties"]["native_formatting"].clone()
+    };
+    let told = |output: &Value| output.to_string().contains("analytics lines is not kept");
+    let line = json!({"card":"referenceLine","properties":average(json!({"Field":total})),
+        "selector":{"field":total,"id":"1"}});
+    let output = read("Sales.Total");
+    assert_eq!(
+        kept(&output),
+        json!([line, {"card":"values","properties":{"backColor":color(total.clone())},"selector":{"field":total}}]),
+        "{output}"
+    );
+    assert!(!told(&output));
+    let output = read("Sales.Gone");
+    assert_eq!(kept(&output), json!([line]));
+    assert!(told(&output));
+}
+
+#[test]
+fn a_report_decides_which_totals_are_shown() {
+    let matrix = "Rows=Kind Rows=Name Columns=Day Values=Total";
+    for (native, bindings, style, totals) in [
+        (
+            "tableEx",
+            "Values=Kind Values=Total",
+            json!({}),
+            json!({"rows": [0], "columns": []}),
+        ),
+        (
+            "tableEx",
+            "Values=Kind Values=Total",
+            json!({"total.totals": "false"}),
+            json!({"rows": [], "columns": []}),
+        ),
+        (
+            "tableEx",
+            "Values=Kind",
+            json!({}),
+            json!({"rows": [], "columns": []}),
+        ),
+        (
+            "pivotTable",
+            matrix,
+            json!({}),
+            json!({"rows": [0, 1], "columns": [0], "row_position": "top"}),
+        ),
+        (
+            "pivotTable",
+            matrix,
+            json!({"subTotals.rowSubtotals": "false"}),
+            json!({"rows": [], "columns": [0]}),
+        ),
+        (
+            "clusteredBarChart",
+            "Category=Kind Y=Total",
+            json!({}),
+            Value::Null,
+        ),
+    ] {
+        let output = answer_with(native, bindings, "", &format!(r#","pbix_style":{style}"#));
+        assert_eq!(output["body"]["visuals"][0]["totals"], totals, "{native}");
+    }
+}
+
+#[test]
+fn a_text_box_with_calculated_values_says_what_to_do() {
+    let advice = "shows “…” instead; add cards to the page";
+    for (style, noted) in [
+        (r#","pbix_style":{"calculated_text":true}"#, true),
+        ("", false),
+    ] {
+        let output = answer_with("textbox", "Values=Kind", "", style).to_string();
+        assert_eq!(output.contains(advice), noted);
+    }
+}
+
+#[test]
+fn textbox_binds_multiple_measures_atomically_in_run_order() {
+    let style = r#", "pbix_style":{"calculated_text":true,"inline_measures":[{"entity":"Sales","property":"Other","format_string":"0.0%"},{"entity":"Sales","property":"Total","format_string":"$0"}],"paragraphs":[{"runs":[{"text":"…","measure_ref":"measure:Other"}]},{"runs":[{"text":"Sales "},{"text":"…","measure_ref":"measure:Total"}]}]}"#;
+    for (input, resolved) in [
+        (style.to_owned(), true),
+        (style.replace("Other", "Total"), false),
+        (style.replace("Total", "Mixed"), false),
+        (style.replace("measure:Total", "measure:Other"), false),
+        (
+            style.replace(
+                "\"inline_measures\"",
+                "\"inline_measure\":null,\"inline_measures\"",
+            ),
+            false,
+        ),
+        (
+            style.replace(",\"measure_ref\":\"measure:Other\"", ""),
+            false,
+        ),
+    ] {
+        let request = REQUEST
+            .replace("NATIVE", "textbox")
+            .replace("BINDINGS", "")
+            .replace("ORDER", &input);
+        let output: Value =
+            serde_json::from_slice(&dataviz_powerbi_compiler::run(request.as_bytes())).unwrap();
+        let visual = &output["body"]["visuals"][0];
+        assert_eq!(visual["query"].is_object(), resolved, "{input}");
+        assert_eq!(output.to_string().contains("shows “…” instead"), !resolved);
+        if resolved {
+            assert_eq!(
+                visual["data_roles"],
+                json!({"value":"measure:Other","value_2":"measure:Total"})
+            );
+            assert_eq!(
+                visual["role_formats"],
+                json!({"measure:Other":"0.0%","measure:Total":"$0"})
+            );
+            assert!(visual.get("format_string").is_none());
+            assert_eq!(role_expressions(visual)["value"], "Other");
+            assert_eq!(role_expressions(visual)["value_2"], "Total");
+        } else {
+            assert_eq!(visual["data_roles"], json!({}));
+        }
+    }
+}
+
+#[test]
+fn textbox_queries_only_one_verified_inline_measure() {
+    let style = r#","pbix_style":{"calculated_text":true,"inline_measure":{"entity":"Sales","property":"Total","format_string":"0.00%"},"paragraphs":[{"runs":[{"text":"Sales "},{"text":"…","measure_ref":"measure:Total"}]}]}"#;
+    let source = REQUEST
+        .replace("NATIVE", "textbox")
+        .replace("BINDINGS", "")
+        .replace("ORDER", style);
+    let selected = source
+        .replace(
+            r#"["agg","sum","",[1]]"#,
+            r#"["modify","selected_value","",[1,4]]"#,
+        )
+        .replace(
+            r#"["measure_ref","Raw","",[]]"#,
+            r#"["measure_ref","Raw","",[]],["literal","","",[]]"#,
+        );
+    let result: Value =
+        serde_json::from_slice(&dataviz_powerbi_compiler::run(selected.as_bytes())).unwrap();
+    assert_eq!(
+        result["body"]["visuals"][0]["query"]["from_datasource"],
+        "Sales"
+    );
+    for (request, resolved) in [
+        (source.clone(), true),
+        (source.replace("measure:Total", "measure:Other"), false),
+        (
+            source.replace("Sales\",\"property", "Region\",\"property"),
+            false,
+        ),
+        (source.replace("Total", "Mixed"), false),
+        (source.replace("Other", "Total"), false),
+        (
+            source.replace("Sales \"", "…\",\"measure_ref\":\"measure:Total\""),
+            false,
+        ),
+        (
+            source.replace(
+                "\"pbix_bindings\":[]",
+                "\"pbix_query_shape_unsupported\":true",
+            ),
+            false,
+        ),
+    ] {
+        let output: Value =
+            serde_json::from_slice(&dataviz_powerbi_compiler::run(request.as_bytes())).unwrap();
+        let visual = &output["body"]["visuals"][0];
+        assert_eq!(visual["kind"], "text_box");
+        assert_eq!(visual["query"].is_object(), resolved);
+        assert_eq!(output.to_string().contains("shows “…” instead"), !resolved);
+        if resolved {
+            assert_eq!(visual["data_roles"], json!({"value":"measure:Total"}));
+            assert_eq!(visual["format_string"], "0.00%");
+            assert_eq!(role_expressions(visual)["value"], "Total");
+            assert_eq!(
+                visual["query"]["select"][0]["expression"]["kind"],
+                "measure_ref"
+            );
+        }
     }
 }

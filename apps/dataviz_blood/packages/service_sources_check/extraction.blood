@@ -184,6 +184,8 @@ priv fn import_scenario(seed: Seed) needs {
     expect(outcome(try service.import_tabular_postgres(stranger, "shown", "refresh", allowed, never, no_step)).starts_with("403"), "a person outside the profile is refused")?
     expect(outcome(try service.import_tabular_postgres(target(seed, base, "pg-4"), "shown", "refresh", allowed, never, lost_lease)).starts_with("403"), "a failed last step undoes the import")?
     expect(state_of(seed)?.base_version == base.base_version, "refused imports leave no version")?
+    let manual = service.import_tabular_postgres(target(seed, base, "pg-5"), "shown", "refresh", allowed, never, no_step)?
+    expect(!manual.replayed && manual.version.version_number == base.base_version + 1, "a refresh asked by a person always writes a version")?
     passed("a configured source becomes a version")
 }
 
@@ -202,13 +204,16 @@ priv fn lagging_clock_scenario(seed: Seed) needs {
     passed("a lagging worker clock keeps its lease")
 }
 
-priv fn refresh_scenario(seed: Seed, other: Seed) needs {
-    sql.Db, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.SourceDirectory, dv.service_sources.TabularRefreshRepository,
+priv fn refresh_scenario(seed: Seed, other: Seed, reader: Reader) needs {
+    LastCheck, sql.Db, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.SnapshotStorage, dv.service_sources.LifecycleLease, dv.service_sources.SourceFreshness, dv.service_sources.SourceDirectory, dv.service_sources.TabularRefreshRepository,
     dv.service_sources.TabularImportExecutor, dv.service_sources.Authorizer, dv.service_sources.PrincipalResolver, std.Log, std.sys.Clock, std.sys.Random, std.sys.Stdio
 } fails { dv.service_core.ServiceError } {
     let runner = dv.service_sources.TabularRefreshRunner.new(true)
+    run_statement("INSERT INTO public.${reader.table} VALUES (5001, 1.5, NULL, NULL, 'added')")?
     let before = state_of(seed)?
     let schedule = save_due(seed, "author")?
+    let .Some(failed_before) = dv.service_sources.get_refresh_schedule(seed.tenant, schedule.id)? else { fail failed("the saved schedule exists") }
+    expect(failed_before.last_failure_code == .Some("SOURCE_UNAVAILABLE"), "the schedule remembers its failure")?
     expect(outcome(try save_due(seed, "stranger")).starts_with("403"), "a missing grant cannot schedule")?
     expect(dv.service_sources.get_refresh_schedule(other.tenant, schedule.id)?.is_none(), "another tenant cannot read the schedule")?
     expect(dv.service_sources.enqueue_due_refreshes(other.tenant, .None, 10)?.is_empty(), "another tenant has nothing due")?
@@ -216,24 +221,117 @@ priv fn refresh_scenario(seed: Seed, other: Seed) needs {
     expect(dv.service_sources.enqueue_due_refreshes(seed.tenant, .None, 10)?.is_empty(), "the next run waits for its interval")?
     expect(runner.run_once(other.tenant)?.is_none(), "another tenant has nothing to run")?
     let .Some(done) = runner.run_once(seed.tenant)? else { fail failed("the run is claimed") }
-    expect(done.status == .Succeeded && done.source_rows == .Some(5000), "the run succeeds, got ${done.error_message ?? done.status.text()}")?
+    expect(done.status == .Succeeded && done.source_rows == .Some(5001), "the run succeeds, got ${done.error_message ?? done.status.text()}")?
     let after = state_of(seed)?
     expect(after.base_version == before.base_version + 1 && done.draft_version_id.is_some(), "a refresh writes one version")?
     let .Some(updated) = dv.service_sources.get_refresh_schedule(seed.tenant, schedule.id)? else { fail failed("the schedule exists") }
-    expect(updated.last_success_rows == .Some(5000) && updated.last_success_run_id == .Some(done.id.clone()), "the schedule remembers its success")?
+    expect(updated.last_success_rows == .Some(5001) && updated.last_success_run_id == .Some(done.id.clone()), "the schedule remembers its success")?
+    expect(updated.last_failure_at.is_none() && updated.last_failure_code.is_none() && updated.last_failure_message.is_none(), "a success clears the last failure")?
     expect(runner.run_once(seed.tenant)?.is_none(), "a finished run is not claimed again")?
     passed("a due refresh runs once and writes one version")
+    unchanged_scenario(seed, reader, schedule.id, done)?
 
+    let current = state_of(seed)?
     let next = save_due(seed, "author")?
     expect(next.id == schedule.id && next.generation != schedule.generation, "saving again starts a new generation")?
     expect(dv.service_sources.enqueue_due_refreshes(seed.tenant, .None, 10)?.len() == 1, "the changed schedule is due")?
     let .Some(stopped) = dv.service_sources.cancel_refresh_schedule(seed.tenant, schedule.id, .None)? else { fail failed("the schedule is cancelled") }
     expect(!stopped.enabled && runner.run_once(seed.tenant)?.is_none(), "a cancelled schedule does not run")?
-    expect(state_of(seed)?.base_version == after.base_version, "a cancelled run writes nothing")?
+    expect(state_of(seed)?.base_version == current.base_version, "a cancelled run writes nothing")?
     passed("a cancelled schedule stops its waiting run")
 
     let _ = save_due(seed, "author")?
     expect(dv.service_sources.enqueue_due_refreshes(seed.tenant, .None, 10)?.len() == 1, "the schedule is due again")?
+}
+
+priv shareable service LastCheck {
+    fn at() -> u64;
+    fn seen(moment: u64);
+}
+
+priv layer LastCheck.Memory: LastCheck {
+    let held: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+
+    fn at() -> u64 { held.with { mut last => last } }
+
+    fn seen(moment: u64) { held.with { mut last => last = moment } }
+}
+
+priv layer ObservedFreshness: dv.service_sources.SourceFreshness needs { LastCheck } {
+    fn materialized(tenant_id: str, project_id: str, version_id: str, checked_at: dv.service_core.Moment, datasources: Vec<str>) { LastCheck.seen(checked_at.at.ns.to_u64()) }
+}
+
+priv fn run_again(seed: Seed, schedule_id: str) -> dv.service_sources.TabularRefreshRun needs {
+    sql.Db, dv.service_sources.SourceDirectory, dv.service_sources.TabularRefreshRepository, dv.service_sources.TabularImportExecutor, dv.service_sources.Authorizer,
+    dv.service_sources.PrincipalResolver, std.Log, std.sys.Clock, std.sys.Random
+} fails { dv.service_core.ServiceError } {
+    make_due(seed, schedule_id)?
+    let .Some(run) = dv.service_sources.TabularRefreshRunner.new(true).run_once(seed.tenant)? else { fail failed("the repeated run is claimed") }
+    run
+}
+
+priv fn make_due(seed: Seed, schedule_id: str) needs {
+    sql.Db, dv.service_sources.SourceDirectory, dv.service_sources.TabularRefreshRepository, dv.service_sources.Authorizer, std.Log, std.sys.Clock, std.sys.Random
+} fails { dv.service_core.ServiceError } {
+    let _ = change(
+        seed.tenant, "UPDATE tabular_refresh_schedules SET next_due_at=clock_timestamp() - interval '1 second' WHERE tenant_id=$$1::text AND id=$$2::text",
+        [sql.text(seed.tenant), sql.text(schedule_id)],
+    )?
+    expect(dv.service_sources.enqueue_due_refreshes(seed.tenant, .None, 10)?.len() == 1, "the schedule is due once more")?
+}
+
+priv fn unchanged_scenario(seed: Seed, reader: Reader, schedule_id: str, written: dv.service_sources.TabularRefreshRun) needs {
+    LastCheck, sql.Db, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.SnapshotStorage, dv.service_sources.LifecycleLease, dv.service_sources.SourceFreshness,
+    dv.service_sources.SourceDirectory, dv.service_sources.TabularRefreshRepository, dv.service_sources.TabularImportExecutor, dv.service_sources.Authorizer,
+    dv.service_sources.PrincipalResolver, std.Log, std.sys.Clock, std.sys.Random, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let head = state_of(seed)?
+    let first_seen = LastCheck.at()
+    expect(first_seen > 0, "the changed refresh is observed")?
+    let run = run_again(seed, schedule_id)?
+    expect(run.status == .Succeeded && run.source_rows == .Some(5001), "an unchanged refresh succeeds, got ${run.error_message ?? run.status.text()}")?
+    expect(run.id != written.id && run.draft_version_id == written.draft_version_id, "an unchanged refresh names the current version")?
+    expect(state_of(seed)?.base_version == head.base_version, "an unchanged refresh writes no version")?
+    let checked = LastCheck.at()
+    expect(checked > first_seen, "an unchanged refresh is observed when it ran")?
+
+    let service = dv.service_sources.ManagedSources.standard()
+    let again = target(seed, head, dv.service_sources.import_idempotency_key(run.id)?)
+    again.scheduled = true
+    let replay = service.import_tabular_postgres(again, "shown", "refresh", allowed, never, no_step)?
+    expect(replay.replayed && run.draft_version_id == .Some(replay.version.id.clone()), "a replayed unchanged refresh returns the same version")?
+    expect(LastCheck.at() == checked, "a replay keeps the time of its check")?
+
+    run_statement("INSERT INTO public.${reader.table} VALUES (5002, 2.5, NULL, NULL, 'added')")?
+    let moved = run_again(seed, schedule_id)?
+    let next = state_of(seed)?
+    expect(moved.source_rows == .Some(5002) && next.base_version == head.base_version + 1, "new rows write a version again")?
+    let settled = run_again(seed, schedule_id)?
+    expect(settled.draft_version_id == moved.draft_version_id && state_of(seed)?.base_version == next.base_version, "the same rows write none again")?
+
+    make_due(seed, schedule_id)?
+    let .Some(claim) = dv.service_sources.TabularRefreshRepository.claim_run(seed.tenant, dv.service_core.Moment.now(), 60)? else { fail failed("the expiring run is claimed") }
+    let _ = change(
+        seed.tenant, "UPDATE tabular_refresh_runs SET lease_expires_at=clock_timestamp() - interval '1 second' WHERE tenant_id=$$1::text AND id=$$2::text",
+        [sql.text(seed.tenant), sql.text(claim.run.id)],
+    )?
+    let key = dv.service_sources.import_idempotency_key(claim.run.id)?
+    let late = target(seed, next, key)
+    late.scheduled = true
+    let refused = outcome(try service.import_tabular_postgres(
+        late, "shown", "refresh", allowed, never,
+        |tx: dv.store.Tenant, version: dv.service_core.Version, rows: Option<u64>| -> Result<(), dv.service_core.ServiceError> {
+            try dv.service_sources.finalize_refresh_import(tx, claim.run, claim.token, version, rows)
+        },
+    ))
+    expect(refused == "413 Source extraction cancelled.", "an expired lease refuses an unchanged refresh, got $refused")?
+    let recorded = count(seed.tenant, "SELECT count(*) FROM authoring_mutations WHERE tenant_id=$$1::text AND idempotency_key=$$2::text", [sql.text(seed.tenant), sql.text(key)])?
+    expect(recorded == 0 && state_of(seed)?.base_version == next.base_version, "an expired lease records nothing")?
+    let _ = change(
+        seed.tenant, "UPDATE tabular_refresh_runs SET status='cancelled', finished_at=clock_timestamp(), lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=$$1::text AND id=$$2::text",
+        [sql.text(seed.tenant), sql.text(claim.run.id)],
+    )?
+    passed("an unchanged refresh writes no version")
 }
 
 priv fn drift_scenario(seed: Seed) needs {
@@ -248,20 +346,20 @@ priv fn drift_scenario(seed: Seed) needs {
 }
 
 priv fn managed_scenarios(seed: Seed, other: Seed, server: pg.Config, reader: Reader, authority: str, pool: sql.pg.Pool) needs {
-    sql.Db, dv.service_sources.SnapshotStorage, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.LifecycleLease, dv.service_sources.SourceFreshness,
+    sql.Db, dv.service_sources.SnapshotStorage, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.LifecycleLease,
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio
 } fails { dv.service_core.ServiceError } {
     let shown = profile(seed, server, reader, "shown", reader.table)?
     let moved = profile(seed, server, reader, "shown", reader.hidden)?
     let service = dv.service_sources.ManagedSources.standard()
     provide {
-        ProjectMembers, KnownPrincipals, std.Log.Null, ReaderPassword(reader.password), dv.service_sources.PostgresSessions.VerifiedTls(.Some(authority.clone())),
+        LastCheck.Memory, ObservedFreshness, ProjectMembers, KnownPrincipals, std.Log.Null, ReaderPassword(reader.password), dv.service_sources.PostgresSessions.VerifiedTls(.Some(authority.clone())),
         dv.service_sources.TabularRefreshRepository.Postgres(pool)
     } {
         provide { dv.service_sources.SourceDirectory.Configured(dv.service_sources.PostgresSourceDirectory.new([shown])?), dv.service_sources.TabularImportExecutor.Managed(service, pool) } {
             import_scenario(seed)?
             lagging_clock_scenario(seed)?
-            refresh_scenario(seed, other)?
+            refresh_scenario(seed, other, reader)?
         }
         provide { dv.service_sources.SourceDirectory.Configured(dv.service_sources.PostgresSourceDirectory.new([moved])?), dv.service_sources.TabularImportExecutor.Managed(service, pool) } {
             drift_scenario(seed)?
@@ -270,7 +368,7 @@ priv fn managed_scenarios(seed: Seed, other: Seed, server: pg.Config, reader: Re
 }
 
 priv fn extraction_scenarios(server: pg.Config, pool: sql.pg.Pool) needs {
-    sql.Db, dv.service_sources.SnapshotStorage, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.LifecycleLease, dv.service_sources.SourceFreshness,
+    sql.Db, dv.service_sources.SnapshotStorage, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.LifecycleLease,
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio
 } fails { dv.service_core.ServiceError } {
     let authority = try { std.sys.Fs.read_regular_bounded(dv.service_core.variable("DATAVIZ_TEST_DATABASE_CA"), 65536)?.to_str()? } catch { _ => fail failed("the test certificate authority is readable") }

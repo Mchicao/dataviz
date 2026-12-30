@@ -131,10 +131,47 @@ fn write_oracle_fixture(root: &Path, expected_rows: i64) -> std::path::PathBuf {
 }
 
 #[test]
+fn check_postgres_validates_stdin_without_echoing_the_endpoint() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    for (dsn, allowed) in [
+        ("host=db hostaddr=10.1.2.3", true),
+        ("host=db hostaddr=203.0.113.4", false),
+        ("host=db.example hostaddr=10.1.2.3", false),
+        (
+            "host=db.example hostaddr=203.0.113.4 sslmode=verify-full",
+            true,
+        ),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dataviz-tools"))
+            .arg("check-postgres")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(dsn.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.success(), allowed);
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(!error.contains("db.example") && !error.contains("203.0.113.4"));
+        assert_eq!(error.contains("sslmode=verify-full"), !allowed);
+    }
+}
+
+#[test]
 fn new_subcommands_advertise_help() {
     let commands = [
         "validate-migration-oracle",
         "migration-manifest",
+        "check-postgres",
         "dax-queries",
         "dax-report",
         "validate-dax-numeric",
@@ -1019,7 +1056,7 @@ fn validate_migration_unit_rules_and_four_verdicts() {
         fs::create_dir_all(&vis_dir).unwrap();
         write_file(
             &pbip_dir.join(format!("{demo}.SemanticModel/definition/tables/t.tmdl")),
-            "table t",
+            "table t\n\tcolumn Id\n",
         );
         write_file(&pbip_dir.join(format!("{demo}.pbip")), "{}");
         write_file(
@@ -1033,7 +1070,12 @@ fn validate_migration_unit_rules_and_four_verdicts() {
             );
             write_file(
                 &vis_dir.join("visual.json"),
-                &json!({"visual": {"visualType": "barChart"}}).to_string(),
+                &json!({"visual": {"visualType": "barChart", "query": {"queryState": {
+                    "Y": {"projections": [{"field": {"Column": {
+                        "Expression": {"SourceRef": {"Entity": "t"}}, "Property": "Id"
+                    }}}]}
+                }}}})
+                .to_string(),
             );
         }
     }

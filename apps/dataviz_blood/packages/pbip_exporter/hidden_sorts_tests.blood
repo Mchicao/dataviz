@@ -1,0 +1,49 @@
+namespace dv.pbip_exporter
+
+priv const PROFIT_JSON: str = "{\"kind\":\"lod\",\"name\":\"exclude\",\"children\":[{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"Profit\"}]},{\"kind\":\"field_ref\",\"name\":\"Side\"}]}"
+
+priv struct SortedChart {
+    order: str
+    helpers: Vec<str>
+    is_told: bool
+}
+
+priv fn sorted_chart(intent: str, first: str, hidden: str) -> SortedChart {
+    let fields = r#"{"name":"Side","data_type":"string"},{"name":"Item","data_type":"string"},{"name":"Profit","data_type":"decimal"}"#
+    let total = metric_json("Total", "decimal", r#"{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Profit"}]}"#)
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[$fields]}],\"metrics\":[$total]}"
+    let datasets = r#"{"T":{"name":"T","columns":["Side","Item","Profit"],"rows":[["a","x",1.5],["b","y",2.5]]}}"#
+    let bindings = "{\"binding_id\":\"a\",\"field_name\":\"Side\",\"role\":\"x_axis\",\"sort_order\":$first},{\"binding_id\":\"b\",\"field_name\":\"Item\",\"role\":\"x_axis\"},{\"binding_id\":\"c\",\"field_name\":\"Total\",\"role\":\"y_axis\"}"
+    let sorts = if hidden.is_empty() { "" } else { "{\"expression\":$hidden,\"direction\":\"desc\"}" }
+    let visual = "{\"visual_id\":\"v\",\"intent\":\"$intent\",\"properties\":{\"hidden_sorts\":[$sorts]},\"bindings\":[$bindings]}"
+    let view = "{\"schema_version\":\"1.0.0\",\"pages\":[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[$visual]}]}"
+    let project = any_value(project_output(model, datasets, ",\"presentation\":$view"), "project")
+    let order: Vec<str> = []
+    for sort in values(at_path(parsed(visual_contents(project)[0]), "visual/query/sortDefinition"), "sort") {
+        let name = "${text(at_path(sort, "field/Column"), "Property", "")}${text(at_path(sort, "field/Measure"), "Property", "")}"
+        order.push("$name ${text(sort, "direction", "")}")
+    }
+    SortedChart {
+        order: std.text.join(order, ", "),
+        helpers: [std.text.trim(line) for line in moved_table(project).split("\n") if line.contains("IF(ISBLANK([Total]), BLANK(), ")],
+        is_told: values(project, "approximations").any(|note| text(note, "category", "") == "hidden_sort"),
+    }
+}
+
+test "charts keep the order of a value they do not show" {
+    let nested = sorted_chart("column", "\"asc\"", PROFIT_JSON)
+    assert nested.order == "Side Ascending, Profit order Descending"
+    assert nested.helpers.len() == 1
+    assert !nested.is_told
+    let first = sorted_chart("column", "null", PROFIT_JSON)
+    assert first.order == "Profit order Descending"
+    assert !first.is_told
+}
+
+test "the user is told about an order that is lost" {
+    for (intent, hidden) in [("column", ""), ("column", r#"{"kind":"field_ref","name":"Profit"}"#), ("table", PROFIT_JSON.clone())] {
+        let chart = sorted_chart(intent, "\"asc\"", hidden)
+        assert chart.order == "Side Ascending"
+        assert chart.helpers.is_empty() && chart.is_told
+    }
+}

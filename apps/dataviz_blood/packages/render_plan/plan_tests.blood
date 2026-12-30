@@ -178,7 +178,12 @@ test "filter reach follows active relationships in their direction" {
     let reach = filter_reach(["sales", "date", "group"], links)
     assert reached(reach, "sales") == "bridge,date,group,year"
     assert reached(reach, "date") == "year"
-    assert reached(reach, "group") == "bridge,date,sales,year"
+    assert reached(reach, "group") == ""
+    for (cardinality, cross_filter, back) in [("many_to_many", "both", "fact"), ("many_to_many", "", "fact"), ("many_to_one", "single", ""), ("one_to_one", "single", "fact")] {
+        let link = Relationship { from_entity: "fact", to_entity: "tags", cardinality: cardinality.clone(), cross_filter: cross_filter.clone() }
+        let found = filter_reach(["fact", "tags"], [link].to_vec())
+        assert reached(found, "fact") == "tags" && reached(found, "tags") == back
+    }
 }
 
 test "a query reads from the only table that looks up the others" {
@@ -218,15 +223,42 @@ test "only power bi measures follow its blank rules" {
         assert is_true(query, "blanks_as_zero") == item.3
     }
     assert refused(native("table", "{\"pbir_visual_type\":\"tableEx\",\"keep_blank_rows\":false}", measured))?
+    for formatting in ["{}", "[{\"card\":\"values\"}]", "[{\"card\":\"values\",\"properties\":{\"a\":\"${"x".repeat(70000)}\"}}]"] {
+        assert refused(native("table", "{\"native_formatting\":$formatting}", measured))?
+    }
 }
 
-test "circles keep their direction and what joins them" {
+test "tab order is independent of geometry" {
+    let source = native("table", "{}", bind("revenue", "value", "", ""))
+    for order in ["2", "-1"] {
+        let output = compiled(source.replace("\"is_visible\":true", "\"is_visible\":true,\"tab_order\":$order"))?
+        assert shows(output, "visuals/0/tab_order", order)?
+        assert shows(output, "visuals/0/geometry/z_index", "0")?
+    }
+}
+
+test "a visual keeps the look its author chose" {
     let measured = bind("revenue", "value", "", "")
     let output = table_with("{\"display_style\":{\"horizontal\":true,\"connect_by\":\"field:region\"}}", measured.clone())?
     assert shows(output, "visuals/0/horizontal", "true")?
     assert shows(output, "visuals/0/connect_by", "\"field:region\"")?
-    for style in ["{\"horizontal\":\"yes\"}", "{\"connect_by\":\"region\"}", "{\"connect_by\":null}"] {
-        assert refused(native("table", "{\"display_style\":$style}", measured.clone()))?
+    let look = "{\"show_category_labels\":true,\"show_data_labels\":false,\"show_title\":false,\"background_color\":\"#FFF2CC\"}"
+    assert shows(table_with("{\"display_style\":$look}", measured)?, "visuals/0/properties", look)?
+    let typography = r##"{"text_color":"#123456","font_size_pt":14.5,"bold":false,"italic":true,"text_align":"center","vertical_align":"top"}"##
+    assert shows(table_with("{\"display_style\":$typography}", measured)?, "visuals/0/properties", typography)?
+    for invalid in [r#"{"text_color":"transparent"}"#, r#"{"font_size_pt":0}"#, r#"{"text_align":"bad"}"#, r#"{"bold":"yes"}"#] {
+        assert refused(native("table", "{\"display_style\":$invalid}", measured))?
+    }
+    for allowed in ["{\"background_color\":\"transparent\"}", "{\"background_color\":\"#E6E6E64D\"}"] {
+        assert shows(table_with("{\"display_style\":$allowed}", measured)?, "visuals/0/properties", allowed)?
+    }
+    let styled = table_with(r##"{"display_style":{"font_family":"Arial","underline":true,"title_background_color":"#DFEDEB","color":"#4E79A7"}}"##, measured)?
+    for key in ["font_family", "underline", "title_background_color", "color"] { assert shows(styled, "visuals/0/$key", "\"<missing>\"")? }
+    for style in [r##"{"color":"transparent"}"##, r##"{"font_family":""}"##, r##"{"underline":"yes"}"##, r##"{"title_background_color":"red"}"##] {
+        assert refused(native("table", "{\"display_style\":$style}", measured))?
+    }
+    for style in ["{\"show_title\":\"no\"}", "{\"background_color\":\"red\"}", "{\"background_color\":\"#FFF\"}", "{\"background_color\":\"#123456789\"}", "{\"background_color\":null}", "{\"horizontal\":\"yes\"}", "{\"connect_by\":\"region\"}", "{\"connect_by\":null}"] {
+        assert refused(native("table", "{\"display_style\":$style}", measured))?
     }
 }
 
@@ -247,4 +279,37 @@ test "a slicer with every interaction off reaches no visual" {
     assert !unreached("s", "[\"a\"]", off)? && !unreached("control", "[]", off)?
     assert !unreached("s", "[]", ruled_page("none", "[\"a\"]"))?
     assert !unreached("s", "[]", ruled_page("filter", "[\"a\",\"b\"]"))?
+}
+
+test "cell formats preserve bars and scales and reject invalid styles" {
+    let measured = bind("revenue", "value", "", "")
+    let formats = r##"{"measure:revenue":{"bars":{"positive":"#00aaff","negative":"#cc4455","reverse":true},"scale":{"min":"#FFFFFF","max":"#D4EDFC","null_as_zero":true}}}"##
+    assert shows(table_with("{\"display_style\":{\"cell_formats\":$formats}}", measured)?, "visuals/0/cell_formats", formats)?
+    for invalid in ["{}", r##"{"revenue":{"bars":{"positive":"#000000"}}}"##, r##"{"measure:revenue":{}}"##, r##"{"measure:revenue":{"bars":{"positive":"url(unsafe)"}}}"##, r##"{"measure:revenue":{"scale":{"min":"#000000","max":"#FFFFFF","query":"raw"}}}"##] {
+        assert refused(native("table", "{\"display_style\":{\"cell_formats\":$invalid}}", measured))?
+    }
+}
+
+test "totals are kept only when they can be calculated" {
+    let grouped = "${bind("region", "row", "", "")},${bind("revenue", "value", "", "")}"
+    let asked = "{\"rows\":[0],\"columns\":[]}"
+    let none = "{\"rows\":[],\"columns\":[]}"
+    let styled = "{\"display_style\":{\"totals\":$asked}}"
+    let placed = r#"{"rows":[0,1],"columns":[],"row_position":"top"}"#
+    assert shows(table_with("{\"display_style\":{\"totals\":$placed}}", grouped)?, "visuals/0/totals", placed)?
+    assert refused(native("table", r#"{"display_style":{"totals":{"rows":[0],"columns":[],"row_position":"middle"}}}"#, grouped))?
+    assert shows(table_with(styled, grouped)?, "visuals/0/totals", asked)?
+    assert shows(table_with(styled, bind("region", "row", "", ""))?, "visuals/0/totals", none)?
+    assert shows(table_with("{\"display_style\":{\"totals\":$none}}", grouped)?, "visuals/0/totals", none)?
+    let filtered = json("{\"query\":{\"select\":[{\"alias\":\"total\",\"expression\":{\"kind\":\"measure_ref\"}}],\"group_by\":[{\"kind\":\"field_ref\"}],\"filters\":[{\"expression\":{\"kind\":\"measure_ref\"}}]}}")?
+    apply_display(mut filtered, json(styled)?)
+    assert loses_totals(filtered)
+    for (alias, expected) in [("__sort_profit", asked), ("__sort_0", none)] {
+        let named = json("{\"query\":{\"select\":[{\"alias\":\"$alias\",\"expression\":{\"kind\":\"measure_ref\"}}],\"group_by\":[{\"kind\":\"field_ref\"}]}}")?
+        apply_display(mut named, json(styled)?)
+        assert shows(named, "totals", expected)?
+    }
+    for invalid in ["{}", "{\"rows\":[0]}", "{\"rows\":[1,0],\"columns\":[]}", "{\"rows\":[\"0\"],\"columns\":[]}", "{\"rows\":[64],\"columns\":[]}"] {
+        assert refused(native("table", "{\"display_style\":{\"totals\":$invalid}}", grouped))?
+    }
 }

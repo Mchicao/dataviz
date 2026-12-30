@@ -44,6 +44,7 @@ export interface MapViewState {
 export interface MapDataPoint {
   approximate?: boolean;
   canonicalName?: string;
+  colorName?: string;
   colorValue?: number;
   fieldRef?: string;
   latitude: number | null;
@@ -103,6 +104,7 @@ export interface BookmarkSnapshot {
   schemaVersion?: string;
   createdAt: string;
   updatedAt?: string;
+  valuesWithheld?: boolean;
   visibility?: BookmarkVisibility;
   description?: string;
 }

@@ -35,6 +35,55 @@ function report(navigations: object[], bookmarks?: RuntimePayload['plan']['bookm
 const drawn = (name: string) => document.querySelector(`[data-visual="${name}"]`) !== null;
 
 describe('bookmark navigator', () => {
+  it.each(['en', 'es'] as const)('uses captions for saved filters, parameters and visuals (%s)', async (lang) => {
+    document.documentElement.lang = lang;
+    const saved = report([], [{
+      id: 'one', name: 'Saved', target_page_id: 'main', parameter_states: { parameter_key: 9 },
+      active_filters: { stale: { filter_id: 'filter_key', target_field: 'field_key', operator: 'equals', values: ['Past'], is_interactive_slicer: true } },
+      active_selections: { stale: { selection_id: 'selection_key', source_visual_id: 'team', target_field: 'old_field', selected_values: ['Past'] } },
+      navigator_selections: { navigator_key: 'past' },
+    }]);
+    const visuals = [
+      ...saved.plan.visuals.map((spec) => spec.name === 'team' ? { ...spec, title: 'Team sales' } : spec),
+      { name: 'filter_key', kind: 'slicer', page: 'main', data_roles: { filter_target: 'field:field_key' }, role_labels: { 'field:field_key': 'Market' } },
+      { name: 'control', kind: 'slicer', page: 'main', data_roles: { filter_target: 'parameter:parameter_key' }, title: 'Fiscal year', parameter_domain: { options: [{ label: 'Current', value: 1 }] } },
+    ];
+    const results = { ...saved.results, visuals: { ...saved.results.visuals, filter_key: { 'field:field_key': ['Current'] }, control: { 'parameter:parameter_key': 1 } } };
+    render(<App locale={lang} initialPayload={{ plan: { ...saved.plan, visuals }, results }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Saved' }));
+    const text = document.querySelector('.dv-report-notice span')?.textContent;
+    for (const label of ['Market', 'Fiscal year', 'Team sales', lang === 'en' ? 'a navigator' : 'un navegador']) {expect(text).toContain(label);}
+    expect(text).not.toMatch(/_key|old_field/);
+  });
+
+  it('protects the last chart only for a missing show target', async () => {
+    render(<App initialPayload={report([bookmark('Removed chart', ['deleted-chart'], ['team']), bookmark('Hide', [], ['gone', 'team'])])} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Removed chart' }));
+    expect(screen.getByText(/un visual que ya no existe/)).toBeTruthy();
+    expect(drawn('team')).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Hide' }));
+    expect(document.querySelector('.dv-report-notice')).toBeNull();
+    expect(drawn('team')).toBe(false);
+  });
+
+  it.each([
+    ['en', 'a page that no longer exists', 'a visual that no longer exists'],
+    ['es', 'una página que ya no existe', 'un visual que ya no existe'],
+  ])('uses reader labels once for missing targets (%s)', async (lang, page, visual) => {
+    document.documentElement.lang = lang;
+    const removed = ['ReportSection2::VisualContainer4', 'page::0123456789abcdef0123'];
+    render(<App locale={lang as 'en' | 'es'} initialPayload={report([bookmark('Gone', [], [], 'ReportSection2'), bookmark('Mixed', ['product', ...removed], ['team'])])} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Gone' }));
+    const notice = () => document.querySelector('.dv-report-notice span')?.textContent;
+    expect(notice()).toContain(page);
+    expect(notice()).not.toContain('ReportSection2');
+    expect(drawn('team')).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Mixed' }));
+    expect(notice()?.split(visual)).toHaveLength(2);
+    for (const id of [...removed, page]) {expect(notice()).not.toContain(id);}
+    expect([drawn('team'), drawn('product')]).toEqual([false, true]);
+  });
+
   it.each([['es', 'Navegador de marcadores'], ['en', 'Bookmark navigator']])('applies each bookmark with its own button (%s)', async (lang, name) => {
     document.documentElement.lang = lang;
     render(<App locale={lang as 'en' | 'es'} initialPayload={report([bookmark('By team', ['team'], ['product']), bookmark('By product', ['product'], ['team']), bookmark('Notes', [], [], 'notes')])} />);

@@ -1,7 +1,6 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
-import { workspaceIdentity } from './controller';
-import type { AuthController, AuthErrorCode, AuthSnapshot, WorkspaceIdentity } from './controller';
+import type { AuthController, AuthErrorCode, AuthSnapshot } from './controller';
 import { authCopy } from './copy';
 import type { AuthLocale } from './copy';
 import './auth.css';
@@ -17,11 +16,6 @@ export function useAuth(): { controller: AuthController; snapshot: AuthSnapshot 
   if (!controller) {throw new Error('useAuth requires an AuthProvider');}
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
   return { controller, snapshot };
-}
-
-export function useWorkspaceIdentity(): WorkspaceIdentity | null {
-  const { snapshot } = useAuth();
-  return useMemo(() => workspaceIdentity(snapshot), [snapshot]);
 }
 
 function statusMessage(snapshot: AuthSnapshot, locale: AuthLocale): string | null {

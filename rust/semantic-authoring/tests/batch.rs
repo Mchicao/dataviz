@@ -47,6 +47,37 @@ fn batch(
            "presentation_ops": presentation_ops, "interaction_ops": interaction_ops})
 }
 
+#[test]
+fn deleted_visual_drops_only_its_filter_scopes() {
+    let mut request = remove_v2_and_its_cross_filter_target();
+    let filter = |name: &str, scopes: Value| json!({"name":name,"target":{"kind":"field_ref","name":"Region","entity":"orders"},"operator":"eq","values":["North"],"applies_to":scopes});
+    request["semantic"]["filters"] = json!([
+        filter("only", json!(["visual:v2"])),
+        filter("shared", json!(["visual:v2", "visual:v1"]))
+    ]);
+    let response = run_with(request, &DEFAULT_BUDGET);
+    assert_eq!(outcome(&response).0, "ok", "{response}");
+    assert_eq!(response["semantic"]["filters"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        response["semantic"]["filters"][0]["applies_to"],
+        json!(["visual:v1"])
+    );
+}
+
+#[test]
+fn deleting_slicer_clears_its_selections() {
+    let mut request = remove_v2_and_its_cross_filter_target();
+    request["presentation"]["pages"][0]["visuals"][1]["intent"] = json!("slicer_filter");
+    request["interaction_ops"][0]["payload"]["filters"] = json!(["v2","v2::0","v20"].map(|id|json!({"filter_id":id,"name":"Region","target_field":"Region","scope":"page","operator":"equals","values":["North"],"is_interactive_slicer":true})));
+    let response = run_with(request, &DEFAULT_BUDGET);
+    assert_eq!(outcome(&response).0, "ok", "{response}");
+    let filters = response["interaction"]["pages"][0]["filters"]
+        .as_array()
+        .unwrap();
+    assert_eq!(filters.len(), 1);
+    assert_eq!(filters[0]["filter_id"], "v20");
+}
+
 fn remove_v2_and_its_cross_filter_target() -> Value {
     batch(
         presentation(),

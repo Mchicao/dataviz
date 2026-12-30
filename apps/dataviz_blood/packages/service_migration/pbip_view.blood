@@ -1,0 +1,234 @@
+namespace dv.service_migration
+
+priv fn view_role(visual: str, binding: str) -> str {
+    let prefix = "$visual::"
+    if !binding.starts_with(prefix) { return "" }
+    let role = binding[prefix.len()..].clone()
+    let bytes: [u8] = role
+    let at = bytes.len()
+    while at > 0 {
+        at -= 1
+        if bytes[at] == '_' { return role[0..at].clone() }
+    }
+    ""
+}
+
+priv fn view_positions(visual: std.json.Value, roles: Vec<str>, references: Vec<str>) -> Vec<u64> {
+    let intent = text_of(visual, "intent")
+    if (intent != "table" && intent != "custom_visual") || references.any(|reference| reference.is_empty()) { return [] }
+    let out: Vec<u64> = []
+    for role in roles {
+        let before: u64 = 0
+        for other in roles {
+            if other.len() < role.len() || (other.len() == role.len() && other < role) { before += 1 }
+        }
+        out.push(before)
+    }
+    out
+}
+
+priv fn selected_alias(query: std.json.Value, expression: std.json.Value) -> Option<str> {
+    let wanted = expression.encode()
+    for item in items_of(query, "select") {
+        let alias = text_of(item, "alias")
+        if member(item, "expression").encode() == wanted && !alias.starts_with("__sort_") { return .Some(alias) }
+    }
+    .None
+}
+
+priv fn shown_format(plan: std.json.Value, reference: str, binding: std.json.Value) -> std.json.Value {
+    let formats = member(plan, "role_formats")
+    if has_member(formats, reference) { return member(formats, reference) }
+    if reference.starts_with("measure:") || !member(binding, "aggregation").is_null() { member(plan, "format_string") } else { .Null }
+}
+
+priv fn refers_to(reference: str, alias: str) -> bool {
+    reference == "field:$alias" || reference == "measure:$alias" || reference == "parameter:$alias"
+}
+
+priv fn sort_orders(query: std.json.Value, references: Vec<str>, declared: Vec<bool>) -> std.BTreeMap<u64, str> {
+    let out = std.BTreeMap.new<u64, str>()
+    let next: u64 = 0
+    for sort in items_of(query, "sort_by") {
+        if selected_alias(query, member(sort, "expression")) is .Some(alias) {
+            while next < references.len() && !refers_to(references[next], alias) { next += 1 }
+        } else {
+            while next < references.len() && !declared[next] { next += 1 }
+        }
+        if next == references.len() { return out }
+        out.insert(next, text_of(sort, "direction"))
+        next += 1
+    }
+    out
+}
+
+priv fn hidden_sorts(query: std.json.Value, shown: u64) -> Option<Vec<std.json.Value>> {
+    let next: Vec<std.json.Value> = []
+    let count: u64 = 0
+    let place: u64 = 0
+    for sort in items_of(query, "sort_by") {
+        if selected_alias(query, member(sort, "expression")).is_none() {
+            count += 1
+            if place == shown + next.len() { next.push(sort.clone()) }
+        }
+        place += 1
+    }
+    if count == 0 { return .None }
+    .Some(if next.len() < count { [] } else { next })
+}
+
+priv fn exported_visual(visual: std.json.Value, plan: std.json.Value) -> std.json.Value {
+    if !has_member(visual, "bindings") { return visual.clone() }
+    let bindings = items_of(visual, "bindings")
+    let id = text_of(visual, "visual_id")
+    let roles = [view_role(id, text_of(binding, "binding_id")) for binding in bindings]
+    let references = [text_of(member(plan, "data_roles"), role) for role in roles]
+    let positions = view_positions(visual, roles, references)
+    let sorts = member(member(visual, "properties"), "sort_by_columns")
+    let declared = [!text_of(sorts, text_of(binding, "binding_id")).is_empty() for binding in bindings]
+    let orders = sort_orders(member(plan, "query"), references, declared)
+    let out: Vec<std.json.Value> = []
+    for i in 0..bindings.len() {
+        if references[i].is_empty() {
+            out.push(bindings[i].clone())
+            continue
+        }
+        let order: std.json.Value = if orders.get_cloned(i) is .Some(direction) { json_text(direction) } else { .Null }
+        let format = shown_format(plan, references[i], bindings[i])
+        let binding = with_member(with_member(bindings[i], "sort_order", move order), "format_string", move format)
+        out.push(if positions.is_empty() { binding } else { with_member(binding, "position", json_count(positions[i])) })
+    }
+    let shown = with_member(visual, "bindings", json_list(move out))
+    let order = member(member(plan, "query"), "sort_by")
+    if !order.is_array() { return shown }
+    let properties = with_member(member(shown, "properties"), "query_sort", order.clone())
+    if !sorts.is_object() && hidden_sorts(member(plan, "query"), orders.len()) is .Some(hidden) {
+        properties = with_member(properties, "hidden_sorts", json_list(move hidden))
+    }
+    with_member(shown, "properties", move properties)
+}
+
+pub fn exported_view(presentation: std.json.Value, render_plan: std.json.Value) -> std.json.Value {
+    let plans = std.BTreeMap.new<str, std.json.Value>()
+    for plan in items_of(render_plan, "visuals") { plans.insert(text_of(plan, "name"), plan.clone()) }
+    let pages: Vec<std.json.Value> = []
+    for page in items_of(presentation, "pages") {
+        let visuals: Vec<std.json.Value> = []
+        for visual in items_of(page, "visuals") {
+            visuals.push(if plans.get_cloned(text_of(visual, "visual_id")) is .Some(plan) { exported_visual(visual, plan) } else { visual.clone() })
+        }
+        pages.push(if has_member(page, "visuals") { with_member(page, "visuals", json_list(move visuals)) } else { page.clone() })
+    }
+    with_member(presentation, "pages", json_list(move pages))
+}
+
+priv const CHANGES: [(str, str); 34] = [
+    ("missing_field", "fields without data on {} visuals"),
+    ("aggregation", "the aggregation of a field on {} visuals"),
+    ("color", "colors by a parameter on {} visuals"),
+    ("measure_color", "colors by a measure on {} visuals"),
+    ("cell_text", "the text color of shaded cells on {} visuals"),
+    ("formatting", "conditional formatting on {} visuals"),
+    ("analytics_line", "analytics lines on {} visuals"),
+    ("axis_direction", "reversed axes on {} visuals"),
+    ("line_type", "step lines on {} visuals"),
+    ("axis_start", "value axes that start at zero on {} visuals"),
+    ("labels", "data labels on {} visuals"),
+    ("missing_values", "how missing values are displayed on {} visuals"),
+    ("month_names", "month names on {} visuals"),
+    ("axis_format", "the number format of the value axis on {} visuals"),
+    ("row_values", "values printed beside the rows of {} visuals"),
+    ("row_order", "the order of the rows of {} visuals"),
+    ("label", "data labels of another field on {} visuals"),
+    ("visual", "the original type of {} visuals"),
+    ("unreadable", "data for {} visuals replaced with explanatory notes"),
+    ("hidden_sort", "the order of {} visuals sorted by a field they do not show"),
+    ("forecast", "forecasts on {} visuals"),
+    ("filter", "{} filters"),
+    ("formula_blank", "part of the formula of {} calculated fields, left blank"),
+    ("formula_approximate", "the exact formula of {} calculated fields, so totals can differ"),
+    ("relationship", "all or part of {} relationships, so totals can differ"),
+    ("interaction_cross_filter", "filter actions of {} visuals"),
+    ("interaction_slicer", "the filter of {} slicers"),
+    ("interaction_drill", "drill actions on {} pages"),
+    ("interaction_navigation", "buttons that open another page on {} pages"),
+    ("interaction_bookmark", "buttons that apply a bookmark on {} pages"),
+    ("interaction_slicer_button", "buttons that clear or apply slicers on {} pages"),
+    ("interaction_selection", "selection actions on {} pages"),
+    ("interaction_tooltip", "tooltip actions on {} pages"),
+    ("value_action", "actions that change a parameter or a set on {} visuals"),
+]
+
+priv fn shown_names(presentation: std.json.Value) -> std.BTreeMap<str, str> {
+    let names = std.BTreeMap.new<str, str>()
+    for page in items_of(presentation, "pages") {
+        let page_name = text_of(page, "display_name")
+        if !page_name.is_empty() { names.insert(text_of(page, "page_id"), page_name) }
+        for visual in items_of(page, "visuals") {
+            let title = text_of(visual, "title")
+            if !title.is_empty() { names.insert(text_of(visual, "visual_id"), title) }
+        }
+    }
+    names
+}
+
+priv fn filter_owner(source: str) -> str {
+    let parts = source.split("::filter_")
+    if parts.len() < 2 { return source.clone() }
+    source[0..source.len() - parts[parts.len() - 1].len() - "::filter_".len()].clone()
+}
+
+priv fn all_changes(notes: Vec<PbipNote>, presentation: std.json.Value, render_plan: std.json.Value) -> Vec<PbipNote> {
+    let out = [note.clone() for note in notes]
+    for page in items_of(presentation, "pages") {
+        for visual in items_of(page, "visuals") {
+            if !member(member(visual, "properties"), "query_unavailable_reason").is_null() {
+                out.push(PbipNote { category: "unreadable", source: text_of(visual, "visual_id") })
+            }
+        }
+    }
+    for visual in items_of(render_plan, "visuals") {
+        if member(visual, "forecast").is_object() { out.push(PbipNote { category: "forecast", source: text_of(visual, "name") }) }
+    }
+    for action in items_of(render_plan, "interactions") {
+        let kind = text_of(action, "kind")
+        if kind == "set_parameter" || kind == "set_members" { out.push(PbipNote { category: "value_action", source: text_of(action, "source") }) }
+    }
+    out
+}
+
+priv fn export_warning(kind: str, count: u64, labels: Vec<str>, message: str) -> std.json.Value {
+    let shown: Vec<str> = []
+    for label in labels {
+        if shown.len() == MAX_LISTED_NAMES { break }
+        shown.push(label.clone())
+    }
+    let params = Members.new()
+    params.push("kind", json_text(kind))
+    params.push("count", json_count(count))
+    params.push("names", json_texts(shown))
+    params.push("more", json_count(labels.len() - shown.len()))
+    with_member(not_migrated(message), "params", params.finish())
+}
+
+priv fn export_notices(notes: Vec<PbipNote>, titles: FieldTitles, presentation: std.json.Value, render_plan: std.json.Value) -> Vec<std.json.Value> {
+    let names = shown_names(presentation)
+    let found = all_changes(notes, presentation, render_plan)
+    let out: Vec<std.json.Value> = []
+    for (category, change) in CHANGES {
+        let sources = std.BTreeSet.new<str>()
+        let shown = std.BTreeSet.new<str>()
+        for note in found {
+            if note.category != category { continue }
+            let _ = sources.insert(note.source.clone())
+            let owner = filter_owner(note.source)
+            let _ = shown.insert(if category.starts_with("formula_") { field_title(titles, note.source) } else { names.get_cloned(owner) ?? owner })
+        }
+        if sources.is_empty() { continue }
+        let labels = shown.to_vec_cloned()
+        let count = sources.to_vec_cloned().len()
+        let summary = std.text.replace(change, "{}", "$count")
+        out.push(export_warning(category, count, labels, "Not exported to Power BI: $summary (${listed_names(labels)}${and_more(labels)})."))
+    }
+    out
+}

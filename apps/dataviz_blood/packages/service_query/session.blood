@@ -26,6 +26,7 @@ priv struct Compiled {
     params: Bindings
     maps: Vec<ValueMap>
     checks: Vec<Check>
+    without_lookups: Option<Plan>
 }
 
 priv const MAX_MAPS: u64 = 64
@@ -35,6 +36,7 @@ priv fn session_failure() -> dv.service_core.ServiceError { dv.service_core.Serv
 
 priv fn sql_failure(problem: dv.duckdb.Error) -> dv.service_core.ServiceError {
     let text = problem.message
+    if text.contains(TOO_MANY_COMBINATIONS) { return too_large(TOO_MANY_COMBINATIONS) }
     if text.contains("Out of Memory") || text.contains("memory limit") { return too_large("DuckDB memory limit exceeded") }
     if text.contains("Interrupt") || text.contains("INTERRUPT") { return late() }
     if text.contains("IO Error") { return material("Snapshot I/O failure.") }
@@ -51,7 +53,7 @@ priv fn run_bound(connection: dv.duckdb.Connection, sql: str, params: Bindings, 
 
 pub fn Work.access(w: Work) -> Access { Access { tenant: w.tenant.clone(), principal: w.principal.clone(), roles: w.roles.clone() } }
 
-priv fn compile_work(mut w: Work, max_bytes: u64) -> Compiled fails { dv.service_core.ServiceError } {
+priv fn compile_work(mut w: Work, max_bytes: u64, lookups: bool) -> Compiled fails { dv.service_core.ServiceError } {
     let access = w.access()
     check_access(access)?
     if w.snapshots.len() != w.plan.owners.len() { fail invalid() }
@@ -69,10 +71,12 @@ priv fn compile_work(mut w: Work, max_bytes: u64) -> Compiled fails { dv.service
     let manifests: Vec<DatasetManifest> = [s.manifest.clone() for s in w.snapshots]
     let params = Bindings { items: [] }
     if !w.plan.parts.is_empty() { return compile_facts(mut w.plan, w.model, manifests, access, mut params)? }
+    let original = w.plan.clone()
     let source = build_source(mut w.plan, w.model, manifests, access, mut params)?
-    let statement = compile_statement(w.plan, w.model, mut source, mut params)?
+    let statement = compile_statement(w.plan, w.model, mut source, mut params, lookups)?
     let used = keep_used(mut params, statement.sql)
-    Compiled { statement: used, columns: statement.names, params, maps: source.maps, checks: source.checks }
+    let without_lookups: Option<Plan> = if statement.uses_lookups { .Some(original) } else { .None }
+    Compiled { statement: used, columns: statement.names, params, maps: source.maps, checks: source.checks, without_lookups }
 }
 
 priv fn column_type(f: PhysicalField) -> str fails { dv.service_core.ServiceError } {

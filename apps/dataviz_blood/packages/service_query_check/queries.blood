@@ -54,6 +54,8 @@ priv fn shared_names(root: str) needs { Report, dv.service_query.ObjectBackend, 
     let c = canned("{'entities':[{'name':'fact','fields':[{'name':'id'},{'name':'name'}]},{'name':'dim','fields':[{'name':'id'},{'name':'name'}]}],'relationships':[{'from_entity':'fact','to_entity':'dim','from_fields':['id'],'to_fields':['id']}]}", [own, other])
     let sorted = "'limit':2,'sort_by':[{'expression':${field("dim", "name")},'direction':'asc'}]"
     let plain = spec("{'from_datasource':'fact','select':[{'expression':${field("fact", "name")}},{'expression':${field("dim", "name")}}],$sorted}")?
+    let hidden = spec("{'from_datasource':'fact','select':[{'expression':${field("fact", "name")}}],$sorted}")?
+    expect_error("a sort by the column of another table", try ask(root, 10, 10, c, hidden), 422, "UNSUPPORTED_QUERY", "dim.name")
     expect_error("a sort name two tables share", try ask(root, 10, 10, c, plain), 422, "UNSUPPORTED_QUERY", "Several selected values are named 'name'")
     let named = spec("{'from_datasource':'fact','select':[${picked("own", field("fact", "name"))},${picked("other", field("dim", "name"))}],$sorted}")?
     expect_rows("a shared name sorted by its alias", try ask(root, 10, 10, c, named), "[{'own':'c','other':'x'},{'own':'a','other':'y'}]")
@@ -82,7 +84,8 @@ priv fn many_rows(root: str) needs { Report, dv.service_query.ObjectBackend, dv.
     let small = options(root)
     small.limits.max_memory_bytes = 200000
     expect_error("rows over the memory budget", try dv.service_query.load_snapshot(small, "tenant", snap.manifest, "fact", snap.manifest_sha256, false, std.u64.MAX), 413, "QUERY_INPUT_TOO_LARGE", "Decoded snapshot exceeds memory budget.")
-    dv.service_query.verify_contents(small, "tenant", snap.manifest, snap.manifest_sha256, std.u64.MAX)?
+    let peak = dv.service_query.verify_contents(small, "tenant", snap.manifest, snap.manifest_sha256, std.u64.MAX)?
+    expect("verification retains at most one DuckDB vector", peak > 0 && peak <= 2048)
     let q = totals()?
     q.sort_by = []
     let grouped = q.clone()
@@ -98,8 +101,9 @@ priv fn nanoseconds(root: str) needs { Report, dv.service_query.ObjectBackend, d
     let snap = stored(root, "fact", text)?
     let loaded = dv.service_query.load_snapshot(options(root), "tenant", snap.manifest, "fact", snap.manifest_sha256, false, std.u64.MAX)?
     expect_text("stored nanoseconds and decimals", canon(loaded.to_value()?), canon(j(text)))
-    let q = spec("{'from_datasource':'fact','select':[{'expression':${col("ts")}},{'expression':${col("amount")}}],'filters':[{'op':'eq','expression':${col("ts")},'values':['$second']}]}")?
-    expect_rows("adjacent nanoseconds stay distinct", try ask(root, 10, 1, canned("null", [snap]), q), "[{'ts':'$second','amount':'20.250'}]")
+    let parsed = func("parse_datetime", [col("ts"), lit("'auto'")])
+    let q = spec("{'from_datasource':'fact','select':[{'expression':${col("ts")}},{'expression':${col("amount")}},${picked("parsed", parsed)}],'filters':[{'op':'eq','expression':${col("ts")},'values':['$second']}]}")?
+    expect_rows("adjacent nanoseconds stay distinct", try ask(root, 10, 1, canned("null", [snap]), q), "[{'ts':'$second','amount':'20.250','parsed':'$second'}]")
 }
 
 priv fn exclusive_end(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
@@ -116,6 +120,20 @@ priv fn removed_context(root: str) needs { Report, dv.service_query.ObjectBacken
     let first = modify("all_selected", "fact", "", [agg("sum", col("amount"))])
     let q = spec("{'from_datasource':'fact','select':[${picked("first", first)}]}")?
     expect_rows("context change keeps the policy", try ask(root, 10, 1, canned(SECURITY, [snap.clone()]), q), "[{'first':10}]")
+    let total = agg("sum", col("amount"))
+    let rank = modify("rank_desc", "", "", [col("k"), total.clone()])
+    for entry in [("2", "10"), ("3", "5")] {
+        let filters = "{'op':'lte','values':[1],'expression':$rank},{'op':'gte','values':[${entry.0}],'expression':${col("amount")}}"
+        let card = spec("{'from_datasource':'fact','select':[${picked("total", total)}],'filters':[$filters]}")?
+        expect_rows("hidden rank keeps ties after security and filters", try ask(root, 10, 1, canned(SECURITY, [snap.clone()]), card), "[{'total':${entry.1}}]")
+    }
+    let gaps = stored(root, "fact", "{'columns':['k','amount'],'rows':[{'k':null,'amount':5},{'k':null,'amount':2},{'k':'a','amount':1},{'k':'b','amount':null},{'k':'c','amount':0}]}")?
+    let model = "{'entities':[{'name':'fact','fields':[{'name':'k'},{'name':'amount'}]}]}"
+    for entry in [("1", "'total':7,'rows':2"), ("2", "'total':8,'rows':3"), ("4", "'total':8,'rows':4")] {
+        let filter = "{'op':'lte','values':[${entry.0}],'expression':$rank}"
+        let card = spec("{'from_datasource':'fact','select':[${picked("total", total)},${picked("rows", rows_of("fact"))}],'filters':[$filter]}")?
+        expect_rows("hidden rank counts blank keys and drops blank sums", try ask(root, 10, 1, canned(model, [gaps.clone()]), card), "[{${entry.1}}]")
+    }
     let extra = "'rls_intents':[{'entity':'fact','roles':['other'],'expression':{'kind':'literal','value':'yes'}},"
     let broken = SECURITY.replace("'rls_intents':[", extra)
     expect_error("an inactive invalid policy still refuses", try ask(root, 10, 1, canned(broken, [snap]), q), 403, "SEMANTIC_RLS_UNAVAILABLE", "")
@@ -181,6 +199,39 @@ priv fn mixed_lookup_keys(root: str) needs { Report, dv.service_query.ObjectBack
                     expect_rows("canonical $left to $right", result.clone(), "[${listed(expected)}]")
                 }
             }
+        }
+    }
+}
+
+priv fn distinct_counts(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let rows = "{'name':'fact','columns':['k'],'rows':[{'k':'a'},{'k':'b'},{'k':'b'},{'k':null}]}"
+    let once = "{'kind':'agg','name':'count','distinct':true,'children':[${col("k")}]}"
+    let model = "{'entities':[{'name':'fact','fields':[{'name':'k'}]}],'metrics':[{'name':'Kinds','entity':'fact','expression':$once}]}"
+    let q = spec("{'from_datasource':'fact','select':[${picked("rows", agg("count", col("k")))},${picked("kinds", once)},${picked("measure", "{'kind':'measure_ref','name':'Kinds'}")}]}")?
+    let memory = provide { dv.service_query.VisualQueryRunner.Memory(model_of(model)?, held("fact", rows)?, no_parameters(), limits(20)) } {
+        try dv.service_query.VisualQueryRunner.execute_visual(q)
+    }
+    let snapshot = try ask(root, 20, 1, canned(model, [stored(root, "fact", rows)?]), q)
+    for result in [memory, snapshot] {
+        expect_rows("a distinct count reads each value once", result.clone(), "[{'rows':3,'kinds':2,'measure':2}]")
+    }
+}
+
+priv fn refused_distinct(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let rows = "{'name':'fact','columns':['n'],'rows':[{'n':1},{'n':2},{'n':2}]}"
+    let snap = stored(root, "fact", rows)?
+    let names: Vec<str> = ["sum", "avg", "min", "max", "median"]
+    for name in names {
+        let once = "{'kind':'agg','name':'$name','distinct':true,'children':[${col("n")}]}"
+        let model = "{'entities':[{'name':'fact','fields':[{'name':'n'}]}],'metrics':[{'name':'Once','entity':'fact','expression':$once}]}"
+        let shapes: Vec<str> = [once, "{'kind':'measure_ref','name':'Once'}"]
+        for shape in shapes {
+            let q = spec("{'from_datasource':'fact','select':[${picked("value", shape)}]}")?
+            let memory = provide { dv.service_query.VisualQueryRunner.Memory(model_of(model)?, held("fact", rows)?, no_parameters(), limits(20)) } {
+                try dv.service_query.VisualQueryRunner.execute_visual(q)
+            }
+            expect_error("a distinct $name is refused in memory", memory, 422, "UNSUPPORTED_QUERY", "'$name' cannot skip repeated values")
+            expect_error("a distinct $name is refused", try ask(root, 20, 1, canned(model, [snap.clone()]), q), 422, "UNSUPPORTED_QUERY", "'$name' cannot skip repeated values")
         }
     }
 }
@@ -348,6 +399,15 @@ pub fn query_checks(root: str) needs { Report, dv.service_query.ObjectBackend, d
     guard("removed_context", try removed_context(root))
     guard("lod_keys", try lod_keys(root))
     guard("mixed_lookup_keys", try mixed_lookup_keys(root))
+    guard("many_to_many", try many_to_many(root))
+    guard("one_way_many_to_many", try one_way_many_to_many(root))
+    guard("two_hop_chain", try two_hop_chain(root))
+    guard("composite_keys", try composite_keys(root))
+    guard("one_to_one_keys", try one_to_one_keys(root))
+    guard("physical_key_types", try physical_key_types(root))
+    guard("stored_date_parts", try stored_date_parts(root))
+    guard("distinct_counts", try distinct_counts(root))
+    guard("refused_distinct", try refused_distinct(root))
     guard("fixed_totals", try fixed_totals(root))
     guard("sorted_by_total", try sorted_by_total(root))
     guard("text_mappings", try text_mappings())

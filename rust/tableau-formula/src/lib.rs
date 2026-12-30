@@ -1,6 +1,9 @@
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+mod along;
+mod conditions;
+
 pub const PROTOCOL: &str = "dataviz.tableau_formula.v1";
 pub const MAX_INPUT_BYTES: u64 = 128 * 1024;
 pub const OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -246,6 +249,7 @@ const RESERVED_PREFIXES: [&str; 6] = [
 
 #[derive(Debug, PartialEq)]
 enum Fail {
+    DateFormat,
     Unsupported,
     Exhausted,
 }
@@ -268,6 +272,8 @@ struct Parser<'a> {
     started: Instant,
     output: usize,
     sources: Vec<&'a str>,
+    locale: &'a str,
+    along: bool,
 }
 
 impl Parser<'_> {
@@ -555,7 +561,14 @@ impl Parser<'_> {
         self.choices(branches, fallback)
     }
 
-    fn choices(&mut self, branches: Vec<(Node, Node)>, mut fallback: Node) -> Parsed<Node> {
+    fn choices(&mut self, branches: Vec<(Node, Node)>, fallback: Node) -> Parsed<Node> {
+        let mut fallback = self.value(fallback)?;
+        let branches = branches
+            .into_iter()
+            .map(|(condition, value)| {
+                Ok((self.decided(&condition.value, true)?, self.value(value)?))
+            })
+            .collect::<Parsed<Vec<_>>>()?;
         let flat = branches.len() > NESTED_BRANCHES
             && branches
                 .iter()
@@ -769,7 +782,7 @@ impl Parser<'_> {
     }
 
     fn case_expr(&mut self) -> Parsed<Node> {
-        let selector = self.expression()?;
+        let selector = self.operand()?;
         let mut branches = Vec::new();
         loop {
             if branches.is_empty() {
@@ -778,7 +791,7 @@ impl Parser<'_> {
                 break;
             }
             self.spend()?;
-            let key = self.expression()?;
+            let key = self.operand()?;
             self.expect_keyword("THEN")?;
             branches.push((key, self.expression()?));
         }
@@ -790,7 +803,7 @@ impl Parser<'_> {
         self.expect_keyword("END")?;
         let mut tests = Vec::with_capacity(branches.len());
         for (key, value) in branches {
-            tests.push((self.binary("eq", selector.clone_value(), key)?, value));
+            tests.push((self.compared("eq", selector.clone_value(), key)?, value));
         }
         self.choices(tests, fallback)
     }
@@ -838,11 +851,11 @@ impl Parser<'_> {
         }
         let mut tests = Vec::new();
         loop {
-            let option = self.expression()?;
+            let option = self.operand()?;
             if is_null(&option.value) {
                 return Err(Fail::Unsupported);
             }
-            tests.push(self.binary("eq", tested.clone_value(), option)?);
+            tests.push(self.compared("eq", tested.clone_value(), option)?);
             if !self.eat(b',') {
                 break;
             }
@@ -868,7 +881,8 @@ impl Parser<'_> {
         let left = self.sum_expr()?;
         if self.keyword_at("IN") {
             self.spend()?;
-            return self.listed(left);
+            let tested = self.value(left)?;
+            return self.listed(tested);
         }
         let op = match self.peek() {
             Some(b'<') if self.bytes.get(self.pos + 1) == Some(&b'>') => {
@@ -903,7 +917,8 @@ impl Parser<'_> {
         };
         self.spend()?;
         let right = self.sum_expr()?;
-        self.binary(op, left, right)
+        let (left, right) = (self.value(left)?, self.value(right)?);
+        self.compared(op, left, right)
     }
 
     fn sum_expr(&mut self) -> Parsed<Node> {
@@ -915,12 +930,13 @@ impl Parser<'_> {
             self.pos += 1;
             self.spend()?;
             let right = self.product()?;
+            let (before, right) = (self.value(left)?, self.value(right)?);
             let op = match byte {
-                b'+' if is_text(&left.value) || is_text(&right.value) => "concat",
+                b'+' if is_text(&before.value) || is_text(&right.value) => "concat",
                 b'+' => "add",
                 _ => "sub",
             };
-            left = self.binary(op, left, right)?;
+            left = self.binary(op, before, right)?;
         }
         Ok(left)
     }
@@ -928,14 +944,17 @@ impl Parser<'_> {
     fn product(&mut self) -> Parsed<Node> {
         let mut left = self.unary()?;
         while let Some(byte) = self.peek() {
-            if byte != b'*' && byte != b'/' {
-                break;
-            }
-            let op = if byte == b'*' { "mul" } else { "div" };
+            let op = match byte {
+                b'*' => "mul",
+                b'/' => "div",
+                b'%' => "mod",
+                _ => break,
+            };
             self.pos += 1;
             self.spend()?;
             let right = self.unary()?;
-            left = self.binary(op, left, right)?;
+            let (before, right) = (self.value(left)?, self.value(right)?);
+            left = self.binary(op, before, right)?;
         }
         Ok(left)
     }
@@ -953,6 +972,7 @@ impl Parser<'_> {
             self.pos += 1;
             self.spend()?;
             let inner = self.unary()?;
+            let inner = self.value(inner)?;
             return self.node("unary", Value::Null, "unknown", "", "neg", vec![inner]);
         }
         if self.keyword_at("NOT") {
@@ -1037,18 +1057,23 @@ impl Parser<'_> {
             return self.bare_field(&ident);
         }
         self.enter()?;
+        let function = ident.to_ascii_lowercase();
         let mut args = Vec::new();
         if !self.eat(b')') {
-            args.push(self.expression()?);
+            args.push(if function == "iif" {
+                self.expression()?
+            } else {
+                self.operand()?
+            });
             while self.eat(b',') {
-                args.push(self.expression()?);
+                args.push(self.operand()?);
             }
             if !self.eat(b')') {
                 return Err(Fail::Unsupported);
             }
         }
         self.nest -= 1;
-        self.function_call(&ident.to_ascii_lowercase(), args)
+        self.function_call(&function, args)
     }
 
     fn bare_field(&mut self, name: &str) -> Parsed<Node> {
@@ -1066,7 +1091,21 @@ impl Parser<'_> {
         self.field("field_ref", name)
     }
 
+    fn window(&mut self, name: &str, op: &str, args: Vec<Node>) -> Parsed<Node> {
+        self.node("window", Value::Null, "unknown", name, op, args)
+    }
+
     fn function_call(&mut self, function: &str, mut args: Vec<Node>) -> Parsed<Node> {
+        if self.along
+            && let Some((operation, count)) = along::operation(function, &args)
+        {
+            args.truncate(count);
+            return self.window("lookup", &operation, args);
+        }
+        if self.along && (matches!(function, "size" | "lookup") || function.starts_with("window_"))
+        {
+            return Err(Fail::Unsupported);
+        }
         if function == "replace" {
             let [text, pattern, replacement]: [Node; 3] =
                 args.try_into().map_err(|_| Fail::Unsupported)?;
@@ -1096,45 +1135,7 @@ impl Parser<'_> {
             );
         }
         if function == "iif" {
-            if !(3..=4).contains(&args.len()) {
-                return Err(Fail::Unsupported);
-            }
-            let condition = &args[0];
-            if condition.size > 256 {
-                return Err(Fail::Unsupported);
-            }
-            let guard = if matches!(condition.value["op"].as_str(), Some("eq" | "ne")) {
-                let children = &condition.value["children"];
-                if children[1]["kind"] == "literal" && children[1]["value"].is_null() {
-                    None
-                } else {
-                    let null = self.literal(Value::Null)?;
-                    let left =
-                        self.binary("eq", Node::subtree(&children[0])?, null.clone_value())?;
-                    let right = self.binary("eq", Node::subtree(&children[1])?, null)?;
-                    Some(self.binary("or", left, right)?)
-                }
-            } else {
-                let null = self.literal(Value::Null)?;
-                Some(self.binary("eq", condition.clone_value(), null)?)
-            };
-            let unknown = if args.len() == 4 { args.pop() } else { None };
-            let choice = self.node("conditional", Value::Null, "unknown", "", "", args)?;
-            let Some(guard) = guard else {
-                return Ok(choice);
-            };
-            let unknown = match unknown {
-                Some(x) => x,
-                None => self.literal(Value::Null)?,
-            };
-            return self.node(
-                "conditional",
-                Value::Null,
-                "unknown",
-                "",
-                "",
-                vec![guard, unknown, choice],
-            );
+            return self.iif(args);
         }
         if function == "left" {
             let [text, length]: [Node; 2] = args.try_into().map_err(|_| Fail::Unsupported)?;
@@ -1201,19 +1202,43 @@ impl Parser<'_> {
             return self.binary("eq", argument, null);
         }
         if function == "size" {
-            return self.node("window", Value::Null, "unknown", "size", "", Vec::new());
+            return self.window("size", "", Vec::new());
         }
         match (function, args.len()) {
             ("today" | "now", 0) => return self.func(function, args),
             ("datediff" | "dateadd" | "datepart", 2..) => {
                 return self.date_function(function, args);
             }
-            ("date", 1) => {
+            ("date" | "datetime", 1) | ("dateparse", 2) => {
                 let value = args.pop().ok_or(Fail::Unsupported)?;
-                if value.value["kind"] == "literal" && value.value["data_type"] == "unknown" {
-                    return Err(Fail::Unsupported);
-                }
-                return self.truncated(value, "day");
+                let mode = if let Some(format) = args.first() {
+                    let mode = format.value["value"].as_str().ok_or(Fail::DateFormat)?;
+                    if format.value["kind"] != "literal"
+                        || mode.starts_with("auto")
+                        || (mode.contains("MMM")
+                            && !self.locale.is_empty()
+                            && !self
+                                .locale
+                                .split(['-', '_'])
+                                .next()
+                                .is_some_and(|lang| lang.eq_ignore_ascii_case("en")))
+                        || dataviz_relative_date::written::patterns(mode).is_empty()
+                    {
+                        return Err(Fail::DateFormat);
+                    }
+                    mode
+                } else {
+                    dataviz_relative_date::written::automatic(self.locale)
+                };
+                let mode = self.literal(json!(mode))?;
+                return self.func(
+                    if function == "date" {
+                        "parse_date"
+                    } else {
+                        "parse_datetime"
+                    },
+                    vec![value, mode],
+                );
             }
             ("startswith" | "endswith" | "right" | "mid", _) => {
                 return self.text_function(function, args);
@@ -1249,10 +1274,10 @@ impl Parser<'_> {
             if !WINDOW_FUNCS.contains(&window) {
                 return Err(Fail::Unsupported);
             }
-            return self.node("window", Value::Null, "unknown", window, "", args);
+            return self.window(window, "", args);
         }
         if function == "lookup" {
-            return self.node("window", Value::Null, "unknown", "lookup", "", args);
+            return self.window("lookup", "", args);
         }
         let mapped = match function {
             "int" | "to_integer" if args.len() != 1 => return Err(Fail::Unsupported),
@@ -1308,10 +1333,10 @@ impl Parser<'_> {
         let kind = self
             .ident_here()
             .map(|kind| kind.to_ascii_lowercase())
-            .filter(|kind| matches!(kind.as_str(), "fixed" | "include" | "exclude"));
+            .filter(|kind| matches!(kind.as_str(), "fixed" | "include" | "exclude" | "along"));
         let Some(kind) = kind else {
             self.pos = start;
-            let body = self.expression()?;
+            let body = self.operand()?;
             if !self.eat(b'}') {
                 return Err(Fail::Unsupported);
             }
@@ -1320,21 +1345,34 @@ impl Parser<'_> {
         };
         let mut fields = Vec::new();
         if self.peek() != Some(b':') {
-            fields.push(self.expression()?);
+            fields.push(self.operand()?);
             while self.eat(b',') {
-                fields.push(self.expression()?);
+                fields.push(self.operand()?);
             }
         }
-        if !self.eat(b':') {
+        let is_along = kind == "along";
+        let addressed = fields.len();
+        if is_along && self.keyword_at("EVERY") {
+            fields.push(self.operand()?);
+            while self.eat(b',') {
+                fields.push(self.operand()?);
+            }
+        }
+        if !self.eat(b':') || (is_along && (self.along || addressed == 0)) {
             return Err(Fail::Unsupported);
         }
-        let body = self.expression()?;
+        self.along |= is_along;
+        let body = self.operand()?;
         if !self.eat(b'}') {
             return Err(Fail::Unsupported);
         }
         self.nest -= 1;
         let mut children = vec![body];
         children.extend(fields);
+        if is_along {
+            self.along = false;
+            return self.window("lookup", &format!("along:{addressed}"), children);
+        }
         self.node("lod", Value::Null, "unknown", &kind, "", children)
     }
 }
@@ -1431,10 +1469,7 @@ fn strip_comments(formula: &str) -> String {
     output
 }
 
-fn parse_formula(formula: &str, sources: Vec<&str>) -> Parsed<Value> {
-    if formula.len() > FORMULA_BYTES {
-        return Err(Fail::Exhausted);
-    }
+fn parse_formula(formula: &str, sources: Vec<&str>, locale: &str) -> Parsed<Value> {
     let mut parser = Parser {
         text: formula,
         bytes: formula.as_bytes(),
@@ -1444,8 +1479,10 @@ fn parse_formula(formula: &str, sources: Vec<&str>) -> Parsed<Value> {
         started: Instant::now(),
         output: 128,
         sources,
+        locale,
+        along: false,
     };
-    let result = parser.expression()?;
+    let result = parser.operand()?;
     parser.skip_ws();
     if parser.pos != formula.len() {
         return Err(Fail::Unsupported);
@@ -1472,7 +1509,13 @@ pub fn execute_bytes(input: &[u8]) -> Vec<u8> {
                 .and_then(|names| names.iter().map(Value::as_str).collect())
                 .ok_or(Fail::Unsupported)?,
         };
-        let expected = 2 + usize::from(object.contains_key("sources"));
+        let locale = match object.get("locale") {
+            Some(v) => v.as_str().ok_or(Fail::Unsupported)?,
+            None => "",
+        };
+        let expected = 2
+            + usize::from(object.contains_key("sources"))
+            + usize::from(object.contains_key("locale"));
         if object.len() != expected || request["protocol"] != PROTOCOL {
             return Err(Fail::Unsupported);
         }
@@ -1485,10 +1528,11 @@ pub fn execute_bytes(input: &[u8]) -> Vec<u8> {
         if cleaned.is_empty() {
             return Err(Fail::Unsupported);
         }
-        parse_formula(cleaned, sources)
+        parse_formula(cleaned, sources, locale)
     };
     let response = match run() {
         Ok(expression) => json!({"protocol":PROTOCOL,"status":"ok","expression":expression}),
+        Err(Fail::DateFormat) => return error("unsupported_date_format"),
         Err(Fail::Unsupported) => {
             json!({"protocol":PROTOCOL,"status":"error","code":"unsupported"})
         }

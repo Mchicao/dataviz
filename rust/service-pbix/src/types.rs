@@ -12,8 +12,6 @@ pub const SOURCE_AST_SCHEMA_VERSION: &str = "2.0.0";
 pub const PROVENANCE_SCHEMA_VERSION: &str = "1.0";
 pub const PROVENANCE_HASH_ALGORITHM: &str = "sha256";
 pub const POWER_BI_ORIGIN: &str = "power_bi";
-pub const UNSUPPORTED_DATA_MODEL_STATUS: &str = "unsupported_data_model";
-pub const DATA_MODEL_CAUSE: &str = "vertipaq_binary_model";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatasetColumn {
@@ -69,9 +67,6 @@ pub struct MaterializedDataset {
     pub schema: Vec<DatasetColumn>,
     pub row_count: usize,
     pub aliases: BTreeMap<String, String>,
-    pub file_sha256: String,
-    pub file_bytes: usize,
-    pub column_types: Vec<String>,
     pub whole_day_columns: BTreeSet<String>,
 }
 
@@ -157,118 +152,6 @@ impl CredentialScanReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PbixColumnMetadata {
-    pub name: String,
-    #[serde(rename = "dataType")]
-    pub data_type: String,
-    #[serde(rename = "isHidden")]
-    pub is_hidden: bool,
-    #[serde(rename = "isKey")]
-    pub is_key: bool,
-    #[serde(rename = "formatString")]
-    pub format_string: String,
-    #[serde(rename = "summarizeBy")]
-    pub summarize_by: String,
-    #[serde(rename = "sourceColumn", skip_serializing_if = "Option::is_none")]
-    pub source_column: Option<String>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub column_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expression: Option<String>,
-    #[serde(rename = "sortByColumn", skip_serializing_if = "Option::is_none")]
-    pub sort_by_column: Option<String>,
-    #[serde(rename = "snapshotWholeDays", skip_serializing_if = "Option::is_none")]
-    pub snapshot_whole_days: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PbixMeasureMetadata {
-    pub name: String,
-    pub expression: String,
-    #[serde(rename = "formatString")]
-    pub format_string: String,
-    #[serde(rename = "isHidden")]
-    pub is_hidden: bool,
-    #[serde(rename = "invalidReason", skip_serializing_if = "Option::is_none")]
-    pub invalid_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PbixPartitionSource {
-    #[serde(rename = "type")]
-    pub source_type: String,
-    pub expression: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PbixPartitionMetadata {
-    pub name: String,
-    pub mode: String,
-    pub source: PbixPartitionSource,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PbixHierarchyLevel {
-    pub name: String,
-    pub column: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PbixHierarchyMetadata {
-    pub name: String,
-    pub levels: Vec<PbixHierarchyLevel>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PbixTableMetadata {
-    pub name: String,
-    #[serde(rename = "isHidden")]
-    pub is_hidden: bool,
-    pub columns: Vec<PbixColumnMetadata>,
-    pub measures: Vec<PbixMeasureMetadata>,
-    pub partitions: Vec<PbixPartitionMetadata>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hierarchies: Option<Vec<PbixHierarchyMetadata>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PbixRelationshipMetadata {
-    pub name: String,
-    #[serde(rename = "isActive")]
-    pub is_active: bool,
-    #[serde(rename = "fromTable")]
-    pub from_table: String,
-    #[serde(rename = "fromColumn")]
-    pub from_column: String,
-    #[serde(rename = "toTable")]
-    pub to_table: String,
-    #[serde(rename = "toColumn")]
-    pub to_column: String,
-    #[serde(rename = "fromCardinality")]
-    pub from_cardinality: String,
-    #[serde(rename = "toCardinality")]
-    pub to_cardinality: String,
-    #[serde(rename = "crossFilteringBehavior")]
-    pub cross_filtering_behavior: String,
-    #[serde(rename = "joinOnDateBehavior", skip_serializing_if = "Option::is_none")]
-    pub join_on_date_behavior: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PbixExpressionMetadata {
-    pub name: String,
-    pub kind: String,
-    pub expression: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PbixModelMetadata {
-    pub tables: Vec<PbixTableMetadata>,
-    pub relationships: Vec<PbixRelationshipMetadata>,
-    pub expressions: Vec<PbixExpressionMetadata>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InvalidMeasureSummary {
     pub table: String,
     pub name: String,
@@ -308,8 +191,6 @@ impl PbixModelHydration {
 #[derive(Debug, Clone)]
 pub struct PbixModelOutput {
     pub model: Value,
-    pub typed_model: PbixModelMetadata,
-    pub row_counts: Vec<usize>,
     pub hydration: PbixModelHydration,
 }
 
@@ -365,14 +246,4 @@ pub fn stable_node_id(origin: &str, segments: &[&str]) -> String {
     }
     let digest = hasher.finalize();
     format!("sn_{}", hex::encode(&digest[..8]))
-}
-
-pub fn pbix_to_physical_type(kind: &str) -> Option<&'static str> {
-    match kind {
-        "int64" => Some("int64"),
-        "double" | "decimal" => Some("float64"),
-        "boolean" => Some("boolean"),
-        "string" | "dateTime" => Some("string"),
-        _ => None,
-    }
 }

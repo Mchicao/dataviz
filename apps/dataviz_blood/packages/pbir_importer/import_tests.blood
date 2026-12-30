@@ -19,10 +19,62 @@ priv fn outcome(limits: InputLimits) -> str needs { std.sys.Fs } {
 
 priv fn text_of(v: std.json.Value) -> str { v.as_str() ?? "" }
 
+test "imported text keeps pbir caption and color" {
+    provide { std.sys.MemFs } {
+        let p = Project { root: "/work/demo", limits: InputLimits {} }
+        let folder = "/work/demo/label"
+        std.sys.Fs.make_dir_all(folder)?
+        let body = r##"{"visual":{"visualType":"textbox","objects":{"general":[{"properties":{"paragraphs":[{"textRuns":[{"value":"Label","textStyle":{"color":"#112233"}}]}]}}]}}}"##
+        std.sys.Fs.write("$folder/visual.json", std.slice.to_vec<u8>(body))?
+        let label = visual_node(p, folder, "report", "page")?
+        assert s(label, "name") == "Label"
+        assert s(get(get(label, "raw_payload"), "pbix_style"), "text_color") == "#112233"
+    }
+}
+
+test "optional theme ignores unreadable candidates" {
+    provide { std.sys.MemFs } {
+        let p = Project { root: "/work/demo", limits: InputLimits { max_file_bytes: 64 } }
+        let report = "/work/demo/Demo.Report"
+        let folder = "$report/StaticResources/RegisteredResources"
+        std.sys.Fs.make_dir_all(folder)?
+        let data = std.json.Value.parse(r#"{"themeCollection":{"customTheme":{"name":"C.json","type":1}}}"#)?
+        for body in ["{", "x".repeat(65)] {
+            std.sys.Fs.write("$folder/C.json", std.slice.to_vec<u8>(body))?
+            assert report_theme_payload(p, report, data).is_null()
+        }
+        std.sys.Fs.write("$folder/C.json", std.slice.to_vec<u8>(r##"{"background":"#112233"}"##))?
+        let theme = get(report_theme_payload(p, report, data), "pbix_theme")
+        assert text_of(get(get(theme, "colors"), "background")) == "#112233"
+    }
+}
+
+test "a group without a title is named as a group" {
+    provide { std.sys.MemFs } {
+        let p = Project { root: "/work/demo", limits: InputLimits {} }
+        std.sys.Fs.make_dir_all("/work/demo/a1b2")?
+        std.sys.Fs.write("/work/demo/a1b2/visual.json", std.slice.to_vec<u8>(r#"{"name":"a1b2","position":{"x":0},"visualGroup":{"displayName":"Group 1"}}"#))?
+        let node = visual_node(p, "/work/demo/a1b2", "Demo.Report", "p1")?
+        assert text_of(get(node, "name")) == "visualGroup"
+        assert text_of(get(get(node, "attributes"), "visual_type")) == "visualGroup"
+        assert text_of(get(get(node, "attributes"), "visual_id")) == "a1b2"
+    }
+}
+
 test "a small project is imported with its place in the workspace" {
     provide { std.sys.MemFs } {
         place_project()?
         assert outcome(InputLimits {}) == "ok demo"
+    }
+}
+
+test "an uppercase pbip entry file is found when importing a folder" {
+    provide { std.sys.MemFs } {
+        place_project()?
+        std.sys.Fs.rename("/work/demo/Demo.pbip", "/work/demo/Sales.PBIP")?
+        assert outcome(InputLimits {}) == "ok demo"
+        std.sys.Fs.write("/work/demo/Other.pbip", std.slice.to_vec<u8>(REPORT))?
+        assert outcome(InputLimits {}) == "unsupported: Ambiguous PBIP project: multiple .pbip entry files found"
     }
 }
 
@@ -85,6 +137,20 @@ test "quoted relationship endpoints keep dots and apostrophes" {
             assert ends.from_columns.len() == 1 && ends.from_columns[0] == item.3
             assert ends.to_columns.len() == 1 && ends.to_columns[0] == item.3
         }
+    }
+}
+
+test "quoted measure formats are read without their delimiters" {
+    for item in [
+        (r##""""$""#,##0""##, r##""$"#,##0"##),
+        (r##""$"#,##0"##, r##""$"#,##0"##),
+        (r##"#,##0.0,,"M""##, r##"#,##0.0,,"M""##),
+        (r#""0.0%""#, "0.0%"),
+        ("0.0%", "0.0%"),
+    ] {
+        let blocks = parse_tmdl("table Sales\n\tmeasure Total = SUM(Sales[Id])\n\t\tformatString: ${item.0}\n")?
+        let imported = measure("Sales", blocks[0].children[0], "0")?
+        assert text_of(get(get(imported, "attributes"), "format_string")) == item.1
     }
 }
 

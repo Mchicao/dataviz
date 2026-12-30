@@ -1,15 +1,16 @@
 mod contracts;
+mod formatting;
 mod json_input;
 mod pbix;
 mod text;
-pub use pbix::pbir_navigator;
+pub mod theme;
+pub use pbix::{pbir_navigator, visual_title};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub const PROTOCOL: &str = "dataviz.core_pbi_analyzers.v1";
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DEPTH: usize = 96;
 const MAX_NODES: usize = 500_000;
 
@@ -55,17 +56,6 @@ fn python_whitespace(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value.as_f64() != Some(0.0),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(value) => !value.is_empty(),
-        Value::Object(value) => !value.is_empty(),
-    }
-}
-
 pub fn process(input: &[u8]) -> Value {
     if input.len() > MAX_REQUEST_BYTES || !json_input::within_scan_budget(input) {
         return BUDGET.response();
@@ -88,7 +78,6 @@ pub fn process(input: &[u8]) -> Value {
         return rejection("invalid_request");
     };
     let result = match op.as_str() {
-        "pbix_partial_build_ast" => pbix::build(&payload),
         "pbix_report_layout" => pbix::report_layout(&payload),
         "migration_pipeline_security_nodes" => contracts::security_nodes(payload),
         "pbir_logic_normalize_and_build" => text::pbir(&payload),

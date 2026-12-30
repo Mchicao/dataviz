@@ -27,7 +27,6 @@ pub const ALLOWED_OPS: &[&str] = &[
     "not_ends_with",
     "is_null",
     "is_not_null",
-    "relative_date",
 ];
 
 pub fn neutral_type(data_type: Option<&str>, udt_name: Option<&str>) -> &'static str {
@@ -186,11 +185,6 @@ pub struct PostgresTableInfo {
     pub schema_name: String,
     pub name: String,
     pub columns: Vec<PostgresColumnInfo>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PostgresDiscovery {
-    pub tables: Vec<PostgresTableInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -500,7 +494,6 @@ pub struct QuerySpec {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledQuery {
     pub sql: String,
-    pub sql_percent: String,
     pub params: Vec<PredicateValue>,
     pub output_names: Vec<String>,
 }
@@ -582,7 +575,6 @@ pub fn compile_query(spec: &QuerySpec, row_cap: Option<i64>) -> ServiceResult<Co
         }
     }
     let mut select_pg = Vec::with_capacity(spec.select.len());
-    let mut select_pct = Vec::with_capacity(spec.select.len());
     for item in &spec.select {
         if !item.expression.is_field_ref() {
             return Err(unsupported_query(
@@ -596,39 +588,30 @@ pub fn compile_query(spec: &QuerySpec, row_cap: Option<i64>) -> ServiceResult<Co
             col.clone()
         };
         if item.alias.is_empty() {
-            let selected = if item.as_text {
+            select_pg.push(if item.as_text {
                 format!("{value} AS {col}")
             } else {
                 value
-            };
-            select_pg.push(selected.clone());
-            select_pct.push(selected);
+            });
         } else {
             let pg_alias = item.alias.replace('"', "\"\"");
-            let pct_alias = pg_alias.replace('%', "%%");
             select_pg.push(format!("{value} AS \"{pg_alias}\""));
-            select_pct.push(format!("{value} AS \"{pct_alias}\""));
         }
     }
 
     let mut where_pg = Vec::new();
-    let mut where_pct = Vec::new();
     let mut params = Vec::new();
     let mut next_param = 1usize;
     for predicate in spec.filters.iter().chain(spec.selections.iter()) {
-        let (frag_pg, frag_pct, frag_params) = compile_predicate(predicate, &mut next_param)?;
+        let (frag_pg, frag_params) = compile_predicate(predicate, &mut next_param)?;
         where_pg.push(frag_pg);
-        where_pct.push(frag_pct);
         params.extend(frag_params);
     }
 
     let mut sql = format!("SELECT {} FROM {table}", select_pg.join(", "));
-    let mut sql_percent = format!("SELECT {} FROM {table}", select_pct.join(", "));
     if !where_pg.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&where_pg.join(" AND "));
-        sql_percent.push_str(" WHERE ");
-        sql_percent.push_str(&where_pct.join(" AND "));
     }
     if spec.group_by {
         return Err(unsupported_query(
@@ -649,11 +632,8 @@ pub fn compile_query(spec: &QuerySpec, row_cap: Option<i64>) -> ServiceResult<Co
             };
             order.push(format!("{} {dir}", quote_column(&key.expression.name)?));
         }
-        let clause = order.join(", ");
         sql.push_str(" ORDER BY ");
-        sql.push_str(&clause);
-        sql_percent.push_str(" ORDER BY ");
-        sql_percent.push_str(&clause);
+        sql.push_str(&order.join(", "));
     }
     let effective_limit = match (spec.limit, row_cap) {
         (Some(limit), Some(cap)) if limit > cap => Some(cap),
@@ -667,12 +647,10 @@ pub fn compile_query(spec: &QuerySpec, row_cap: Option<i64>) -> ServiceResult<Co
             )));
         }
         sql.push_str(&format!(" LIMIT ${next_param}"));
-        sql_percent.push_str(" LIMIT %s");
         params.push(PredicateValue::Int64(limit));
     }
     Ok(CompiledQuery {
         sql,
-        sql_percent,
         params,
         output_names,
     })
@@ -681,7 +659,7 @@ pub fn compile_query(spec: &QuerySpec, row_cap: Option<i64>) -> ServiceResult<Co
 fn compile_predicate(
     predicate: &Predicate,
     next_param: &mut usize,
-) -> ServiceResult<(String, String, Vec<PredicateValue>)> {
+) -> ServiceResult<(String, Vec<PredicateValue>)> {
     if !ALLOWED_OPS.contains(&predicate.op.as_str()) {
         return Err(unsupported_query(format!(
             "operator {:?} is not in the allowlist",
@@ -713,19 +691,10 @@ fn compile_predicate(
                 "gt" => ">",
                 "gte" => ">=",
                 "lt" => "<",
-                "lte" => "<=",
-                other => {
-                    return Err(unsupported_query(format!(
-                        "operator {other:?} is not supported by the postgres query compiler"
-                    )));
-                }
+                _ => "<=",
             };
             let p = take_slot(next_param);
-            Ok((
-                format!("{col} {symbol} {p}"),
-                format!("{col} {symbol} %s"),
-                predicate.values.clone(),
-            ))
+            Ok((format!("{col} {symbol} {p}"), predicate.values.clone()))
         }
         "in" | "not_in" => {
             if predicate.values.is_empty() {
@@ -739,10 +708,8 @@ fn compile_predicate(
                 .iter()
                 .map(|_| take_slot(next_param))
                 .collect();
-            let pct_slots: Vec<&str> = predicate.values.iter().map(|_| "%s").collect();
             Ok((
                 format!("{col} {kw} ({})", pg_slots.join(", ")),
-                format!("{col} {kw} ({})", pct_slots.join(", ")),
                 predicate.values.clone(),
             ))
         }
@@ -754,20 +721,11 @@ fn compile_predicate(
             let p2 = take_slot(next_param);
             Ok((
                 format!("{col} BETWEEN {p1} AND {p2}"),
-                format!("{col} BETWEEN %s AND %s"),
                 predicate.values.clone(),
             ))
         }
-        "is_null" => Ok((
-            format!("{col} IS NULL"),
-            format!("{col} IS NULL"),
-            Vec::new(),
-        )),
-        "is_not_null" => Ok((
-            format!("{col} IS NOT NULL"),
-            format!("{col} IS NOT NULL"),
-            Vec::new(),
-        )),
+        "is_null" => Ok((format!("{col} IS NULL"), Vec::new())),
+        "is_not_null" => Ok((format!("{col} IS NOT NULL"), Vec::new())),
         "contains" | "not_contains" | "starts_with" | "not_starts_with" | "ends_with"
         | "not_ends_with" => {
             if predicate.values.len() != 1 {
@@ -794,7 +752,6 @@ fn compile_predicate(
             let p = take_slot(next_param);
             Ok((
                 format!("{col} {kw} {p} ESCAPE '\\'"),
-                format!("{col} {kw} %s ESCAPE '\\'"),
                 vec![PredicateValue::String(pattern)],
             ))
         }

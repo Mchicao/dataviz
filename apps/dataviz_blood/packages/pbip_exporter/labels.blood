@@ -1,0 +1,153 @@
+namespace dv.pbip_exporter
+
+priv const LIGHT_TEXT: str = "#F1F5F9"
+priv const DARKEST_FOR_DARK_TEXT: f64 = 0.22
+
+@derive(Copy)
+priv struct Channels {
+    red: f64
+    green: f64
+    blue: f64
+}
+
+priv fn hex_channel(hex: str, at: u64) -> f64 {
+    let value: u64 = 0
+    for i in at..at + 2 {
+        let c = hex.byte(i)
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { c - 'A' + 10 }
+        value = value * 16 + digit.to_u64()
+    }
+    value.to_f64()
+}
+
+priv fn painted(color: str, opacity: f64, below: Option<Channels>) -> Option<Channels> {
+    if dv.powerbi_compiler.pbir_is_transparent(color) || opacity <= 0.0 { return below }
+    let .Some(parsed) = dv.powerbi_compiler.pbir_parse_hex_color(color) else { return .None }
+    let own = Channels { red: hex_channel(parsed.0, 1), green: hex_channel(parsed.0, 3), blue: hex_channel(parsed.0, 5) }
+    let share = opacity * (1.0 - (parsed.1 ?? 0.0) / 100.0)
+    if share >= 1.0 { return .Some(own) }
+    let .Some(under) = below else { return .None }
+    .Some(Channels {
+        red: own.red * share + under.red * (1.0 - share),
+        green: own.green * share + under.green * (1.0 - share),
+        blue: own.blue * share + under.blue * (1.0 - share),
+    })
+}
+
+priv fn fifth_root(value: f64) -> f64 {
+    if value <= 0.0 { return 0.0 }
+    let root = 1.0
+    for _ in 0..60 {
+        let fourth = root * root * root * root
+        root -= (fourth * root - value) / (5.0 * fourth)
+    }
+    root
+}
+
+priv fn linear(channel: f64) -> f64 {
+    let share = channel / 255.0
+    if share <= 0.03928 { return share / 12.92 }
+    let square = ((share + 0.055) / 1.055) * ((share + 0.055) / 1.055)
+    square * fifth_root(square)
+}
+
+priv fn is_dark(color: Channels) -> bool {
+    0.2126 * linear(color.red) + 0.7152 * linear(color.green) + 0.0722 * linear(color.blue) <= DARKEST_FOR_DARK_TEXT
+}
+
+priv fn page_color(page: Page) -> Option<Channels> {
+    if any_value(page.properties, "image") is .Object { .. } { return .None }
+    let color = text(page.properties, "background_color", text(page.theme, "background_color", "#FFFFFF"))
+    painted(color, 1.0, .Some(Channels { red: 255.0, green: 255.0, blue: 255.0 }))
+}
+
+priv fn covered(under: Visual, below: Option<Channels>) -> Option<Channels> {
+    let own = visual_background_color(under)
+    let found: Option<Channels> = if !own.is_empty() { painted(own, 1.0, below) } else if under.intent == "shape" || under.intent == "container" { below } else { .None }
+    let shape = any_value(under.properties, "shape")
+    let fill = text(shape, "fill", "")
+    if !fill.is_empty() { return painted(fill, any_value(shape, "fill_opacity").as_f64() ?? 1.0, found) }
+    if any_value(under.properties, "image") is .Object { .. } { .None } else { found }
+}
+
+priv fn surface_of(page: Page, visual: Visual) -> Option<Channels> {
+    let own = visual_background_color(visual)
+    if own.is_empty() { return .None }
+    let place = visual.geometry
+    let x = place.x + place.width / 2.0
+    let y = place.y + place.height / 2.0
+    let under: Vec<(i64, u64)> = []
+    let is_after = false
+    for i in 0..page.visuals.len() {
+        let other = page.visuals[i].clone()
+        if other.visual_id == visual.visual_id {
+            is_after = true
+            continue
+        }
+        let area = other.geometry
+        let is_under = if is_after { area.z_index < place.z_index } else { area.z_index <= place.z_index }
+        let holds = x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height
+        if other.is_visible && is_under && holds { under.push((area.z_index, i)) }
+    }
+    under.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let below = page_color(page)
+    for found in under { below = covered(page.visuals[found.1], below) }
+    painted(own, 1.0, below)
+}
+
+priv fn label_color(page: Page, visual: Visual) -> str {
+    let chosen = text(visual.properties, "label_color", "")
+    if dv.powerbi_compiler.pbir_parse_hex_color(chosen) is .Some(parsed) { return parsed.0.clone() }
+    if surface_of(page, visual) is .Some(color) && is_dark(color) { return LIGHT_TEXT.clone() }
+    ""
+}
+
+priv fn painted_parts(kind: str) -> Vec<(str, Vec<str>)> {
+    if has_text(["pieChart", "donutChart", "treemap", "azureMap"], kind) { return [("legend", ["labelColor"])] }
+    if !is_cartesian(kind) { return [] }
+    let both: Vec<str> = ["labelColor", "titleColor"]
+    let values = both.clone()
+    if kind == "lineClusteredColumnComboChart" || kind == "lineStackedColumnComboChart" {
+        values.push("secLabelColor")
+        values.push("secTitleColor")
+    }
+    let parts: Vec<(str, Vec<str>)> = [("categoryAxis", both.clone()), ("valueAxis", values)]
+    if kind == "lineChart" { parts.push(("y2Axis", both)) }
+    parts.push(("legend", ["labelColor"]))
+    parts
+}
+
+priv fn with_members(value: std.json.Value, added: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !added.any(|item| item.0 == keys.get(i)) { out.push((keys.get(i).clone(), values.get(i).clone())) }
+        }
+    }
+    for item in added { out.push(item.clone()) }
+    object_value(out)
+}
+
+pub fn with_label_color(page: Page, visual: Visual) -> Visual {
+    let out = visual.clone()
+    let color = label_color(page, visual)
+    if !color.is_empty() { out.properties = with_members(visual.properties, [("label_color", string_value(color))]) }
+    out
+}
+
+pub fn paint_labels(visual: Visual, kind: str, mut objects: Vec<(str, std.json.Value)>) {
+    let .Some(parsed) = dv.powerbi_compiler.pbir_parse_hex_color(text(visual.properties, "label_color", "")) else { return }
+    let solid = dv.powerbi_compiler.pbir_solid_color(parsed.0)
+    for (object, names) in painted_parts(kind) {
+        let added: Vec<(str, std.json.Value)> = [(name.clone(), solid.clone()) for name in names]
+        let is_known = false
+        for i in 0..objects.len() {
+            if objects[i].0 != object { continue }
+            is_known = true
+            let .Some(first) = objects[i].1.at_view(0) else { continue }
+            let properties = with_members(any_value(first, "properties"), added)
+            objects[i] = (object.clone(), list_value([with_members(first, [("properties", properties)])]))
+        }
+        if !is_known { objects.push((object.clone(), property_list(added))) }
+    }
+}

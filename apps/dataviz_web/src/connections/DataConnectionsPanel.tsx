@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { RemoteDurableVersion } from '../authoring/types';
-import { ConnectionsApi } from './api';
+import { ConnectionsApi, isTabularConflict } from './api';
 import type { ConnectionsConfig, ConnectionState } from './api';
 import { connectionCopy } from './copy';
 import type { ConnectionsLocale } from './copy';
@@ -34,6 +34,7 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [reload, setReload] = useState(0);
+  const [savedImports, setSavedImports] = useState(0);
   const active = useRef<AbortController | null>(null);
   const fileInput = useRef<HTMLInputElement | null>(null);
   const id = useId();
@@ -53,6 +54,13 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
 
   const latestCopy = () => connectionCopy(localeRef.current);
   const source = state?.sources.find((item) => item.id === sourceId);
+  const advance = (next: ConnectionState) => { setState(next); setSavedImports((value) => value + 1); };
+  const replaceBase = (canonical: ConnectionState, message: string) => {
+    setState(canonical);
+    setSourceId((current) => canonical.sources.some((item) => item.id === current) ? current : canonical.sources[0]?.id ?? '');
+    setSelection(null);
+    setError(message);
+  };
   async function reimport() {
     if (!state || !source || !selection || !canImport || busy) { return; }
     const controller = new AbortController();
@@ -67,27 +75,28 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
       try {
         await onImported(result.version);
         const next = await api.discover(controller.signal);
-        if (!controller.signal.aborted) { setState(next); }
+        if (!controller.signal.aborted) { advance(next); }
       } catch {
         if (!controller.signal.aborted) { setError(latestCopy().reloadFailed); }
       }
     } catch (error_) {
-      if (!controller.signal.aborted) { setError(error_ instanceof Error ? error_.message : latestCopy().importFailed); }
+      if (!controller.signal.aborted && isTabularConflict(error_)) {
+        try {
+          const canonical = await api.discover(controller.signal);
+          if (controller.signal.aborted) { return; }
+          replaceBase(canonical, error_.message);
+          if (canonical.sources.some((item) => item.id === source.id)) { setSelection({ file: selection.file, key: crypto.randomUUID() }); }
+        } catch { if (!controller.signal.aborted) { setError(latestCopy().tabularReloadFailed); } }
+      } else if (!controller.signal.aborted) { setError(error_ instanceof Error ? error_.message : latestCopy().importFailed); }
     }
     if (!controller.signal.aborted) { setBusy(false); }
   }
 
-  const replaceBase = (canonical: ConnectionState, message: string) => {
-    setState(canonical);
-    setSourceId((current) => canonical.sources.some((item) => item.id === current) ? current : canonical.sources[0]?.id ?? '');
-    setSelection(null);
-    setError(message);
-  };
   const acceptImport = async (version: RemoteDurableVersion) => {
     await onImported(version);
     const next = await api.discover(active.current?.signal ?? new AbortController().signal);
     if (active.current?.signal.aborted) { return; }
-    setState(next);
+    advance(next);
     setNotice(latestCopy().saved(version.version_number));
   };
 
@@ -107,20 +116,20 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
     {state?.dataset_refresh_status === 'configured' && <RefreshSchedules key={`refresh-${projectId}-${state.base_version}`} api={api} profiles={state.postgres_profiles ?? []} canManage={canImport} locale={locale} />}
     {state?.status === 'ready' && (state.postgres_status === 'configured' || !state.migrated_sources) && <PostgresSourceForm key={`pg-${projectId}-${state.base_version}-${state.base_checksum}`} api={api}
       state={state} canImport={canImport && !busy} locale={locale} onBaseReloaded={replaceBase} onImported={acceptImport} />}
-    {state?.status === 'ready' && canImport && !busy && <details key={`prep-${projectId}-${state.base_version}-${state.base_checksum}`}>
+    {state?.status === 'ready' && canImport && !busy && <details key={`prep-${projectId}-${savedImports}`}>
       <summary>{locale === 'es' ? 'Preparar CSV' : 'Prepare CSV'}</summary>
-      <DataPreparation api={api} state={state} locale={locale} onImported={async (version) => {
+      <DataPreparation api={api} state={state} locale={locale} onBaseReloaded={replaceBase} onImported={async (version) => {
         const signal = active.current?.signal;
         setError('');
         setNotice(latestCopy().saved(version.version_number));
         await onImported(version);
         if (!signal || signal.aborted) { return; }
         const next = await api.discover(signal);
-        if (!signal.aborted) { setState(next); setSourceId(next.sources[0]?.id ?? ''); setSelection(null); }
+        if (!signal.aborted) { advance(next); setSourceId(next.sources[0]?.id ?? ''); setSelection(null); }
       }} />
     </details>}
-    {state?.status === 'ready' && <CsvSourceForm key={`${projectId}-${state.base_version}`} api={api}
-      state={state} canImport={canImport && !busy} locale={locale} onImported={async (version) => {
+    {state?.status === 'ready' && <CsvSourceForm key={`${projectId}-${savedImports}`} api={api}
+      state={state} canImport={canImport && !busy} locale={locale} onBaseReloaded={replaceBase} onImported={async (version) => {
         await onImported(version);
         setReload((value) => value + 1);
       }} />}

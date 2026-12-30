@@ -7,6 +7,7 @@ priv struct Output {
     interaction_pages: Vec<std.json.Value>
     actions: std.BTreeMap<u64, Option<str>>
     pages: std.BTreeSet<str>
+    lost_navigators: std.BTreeSet<str>
 }
 
 priv struct Drawn {
@@ -20,11 +21,13 @@ priv struct Placement {
     sheet: str
     page: str
     geometry: Geometry
+    dashboard: Py
+    zone: Py
 }
 
 priv struct PageState {
     visuals: Vec<std.json.Value>
-    sheets: Vec<str>
+    sheets: Vec<PlacedSheet>
     datasources: std.BTreeSet<str>
     aggregates: Vec<std.json.Value>
     navigations: Vec<std.json.Value>
@@ -61,11 +64,12 @@ priv fn draw_sheet(c: Compiler, worksheet: Worksheet, place: Placement, mut work
     let source: Option<str> = if query is .Some(found) { .Some(found.datasource.clone()) } else { .None }
     let unavailable = unavailable_reason(c, bindings, query)
     if unavailable.is_some() { query = .None }
+    let is_lost = if query is .Some(found) { !found.lost_forecast.is_empty() } else { false }
     arrange(mut chart, mut bindings)
     let forecast: Option<std.json.Value> = .None
-    if enabled && unavailable.is_none() { forecast = read_forecast(c, worksheet.forecast ?? .Nothing, datasource, mut bindings.roles)? }
+    if enabled && unavailable.is_none() && !is_lost { forecast = read_forecast(c, worksheet.forecast ?? .Nothing, datasource, mut bindings.roles)? }
     let kind = "line"
-    if forecast.is_none() { kind = if sheet.is_bar { bar_kind(bindings.roles) } else { chart.kind ?? visual_kind(worksheet.mark, chart.attrs, bindings.roles)? } }
+    if forecast.is_none() && !is_lost { kind = if sheet.is_bar { bar_kind(bindings.roles) } else { chart.kind ?? visual_kind(worksheet.mark, chart.attrs, bindings.roles)? } }
     let title = display_title(text_or(worksheet.attrs, "title")?, place.sheet, c.lookups.parameter_values, c.lookups)
     let shown = visual_format(c, kind, bindings, datasource, chart.attrs)
     let visual = plain_visual(place.name, kind, place.page, title, place.geometry, liveness_of(c, kind, place.geometry, worksheet.filters))
@@ -83,7 +87,12 @@ priv fn draw_sheet(c: Compiler, worksheet: Worksheet, place: Placement, mut work
             }
         }
     }
-    visual.custom_spec = chart.spec
+    let styled = StyledSheet { worksheet: worksheet.attrs.clone(), encodings: source_encodings(c, datasource), kind: kind.clone(), roles: bindings.roles.clone(), layers: chart.spec.clone() ?? .Null, bindings: bindings.clone() }
+    visual.styling = sheet_styling(c, place.dashboard, place.zone, styled)
+    let lined = LinedSheet { attrs: chart.attrs.clone(), kind: kind.clone(), roles: bindings.roles.clone(), pills: bindings.pills.clone(), datasource: datasource.clone(), is_forecast: forecast.is_some() }
+    style_reference_lines(c, worksheet.attrs, lined, mut visual.styling)
+    visual.geometry = framed(place.geometry, visual.styling)
+    if chart.spec is .Some(spec) { visual.custom_spec = .Some(painted_layers(spec, bindings.roles, layer_colors(styled))) }
     visual.forecast = forecast
     visual.format = shown.format.clone()
     visual.role_formats = shown.role_formats.clone()
@@ -93,20 +102,48 @@ priv fn draw_sheet(c: Compiler, worksheet: Worksheet, place: Placement, mut work
     Drawn { presented: presentation(c, visual, bindings.projections, mut work)?, visual, source }
 }
 
+priv struct ConditionTarget {
+    name: str
+    field: str
+}
+
+priv fn last_child(value: std.json.Value) -> std.json.Value {
+    let .Some(children) = value.get_view("children") else { return .Null }
+    let .List(items) = children else { return .Null }
+    if items.len() == 0 { .Null } else { items.get(items.len() - 1).clone() }
+}
+
+priv fn condition_target(c: Compiler, target: std.json.Value, datasource: str) -> ConditionTarget {
+    let name = text_at(target, "name") ?? ""
+    if !is_text_at(target, "kind", "agg") {
+        return ConditionTarget { name: name.clone(), field: "measure:${c.request.entities.get_cloned(name) ?? ""}.$name" }
+    }
+    let source = text_at(first_child(target), "name") ?? ""
+    ConditionTarget { name: source.clone(), field: "aggregate:$name:$datasource.$source" }
+}
+
 priv fn aggregate_condition(c: Compiler, visual: Visual, datasource: str, predicate: Predicate, index: u64) -> std.json.Value {
-    let name = text_at(predicate.target, "name") ?? ""
-    let field = "measure:${c.request.entities.get_cloned(name) ?? ""}.$name"
-    if is_text_at(predicate.target, "kind", "agg") {
-        let source = text_at(first_child(predicate.target), "name") ?? ""
-        field = "aggregate:$name:$datasource.$source"
-        name = source
+    let values = predicate.values.clone()
+    let target = condition_target(c, predicate.target, datasource)
+    let operator = match predicate.op {
+        "gte" => "greater_than_or_equals",
+        "lte" => "less_than_or_equals",
+        "eq" => "equals",
+        "ne" => "not_equals",
+        _ => predicate.op.clone(),
+    }
+    if is_text_at(predicate.target, "kind", "modify") {
+        let key = text_at(first_child(predicate.target), "name") ?? ""
+        values.push(tagged("string", condition_target(c, last_child(predicate.target), datasource).field))
+        target = ConditionTarget { name: key.clone(), field: "$datasource.$key" }
+        operator = "top_n"
     }
     object_json([
         ("filter_id", text_json("${visual.name}::filter_$index")),
-        ("name", text_json(name)),
-        ("target_field", text_json(field)),
-        ("operator", text_json(if predicate.op == "gte" { "greater_than_or_equals" } else if predicate.op == "lte" { "less_than_or_equals" } else { predicate.op.clone() })),
-        ("values", list_json(predicate.values.clone())),
+        ("name", text_json(target.name)),
+        ("target_field", text_json(target.field)),
+        ("operator", text_json(operator)),
+        ("values", list_json(values)),
         ("scope", text_json("visual")),
         ("target_visual_ids", text_list([visual.name.clone()])),
         ("is_interactive_slicer", bool_json(false)),
@@ -142,10 +179,10 @@ priv fn place_sheets(c: Compiler, dashboard: Dashboard, normalized: Option<PageS
         let sheet = zone_name(zone)?
         let id: Option<str> = if find(zone.attrs, "id") is .Some(value) { .Some(text_of(value)?) } else { .None }
         let name = unique_name(mut taken, "${dashboard.name}::$sheet", id)
-        state.sheets.push(name.clone())
+        state.sheets.push(PlacedSheet { visual: name.clone(), worksheet: sheet.clone() })
         let worksheet = missing_worksheet()
         if c.by_name.get_cloned(sheet) is .Some(index) { worksheet = c.request.worksheets[index].clone() }
-        let drawn = draw_sheet(c, worksheet, Placement { name, sheet, page: dashboard.name.clone(), geometry: read_geometry(zone.attrs, normalized)? }, mut work)?
+        let drawn = draw_sheet(c, worksheet, Placement { name, sheet, page: dashboard.name.clone(), geometry: read_geometry(zone.attrs, normalized)?, dashboard: dashboard.attrs.clone(), zone: zone.attrs.clone() }, mut work)?
         if drawn.source is .Some(source) { state.datasources.insert(source.clone()) }
         state.visuals.push(drawn.presented.clone())
         for condition in aggregate_conditions(c, drawn.visual) { state.aggregates.push(condition.clone()) }
@@ -164,6 +201,8 @@ priv fn image_reference(image: Py) -> std.json.Value {
 priv fn zone_visual(zone: Zone, content: str, opens_page: bool) -> Option<ZoneVisual> fails { Fail } {
     let kind = zone_kind(zone)?
     if opens_page { return .Some(ZoneVisual { kind: "custom_visual", suffix: "button", image: .None }) }
+    if kind == "empty" { return .Some(ZoneVisual { kind: "shape", suffix: "shape", image: .None }) }
+    if kind == "title" { return .Some(ZoneVisual { kind: "text_box", suffix: "title", image: .None }) }
     if kind == "text" && !content.is_empty() { return .Some(ZoneVisual { kind: "text_box", suffix: "text", image: .None }) }
     if (kind != "bitmap" && kind != "web") || !is_map_at(zone.attrs, "dashboard_image") { return .None }
     .Some(ZoneVisual { kind: "image", suffix: "image", image: .Some(image_reference(attr(zone.attrs, "dashboard_image"))) })
@@ -178,13 +217,24 @@ priv fn button_title(zone: Zone) -> str fails { Fail } {
     if is_set(button, "label") { text_or(button, "label")? } else { raw_text(button, "sheet")? }
 }
 
+priv fn zone_styling(c: Compiler, dashboard: Py, zone: Py, suffix: str) -> Option<Styling> fails { Fail } {
+    match suffix {
+        "title" => .Some(title_styling(c, dashboard, zone)),
+        "text" => .Some(text_styling(c, dashboard, zone, "dash_text", items_at(zone, "text_runs"))),
+        "shape" => shape_styling(dashboard, zone)?,
+        _ => .Some(surface_styling([], zone, dashboard)),
+    }
+}
+
 priv fn place_zones(c: Compiler, dashboard: Dashboard, normalized: Option<PageSize>, mut state: PageState, mut output: Output, mut work: u64) fails { Fail } {
     for index in 0..dashboard.zones.len() {
         let zone = dashboard.zones[index].clone()
         let title = dv.pycompat.strip(parameter_text(text_or(zone.attrs, "text_content")?, c.lookups))
         let page = button_page(c, zone, output.pages)?
         let .Some(shown) = zone_visual(zone, title, page.is_some())? else { continue }
+        let .Some(styling) = zone_styling(c, dashboard.attrs, zone.attrs, shown.suffix)? else { continue }
         spend(mut work, 1)?
+        if shown.suffix == "title" { title = dashboard_title(c, dashboard, title) }
         let name = "${dashboard.name}::${shown.suffix}_$index"
         if page is .Some(target) {
             let id = "$name::open"
@@ -194,6 +244,8 @@ priv fn place_zones(c: Compiler, dashboard: Dashboard, normalized: Option<PageSi
         }
         let visual = plain_visual(name, shown.kind, dashboard.name, title, read_geometry(zone.attrs, normalized)?, "decorative")
         visual.image = shown.image.clone()
+        visual.geometry = framed(visual.geometry, styling)
+        visual.styling = styling.clone()
         state.visuals.push(presentation(c, visual, std.BTreeMap.new<str, Projection>(), mut work)?)
         output.visuals.push(visual)
     }
@@ -226,6 +278,15 @@ priv fn page_json(id: str, title: str, move visuals: Vec<std.json.Value>) -> std
     object_json([("page_id", text_json(id)), ("name", text_json(id)), ("display_name", text_json(title)), ("visuals", list_json(move visuals))])
 }
 
+priv fn with_properties(page: std.json.Value, properties: std.json.Value) -> std.json.Value {
+    let out = members()
+    if page is .Object { keys, values } {
+        for i in 0..keys.len() { put(mut out, keys.get(i), values.get(i).clone()) }
+    }
+    put(mut out, "properties", properties.clone())
+    finish(move out)
+}
+
 priv fn add_drills(page: str, declared: Vec<DrillPath>, visuals: Vec<Visual>, mut output: Output, mut work: u64) -> std.json.Value fails { Fail } {
     let out: Vec<std.json.Value> = []
     for drill in page_drills(page, visuals, declared, mut work)? {
@@ -249,7 +310,10 @@ priv fn draw_dashboard(c: Compiler, dashboard: Dashboard, declared: Vec<DrillPat
             output.interactions.push(interaction_json("${rule.id}->$target", rule.source, target, rule.behavior, rule.field, []))
         }
     }
-    output.presentation_pages.push(page_json(dashboard.name, dashboard.title, state.visuals))
+    let shown_page = page_json(dashboard.name, dashboard.title, state.visuals)
+    let color = page_background(dashboard.attrs)
+    if !color.is_empty() { shown_page = with_properties(shown_page, object_json([("background_color", text_json(color))])) }
+    output.presentation_pages.push(shown_page)
     let page = members()
     put_text(mut page, "page_id", dashboard.name)
     put(mut page, "filters", list_json(conditions))
@@ -264,8 +328,8 @@ priv fn draw_standalone(c: Compiler, worksheet: Worksheet, declared: Vec<DrillPa
     spend(mut work, 1)?
     let sheet = worksheet.name.clone()
     let name = c.page_ids.get_cloned(sheet) ?? sheet.clone()
-    let geometry = Geometry { x: 0.0, y: 0.0, width: 1000.0, height: 700.0, z: 0, floating: false, hidden: false, full: true }
-    let drawn = draw_sheet(c, worksheet, Placement { name: name.clone(), sheet: sheet.clone(), page: name.clone(), geometry }, mut work)?
+    let geometry = Geometry { x: 0.0, y: 0.0, width: 1000.0, height: 700.0, z: 0, floating: false, hidden: false, full: true, padding: no_sides() }
+    let drawn = draw_sheet(c, worksheet, Placement { name: name.clone(), sheet: sheet.clone(), page: name.clone(), geometry, dashboard: .Map([]), zone: .Map([]) }, mut work)?
     output.presentation_pages.push(page_json(name, sheet, [drawn.presented.clone()]))
     let page = members()
     put_text(mut page, "page_id", name)

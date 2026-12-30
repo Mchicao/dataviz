@@ -4,9 +4,18 @@ import { parseLocalCsv } from '../src/authoring/csv';
 import { evaluateExpression } from '../src/authoring/modeling/evaluate';
 import { formulaText } from '../src/authoring/modeling/expression';
 import { LocalEvaluationError } from '../src/authoring/modeling/localEvaluationError';
-import { createAuthoringDocument, createSeedModel } from '../src/authoring/seed';
+import { createAuthoringDocument, createSeedModel, createVisual } from '../src/authoring/seed';
+import { removeMetric } from '../src/authoring/operations';
 import { validateCanonicalOperation } from '../src/authoring/types';
-import { applyOps, getHeadVersion } from '../src/authoring/versioning';
+import { applyOps, getHeadVersion, initDocument } from '../src/authoring/versioning';
+
+test('a local metric used on another page cannot be deleted', () => {
+  const doc = initDocument(createSeedModel(), { doc_id: 'report', visuals: [createVisual('card', 0, { title: 'Revenue card' })] });
+  const ir = getHeadVersion(doc).presentation_ir;
+  ir.pages.push({ ...ir.pages[0], page_id: 'other', visuals: [] });
+  expect(() => applyOps(doc, [removeMetric('Sales')], { activePageId: 'other' })).toThrow(/Sales.*Revenue card/);
+  expect(() => applyOps(doc, [removeMetric('Orders')])).not.toThrow();
+});
 
 const dataset = parseLocalCsv('Sales,Profit\n40,10', 'sales.csv');
 

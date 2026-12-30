@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
+import { ReportActionButton, reportActionLabel, reportActionsFromPlan } from '../report/ReportActionButton';
+import '../report/report.css';
 import { ImageClientContext } from '../visuals/base/imageClient';
+import PagePictureLayer from '../visuals/base/PagePictureLayer';
 import { renderPlan } from '../visuals/base/registry';
+import { slicerDefaults } from '../interactions/slicerDefaults';
+import { slicerShown } from '../interactions/filterLabels';
+import type { LoadTotals } from '../visuals/base/types';
 import { DECORATION_TYPES, importedVisualTitle, undrawnDecoration } from '../visuals/base/title';
 import type { RuntimePayload } from '../runtime/client';
 import { RUNTIME_RESULTS_SCHEMA_VERSION } from '../runtime/types';
@@ -8,7 +14,7 @@ import { queryBody } from '../runtime/queryBody';
 import type { QueryResults, RenderPlan, VisualSpec } from '../runtime/types';
 import { previewResultsFor } from './preview';
 import { renderPlanForPresentation } from './presentationPlan';
-import type { LocalDataset } from './csv';
+import type { LocalDataset } from './dataset';
 import { jsonEqual } from './jsonEqual';
 import type { PresentationSnapshot, SemanticModel, VisualLayoutSpec } from './types';
 import { isAnalysisKind } from './analysisRoles';
@@ -32,10 +38,16 @@ function analysisIdentity(spec: VisualSpec): string {
   return JSON.stringify([spec.kind, spec.query, spec.data_roles, spec.explain_by ?? null]);
 }
 
+export function CanvasPicture({ images = {}, ...props }: React.ComponentProps<typeof PagePictureLayer> & {
+  images?: React.ContextType<typeof ImageClientContext>;
+}) {
+  return <ImageClientContext.Provider value={images}><PagePictureLayer {...props} /></ImageClientContext.Provider>;
+}
+
 export type CanvasRuntime =
   | { status: 'loading' }
   | { status: 'unavailable'; message: string }
-  | { status: 'ready'; payload: RuntimePayload; baseline: readonly VisualLayoutSpec[]; modelChanged?: boolean };
+  | { status: 'ready'; payload: RuntimePayload; baseline: readonly VisualLayoutSpec[]; modelChanged?: boolean; loadTotals?: LoadTotals };
 
 type RemoteVisualDataState = 'ready' | 'decorative' | 'loading' | 'unavailable' | 'no-data' | 'pending-change';
 
@@ -68,7 +80,7 @@ export function remoteCanvasRender(
   const results: Record<string, QueryResults> = {};
   const analysis: { spec: VisualSpec; data?: QueryResults }[] = [];
   const states = presentation.visuals.map((visual, index): RemoteVisualDataState => {
-    if (visual.kind === 'text_box' || visual.kind === 'shape') {
+    if (visual.kind === 'shape' || (visual.kind === 'text_box' && !Object.keys(visual.data_roles).length)) {
       visuals.push(local.visuals[index]);
       return 'ready';
     }
@@ -85,19 +97,23 @@ export function remoteCanvasRender(
       return 'ready';
     }
     if (canonical?.kind === 'custom_visual' && !canonical.query && !canonical.custom_spec) {
-      if (undrawnDecoration(canonical)) {return 'decorative';}
+      const decoration = undrawnDecoration(canonical);
+      if (decoration === 'unnamed' || (decoration === 'label' && runtime.payload.plan.metadata?.origin !== 'power_bi')) {return 'decorative';}
       visuals.push(spec);
       return 'ready';
     }
     if (!canonical || !data) {return 'no-data';}
     visuals.push({
       ...spec,
+      cell_formats: canonical.cell_formats,
       data_roles: { ...canonical.data_roles },
       forecast: canonical.forecast,
       format_string: canonical.format_string ?? spec.format_string,
       image: canonical.image,
       labels: canonical.labels,
       parameter_domain: canonical.parameter_domain,
+      query: canonical.query,
+      totals: canonical.totals,
       role_formats: canonical.role_formats,
       role_labels: canonical.role_labels,
       connect_by: canonical.connect_by,
@@ -140,8 +156,23 @@ export function renderCanvasVisuals({ presentation, model, dataset, pageId, runt
     ));
   }
   const remote = remoteCanvasRender(presentation, model, runtime);
-  const origin = runtime.status === 'ready' ? runtime.payload.plan.metadata?.origin : undefined;
-  const elements = renderPlan(origin ? { ...remote.plan, metadata: { ...remote.plan.metadata, origin } } : remote.plan, { schema_version: RUNTIME_RESULTS_SCHEMA_VERSION, visuals: remote.results });
+  const plan = runtime.status === 'ready' ? runtime.payload.plan : undefined;
+  const limited = new Set(runtime.status === 'ready' ? runtime.payload.results.row_limited : undefined);
+  const row_limited = presentation.visuals.filter(({ id }) => limited.has(id)).map(({ name }) => name);
+  const { origin, diagnostics } = plan?.metadata ?? {};
+  const actions = plan && origin === 'power_bi' ? reportActionsFromPlan(plan) : undefined;
+  const slicers = new Map(presentation.visuals.flatMap(({ kind, id, name }, index) =>
+    kind === 'slicer' && remote.states[index] === 'ready' ? [[id, name] as const] : []));
+  const selections = plan && slicers.size ? Object.fromEntries(slicerDefaults(plan).flatMap(({ slicer, field, operator, values }) => {
+    const name = slicers.get(slicer);
+    return name === undefined ? [] : [[name, slicerShown(field, operator, values)]];
+  })) : undefined;
+  const elements = renderPlan(
+    { ...remote.plan, metadata: { origin, diagnostics } },
+    { schema_version: RUNTIME_RESULTS_SCHEMA_VERSION, visuals: remote.results, row_limited },
+    undefined, selections, undefined, undefined, undefined, undefined, undefined, undefined,
+    runtime.status === 'ready' ? runtime.loadTotals : undefined,
+  );
   const queue = [...elements];
   return remote.states.map((state, index) => {
     const analysisVisual = remote.analysis[index];
@@ -153,13 +184,19 @@ export function renderCanvasVisuals({ presentation, model, dataset, pageId, runt
         </React.Suspense>
       );
     }
+    const visual = presentation.visuals[index];
+    const action = actions?.get(visual.id);
+    if (action && (state === 'ready' || state === 'decorative')) {
+      if (state === 'ready') {queue.shift();}
+      const shape = visual.figure ?? plan?.visuals.find((spec) => spec.name === visual.id)?.shape;
+      return <ReportActionButton action={action} key={visual.id} label={reportActionLabel({ shape, title: visual.title })} />;
+    }
     if (state === 'ready') {
       const element = queue.shift()!;
-      return presentation.visuals[index].kind === 'image'
+      return visual.kind === 'image'
         ? <ImageClientContext.Provider key={element.key} value={images}>{element}</ImageClientContext.Provider> : element;
     }
-    const visual = presentation.visuals[index];
-    const canonical = runtime.status === 'ready' ? runtime.payload.plan.visuals.find((spec) => spec.name === visual.id) : undefined;
+    const canonical = plan?.visuals.find((spec) => spec.name === visual.id);
     const title = canonical?.title === visual.title ? canonical?.shape?.text ?? importedVisualTitle(canonical!, origin) : visual.title;
     return status(visual, state, dataStateLabels()[state], title);
   });

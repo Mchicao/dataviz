@@ -9,7 +9,10 @@ priv fn relationship(name: str, active: bool, mode: str) -> Relationship {
     build_relationship(parsed("{\"name\":\"$name\",\"from_entity\":\"Sales\",\"from_fields\":[\"Order Date\"],\"to_entity\":\"Calendar\",\"to_fields\":[\"Date\"],\"active\":$active$mode}"))
 }
 
-priv fn answer(request: str) -> std.json.Value { parsed(run(request).to_str() catch { std.Malformed { .. } => "" }) }
+priv fn answer(request: str) -> std.json.Value {
+    let output = run(request).to_str() catch { std.Malformed { .. } => return .Null }
+    parsed(output)
+}
 
 priv fn message(request: str) -> str { text(answer(request), "message", "") }
 
@@ -28,6 +31,44 @@ priv fn reaches(value: std.json.Value, path: Vec<str>) -> std.json.Value {
         }
     }
     current
+}
+
+priv fn date_card(input: str) -> FilterOutcome fails { ExportError } {
+    let request = FilterRequest { stable_key: "day", display_name: "Day", operator: "relative_date", values: values(parsed("{\"v\":[$input]}"), "v") }
+    filter_container(request, FilterTarget { kind: "column", entity: "Calendar", property: "Day" })?
+}
+
+test "relative date filters round trip through the Power BI compiler" {
+    let source = "\"source\":{\"origin\":\"power_bi\",\"artifact_path\":\"Calendar\",\"artifact_hash\":\"${"a".repeat(64)}\",\"source_ast_schema_version\":\"2.0.0\"}"
+    let model = "\"model\":{\"name\":\"Calendar\",\"schema_version\":\"2.0.0\",\"relationships\":0,\"nodes\":[],\"metrics\":[],\"parameters\":[],\"entities\":[{\"name\":\"Calendar\",\"fields\":[{\"name\":\"Day\",\"expr\":null}]}]}"
+    for item in [
+        ("\"periods\",-3,\"calendar_month\",-1", "\"last\",3,\"calendar_month\",false"),
+        ("\"periods\",0,\"day\",2", "\"next\",3,\"day\",true"),
+        ("\"periods\",0,\"calendar_week\",0", "\"this\",1,\"calendar_week\",true"),
+        ("\"next\",2,\"year\",false", "\"next\",2,\"year\",false"),
+        ("\"last\",3,\"month\",true", "\"last\",3,\"month\",true"),
+        ("\"next\",2,\"calendar_year\",false", "\"next\",2,\"calendar_year\",false"),
+    ] {
+        let card = date_card(item.0)?.container ?? std.json.Value.Null
+        assert text(card, "type", "") == "RelativeDate"
+        let nodes = "\"nodes\":[{\"k\":\"document\",\"t\":\"pbip\",\"n\":\"Calendar\",\"i\":\"doc\",\"a\":{},\"r\":null,\"c\":[1]},{\"k\":\"filter\",\"t\":\"filter\",\"n\":\"Day\",\"i\":\"day\",\"a\":{},\"r\":${compact_json(card)},\"c\":[]}]"
+        let request = "{\"protocol\":\"dataviz.powerbi_compiler.v1\",\"destination\":\"dataviz_render\",\"origin\":\"power_bi\",\"doc_name\":\"Calendar\",$source,$model,$nodes,\"semantic_notes\":[],\"variation_levels\":[],\"fold\":{},\"lower\":{},\"escapes\":{}}"
+        let output = dv.powerbi_compiler.run(std.bytes.of_str(request))
+        let interaction = any_value(parsed(output.to_str()?), "interaction")
+        let filters = values(interaction, "global_filters")
+        assert filters.len() == 1
+        assert text(filters[0], "operator", "") == "relative_date"
+        assert text(filters[0], "target_field", "") == "Calendar.Day"
+        assert compact_json(any_value(filters[0], "values")) == "[${item.1}]"
+    }
+}
+
+test "relative date filters explain unsupported windows" {
+    for item in [("\"periods\",-2,\"calendar_month\",1", "immediately"), ("\"this\",1,\"calendar_quarter\",true", "quarter"), ("\"periods\",0,\"calendar_week_monday\",0", "Monday")] {
+        let result = date_card(item.0)?
+        assert result.container.is_none()
+        assert result.reason.contains(item.1)
+    }
 }
 
 test "exact relationships omit the join behaviour" {
@@ -90,16 +131,59 @@ test "context filters warn only when combined with fixed totals in the same visu
     assert findings == ["vis_fixed_ctx", "vis_ref_ctx", "vis_calc_ctx"]
 }
 
+priv fn bound_visual(names: Vec<str>) -> Visual {
+    let bindings = std.text.join(["{\"field_name\":\"$name\",\"role\":\"value\"}" for name in names], ",")
+    build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"table\",\"bindings\":[$bindings]}"))
+}
+
+priv fn fixed_export(metrics: Vec<str>) -> Export {
+    new_export(build_model(parsed("{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"metrics\":[${std.text.join(metrics, ",")}]}")), [], std.BTreeMap.new<str, str>())
+}
+
+test "chained calculations are read once when looking for fixed totals" {
+    let metrics: Vec<str> = [r#"{"name":"C0","entity":"Sales","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","entity":"Sales","name":"Amount"}]}}"#]
+    for level in 1..35 {
+        let previous = "C${level - 1}"
+        metrics.push("{\"name\":\"C$level\",\"entity\":\"Sales\",\"expression\":{\"kind\":\"binary\",\"op\":\"add\",\"children\":[{\"kind\":\"measure_ref\",\"name\":\"$previous\"},{\"kind\":\"measure_ref\",\"name\":\"$previous\"}]}}")
+    }
+    metrics.push(r#"{"name":"Fixed","entity":"Sales","expression":{"kind":"lod","name":"fixed","children":[]}}"#)
+    let export = fixed_export(metrics)
+    let fixed = fixed_scan()
+    assert !export.visual_uses_fixed(mut fixed, bound_visual(["C34", "Missing.Sales"]))
+    assert !export.visual_uses_fixed(mut fixed, bound_visual(["Total"]))
+    assert export.visual_uses_fixed(mut fixed, bound_visual(["Total", "Fixed"]))
+}
+
+test "circular calculations are reported as fixed totals" {
+    let export = fixed_export([
+        r#"{"name":"A","entity":"Sales","expression":{"kind":"measure_ref","name":"B"}}"#,
+        r#"{"name":"B","entity":"Sales","expression":{"kind":"binary","op":"add","children":[{"kind":"measure_ref","name":"A"},{"kind":"field_ref","entity":"Sales","name":"Amount"}]}}"#,
+        r#"{"name":"Total","entity":"Sales","expression":{"kind":"agg","name":"sum"}}"#,
+    ])
+    let fixed = fixed_scan()
+    assert export.visual_uses_fixed(mut fixed, bound_visual(["A"]))
+    assert export.visual_uses_fixed(mut fixed, bound_visual(["A", "Total"]))
+    assert !export.visual_uses_fixed(mut fixed, bound_visual(["Total"]))
+}
+
+test "a count that skips repeated values keeps doing so in DAX" {
+    for (distinct, expected) in [("true", "DISTINCTCOUNTNOBLANK('Sales'[Amount])"), ("false", "COUNT('Sales'[Amount])")] {
+        let source = build_expression(parsed("{\"kind\":\"agg\",\"name\":\"count\",\"distinct\":$distinct,\"children\":[{\"kind\":\"field_ref\",\"entity\":\"Sales\",\"name\":\"Amount\"}]}"))
+        assert expression_to_dax(source, "Sales")?.dax == expected
+    }
+}
+
 test "aggregation names and function codes" {
     let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"bar\"}"))
-    let expected: Vec<(str, i64, str)> = [("sum", 0, "Sum"), ("avg", 1, "Average"), ("count", 2, "Count"), ("min", 3, "Min"), ("max", 4, "Max"), ("median", 0, "Sum")]
+    let expected: Vec<(str, i64, str)> = [("sum", 0, "Sum"), ("avg", 1, "Avg"), ("count_distinct", 2, "Count"), ("min", 3, "Min"), ("max", 4, "Max"), ("count", 5, "CountNonNull")]
     for item in expected {
-        let binding = ResolvedBinding { role: "y_axis", kind: "aggregation", table: "Sales", name: "Amount", aggregation: .Some(item.0.clone()) }
+        let binding = ResolvedBinding { role: "y_axis", kind: "aggregation", table: "Sales", name: "Amount", display_name: "Total", aggregation: .Some(item.0.clone()) }
         let document = visual_document("Sales", visual, [binding], [])?
         let projected = reaches(document.content, ["visual", "query", "queryState", "Y", "projections", "0"])
         assert reaches(projected, ["field", "Aggregation", "Function"]).as_i64() == .Some(item.1)
         assert text(projected, "queryRef", "") == "${item.2}(Sales.Amount)"
-        assert text(projected, "nativeQueryRef", "") == "Amount"
+        assert text(projected, "nativeQueryRef", "") == "Total"
+        assert text(projected, "displayName", "") == "Total"
     }
 }
 
@@ -179,24 +263,58 @@ test "typed tables export like the json protocol" {
     let whole = answer(export_request("$TYPED_MODEL,\"datasets\":${dataset_json(dataset)}"))
     assert text(whole, "status", "") == "ok"
     let expected = values(any_value(whole, "project"), "files")
-    let files = build_files(std.bytes.of_str(export_request(TYPED_MODEL)), [dataset])?
+    let files = provide { TableRows.Held } { build_files(std.bytes.of_str(export_request(TYPED_MODEL)), [dataset])?.files }
     assert files.len() == expected.len() && !files.is_empty()
     for i in 0..files.len() {
         assert files[i].relative_path == text(expected[i], "relative_path", "") && files[i].content == text(expected[i], "content", "")
     }
 }
 
-test "typed tables are validated and measured like the json protocol" {
+test "typed tables are validated like the json protocol" {
     let short = typed_dataset([[int_value(1)]])
     let refused = message(export_request("$TYPED_MODEL,\"datasets\":${dataset_json(short)}"))
     let shown = ""
-    let built = try build_files(std.bytes.of_str(export_request(TYPED_MODEL)), [short])
+    let built = provide { TableRows.Held } { try build_files(std.bytes.of_str(export_request(TYPED_MODEL)), [short]) }
     if built is .Err(ExportError { message, .. }) { shown = message.clone() }
     assert !shown.is_empty() && shown == refused
-    for dataset in [typed_dataset(typed_rows()), typed_dataset([]), typed_dataset([[list_value([.Null]), string_value("")]])] {
-        assert datasets_size([dataset.clone()], true) == dataset_json(dataset).len()
-        assert datasets_size([dataset.clone()], false) >= dataset_json(dataset).len()
+}
+
+priv layer TableRows.Listed(rows: Vec<Vec<std.json.Value>>): TableRows {
+    fn read(source: StoredRows, wanted: Vec<u64>, body: |Vec<std.json.Value>| -> bool) fails { ExportError } {
+        for row in rows {
+            let shown = [if wanted.is_empty() || wanted.contains(i) { row[i].clone() } else { std.json.Value.Null } for i in 0..row.len()]
+            if !body(shown) { return }
+        }
     }
+}
+
+test "rows read in batches export like held rows" {
+    let rows: Vec<Vec<std.json.Value>> = [[int_value(1), string_value(name)] for name in ["Ana", "ANA", "Eva", "ana", "ANA"]]
+    rows.push([.Null, .Null])
+    let view = "\"presentation\":{\"schema_version\":\"1.0.0\",\"pages\":[{\"page_id\":\"p\",\"name\":\"p\",\"visuals\":[{\"visual_id\":\"v\",\"intent\":\"table\",\"bindings\":[{\"binding_id\":\"b\",\"field_name\":\"s\",\"role\":\"column\"}]}]}]}"
+    let request = std.bytes.of_str(export_request("$TYPED_MODEL,$view"))
+    let held = provide { TableRows.Held } { build_files(request, [typed_dataset(rows)])? }
+    let source = typed_dataset([])
+    source.stored = .Some(StoredRows { path: "", columns: ["n", "s"], rows: rows.len() })
+    let read = provide { TableRows.Listed(rows) } { build_files(request, [source])? }
+    assert read.files.len() == held.files.len() && read.approximations.len() == held.approximations.len()
+    let is_marked = false
+    for i in 0..read.files.len() {
+        assert read.files[i].content == held.files[i].content
+        if read.files[i].content.contains("__bridge_case_") { is_marked = true }
+    }
+    assert is_marked
+}
+
+test "a large table is written in several literals" {
+    let long = "order ".repeat(1048576)
+    let rows: Vec<Vec<std.json.Value>> = [[int_value(i), string_value(long)] for i in [1i64, 2, 3]]
+    let files = provide { TableRows.Held } { build_files(std.bytes.of_str(export_request(TYPED_MODEL)), [typed_dataset(rows)])?.files }
+    let content = [file.content.clone() for file in files if file.relative_path.ends_with("/tables/T.tmdl")]
+    assert content.len() == 1
+    let whole = provide { TableRows.Held } { [record_parts(Entity { name: "T" }, typed_dataset(part))?[0].clone() for part in [rows.slice(0, 2), rows.slice(2, 3)]] }
+    assert content[0].contains("\t\t\t\tParts = {\n\t\t\t\t\t\"${whole[0]}\",\n\t\t\t\t\t\"${whole[1]}\"\n\t\t\t\t},\n")
+    assert content[0].contains("Source = Table.Combine(List.Transform(Parts, Read), {\"n\", \"s\"}),")
 }
 
 test "aggregates over fixed totals count each member once" {
@@ -230,15 +348,15 @@ priv fn negation_cases() -> Vec<(str, str, str)> {
     let summed = "{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[$twice]}"
     [
         ("Plain", negated_json(number), "-'T'[n]"),
-        ("Grouped", negated_json(added_json(number, one)), "-('T'[n] + 1)"),
+        ("Grouped", negated_json(added_json(number, one)), "-IF(ISBLANK('T'[n]), BLANK(), 'T'[n] + 1)"),
         ("Nested", twice.clone(), "-(-'T'[n])"),
         ("Triple", negated_json(twice), "-(-(-'T'[n]))"),
         ("Literal", negated_json(below), "-(-2)"),
-        ("Trailing", added_json(twice, one), "(-(-'T'[n]) + 1)"),
-        ("TrailingLiteral", added_json(negated_json(below), number), "(-(-2) + 'T'[n])"),
-        ("SummedTotal", added_json(summed, one), "(SUMX('T', -(-'T'[n])) + 1)"),
+        ("Trailing", added_json(twice, one), "(VAR __left0 = -(-'T'[n]) RETURN IF(ISBLANK(__left0), BLANK(), __left0 + 1))"),
+        ("TrailingLiteral", added_json(negated_json(below), number), "IF(ISBLANK('T'[n]), BLANK(), -(-2) + 'T'[n])"),
+        ("SummedTotal", added_json(summed, one), "(VAR __left0 = SUMX('T', -(-'T'[n])) RETURN IF(ISBLANK(__left0), BLANK(), __left0 + 1))"),
         ("PlainTotal", negated_json(total), "-SUM('T'[n])"),
-        ("NestedTotal", added_json(negated_json(negated_json(total)), one), "(-(-SUM('T'[n])) + 1)"),
+        ("NestedTotal", added_json(negated_json(negated_json(total)), one), "(VAR __left0 = -(-SUM('T'[n])) RETURN IF(ISBLANK(__left0), BLANK(), __left0 + 1))"),
     ]
 }
 
@@ -276,7 +394,8 @@ test "table tmdl keeps nested negation and what follows it" {
     for (name, _, expected) in negation_cases() {
         let kind = if name.ends_with("Total") { "measure" } else { "column" }
         let declaration = "\t$kind '$name' = $expected"
-        assert lines.any(|line| line == declaration)
+        let block = "\t$kind '$name' = ```\n\t\t$expected\n"
+        assert lines.any(|line| line == declaration) || tables[0].contains(block)
     }
     assert !lines.any(|line| line.contains(" = ") && line.contains("--"))
 }
@@ -314,6 +433,14 @@ priv fn check_visual_case(
         }
         assert noted
     }
+}
+
+test "a line warns when color hides a distinct detail" {
+    let visual = build_visual(parsed(r#"{"visual_id":"v","intent":"line"}"#))
+    let bindings: Vec<ResolvedBinding> = [col_binding("x_axis", "Month"), meas_binding("y_axis", "Sales"), col_binding("color", "Region"), col_binding("detail", "Customer")]
+    let document = visual_document("Overview", visual, bindings, [])?
+    assert document.notes.len() == 1
+    assert document.notes[0].contains("Customer") && document.notes[0].contains("Series")
 }
 
 test "visual kinds and query buckets" {
@@ -369,12 +496,15 @@ test "visual kinds and query buckets" {
     check_visual_case("pivot_matrix", [col_binding("row", "Region"), col_binding("column", "Year"), meas_binding("value", "Sales")], "pivotTable", true, ["Columns", "Rows", "Values"])?
     check_visual_case("slicer_filter", [col_binding("filter_target", "Region")], "slicer", true, ["Values"])?
     check_visual_case("text_box", [], "textbox", true, [])?
-    check_visual_case("image", [], "image", true, [])?
+    check_visual_case("text_box", [col_binding("label", "Region")], "tableEx", false, ["Values"])?
     check_visual_case("shape", [], "shape", true, [])?
     check_visual_case("pareto", [col_binding("x_axis", "Category"), meas_binding("y_axis", "Sales"), meas_binding("y_axis_2", "CumPct")], "lineClusteredColumnComboChart", false, ["Category", "Y", "Y2"])?
     check_visual_case("histogram", [col_binding("x_axis", "Bin"), meas_binding("y_axis", "Count")], "clusteredColumnChart", false, ["Category", "Y"])?
     check_visual_case("lollipop", [col_binding("y_axis", "Category"), meas_binding("x_axis", "Sales")], "clusteredBarChart", false, ["Category", "Y"])?
     check_visual_case("packed_bubbles", [meas_binding("x_axis", "Sales"), meas_binding("y_axis", "Profit"), meas_binding("size", "Qty"), col_binding("detail", "Product")], "scatterChart", false, ["Category", "Size", "X", "Y"])?
+    check_visual_case("column", [col_binding("x_axis", "Bin"), col_binding("y_axis", "Risk"), meas_binding("y_axis", "Sales")], "clusteredColumnChart", true, ["Category", "Rows", "Y"])?
+    check_visual_case("map", [col_binding("detail", "State"), meas_binding("color", "Sales")], "azureMap", true, ["Category", "Size"])?
+    check_visual_case("line", [col_binding("x_axis", "Month"), meas_binding("y_axis", "Sales"), col_binding("detail", "Department")], "lineChart", true, ["Category", "Series", "Y"])?
     check_visual_case("packed_bubbles", [col_binding("detail", "Product"), meas_binding("size", "Sales")], "tableEx", false, ["Values"])?
     check_visual_case("circle_view", [meas_binding("x_axis", "Sales"), meas_binding("y_axis", "Profit")], "scatterChart", false, ["X", "Y"])?
     check_visual_case("circle_view", [col_binding("x_axis", "Region"), meas_binding("value", "Sales")], "tableEx", false, ["Values"])?
@@ -389,7 +519,6 @@ test "visual kinds and query buckets" {
     check_visual_case("gantt", [col_binding("row", "Task"), col_binding("x_axis", "Start"), meas_binding("size", "Duration")], "tableEx", false, ["Values"])?
     check_visual_case("heatmap", [col_binding("row", "Region"), col_binding("column", "Month"), meas_binding("value", "Sales")], "tableEx", false, ["Values"])?
     check_visual_case("custom_visual", [col_binding("x_axis", "Region"), meas_binding("value", "Sales")], "tableEx", false, ["Values"])?
-    check_visual_case("container", [], "group", false, [])?
     check_visual_case("column", [col_binding("x_axis", "Region"), meas_binding("y_axis", "Sales"), meas_binding("color", "Profit")], "clusteredColumnChart", true, ["Category", "Tooltips", "Y"])?
 }
 
@@ -398,6 +527,343 @@ test "title escapes apostrophes" {
     let document = visual_document("Sales", visual, [col_binding("x_axis", "Region"), meas_binding("y_axis", "Sales")], [])?
     let title = reaches(document.content, ["visual", "visualContainerObjects", "title", "0", "properties", "text", "expr", "Literal", "Value"])
     assert title.as_str() == .Some("'O''Brien''s Q1 ''26'")
+}
+
+priv fn inline_paragraphs(paragraphs: str, bindings: Vec<ResolvedBinding>) -> std.json.Value fails { ExportError } {
+    let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"text_box\",\"properties\":{\"paragraphs\":[$paragraphs]}}"))
+    let document = visual_document("Sales", visual, bindings, [])?
+    any_value(document.content, "visual")
+}
+
+priv fn inline_document(runs: str, bindings: Vec<ResolvedBinding>) -> std.json.Value fails { ExportError } {
+    inline_paragraphs("{\"runs\":[$runs]}", bindings)?
+}
+
+test "textbox links one verified measure to its subquery" {
+    let marker = r##"{"text":"…","measure_ref":"measure:Total"}"##
+    let bindings: Vec<ResolvedBinding> = [meas_binding("value", "Total")]
+    let body = inline_document("{\"text\":\"Sales: \"},$marker,{\"text\":\"!\"}", bindings)?
+    assert text(body, "visualType", "") == "textbox"
+    assert body.get_view("query").is_none()
+    let runs = values(reaches(body, ["objects", "general", "0", "properties", "paragraphs", "0"]), "textRuns")
+    assert text(runs[0], "value", "") == "Sales: "
+    assert text(runs[2], "value", "") == "!"
+    let reference = any_value(runs[1], "value")
+    assert text(any_value(reference, "propertyIdentifier"), "objectName", "") == "values"
+    assert text(any_value(reference, "propertyIdentifier"), "propertyName", "") == "expr"
+    assert text(any_value(reference, "selector"), "id", "") == "Value"
+    let entry = reaches(body, ["objects", "values", "0"])
+    assert text(any_value(entry, "selector"), "id", "") == "Value"
+    let column = reaches(entry, ["properties", "expr", "expr", "Aggregation", "Expression", "Column"])
+    assert text(column, "Property", "") == "Sales.Total"
+    let query = reaches(column, ["Expression", "Subquery", "Query"])
+    assert text(values(query, "From")[0], "Entity", "") == "Sales"
+    assert text(reaches(query, ["Select", "0", "Measure"]), "Property", "") == "Total"
+    for invalid in ["$marker,$marker", r##"{"text":"…","measure_ref":"measure:Other"}"##, r##"{"text":"Total","measure_ref":"measure:Total"}"##] {
+        let fallback = inline_document(invalid, bindings)?
+        assert text(fallback, "visualType", "") == "tableEx"
+    }
+    let extra = inline_document(marker, [meas_binding("value", "Total"), meas_binding("value", "Other")])?
+    assert text(extra, "visualType", "") == "tableEx"
+}
+
+test "textbox matches measures by reference across paragraphs" {
+    let paragraphs = r##"{"runs":[{"text":"Sales: "},{"text":"…","measure_ref":"measure:Total"}]},{"runs":[{"text":"Margin: "},{"text":"…","measure_ref":"measure:Rate"}]}"##
+    let total = meas_binding("value", "Total")
+    total.format_string = "0.00"
+    let rate = meas_binding("value_2", "Rate")
+    rate.table = "Profit"
+    rate.format_string = "0.0%"
+    let body = inline_paragraphs(paragraphs, [rate.clone(), total.clone()])?
+    rate.role = "value"
+    let normalized = inline_paragraphs(paragraphs, [total, rate])?
+    assert same_json(body, normalized)
+    assert text(body, "visualType", "") == "textbox"
+    assert body.get_view("query").is_none()
+    let objects = any_value(body, "objects")
+    let lines = values(reaches(objects, ["general", "0", "properties"]), "paragraphs")
+    let entries = values(objects, "values")
+    assert entries.len() == 2
+    for i in 0..entries.len() {
+        let id = if i == 0 { "Value" } else { "Value2" }
+        let entity = if i == 0 { "Sales" } else { "Profit" }
+        let name = if i == 0 { "Total" } else { "Rate" }
+        let format = if i == 0 { "'0.00'" } else { "'0.0%'" }
+        let selector = reaches(lines[i], ["textRuns", "1", "value", "selector"])
+        assert text(selector, "id", "") == id
+        assert same_json(any_value(entries[i], "selector"), selector)
+        let props = any_value(entries[i], "properties")
+        assert shown_literal(any_value(props, "formatString")) == format
+        let expr = reaches(props, ["expr", "expr"])
+        assert text(reaches(expr, ["Annotations", "NaturalLanguage", "annotation"]), "name", "") == id
+        let column = reaches(expr, ["Aggregation", "Expression", "Column"])
+        assert text(column, "Property", "") == "$entity.$name"
+        let query = reaches(column, ["Expression", "Subquery", "Query"])
+        assert text(values(query, "From")[0], "Entity", "") == entity
+        assert values(query, "Select").len() == 1
+        assert text(reaches(query, ["Select", "0", "Measure"]), "Property", "") == name
+    }
+}
+
+test "textbox rejects partial or ambiguous measure sets" {
+    let total = r##"{"text":"…","measure_ref":"measure:Total"}"##
+    let rate = r##"{"text":"…","measure_ref":"measure:Rate"}"##
+    let bindings: Vec<ResolvedBinding> = [meas_binding("value", "Total"), meas_binding("value_2", "Rate")]
+    for runs in [
+        total.clone(), "$total,$total", "$total,$rate,$total",
+        "$total,{\"text\":\"…\",\"measure_ref\":\"measure:Other\"}",
+        "$total,{\"text\":\"…\",\"measure_ref\":\"measure:Rate\",\"cases\":[]}",
+        "$total,{\"text\":\"label\",\"measure_ref\":\"measure:Rate\"}",
+        "$total,$rate,{\"value\":{}}",
+    ] {
+        let body = inline_document(runs, bindings)?
+        assert text(body, "visualType", "") == "tableEx"
+    }
+    for other in [meas_binding("value_2", "Total"), meas_binding("label", "Rate"), col_binding("value_2", "Rate")] {
+        let body = inline_document("$total,$rate", [bindings[0].clone(), other.clone()])?
+        assert text(body, "visualType", "") == "tableEx"
+    }
+    let markers: Vec<str> = []
+    let many: Vec<ResolvedBinding> = []
+    for i in 1..10 {
+        markers.push("{\"text\":\"…\",\"measure_ref\":\"measure:M$i\"}")
+        many.push(meas_binding("value", "M$i"))
+        if i == 8 {
+            let body = inline_document(std.text.join(markers, ","), many)?
+            assert text(reaches(body, ["objects", "values", "7", "selector"]), "id", "") == "Value8"
+        }
+    }
+    let body = inline_document(std.text.join(markers, ","), many)?
+    assert text(body, "visualType", "") == "tableEx"
+}
+
+test "text boxes keep their text in the body" {
+    let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"text_box\",\"title\":\"Don't panic\\nSecond line\"}"))
+    let document = visual_document("Sales", visual, [], [])?
+    let paragraphs = values(reaches(document.content, ["visual", "objects", "general", "0", "properties"]), "paragraphs")
+    let lines = [text(values(paragraph, "textRuns")[0], "value", "") for paragraph in paragraphs]
+    assert lines == ["Don't panic", "Second line"]
+    assert any_value(document.content, "visual").get_view("visualContainerObjects").is_none()
+}
+
+priv fn picture_document(picture: str) -> VisualDocument fails { ExportError } {
+    let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"image\",\"properties\":{\"image\":$picture}}"))
+    visual_document("Sales", visual, [], [])?
+}
+
+priv fn shown_literal(value: std.json.Value) -> str { text(any_value(any_value(value, "expr"), "Literal"), "Value", "") }
+
+test "images keep their picture, link and description" {
+    let digest = std.text.repeat("ab", 32)
+    let document = picture_document("{\"sha256\":\"$digest\",\"content_type\":\"image/png\",\"fit\":\"contain\",\"alt\":\"The team's logo\",\"href\":\"https://example.org/\"}")?
+    assert document.notes.is_empty()
+    let body = any_value(document.content, "visual")
+    assert text(body, "visualType", "") == "image"
+    let source = reaches(body, ["objects", "general", "0", "properties", "imageUrl", "expr", "ResourcePackageItem"])
+    assert text(source, "ItemName", "") == "$digest.png"
+    assert shown_literal(reaches(body, ["objects", "imageScaling", "0", "properties", "imageScalingType"])) == "'Fit'"
+    let container = any_value(body, "visualContainerObjects")
+    assert shown_literal(reaches(container, ["general", "0", "properties", "altText"])) == "'The team''s logo'"
+    assert shown_literal(reaches(container, ["visualLink", "0", "properties", "webUrl"])) == "'https://example.org/'"
+
+    let page = picture_document("{\"alt\":\"\",\"href\":\"https://example.org/\"}")?
+    assert page.notes.len() == 1
+    let first_run: Vec<str> = ["visual", "objects", "general", "0", "properties", "paragraphs", "0", "textRuns", "0"]
+    assert text(reaches(page.content, first_run), "value", "") == "https://example.org/"
+    assert text(reaches(page.content, first_run), "url", "") == "https://example.org/"
+
+    for picture in ["null", "{\"sha256\":\"../logo\",\"content_type\":\"image/png\"}", "{\"sha256\":\"$digest\",\"content_type\":\"text/html\"}"] {
+        let missing = picture_document(picture)?
+        assert missing.notes.len() == 1
+        assert text(reaches(missing.content, first_run), "value", "").contains("was not exported")
+    }
+}
+
+test "fields keep the name and format the viewer shows" {
+    let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"column\"}"))
+    let profit = meas_binding("y_axis", "Calculation_42")
+    profit.display_name = "Profit ratio"
+    profit.format_string = "0.0%"
+    let document = visual_document("Sales", visual, [col_binding("x_axis", "Region"), profit], [])?
+    let state = reaches(document.content, ["visual", "query", "queryState"])
+    let measure = reaches(state, ["Y", "projections", "0"])
+    assert text(measure, "displayName", "") == "Profit ratio"
+    assert text(measure, "nativeQueryRef", "") == "Profit ratio"
+    assert text(measure, "queryRef", "") == "Sales.Calculation_42"
+    assert text(measure, "format", "") == "0.0%"
+    assert text(reaches(measure, ["field", "Measure"]), "Property", "") == "Calculation_42"
+    let territory = reaches(state, ["Category", "projections", "0"])
+    assert text(territory, "nativeQueryRef", "") == "Region"
+    assert territory.get_view("displayName").is_none()
+    assert territory.get_view("format").is_none()
+}
+
+test "two fields with one name are told apart" {
+    let code = col_binding("detail", "Code")
+    code.display_name = "Country"
+    let ignored: Vec<str> = []
+    let state = object_value(query_state([col_binding("x_axis", "Bucket"), code, col_binding("tooltip", "Country")], "tableEx", "", mut ignored))
+    let shown = values(any_value(state, "Values"), "projections")
+    let names: Vec<str> = ["Bucket", "Country", "Country1"]
+    assert [text(item, "nativeQueryRef", "") for item in shown] == names
+    assert text(shown[1], "displayName", "") == "Country"
+}
+
+priv fn sort_list(intent: str, bindings: Vec<ResolvedBinding>) -> str fails { ExportError } {
+    let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"$intent\"}"))
+    let document = visual_document("Sales", visual, bindings, [])?
+    let sorts = values(reaches(document.content, ["visual", "query", "sortDefinition"]), "sort")
+    let shown: Vec<str> = []
+    for sort in sorts {
+        for kind in ["Column", "Measure"] {
+            let property = text(reaches(sort, ["field", kind.clone()]), "Property", "").clone()
+            if !property.is_empty() { shown.push("$kind $property ${text(sort, "direction", "")}") }
+        }
+    }
+    std.text.join(shown, ", ")
+}
+
+test "visuals keep their sort order" {
+    let territory = col_binding("x_axis", "Region")
+    territory.sort_order = "asc"
+    let amount = meas_binding("y_axis", "Amount")
+    amount.sort_order = "desc"
+    assert sort_list("table", [territory.clone(), amount.clone()])? == "Column Region Ascending, Measure Amount Descending"
+    assert sort_list("column", [territory.clone(), amount.clone()])? == "Column Region Ascending"
+    let nested: Vec<ResolvedBinding> = [territory, col_binding("x_axis_2", "City"), amount.clone()]
+    assert sort_list("line", nested)? == "Column Region Ascending, Measure Amount Descending"
+    assert sort_list("bar", [col_binding("x_axis", "Region"), amount])? == "Measure Amount Descending"
+    assert sort_list("bar", [col_binding("x_axis", "Region"), meas_binding("y_axis", "Amount")])? == ""
+}
+
+test "charts that label their own value show data labels" {
+    let cases: Vec<(str, str, bool, bool)> = [
+        ("column", "Amount", true, false), ("line", "Amount", true, false), ("column", "Share", false, true),
+        ("map", "Amount", false, true), ("table", "Share", false, false),
+    ]
+    for (intent, label, is_shown, is_lost) in cases {
+        let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"$intent\"}"))
+        let bindings: Vec<ResolvedBinding> = [col_binding("x_axis", "Region"), meas_binding("y_axis", "Amount"), meas_binding("label", label)]
+        let document = visual_document("Sales", visual, bindings, [])?
+        let labels = reaches(document.content, ["visual", "objects"])
+        assert labels.get_view("labels").is_some() == is_shown
+        if is_shown { assert shown_literal(reaches(labels, ["labels", "0", "properties", "show"])) == "true" }
+        assert loses_labels(text(any_value(document.content, "visual"), "visualType", ""), bindings) == is_lost
+    }
+}
+
+priv fn shade_binding(name: str) -> ResolvedBinding {
+    let out = meas_binding("color", name)
+    out.is_numeric = true
+    out
+}
+
+priv fn scale_of(intent: str, bindings: Vec<ResolvedBinding>) -> str fails { ExportError } {
+    let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"$intent\"}"))
+    let document = visual_document("Sales", visual, bindings, [])?
+    let scale = reaches(document.content, ["visual", "objects", "dataPoint"])
+    assert lost_measure_color(document.content, bindings).is_some() == scale.is_null()
+    compact_json(scale)
+}
+
+test "one measure colors the marks when nothing else does" {
+    let expected = r##"[{"properties":{"fill":{"solid":{"color":{"expr":{"FillRule":{"Input":{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Profit"}},"FillRule":{"linearGradient2":{"min":{"color":{"Literal":{"Value":"'#b9ddf1'"}}},"max":{"color":{"Literal":{"Value":"'#26588f'"}}},"nullColoringStrategy":{"strategy":{"Literal":{"Value":"'noColor'"}}}}}}}}}}},"selector":{"data":[{"dataViewWildcard":{"matchingOption":1}}]}}]"##
+    let plain: Vec<ResolvedBinding> = [col_binding("x_axis", "Region"), meas_binding("y_axis", "Amount"), shade_binding("Profit")]
+    for intent in ["bar", "stacked_bar", "column", "stacked_column", "treemap"] { assert scale_of(intent, plain)? == expected }
+    let points: Vec<ResolvedBinding> = [meas_binding("x_axis", "Cost"), meas_binding("y_axis", "Amount"), col_binding("detail", "Region"), shade_binding("Profit")]
+    assert scale_of("scatter", points)? == expected
+    for intent in ["line", "pie", "table"] { assert scale_of(intent, plain)? == "null" }
+    let extras: Vec<ResolvedBinding> = [shade_binding("Share"), col_binding("series", "Segment"), meas_binding("y_axis_2", "Goal")]
+    for extra in extras {
+        let bindings = plain.clone()
+        bindings.push(extra.clone())
+        assert scale_of("bar", bindings)? == "null"
+    }
+    assert scale_of("bar", [col_binding("x_axis", "Region"), meas_binding("y_axis", "Amount"), meas_binding("color", "Status")])? == "null"
+}
+
+priv fn numeric_binding(role: str, name: str) -> ResolvedBinding {
+    let out = meas_binding(role, name)
+    out.is_numeric = true
+    out
+}
+
+priv fn tint_of(intent: str, properties: str, bindings: Vec<ResolvedBinding>, card: str) -> std.json.Value fails { ExportError } {
+    let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"$intent\",\"properties\":$properties}"))
+    let document = visual_document("Sales", visual, bindings, [])?
+    let entries = reaches(document.content, ["visual", "objects", card.clone()])
+    if entries.is_null() { .Null } else { reaches(entries, ["0"]) }
+}
+
+test "a measure colors the bubbles of a map and the cells of a table" {
+    let scale = r##"{"color_scale":{"min_color":"#111111","max_color":"#EEEEEE"}}"##
+    let rule: Vec<str> = ["solid", "color", "expr", "FillRule", "Input", "Measure"]
+    let placed: Vec<ResolvedBinding> = [col_binding("row", "City"), numeric_binding("size", "Amount"), shade_binding("Profit")]
+    let bubbles = tint_of("map", "{}", placed, "bubbleLayer")?
+    assert text(reaches(any_value(any_value(bubbles, "properties"), "fillColor"), rule), "Property", "") == "Profit"
+    assert compact_json(any_value(bubbles, "selector")) == r#"{"data":[{"dataViewWildcard":{"matchingOption":1}}]}"#
+    assert tint_of("map", "{}", placed, "dataPoint")?.is_null()
+    assert tint_of("map", scale, [col_binding("row", "City"), col_binding("series", "Region"), shade_binding("Profit")], "bubbleLayer")?.is_null()
+
+    let renamed = shade_binding("Profit")
+    renamed.display_name = "Own name"
+    let rows: Vec<ResolvedBinding> = [col_binding("row", "Region"), renamed, numeric_binding("label", "Profit")]
+    let tint = tint_of("table", scale, rows, "values")?
+    assert text(reaches(any_value(any_value(tint, "properties"), "backColor"), rule), "Property", "") == "Profit"
+    assert compact_json(any_value(tint, "selector")) == r#"{"data":[{"dataViewWildcard":{"matchingOption":1}}],"metadata":"Sales.Profit"}"#
+    let table = visual_document("Sales", build_visual(parsed(r#"{"visual_id":"v","intent":"table"}"#)), rows, [])?
+    let shown = [text(item, "queryRef", "") for item in values(reaches(table.content, ["visual", "query", "queryState", "Values"]), "projections")]
+    assert shown == ["Sales.Region", "Sales.Profit"]
+    let moved: Vec<ResolvedBinding> = [numeric_binding("value", "Amount"), col_binding("row", "Region"), numeric_binding("label", "Profit")]
+    let positions: Vec<i64> = [2, 0, 1]
+    for i in 0..moved.len() {
+        moved[i].position = positions[i]
+        moved[i].sort_order = "asc"
+    }
+    let ordered = visual_document("Sales", build_visual(parsed(r#"{"visual_id":"v","intent":"table"}"#)), moved, [])?
+    let columns = [text(item, "queryRef", "") for item in values(reaches(ordered.content, ["visual", "query", "queryState", "Values"]), "projections")]
+    assert columns == ["Sales.Region", "Sales.Profit", "Sales.Amount"]
+    assert sort_list("table", moved)?.starts_with("Measure Amount Ascending")
+    let other: Vec<ResolvedBinding> = [col_binding("row", "Region"), numeric_binding("value", "Amount"), shade_binding("Profit")]
+    assert tint_of("table", scale, other, "values")?.is_null()
+    assert !tint_of("heatmap", scale, other, "values")?.is_null()
+
+    let crossed: Vec<ResolvedBinding> = [col_binding("row", "Region"), col_binding("column", "Year"), numeric_binding("value", "Profit")]
+    assert !tint_of("matrix", scale, crossed, "values")?.is_null()
+    assert tint_of("matrix", "{}", crossed, "values")?.is_null()
+    crossed.push(numeric_binding("value_2", "Amount"))
+    assert tint_of("matrix", scale, crossed, "values")?.is_null()
+}
+
+priv fn mark_colors_of(properties: str, bindings: Vec<ResolvedBinding>) -> std.json.Value fails { ExportError } {
+    let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"custom_visual\",\"properties\":$properties}"))
+    let document = visual_document("Sales", visual, bindings, [])?
+    reaches(document.content, ["visual", "objects", "dataPoint"])
+}
+
+test "marks keep every color the plan declares" {
+    let bars = r##"{"mark":"bar","x_role":"x_axis","y_role":"y_axis","color":"#111111"}"##
+    let line = r##"{"mark":"line","x_role":"x_axis","y_role":"y_axis_2","color":"#222222"}"##
+    let scale = r##""color_scale":{"min_color":"#AE123A","mid_color":"#FFFFFF","max_color":"#49525E"}"##
+    let years = r##""series_colors":{"2017":"#333333"}"##
+    let plain: Vec<ResolvedBinding> = [col_binding("x_axis", "Region"), meas_binding("y_axis", "Amount")]
+    let shaded = plain.clone()
+    shaded.push(shade_binding("Profit"))
+    let scaled = compact_json(mark_colors_of("{\"custom_visual_spec\":{\"layers\":[$bars]},$scale}", shaded)?)
+    assert scaled.contains(r##""linearGradient3":{"min":{"color":{"Literal":{"Value":"'#AE123A'"}}},"mid":{"color":{"Literal":{"Value":"'#FFFFFF'"}}},"max":{"color":{"Literal":{"Value":"'#49525E'"}}}"##)
+    let both = plain.clone()
+    both.push(meas_binding("y_axis_2", "Goal"))
+    let combo = mark_colors_of("{\"custom_visual_spec\":{\"layers\":[$bars,$line]}}", both)?
+    assert text(reaches(combo, ["0", "selector"]), "metadata", "") == "Sales.Amount"
+    assert shown_literal(reaches(combo, ["0", "properties", "fill", "solid", "color"])) == "'#111111'"
+    assert text(reaches(combo, ["1", "selector"]), "metadata", "") == "Sales.Goal"
+    assert shown_literal(reaches(combo, ["1", "properties", "fill", "solid", "color"])) == "'#222222'"
+    let year = col_binding("series", "Year")
+    year.is_numeric = true
+    let split = plain.clone()
+    split.push(year)
+    let colored = compact_json(mark_colors_of("{\"custom_visual_spec\":{\"layers\":[$bars]},$years}", split)?)
+    assert colored.contains(r#""Right":{"Literal":{"Value":"2017L"}}"#)
 }
 
 test "hidden visual writes isHidden" {
@@ -411,4 +877,233 @@ test "hidden visual writes isHidden" {
     let visible = build_visual(parsed("{\"visual_id\":\"v_visible\",\"intent\":\"column\"}"))
     let visible_doc = visual_document("Sales", visible, [col_binding("x_axis", "Region"), meas_binding("y_axis", "Sales")], [])?
     assert visible_doc.content.get_view("isHidden").is_none()
+}
+
+test "layered custom visuals map to native charts" {
+    let trend = build_visual(parsed(r#"{"visual_id":"trend","intent":"custom_visual","title":"Sales Trend Furniture","properties":{"custom_visual_spec":{"schema_version":"2.0.0","layers":[{"axis":"left","mark":"area","x_role":"x_axis","y_role":"y_axis"},{"axis":"right","mark":"point","x_role":"x_axis","y_role":"comparison_metric"},{"axis":"right","mark":"point","x_role":"x_axis","y_role":"target_metric"}]}}}"#))
+    let bindings: Vec<ResolvedBinding> = [
+        col_binding("x_axis", "Order Date (week start)"),
+        meas_binding("y_axis", "Parameter Metric"),
+        meas_binding("comparison_metric", "Max"),
+        meas_binding("target_metric", "Min"),
+    ]
+    let document = visual_document("Superstore", trend, bindings, [])?
+    assert text(any_value(document.content, "visual"), "visualType", "") == "lineChart"
+    assert bucket_names(document.content) == ["Category", "Y", "Y2"]
+    assert shown_literal(reaches(document.content, ["visual", "objects", "lineStyles", "0", "properties", "areaShow"])) == "true"
+    assert shown_literal(reaches(document.content, ["visual", "objects", "lineStyles", "0", "properties", "showMarker"])) == "true"
+    assert shown_literal(reaches(document.content, ["visual", "objects", "y2Axis", "0", "properties", "show"])) == "true"
+    let combo = build_visual(parsed(r#"{"visual_id":"combo","intent":"custom_visual","properties":{"custom_visual_spec":{"layers":[{"mark":"bar","x_role":"x_axis","y_role":"y_axis"},{"mark":"line","x_role":"x_axis","y_role":"comparison_metric"}]}}}"#))
+    let combo_doc = visual_document("Superstore", combo, [bindings[0].clone(), bindings[1].clone(), bindings[2].clone()], [])?
+    assert text(any_value(combo_doc.content, "visual"), "visualType", "") == "lineClusteredColumnComboChart"
+    let donut = build_visual(parsed(r#"{"visual_id":"donut","intent":"custom_visual","properties":{"custom_visual_spec":{"layers":[{"mark":"arc","inner_radius":0.5}]}}}"#))
+    let donut_doc = visual_document("Superstore", donut, [col_binding("x_axis", "Region"), meas_binding("value", "Sales")], [])?
+    assert text(any_value(donut_doc.content, "visual"), "visualType", "") == "donutChart"
+}
+
+test "short slicers use dropdown and single header" {
+    let short_slicer = build_visual(parsed(r#"{"visual_id":"s1","intent":"slicer_filter","title":"Year of Order Date","geometry":{"x":8.0,"y":64.0,"width":692.0,"height":53.0,"z_index":0}}"#))
+    let document = visual_document("Sales", short_slicer, [col_binding("filter_target", "Year")], [])?
+    assert text(any_value(document.content, "visual"), "visualType", "") == "slicer"
+    assert any_value(document.content, "visual").get_view("visualContainerObjects").is_none()
+    assert shown_literal(reaches(document.content, ["visual", "objects", "header", "0", "properties", "text"])) == "'Year of Order Date'"
+    assert shown_literal(reaches(document.content, ["visual", "objects", "header", "0", "properties", "textSize"])) == "9D"
+    assert shown_literal(reaches(document.content, ["visual", "objects", "data", "0", "properties", "mode"])) == "'Dropdown'"
+
+    let buttons = build_visual(parsed(r#"{"visual_id":"s2","intent":"slicer","title":"Metric","geometry":{"x":0.0,"y":0.0,"width":300.0,"height":120.0,"z_index":0},"properties":{"display_style":{"slicer_style":"buttons","selection_mode":"single"}}}"#))
+    let sel = parsed(r#"{"selection":true,"filter":{"Version":2}}"#)
+    let btn_doc = visual_document("Sales", buttons, [col_binding("filter_target", "Metric")], [sel])?
+    assert shown_literal(reaches(btn_doc.content, ["visual", "objects", "data", "0", "properties", "mode"])) == "'Basic'"
+    assert shown_literal(reaches(btn_doc.content, ["visual", "objects", "general", "0", "properties", "orientation"])) == "1D"
+    assert reaches(btn_doc.content, ["visual", "objects", "general", "0", "properties", "filter", "filter", "Version"]).as_i64() == .Some(2)
+    assert shown_literal(reaches(btn_doc.content, ["visual", "objects", "selection", "0", "properties", "strictSingleSelect"])) == "true"
+    let open_doc = visual_document("Sales", buttons, [col_binding("filter_target", "Metric")], [])?
+    let open_selection = reaches(open_doc.content, ["visual", "objects", "selection", "0", "properties"])
+    assert shown_literal(any_value(open_selection, "singleSelect")) == "true"
+    assert open_selection.get_view("strictSingleSelect").is_none()
+}
+
+test "short cards shrink callout font to fit" {
+    let short_card = build_visual(parsed(r#"{"visual_id":"c1","intent":"kpi_card","title":"Furniture","geometry":{"x":8.0,"y":152.0,"width":462.0,"height":62.0,"z_index":0}}"#))
+    let document = visual_document("Sales", short_card, [meas_binding("value", "Sales")], [])?
+    assert text(any_value(document.content, "visual"), "visualType", "") == "card"
+    assert shown_literal(reaches(document.content, ["visual", "objects", "labels", "0", "properties", "fontSize"])) == "17D"
+    let tall_card = build_visual(parsed(r#"{"visual_id":"c2","intent":"kpi_card","title":"Total","geometry":{"x":0.0,"y":0.0,"width":500.0,"height":220.0,"z_index":0}}"#))
+    let tall_doc = visual_document("Sales", tall_card, [meas_binding("value", "Sales")], [])?
+    assert reaches(tall_doc.content, ["visual", "objects"]).get_view("labels").is_none()
+}
+
+test "containers locationless maps and valueless charts degrade to notes" {
+    let container = build_visual(parsed(r#"{"visual_id":"g1","intent":"container","title":"Panel"}"#))
+    let cdoc = visual_document("Sales", container, [], [])?
+    assert text(any_value(cdoc.content, "visual"), "visualType", "") == "textbox"
+    assert !cdoc.notes.is_empty()
+    let first_run: Vec<str> = ["visual", "objects", "general", "0", "properties", "paragraphs", "0", "textRuns", "0"]
+    assert text(reaches(cdoc.content, first_run), "value", "").contains("container has no exported visuals")
+
+    let bad_map = build_visual(parsed(r#"{"visual_id":"m1","intent":"map","title":"5. # of Customers by Location"}"#))
+    let mdoc = visual_document("Sales", bad_map, [meas_binding("label", "Count In Set")], [])?
+    assert text(any_value(mdoc.content, "visual"), "visualType", "") == "textbox"
+    assert text(reaches(mdoc.content, first_run), "value", "").contains("no location field")
+
+    let good_map = build_visual(parsed(r#"{"visual_id":"m2","intent":"map","title":"Sales by State"}"#))
+    let gdoc = visual_document("Sales", good_map, [col_binding("label", "State"), meas_binding("color", "Sales")], [])?
+    assert text(any_value(gdoc.content, "visual"), "visualType", "") == "azureMap"
+
+    let empty_line = build_visual(parsed(r#"{"visual_id":"l1","intent":"line","title":"Running Sum"}"#))
+    let ldoc = visual_document("Sales", empty_line, [col_binding("x_axis", "Month")], [])?
+    assert text(any_value(ldoc.content, "visual"), "visualType", "") == "textbox"
+    assert text(reaches(ldoc.content, first_run), "value", "").contains("no value field")
+}
+
+test "styling borders backgrounds rich text shapes legend colors floating and page" {
+    let page = build_page(parsed(r##"{"page_id":"p","name":"Styled","width":1280.0,"height":720.0,"theme":{"background_color":"#F3F4F6"},"properties":{"outspace_color":"#111827"},"visuals":[{"visual_id":"overflow","intent":"text_box","title":"Edge","geometry":{"x":940.0,"y":564.0,"width":452.0,"height":228.0,"z_index":0}}]}"##))
+    let pdoc = page_document(page, "pid", [], [])?
+    assert any_value(pdoc, "width").as_i64() == .Some(1392)
+    assert any_value(pdoc, "height").as_i64() == .Some(792)
+    assert shown_literal(reaches(pdoc, ["objects", "background", "0", "properties", "color", "solid", "color"])) == "'#F3F4F6'"
+    assert shown_literal(reaches(pdoc, ["objects", "outspace", "0", "properties", "color", "solid", "color"])) == "'#111827'"
+
+    let rich_box = build_visual(parsed(r##"{"visual_id":"t1","intent":"text_box","geometry":{"x":8.0,"y":8.0,"width":600.0,"height":56.0,"z_index":2,"layout_mode":"floating","padding":[4.0,8.0,4.0,8.0]},"style":{"background_color":"#DFEDEB","border_color":"#4E79A7","border_width_px":1.0,"border_radius_px":4.0,"shadow_enabled":true},"properties":{"paragraphs":[{"align":"center","runs":[{"text":"Superstore ","bold":true,"color":"#111827","font_size_pt":15.0},{"text":"Dashboard","italic":true,"underline":true,"color":"#4E79A7","url":"https://example.org"}]}]}}"##))
+    let tdoc = visual_document("Styled", rich_box, [], [])?
+    assert reaches(tdoc.content, ["position", "z"]).as_i64() == .Some(10002)
+    assert shown_literal(reaches(tdoc.content, ["visual", "visualContainerObjects", "background", "0", "properties", "color", "solid", "color"])) == "'#DFEDEB'"
+    assert shown_literal(reaches(tdoc.content, ["visual", "visualContainerObjects", "border", "0", "properties", "width"])) == "1D"
+    assert shown_literal(reaches(tdoc.content, ["visual", "visualContainerObjects", "border", "0", "properties", "radius"])) == "4D"
+    assert shown_literal(reaches(tdoc.content, ["visual", "visualContainerObjects", "dropShadow", "0", "properties", "show"])) == "true"
+    assert shown_literal(reaches(tdoc.content, ["visual", "visualContainerObjects", "padding", "0", "properties", "left"])) == "8D"
+    assert shown_literal(reaches(tdoc.content, ["visual", "visualContainerObjects", "general", "0", "properties", "keepLayerOrder"])) == "true"
+    let para = reaches(tdoc.content, ["visual", "objects", "general", "0", "properties", "paragraphs", "0"])
+    assert text(para, "horizontalTextAlignment", "") == "center"
+    assert text(reaches(para, ["textRuns", "0", "textStyle"]), "fontWeight", "") == "bold"
+    assert text(reaches(para, ["textRuns", "0", "textStyle"]), "fontSize", "") == "15pt"
+    assert text(reaches(para, ["textRuns", "1", "textStyle"]), "fontStyle", "") == "italic"
+    assert text(reaches(para, ["textRuns", "1", "textStyle"]), "textDecoration", "") == "underline"
+    assert text(reaches(para, ["textRuns", "1"]), "url", "") == "https://example.org"
+
+    let chart = build_visual(parsed(r##"{"visual_id":"ch1","intent":"column","title":"Sales by Region","subtitle":"USD","properties":{"display_style":{"text_color":"#222222","text_align":"center","font_size_pt":12.0,"bold":true,"show_data_labels":true},"legend":{"show":true,"position":"bottom_center","show_title":false},"axes":{"category":{"title":"Region"},"value":{"title":"Sales","start":0.0,"end":100.0}},"series_colors":{"East":"#1B9E77"},"reference_lines":[{"value":50.0,"label":"Target","color":"#D95F02","style":"dashed","show_label":true}]}}"##))
+    let cdoc = visual_document("Styled", chart, [col_binding("x_axis", "Month"), col_binding("series", "Region"), meas_binding("y_axis", "Sales")], [])?
+    assert shown_literal(reaches(cdoc.content, ["visual", "objects", "legend", "0", "properties", "position"])) == "'BottomCenter'"
+    assert shown_literal(reaches(cdoc.content, ["visual", "objects", "categoryAxis", "0", "properties", "titleText"])) == "'Region'"
+    assert shown_literal(reaches(cdoc.content, ["visual", "objects", "valueAxis", "0", "properties", "end"])) == "100D"
+    assert shown_literal(reaches(cdoc.content, ["visual", "objects", "dataPoint", "0", "properties", "fill", "solid", "color"])) == "'#1B9E77'"
+    assert shown_literal(reaches(cdoc.content, ["visual", "objects", "y1AxisReferenceLine", "0", "properties", "style"])) == "'dashed'"
+    assert shown_literal(reaches(cdoc.content, ["visual", "visualContainerObjects", "subTitle", "0", "properties", "text"])) == "'USD'"
+
+    let shape = build_visual(parsed(r##"{"visual_id":"sh1","intent":"shape","properties":{"shape":{"form":"rounded_rectangle","fill":"#DFEDEB","fill_opacity":0.5,"stroke":"#4E79A7","stroke_width":2.0,"rotation":45.0,"text":"Header"}}}"##))
+    let sdoc = visual_document("Styled", shape, [], [])?
+    assert shown_literal(reaches(sdoc.content, ["visual", "objects", "shape", "0", "properties", "tileShape"])) == "'rectangleRounded'"
+    for part in ["fill", "outline", "text"] { assert text(reaches(sdoc.content, ["visual", "objects", part.clone(), "0", "selector"]), "id", "") == "default" }
+    assert shown_literal(reaches(sdoc.content, ["visual", "objects", "fill", "0", "properties", "transparency"])) == "50D"
+    assert shown_literal(reaches(sdoc.content, ["visual", "objects", "outline", "0", "properties", "weight"])) == "2D"
+    assert shown_literal(reaches(sdoc.content, ["visual", "objects", "rotation", "0", "properties", "shapeAngle"])) == "45L"
+    assert shown_literal(reaches(sdoc.content, ["visual", "objects", "text", "0", "properties", "text"])) == "'Header'"
+}
+
+priv fn category_fields(intent: str, bindings: Vec<ResolvedBinding>) -> Vec<str> fails { ExportError } {
+    let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"$intent\"}"))
+    let document = visual_document("Overview", visual, bindings, [])?
+    let state = any_value(any_value(any_value(document.content, "visual"), "query"), "queryState")
+    [text(item, "nativeQueryRef", "") for item in values(any_value(state, "Category"), "projections")]
+}
+
+priv fn object_literal(document: std.json.Value, name: str, property: str) -> str {
+    let entries = values(reaches(document, ["visual", "objects"]), name)
+    if entries.is_empty() { "" } else { shown_literal(reaches(entries[0], ["properties", property.clone()])) }
+}
+
+test "reversed axes and step lines use the native properties" {
+    let bindings: Vec<ResolvedBinding> = [col_binding("x_axis", "Month"), meas_binding("y_axis", "Sales")]
+    let paired: Vec<ResolvedBinding> = [col_binding("x_axis", "Month"), meas_binding("y_axis", "Sales"), meas_binding("comparison_metric", "Profit")]
+    let both = r#"{"axes":{"category":{"reversed":true},"value":{"reversed":true}}}"#
+    let cases: Vec<(str, str, str, str, str)> = [
+        ("column", both.clone(), "true", "true", ""),
+        ("line", both.clone(), "true", "true", ""),
+        ("waterfall", both.clone(), "", "true", ""),
+        ("column", r#"{"axes":{"value":{"reversed":false}}}"#, "", "", ""),
+        ("combo", r#"{"axes":{"value":{"reversed":true}}}"#, "", "true", ""),
+        ("line", r#"{"line_type":"step_after"}"#, "", "", "'after'"),
+        ("stacked_area", r#"{"line_type":"step_center"}"#, "", "", "'center'"),
+        ("combo", r#"{"line_type":"step_before"}"#, "", "", "'before'"),
+        ("column", r#"{"line_type":"step_after"}"#, "", "", ""),
+        ("line", r#"{"line_type":"step_other"}"#, "", "", ""),
+    ]
+    for (intent, properties, category, value, place) in cases {
+        let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"$intent\",\"properties\":$properties}"))
+        let document = if intent == "combo" { visual_document("Overview", visual, paired, [])? } else { visual_document("Overview", visual, bindings, [])? }
+        assert object_literal(document.content, "categoryAxis", "invertAxis") == category
+        assert object_literal(document.content, "valueAxis", "invertAxis") == value
+        assert object_literal(document.content, "lineStyles", "lineChartType") == (if place.is_empty() { "" } else { "'step'" })
+        assert object_literal(document.content, "lineStyles", "interpolationStep") == place
+    }
+}
+
+test "reference lines use the native analytics cards" {
+    let simple: Vec<ResolvedBinding> = [col_binding("x_axis", "Month"), meas_binding("y_axis", "Sales")]
+    let split: Vec<ResolvedBinding> = [col_binding("x_axis", "Month"), col_binding("series", "Region"), meas_binding("y_axis", "Sales")]
+    let paired: Vec<ResolvedBinding> = [col_binding("x_axis", "Month"), meas_binding("y_axis", "Sales"), meas_binding("comparison_metric", "Profit")]
+    let points: Vec<ResolvedBinding> = [meas_binding("x_axis", "Sales"), meas_binding("y_axis", "Profit"), col_binding("detail", "Region")]
+    let base = r#""measure":"measure:Sales","axis_measure":"measure:Sales","axis":"value","show_label":true,"label":"Avg:\u00a0<Value>""#
+    let average = "{$base,\"compute\":\"average\",\"scope\":\"table\"}"
+    let fixed = r#""compute":"constant","value":5.0,"scope":"table""#
+    let cases: Vec<(str, Vec<ResolvedBinding>, str, str)> = [
+        ("column", simple.clone(), average.clone(), "referenceLine"),
+        ("column", simple.clone(), "{$base,\"compute\":\"average\",\"scope\":\"table\",\"native\":true}", ""),
+        ("column", simple.clone(), "{$base,\"compute\":\"average\",\"scope\":\"table\",\"style\":\"none\"}", ""),
+        ("column", simple.clone(), "{$base,\"compute\":\"average\",\"scope\":\"pane\"}", ""),
+        ("column", simple.clone(), "{$base,\"compute\":\"sum\",\"scope\":\"table\"}", ""),
+        ("column", split, average.clone(), ""),
+        ("column", simple.clone(), "{$fixed,\"axis\":\"value\"}", "y1AxisReferenceLine"),
+        ("column", simple.clone(), "{$fixed,\"axis\":\"second\"}", ""),
+        ("combo", paired, "{$fixed,\"axis\":\"second\"}", "y2AxisReferenceLine"),
+        ("scatter", points, "{$fixed,\"axis\":\"x\"}", "xAxisReferenceLine"),
+    ]
+    for (intent, bindings, line, card) in cases {
+        let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"$intent\",\"properties\":{\"reference_lines\":[$line]}}"))
+        let document = visual_document("Overview", visual, bindings, [])?
+        let objects = reaches(document.content, ["visual", "objects"])
+        for name in ["referenceLine", "xAxisReferenceLine", "y1AxisReferenceLine", "y2AxisReferenceLine"] {
+            assert any_value(objects, name).is_array() == (card == name)
+        }
+        if card != "referenceLine" { continue }
+        let measure = text(reaches(document.content, ["visual", "query", "queryState", "Y", "projections", "0"]), "queryRef", "")
+        let drawn = reaches(objects, ["referenceLine", "0"])
+        assert any_value(drawn, "selector").encode() == "{\"metadata\":\"$measure\",\"id\":\"0\"}"
+        assert reaches(drawn, ["properties", "value", "expr", "Aggregation"]).encode() == "{\"Expression\":{\"SelectRef\":{\"ExpressionName\":\"$measure\"}},\"Function\":1}"
+        assert shown_literal(reaches(drawn, ["properties", "displayName"])) == "'Avg'"
+        assert shown_literal(reaches(drawn, ["properties", "dataLabelText"])) == "'ValueAndName'"
+        assert shown_literal(reaches(drawn, ["properties", "style"])) == "'solid'"
+    }
+}
+
+test "a field is written once in each bucket" {
+    assert category_fields("pie", [col_binding("color", "Branch"), col_binding("label", "Branch"), meas_binding("value", "Sales")])? == ["Branch"]
+    let points: Vec<ResolvedBinding> = [meas_binding("x_axis", "Days"), meas_binding("y_axis", "Place"), col_binding("row", "Type"), col_binding("color", "Type"), col_binding("detail", "Doctor")]
+    assert category_fields("scatter", points)? == ["Doctor"]
+}
+
+test "a scatter of two columns keeps its detail as a series" {
+    let points: Vec<ResolvedBinding> = [col_binding("x_axis", "Left"), col_binding("y_axis", "Top"), col_binding("detail", "Floor"), meas_binding("size", "Patients")]
+    let colored = points.clone()
+    colored.push(col_binding("color", "Ward"))
+    for (bindings, name, count) in [(points, "Floor", 0u64), (colored, "Ward", 1u64)] {
+        let document = visual_document("Overview", build_visual(parsed(r#"{"visual_id":"v","intent":"scatter"}"#)), bindings, [])?
+        let state = at_path(document.content, "visual/query/queryState")
+        assert any_value(state, "Category").is_null()
+        assert [text(item, "nativeQueryRef", "") for item in values(any_value(state, "Series"), "projections")] == [name.clone()]
+        assert document.notes.len() == count
+    }
+}
+
+test "values follow placement and line measures keep binding order" {
+    let bindings: Vec<ResolvedBinding> = [
+        ResolvedBinding { role: "y_axis", kind: "measure", table: "T", name: "A", position: 2 },
+        ResolvedBinding { role: "y_axis_2", kind: "measure", table: "T", name: "B", position: 1 },
+    ]
+    for item in [("tableEx", "Values", "T.B"), ("multiRowCard", "Values", "T.B"), ("lineChart", "Y", "T.A")] {
+        let notes: Vec<str> = []
+        let state = object_value(query_state(bindings, item.0, "", mut notes))
+        let first = reaches(state, [item.1.clone(), "projections", "0"])
+        assert text(first, "queryRef", "") == item.2
+    }
 }

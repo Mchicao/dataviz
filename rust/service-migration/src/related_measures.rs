@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
@@ -10,18 +11,22 @@ use crate::related_tables::RelatedTable;
 use crate::tableau_titles::FieldTitles;
 
 const MAX_DEPTH: usize = 256;
+const MAX_VISITS: usize = 1 << 23;
+const MAX_OUTPUT: usize = 1 << 17;
 const MIXED: &str = "a calculation adds up values that combine fields of two related tables";
 const NESTED: &str = "a total inside another calculation adds up values of a related table";
 const REPEATED: &str = "a related table has repeated rows that cannot be told apart";
 const UNIDENTIFIED: &str = "the rows of a related table cannot be told apart";
 const UNMATCHED: &str = "a sheet shows only a related table that has rows without a match";
+const TOO_LARGE: &str =
+    "a calculation that adds up values of a related table is too large to rewrite";
 const REFUSED_SHEET: &str =
     "sheets that add up values of a related table that cannot be counted once are not shown";
 
 type Tables = BTreeMap<String, Vec<RelatedTable>>;
 type Outcome<T> = Result<T, &'static str>;
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Origin {
     Main,
     Related(String, usize),
@@ -46,6 +51,10 @@ struct Model<'a> {
     tables: &'a Tables,
     metrics: BTreeMap<String, (String, Value)>,
     fields: BTreeMap<(String, String), Value>,
+    origins: RefCell<BTreeMap<(String, usize, bool), BTreeSet<Origin>>>,
+    related: RefCell<BTreeMap<(String, usize), bool>>,
+    visits: Cell<usize>,
+    output: Cell<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -159,6 +168,57 @@ impl<'a> Model<'a> {
             tables,
             metrics,
             fields,
+            origins: RefCell::default(),
+            related: RefCell::default(),
+            visits: Cell::new(MAX_VISITS),
+            output: Cell::new(MAX_OUTPUT),
+        }
+    }
+
+    fn visit(&self) -> bool {
+        let remaining = self.visits.get().saturating_sub(1);
+        self.visits.set(remaining);
+        remaining > 0
+    }
+
+    fn produce(&self) -> bool {
+        let remaining = self.output.get().saturating_sub(1);
+        self.output.set(remaining);
+        remaining > 0
+    }
+
+    fn measured(
+        &self,
+        key: String,
+        owner: &str,
+        expression: &Value,
+        depth: usize,
+        whole: bool,
+        found: &mut BTreeSet<Origin>,
+    ) {
+        let key = (key, depth, whole);
+        let cached = self.origins.borrow().get(&key).cloned();
+        match cached {
+            Some(origins) => found.extend(origins),
+            None => {
+                let mut origins = BTreeSet::new();
+                self.origins(expression, owner, depth + 1, whole, &mut origins);
+                found.extend(origins.iter().cloned());
+                self.origins.borrow_mut().insert(key, origins);
+            }
+        }
+    }
+
+    fn adds(&self, key: String, owner: &str, expression: &Value, depth: usize) -> bool {
+        let key = (key, depth);
+        let cached = self.related.borrow().get(&key).copied();
+        match cached {
+            Some(found) => found,
+            None => {
+                let found = self.adds_related(expression, owner, depth + 1);
+                self.related.borrow_mut().insert(key, found);
+                found
+            }
         }
     }
 
@@ -194,7 +254,14 @@ impl<'a> Model<'a> {
     ) {
         let key = (owner.to_owned(), name.to_owned());
         match self.fields.get(&key) {
-            Some(expression) => self.origins(expression, owner, depth + 1, whole, found),
+            Some(expression) => self.measured(
+                format!("f\0{owner}\0{name}"),
+                owner,
+                expression,
+                depth,
+                whole,
+                found,
+            ),
             None => {
                 found.insert(self.origin(owner, name));
             }
@@ -209,7 +276,7 @@ impl<'a> Model<'a> {
         whole: bool,
         found: &mut BTreeSet<Origin>,
     ) {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || !self.visit() {
             found.insert(Origin::Unknown);
             return;
         }
@@ -223,11 +290,13 @@ impl<'a> Model<'a> {
             }
             "measure_ref" if whole => {
                 if let Some((owner, expression)) = self.metrics.get(name) {
-                    self.origins(expression, owner, depth + 1, whole, found);
+                    self.measured(format!("m\0{name}"), owner, expression, depth, whole, found);
                 }
             }
             "measure_ref" => match self.row_value(name) {
-                Some((owner, value)) => self.origins(value, owner, depth + 1, whole, found),
+                Some((owner, value)) => {
+                    self.measured(format!("m\0{name}"), owner, value, depth, whole, found)
+                }
                 None => {
                     found.insert(Origin::Total);
                 }
@@ -253,7 +322,7 @@ impl<'a> Model<'a> {
     }
 
     fn adds_related(&self, expression: &Value, owner: &str, depth: usize) -> bool {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || !self.visit() {
             return true;
         }
         let name = text(expression, "name");
@@ -262,11 +331,11 @@ impl<'a> Model<'a> {
             "measure_ref" => self
                 .metrics
                 .get(name)
-                .is_some_and(|(owner, body)| self.adds_related(body, owner, depth + 1)),
+                .is_some_and(|(owner, body)| self.adds(format!("m\0{name}"), owner, body, depth)),
             "field_ref" => self
                 .fields
                 .get(&(entity.to_owned(), name.to_owned()))
-                .is_some_and(|body| self.adds_related(body, entity, depth + 1)),
+                .is_some_and(|body| self.adds(format!("f\0{entity}\0{name}"), entity, body, depth)),
             kind => {
                 let children = items(expression, "children");
                 let is_added = kind == "agg"
@@ -287,6 +356,9 @@ impl<'a> Model<'a> {
     fn argument(&self, expression: &Value, depth: usize) -> Outcome<Value> {
         if depth > MAX_DEPTH {
             return Err(NESTED);
+        }
+        if !self.visit() || !self.produce() {
+            return Err(TOO_LARGE);
         }
         if text(expression, "kind") == "measure_ref"
             && let Some((_, value)) = self.row_value(text(expression, "name"))
@@ -309,6 +381,9 @@ impl<'a> Model<'a> {
 
     fn rewritten(&self, expression: &Value, place: Place<'_>) -> Outcome<Value> {
         let place = place.deeper()?;
+        if !self.visit() {
+            return Err(TOO_LARGE);
+        }
         let kind = text(expression, "kind");
         let name = text(expression, "name");
         let children = items(expression, "children");
@@ -825,6 +900,98 @@ mod tests {
         assert_eq!(filter["values"], json!([null]));
     }
 
+    fn doubling(levels: usize, root: Value, nested: bool) -> Vec<Value> {
+        let mut metrics = vec![json!({"name": "C0", "entity": "ds", "expression": root})];
+        for level in 1..=levels {
+            let previous = json!({"kind": "measure_ref", "name": format!("C{}", level - 1)});
+            let mut body =
+                json!({"kind": "binary", "op": "add", "children": [previous.clone(), previous]});
+            if nested {
+                body = json!({"kind": "agg", "name": "avg", "children": [body]});
+            }
+            metrics.push(json!({"name": format!("C{level}"), "entity": "ds", "expression": body}));
+        }
+        metrics
+    }
+
+    fn counted(mut model: Value, plan: Value) -> (Value, Value, Vec<Value>) {
+        let datasets = datasets(&[]);
+        let tables = related_tables::find(WORKBOOK, &sources(None), &datasets);
+        let mut plan = plan;
+        let mut pages = json!({"pages": []});
+        let warnings = count_once(
+            Compiled {
+                semantic_model: &mut model,
+                render_plan: &mut plan,
+                presentation: &mut pages,
+            },
+            &tables,
+            &datasets,
+            &titles(),
+        );
+        (model, plan, warnings)
+    }
+
+    #[test]
+    fn chained_calculations_are_read_once_per_depth() {
+        let main = json!({"kind": "agg", "name": "sum", "children": [{"kind": "field_ref", "name": "Monto"}]});
+        let mut metrics = doubling(34, main, false);
+        metrics.push(json!({"name": "Meta", "entity": "ds", "expression": {
+            "kind": "agg", "name": "sum", "children": [{"kind": "field_ref", "name": "Meta"}]}}));
+        let model = json!({"metrics": metrics, "entities": [{"name": "ds", "fields": [
+            {"name": "Región", "expression": null},
+            {"name": "Monto", "expression": null},
+            {"name": "Meta", "expression": null},
+        ]}]});
+        let plan = json!({"visuals": [{"name": "chain", "title": "chain", "query": {"from_datasource": "ds",
+        "group_by": [{"kind": "field_ref", "name": "Región"}], "filters": [], "select": [
+            {"alias": "c", "expression": {"kind": "measure_ref", "name": "C34"}},
+            {"alias": "m", "expression": {"kind": "measure_ref", "name": "Meta"}},
+        ]}}]});
+        let (model, plan, warnings) = counted(model, plan);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let metrics = items(&model, "metrics");
+        assert_eq!(metrics.len(), 36);
+        assert_eq!(shape(&metrics[0]["expression"]), "sum(Monto)");
+        assert_eq!(shape(&metrics[34]["expression"]), "add(C33,C33)");
+        assert_eq!(
+            shape(&metrics[35]["expression"]),
+            "sum(fixed(min(Meta),Región (Metas)))"
+        );
+        let query = &plan["visuals"][0]["query"];
+        assert_eq!(shape(&query["select"][0]["expression"]), "C34");
+    }
+
+    #[test]
+    fn a_calculation_beyond_the_output_budget_is_refused() {
+        let related = json!({"kind": "agg", "name": "sum", "children": [{"kind": "field_ref", "name": "Meta"}]});
+        let mut metrics = doubling(13, related, true);
+        let previous = json!({"kind": "measure_ref", "name": "C13"});
+        metrics.push(json!({"name": "Wide", "entity": "ds", "expression": {"kind": "agg", "name": "avg", "children": [
+            {"kind": "func", "name": "f", "children": vec![previous; 5]},
+        ]}}));
+        let model = json!({"metrics": metrics, "entities": [{"name": "ds", "fields": [
+            {"name": "Monto", "expression": null},
+            {"name": "Meta", "expression": null},
+        ]}]});
+        let (model, _, warnings) = counted(model, json!({"visuals": []}));
+        let kept: Vec<_> = items(&model, "metrics")
+            .iter()
+            .map(|metric| text(metric, "name"))
+            .collect();
+        let expected: Vec<_> = (0..=13).map(|level| format!("C{level}")).collect();
+        assert_eq!(kept, expected);
+        assert_eq!(
+            warnings
+                .iter()
+                .map(|warning| text(warning, "message"))
+                .collect::<Vec<_>>(),
+            [
+                "Not migrated from Tableau: a calculation that adds up values of a related table is too large to rewrite (Wide)."
+            ]
+        );
+    }
+
     #[test]
     fn extracts_record_the_table_of_each_column() {
         let recorded = r#"<workbook><datasources><datasource name='ds'><connection class='federated'/><extract enabled='true'><connection class='hyper'><metadata-records><metadata-record class='column'><remote-name>Región</remote-name><local-name>[Región]</local-name><parent-name>[M_1]</parent-name></metadata-record><metadata-record class='column'><remote-name>Región</remote-name><local-name>[Región (Metas)]</local-name><parent-name>[S_2]</parent-name></metadata-record><metadata-record class='column'><remote-name>Meta</remote-name><local-name>[Meta]</local-name><parent-name>[S_2]</parent-name></metadata-record></metadata-records></connection></extract><object-graph><objects><object id='M_1'><properties context=''><relation name='Main' type='table'/></properties></object><object id='S_2'><properties context=''><relation name='Mapper' type='table'/></properties></object></objects><relationships><relationship><expression op='='><expression op='[Región]'/><expression op='[Región (Metas)]'/></expression><first-end-point object-id='M_1'/><second-end-point object-id='S_2'/></relationship></relationships></object-graph></datasource></datasources></workbook>"#;
@@ -856,6 +1023,23 @@ mod tests {
             related(json!({"kind": "files", "root": {"kind": "table", "name": "Metas"}})),
             ["Ventas", "Año"]
         );
+    }
+
+    #[test]
+    fn the_end_with_unique_keys_is_a_related_table() {
+        let (head, tail) = WORKBOOK.split_once("</relationship>").unwrap();
+        let (_, rest) = tail.split_once("</relationship>").unwrap();
+        let one = format!("{head}</relationship>{rest}");
+        let marked = one.replace(
+            "<first-end-point object-id='V_1'",
+            "<first-end-point object-id='V_1' unique-key='true'",
+        );
+        let federation = json!({"kind": "table", "name": "v"});
+        for (workbook, related) in [(one, "Metas"), (marked, "Ventas")] {
+            let source = sources(Some(federation.clone()));
+            let found = related_tables::find(&workbook, &source, &datasets(&[]));
+            assert_eq!(found["ds"][0].name, related);
+        }
     }
 
     #[test]

@@ -171,39 +171,6 @@ priv fn replace_function(mut p: Parser, move args: Vec<Node>) -> Node fails { Fa
     func(mut p, "regexp_replace", [text, pattern, replacement])?
 }
 
-priv fn unknown_guard(mut p: Parser, condition: Node) -> Option<Node> fails { Fail } {
-    if condition.op != "eq" && condition.op != "ne" {
-        let empty = null(mut p)?
-        let source = condition.clone()
-        return .Some(binary(mut p, "eq", move source, move empty)?)
-    }
-    if is_null(condition.children[1]) { return .None }
-    let empty = null(mut p)?
-    let first = exact_copy(condition.children[0])
-    let left = binary(mut p, "eq", move first, empty.clone())?
-    let second = exact_copy(condition.children[1])
-    let right = binary(mut p, "eq", move second, move empty)?
-    .Some(binary(mut p, "or", move left, move right)?)
-}
-
-priv fn iif(mut p: Parser, move args: Vec<Node>) -> Node fails { Fail } {
-    let count = args.len()
-    if count < 3 || count > 4 || args[0].size > GUARDED_CONDITION_NODES { fail .Unsupported }
-    let guard = unknown_guard(mut p, args[0])?
-    let unknown: Option<Node> = if count == 4 { .Some(next(mut args)?) } else { .None }
-    let choice = named(mut p, "conditional", "", move args)?
-    match move guard {
-        .None => choice,
-        .Some(missing) => {
-            let otherwise = match move unknown {
-                .Some(value) => value,
-                .None => null(mut p)?,
-            }
-            conditional(mut p, move missing, move otherwise, move choice)?
-        }
-    }
-}
-
 priv fn date_trunc(mut p: Parser, move args: Vec<Node>) -> Node fails { Fail } {
     let count = args.len()
     if count < 2 || count > 3 { fail .Unsupported }
@@ -263,6 +230,13 @@ priv fn is_scalar(name: str) -> bool {
 }
 
 priv fn function_call(mut p: Parser, function: str, move args: Vec<Node>) -> Node fails { Fail } {
+    if p.is_along {
+        if table_call(function, args) is .Some(call) {
+            args.truncate(call.taken)
+            return window(mut p, call.op, move args)?
+        }
+        if function == "size" || function == "lookup" || function.starts_with("window_") { fail .Unsupported }
+    }
     let count = args.len()
     match function {
         "replace" => return replace_function(mut p, move args)?,
@@ -275,10 +249,24 @@ priv fn function_call(mut p: Parser, function: str, move args: Vec<Node>) -> Nod
             return func(mut p, "substring", [text, start, length])?
         }
         "datetrunc" => return date_trunc(mut p, move args)?,
-        "date" => {
-            if count != 1 || (args[0].kind == "literal" && args[0].data_type == "unknown") { fail .Unsupported }
+        "date" | "datetime" | "dateparse" => {
+            if count != (if function == "dateparse" { 2 } else { 1 }) { fail .Unsupported }
             let value = next(mut args)?
-            return truncated(mut p, move value, "day")?
+            let mode = if function == "dateparse" {
+                let .Some(mask) = args[0].value.as_str() else { fail .DateFormat }
+                let language = dv.pycompat.lower(p.locale.replace("-", "_"))
+                if mask.contains("MMM") && !language.is_empty() && language != "en" && !language.starts_with("en_") { fail .DateFormat }
+                if args[0].kind != "literal" || mask.starts_with("auto") || dv.relative_date.patterns(mask).is_empty() { fail .DateFormat }
+                mask.clone()
+            } else {
+                match dv.pycompat.lower(p.locale.replace("-", "_")) {
+                    "en_us" => "auto_mdy",
+                    "en_gb" | "en_au" | "en_nz" | "en_ie" | "es_es" | "es_ar" | "es_cl" | "fr_fr" | "de_de" | "it_it" | "pt_br" => "auto_dmy",
+                    _ => "auto",
+                }
+            }
+            let format = text_literal(mut p, mode)?
+            return func(mut p, if function == "date" { "parse_date" } else { "parse_datetime" }, [value, format])?
         }
         "zn" => {
             if count != 1 { fail .Unsupported }

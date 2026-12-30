@@ -3,6 +3,13 @@ namespace dv.ast_render_plan
 priv fn build_compiler(move request: Request) -> Compiler fails { Fail } {
     let by_name = std.BTreeMap.new<str, u64>()
     for i in 0..request.worksheets.len() { by_name.insert(request.worksheets[i].name.clone(), i) }
+    let formulas: Vec<Formula> = []
+    let last_formula = std.BTreeMap.new<str, u64>()
+    for calculation in request.calculations {
+        let previous = last_formula.get_cloned(calculation.logical) ?? 0
+        formulas.push(read_formula(calculation, previous))
+        last_formula.insert(calculation.logical.clone(), formulas.len())
+    }
     let sources = [item.name.clone() for item in request.datasources if item.name != "Parameters"]
     let pages = story_pages(request)?
     let parameter_names = std.BTreeSet.new<str>()
@@ -11,6 +18,8 @@ priv fn build_compiler(move request: Request) -> Compiler fails { Fail } {
     Compiler {
         lookups: build_lookups(request)?,
         formats: field_formats(request),
+        formulas,
+        last_formula,
         by_name,
         page_ids: page_ids(request, pages),
         pages,
@@ -111,7 +120,7 @@ priv fn counts_json(request: Request, capabilities: u64) -> std.json.Value {
     ])
 }
 
-priv fn metadata(c: Compiler, capabilities: Vec<Capability>, declared: Vec<DrillPath>, mut work: u64) -> std.json.Value fails { Fail } {
+priv fn metadata(c: Compiler, capabilities: Vec<Capability>, declared: Vec<DrillPath>, contracts: Vec<std.json.Value>) -> std.json.Value fails { Fail } {
     let semantic = object_json([
         ("schema_version", text_json(c.request.source.semantic_schema_version)),
         ("source_schema_version", text_json(c.request.source.schema_version)),
@@ -125,7 +134,7 @@ priv fn metadata(c: Compiler, capabilities: Vec<Capability>, declared: Vec<Drill
     object_json([
         ("source", source_json(c.request.source)),
         ("drill_paths", list_json([path_json(path) for path in declared])),
-        ("navigation_contracts", navigators(c, mut work)?),
+        ("navigation_contracts", list_json(contracts.clone())),
         ("semantic_ir", semantic),
         ("calculated_fields", calculated_fields(c, capabilities)?),
         ("diagnostics", list_json([capability_json(item) for item in capabilities if item.status != "supported"])),
@@ -136,7 +145,7 @@ priv fn metadata(c: Compiler, capabilities: Vec<Capability>, declared: Vec<Drill
 
 priv fn draw_pages(c: Compiler, declared: Vec<DrillPath>, mut work: u64) -> Output fails { Fail } {
     let placed = placed_worksheets(c)?
-    let output = Output { visuals: [], interactions: [], presentation_pages: [], interaction_pages: [], actions: std.BTreeMap.new<u64, Option<str>>(), pages: std.BTreeSet.new<str>() }
+    let output = Output { visuals: [], interactions: [], presentation_pages: [], interaction_pages: [], actions: std.BTreeMap.new<u64, Option<str>>(), pages: std.BTreeSet.new<str>(), lost_navigators: std.BTreeSet.new<str>() }
     let standalone: Vec<u64> = []
     for page in c.pages { output.pages.insert(page.name.clone()) }
     for i in 0..c.request.worksheets.len() {
@@ -156,9 +165,11 @@ pub fn compile(value: std.json.Value) -> std.json.Value fails { Fail } {
     let work: u64 = 0
     let declared = declared_paths(c, mut work)?
     let output = draw_pages(c, declared, mut work)?
+    let navigation = navigators(c, mut work)?
+    output.lost_navigators = navigation.lost.clone()
     let capabilities = read_capabilities(c, output, mut work)?
     let filters = filters_json(output.visuals, mut work)?
-    let described = metadata(c, capabilities, declared, mut work)?
+    let described = metadata(c, capabilities, declared, navigation.contracts)?
     let visuals: Vec<std.json.Value> = []
     for visual in output.visuals { visuals.push(visual_json(visual)?) }
     let out = members()

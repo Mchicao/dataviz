@@ -1,0 +1,282 @@
+namespace dv.service_query
+
+priv const MAX_OPENED: u64 = 32
+priv const ALONG_ROWS: str = "__along_rows"
+priv const ALONG_COLUMN: str = "__along_"
+priv const WHOLE_FRAME: str = "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+priv const INCOMPLETE_CELLS: str = "error('This table calculation needs a value in every cell that it crosses')"
+
+priv struct Placed {
+    place: u64
+    is_desc: bool
+}
+
+priv struct Along {
+    names: Vec<str>
+    select: Vec<Expression>
+    having: Vec<Predicate>
+    sorts: Vec<Placed>
+    orders: Vec<Vec<Placed>>
+}
+
+priv struct AlongScope {
+    along: Vec<u64>
+    every: Vec<u64>
+    dimensions: Vec<Expression>
+}
+
+priv struct AlongSplitter {
+    resolver: Resolver
+    base: str
+    keys: Vec<Expression>
+    inner: Vec<SelectItem>
+}
+
+priv fn along_column(index: u64) -> str { "$ALONG_COLUMN$index" }
+
+priv fn is_along(e: Expression) -> bool { e.kind == "window" && e.op.starts_with("along:") }
+
+priv fn reads_along(e: Expression, model: SemanticModel, depth: u64) -> bool {
+    if is_along(e) { return true }
+    if e.kind == "measure_ref" && depth < MAX_OPENED && find_metric(model, e.name) is .Some(metric) {
+        if reads_along(metric.expression, model, depth + 1) { return true }
+    }
+    for child in e.children {
+        if reads_along(child, model, depth) { return true }
+    }
+    false
+}
+
+priv fn reads_functions(e: Expression) -> bool {
+    if e.kind == "window" && !e.op.is_empty() { return true }
+    for child in e.children {
+        if reads_functions(child) { return true }
+    }
+    false
+}
+
+priv fn is_alike(a: Expression, b: Expression) -> bool {
+    if a.kind != b.kind || a.name != b.name || a.entity != b.entity || a.op != b.op || a.children.len() != b.children.len() || !same_value(a.value, b.value) {
+        return false
+    }
+    for i in 0..a.children.len() {
+        if !is_alike(a.children[i], b.children[i]) { return false }
+    }
+    true
+}
+
+priv fn aggregation_of(e: Expression) -> Option<bool> {
+    if e.kind is "agg" | "lod" | "modify" | "window" | "measure_ref" { return .Some(true) }
+    if e.kind is "field_ref" | "lookup_map" | "set_membership" { return .Some(false) }
+    let found: Option<bool> = .None
+    for child in e.children {
+        if aggregation_of(child) is .Some(next) { found = .Some((found ?? true) && next) }
+    }
+    found
+}
+
+priv fn opened(e: Expression, base: str, model: SemanticModel, depth: u64) -> Expression fails { dv.service_core.ServiceError } {
+    if !reads_along(e, model, depth) { return e.clone() }
+    if e.kind == "measure_ref" {
+        let .Some(metric) = find_metric(model, e.name) else { fail unsupported() }
+        if !metric.entity.is_empty() && metric.entity != base { fail unsupported() }
+        return opened(metric.expression, base, model, depth + 1)?
+    }
+    let children: Vec<Expression> = []
+    for child in e.children { children.push(opened(child, base, model, depth)?) }
+    Expression.with_children(e, move children)
+}
+
+priv fn key_index(mut s: AlongSplitter, e: Expression) -> Option<u64> fails { dv.service_core.ServiceError } {
+    if s.keys.is_empty() || aggregates(e) { return .None }
+    let resolved = resolve(mut s.resolver, e, s.base, 1, false)?
+    for i in 0..s.keys.len() {
+        if is_alike(s.keys[i], resolved) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn inner_column(mut s: AlongSplitter, e: Expression) -> Expression {
+    for i in 0..s.inner.len() {
+        if same_expression(s.inner[i].expression, e) { return Expression.field(along_column(i)) }
+    }
+    let alias = along_column(s.inner.len())
+    s.inner.push(SelectItem { expression: e.clone(), alias: alias.clone() })
+    Expression.field(alias)
+}
+
+priv fn positions_value(items: [u64]) -> std.json.Value { list_value([std.json.Value.from_u64(i) for i in items]) }
+
+priv fn scoped_call(op: str, move children: Vec<Expression>, scope: AlongScope) -> Expression {
+    let value = list_value([positions_value(scope.along), positions_value(scope.every)])
+    Expression { kind: "window", op: op.clone(), value, children }
+}
+
+priv fn whole_total(mut s: AlongSplitter, e: Expression, scope: AlongScope) -> Expression fails { dv.service_core.ServiceError } {
+    if e.children.len() != 1 { fail unsupported() }
+    let body = e.children[0].clone()
+    for _ in 0..MAX_OPENED {
+        if body.kind != "measure_ref" { break }
+        let .Some(metric) = find_metric(s.resolver.model, body.name) else { fail unsupported() }
+        body = metric.expression.clone()
+    }
+    let is_added = body.kind == "agg" && !body.distinct && body.children.len() == 1
+    if is_added && body.name is "sum" | "count" | "min" | "max" {
+        let function = if body.name is "min" | "max" { body.name.clone() } else { "sum" }
+        let value = inner_column(mut s, e.children[0])
+        return scoped_call("$function:*:*", [value], scope)
+    }
+    let children: Vec<Expression> = [e.children[0].clone()]
+    children.append_cloned(scope.dimensions)
+    inner_column(mut s, Expression { kind: "lod", name: "exclude", children })
+}
+
+priv fn scope_of(mut s: AlongSplitter, e: Expression) -> AlongScope fails { dv.service_core.ServiceError } {
+    let parsed: Option<u64> = try std.num.parse_u64(e.op[6..])
+    let count = parsed ?? 0
+    if count == 0 || count >= e.children.len() { fail unsupported() }
+    let scope = AlongScope { along: [], every: [], dimensions: [] }
+    for i in 1..e.children.len() {
+        let .Some(key) = key_index(mut s, e.children[i])? else { fail unsupported() }
+        if i <= count {
+            scope.along.push(key)
+            scope.dimensions.push(e.children[i].clone())
+        } else {
+            scope.every.push(key)
+        }
+    }
+    scope
+}
+
+priv fn layered(mut s: AlongSplitter, e: Expression, scope: Option<AlongScope>) -> Expression fails { dv.service_core.ServiceError } {
+    if is_along(e) {
+        if scope.is_some() { fail unsupported() }
+        let own = scope_of(mut s, e)?
+        return layered(mut s, e.children[0], .Some(own))?
+    }
+    if e.kind == "window" && !e.op.is_empty() && scope is .Some(own) {
+        if e.op == "total" { return whole_total(mut s, e, own)? }
+        let inputs: Vec<Expression> = []
+        for child in e.children { inputs.push(layered(mut s, child, scope)?) }
+        return scoped_call(e.op, move inputs, own)
+    }
+    if !reads_functions(e) {
+        if e.kind is "literal" | "parameter_ref" { return e.clone() }
+        if key_index(mut s, e)? is .Some(key) { return Expression.field(along_column(key)) }
+        if aggregation_of(e) is .Some(is_aggregated) && is_aggregated { return inner_column(mut s, e) }
+    }
+    if e.children.is_empty() || e.kind is "agg" | "lod" | "modify" | "window" { fail unsupported() }
+    let children: Vec<Expression> = []
+    for child in e.children { children.push(layered(mut s, child, scope)?) }
+    Expression.with_children(e, move children)
+}
+
+priv fn sorted_key(mut s: AlongSplitter, e: Expression) -> Option<u64> fails { dv.service_core.ServiceError } {
+    let is_listed = e.kind == "agg" && e.name == "min" && !e.children.is_empty() && e.children[0].kind == "conditional"
+    let is_total = e.kind == "lod" && e.name == "exclude"
+    if !is_listed && !is_total { return .None }
+    let resolved = resolve(mut s.resolver, e, s.base, 1, false)?
+    let fields = field_names(resolved)
+    let found: Vec<u64> = []
+    for i in 0..s.keys.len() {
+        let key = s.keys[i].clone()
+        let matches = key.kind == "field_ref" && listed_in(fields, key.name)
+        if is_total {
+            matches = true
+            for j in 1..resolved.children.len() {
+                if is_alike(key, resolved.children[j]) { matches = false }
+            }
+        }
+        if matches { found.push(i) }
+    }
+    if found.len() == 1 { .Some(found[0]) } else { .None }
+}
+
+priv fn split_predicates(mut s: AlongSplitter, given: [Predicate], mut early: Vec<Predicate>, mut late: Vec<Predicate>) fails { dv.service_core.ServiceError } {
+    for p in given {
+        if !reads_along(p.expression, s.resolver.model, 0) {
+            early.push(p.clone())
+            continue
+        }
+        let e = opened(p.expression, s.base, s.resolver.model, 0)?
+        late.push(Predicate { op: p.op.clone(), expression: layered(mut s, e, .None)?, values: p.values.clone(), context: p.context })
+    }
+}
+
+priv fn column_place(e: Expression) -> Option<u64> {
+    if e.kind != "field_ref" || !e.name.starts_with(ALONG_COLUMN) { return .None }
+    let place: Option<u64> = try std.num.parse_u64(e.name[ALONG_COLUMN.len()..])
+    place
+}
+
+priv fn reads_any_along(model: SemanticModel, q: QuerySpec) -> bool {
+    for item in q.select {
+        if reads_along(item.expression, model, 0) { return true }
+    }
+    for p in q.filters {
+        if reads_along(p.expression, model, 0) { return true }
+    }
+    for p in q.selections {
+        if reads_along(p.expression, model, 0) { return true }
+    }
+    false
+}
+
+priv fn split_along(model: SemanticModel, mut q: QuerySpec, now: std.time.Timestamp) -> Option<Along> fails { dv.service_core.ServiceError } {
+    if !reads_any_along(model, q) { return .None }
+    if !q.facts.is_empty() || q.omit_blank_rows || q.blanks_as_zero { fail unsupported() }
+    q.sort_by_outputs()
+    check_sort_names(model, q)?
+    let names = output_names(q)?
+    let resolver = Resolver { model: model.clone(), parameters: q.parameters.clone(), now, budget: MAX_NODES }
+    let s = AlongSplitter { resolver, base: q.from_datasource.clone(), keys: [], inner: [] }
+    for i in 0..q.group_by.len() {
+        s.keys.push(resolve(mut s.resolver, q.group_by[i], s.base, 1, false)?)
+        s.inner.push(SelectItem { expression: q.group_by[i].clone(), alias: along_column(i) })
+    }
+    let select: Vec<Expression> = []
+    for item in q.select {
+        let e = opened(item.expression, s.base, model, 0)?
+        if reads_functions(e) {
+            select.push(layered(mut s, e, .None)?)
+        } else if key_index(mut s, e)? is .Some(key) {
+            select.push(Expression.field(along_column(key)))
+        } else {
+            select.push(inner_column(mut s, e))
+        }
+    }
+    let having: Vec<Predicate> = []
+    let filters: Vec<Predicate> = []
+    let selections: Vec<Predicate> = []
+    split_predicates(mut s, q.filters, mut filters, mut having)?
+    split_predicates(mut s, q.selections, mut selections, mut having)?
+    let sorts: Vec<Placed> = []
+    let orders: Vec<Vec<Placed>> = [[] for _ in q.group_by]
+    let pending: Vec<Placed> = []
+    for key in q.sort_by {
+        let index = sorted_column(key, names)?
+        let is_desc = key.direction == "desc"
+        sorts.push(Placed { place: index, is_desc })
+        let .Some(place) = column_place(select[index]) else { continue }
+        if place < orders.len() {
+            orders[place].append_cloned(pending)
+            orders[place].push(Placed { place, is_desc })
+            pending = []
+        } else if sorted_key(mut s, q.select[index].expression)? is .Some(owner) {
+            orders[owner].push(Placed { place, is_desc })
+        } else {
+            pending.push(Placed { place, is_desc })
+        }
+    }
+    if orders.len() == 1 { orders[0].append_cloned(pending) }
+    for i in 0..orders.len() {
+        let is_ordered = false
+        for placed in orders[i] { is_ordered = is_ordered || placed.place == i }
+        if !is_ordered { orders[i].push(Placed { place: i, is_desc: false }) }
+    }
+    q.select = s.inner.clone()
+    q.filters = filters
+    q.selections = selections
+    q.sort_by = []
+    .Some(Along { names, select, having, sorts, orders })
+}

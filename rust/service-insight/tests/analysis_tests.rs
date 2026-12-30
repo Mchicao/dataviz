@@ -9,8 +9,8 @@ use dataviz_service_core::{
 use dataviz_service_insight::{
     AnalysisRepository, AnalysisService, ArtifactAnalysisRepository, ArtifactSourceObservations,
     AuthoringStore, AuthorizationPort, BatchQueryExecutor, DatasetResult, FreshnessStatus,
-    QuerySpec, ResourceRef, SOURCE_VALIDITY_SECONDS, SourceObservation, VersionRecord,
-    analysis::advanced, analysis_checksum, evaluate_freshness,
+    QueryPlanner, QueryPolicy, QuerySpec, ResourceRef, SOURCE_VALIDITY_SECONDS, SourceObservation,
+    VersionRecord, analysis::advanced, analysis_checksum, evaluate_freshness,
 };
 use serde_json::{Map, Value, json};
 
@@ -82,9 +82,9 @@ struct TestStore {
 
 #[async_trait]
 impl AuthoringStore for TestStore {
-    async fn get_authoring_state(
+    async fn get_authoring_head(
         &self,
-        _tenant_id: &str,
+        _principal: &Principal,
         _project_id: &str,
     ) -> ServiceResult<Map<String, Value>> {
         let mut head = Map::new();
@@ -93,9 +93,7 @@ impl AuthoringStore for TestStore {
             "semantic".to_owned(),
             json!({"name": "Orders", "entities": []}),
         );
-        let mut state = Map::new();
-        state.insert("head".to_owned(), Value::Object(head));
-        Ok(state)
+        Ok(head)
     }
 
     async fn get_version(
@@ -515,4 +513,16 @@ fn context_filters_survive_a_query_round_trip() {
     let fingerprint = |query| dataviz_service_insight::query_fingerprint(query).unwrap();
     assert_ne!(fingerprint(&marked), fingerprint(&normal));
     assert!(read(json!("true")).is_err());
+}
+
+#[test]
+fn planner_applies_max_limit_when_query_and_default_limits_are_omitted() {
+    let planner = QueryPlanner::new(QueryPolicy {
+        max_limit: Some(250),
+        default_limit: None,
+        ..QueryPolicy::default()
+    });
+    let planned = planner.plan(&sum_query()).unwrap();
+    assert_eq!(planned.query.limit, Some(250));
+    assert_eq!(planned.applied, vec!["max_limit applied: 250"]);
 }

@@ -1,0 +1,106 @@
+namespace dv.tableau_importer
+
+priv const MAX_REFERENCE_LINES: u64 = 64
+priv const MAX_CONSTANT_TEXT: u64 = 64
+
+priv struct LinePaint {
+    color: str
+    pattern: str
+    visibility: str
+    size: str
+}
+
+priv fn is_computed(formula: str) -> bool {
+    match formula {
+        "average" | "constant" | "max" | "median" | "min" | "sum" | "total" => true,
+        _ => false,
+    }
+}
+
+priv fn is_target_line(d: dv.tableau_parser.xml.Document, line: u64) -> bool {
+    let scope = attribute(d, line, "scope")
+    scope.is_empty() || scope == "per-cell"
+}
+
+priv fn paint_line(d: dv.tableau_parser.xml.Document, node: u64, id: str, mut paint: LinePaint) {
+    let .Some(style) = child(d, node, "style") else { return }
+    for rule in elements(d, style, "style-rule") {
+        if attribute(d, rule, "element") != "refline" { continue }
+        for format in elements(d, rule, "format") {
+            let own = attribute(d, format, "id")
+            if !own.is_empty() && own != id { continue }
+            let value = dv.tableau_parser.trim(attribute(d, format, "value"))
+            match attribute(d, format, "attr") {
+                "stroke-color" => paint.color = value.clone(),
+                "line-pattern" | "line-pattern-only" => paint.pattern = value.clone(),
+                "line-visibility" => paint.visibility = value.clone(),
+                "stroke-size" => paint.size = value.clone(),
+                _ => (),
+            }
+        }
+    }
+}
+
+priv fn line_label(d: dv.tableau_parser.xml.Document, line: u64, formula: str) -> str {
+    match attribute(d, line, "label-type") {
+        "automatic" => if formula == "constant" { "<Value>" } else { "<Computation>" },
+        "computation" => "<Computation>",
+        "value" => "<Value>",
+        "custom" => dv.tableau_parser.trim(attribute(d, line, "label")),
+        _ => "",
+    }
+}
+
+priv fn is_band_line(d: dv.tableau_parser.xml.Document, line: u64, formula: str) -> bool {
+    says(d, line, "percentage-bands", "true") || !elements(d, line, "reference-line-value").is_empty() || !is_computed(formula)
+}
+
+priv fn read_reference_line(d: dv.tableau_parser.xml.Document, mut s: State, table: u64, pane: u64, line: u64, sheet: Sheet) -> Attributes {
+    let out = attributes()
+    let formula = std.text.ascii_lower_str(attribute(d, line, "formula"))
+    let is_band = is_band_line(d, line, formula)
+    if !attribute(d, line, "boxplot-whisker-type").is_empty() { put(mut out, "boxplot", bool_json(true)) }
+    if is_band { put(mut out, "band", bool_json(true)) }
+    if !attribute(d, line, "paired-id").is_empty() { put(mut out, "paired", bool_json(true)) }
+    if !is_band { put(mut out, "formula", text_json(formula)) }
+    put(mut out, "scope", text_json(match attribute(d, line, "scope") {
+        "per-table" => "table",
+        "per-pane" => "pane",
+        _ => "cell",
+    }))
+    let axis = short_pills(sheet_fields(mut s, sheet, attribute(d, line, "axis-column")))
+    if !axis.is_empty() { put(mut out, "axis", text_json(axis[axis.len() - 1])) }
+    let column = attribute(d, line, "value-column")
+    if column.starts_with("[Parameters].") {
+        let parameter = column[13..].clone()
+        if parameter.len() <= MAX_LAYER_TEXT { put(mut out, "parameter", text_json(parameter)) }
+    } else {
+        let value = short_pills(sheet_fields(mut s, sheet, column))
+        if !value.is_empty() { put(mut out, "value", text_json(value[value.len() - 1])) }
+    }
+    let constant = dv.tableau_parser.trim(attribute(d, line, "value"))
+    if formula == "constant" && !constant.is_empty() && constant.len() <= MAX_CONSTANT_TEXT { put(mut out, "constant", if rust_float(constant) is .Some(number) { dv.tableau_parser.float_json(number) } else { text_json(constant) }) }
+    let label = line_label(d, line, formula)
+    if !label.is_empty() && label.len() <= MAX_LAYER_TEXT { put(mut out, "label", text_json(label)) }
+    let paint = LinePaint { color: "", pattern: "", visibility: "", size: "" }
+    let id = attribute(d, line, "id")
+    paint_line(d, table, id, mut paint)
+    paint_line(d, pane, id, mut paint)
+    let color = hex_color(paint.color)
+    if paint.size == "0" || paint.visibility == "off" || (color.is_none() && paint.color.starts_with("#")) { put(mut out, "hidden", bool_json(true)) }
+    if color is .Some(shown) { put(mut out, "color", text_json(shown)) }
+    if paint.pattern == "dashed" || paint.pattern == "dotted" { put(mut out, "style", text_json(paint.pattern)) }
+    out
+}
+
+priv fn sheet_reference_lines(d: dv.tableau_parser.xml.Document, mut s: State, table: u64, sheet: Sheet) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(panes) = child(d, table, "panes") else { return out }
+    for pane in d.child_elements(panes) {
+        for line in elements(d, pane, "reference-line") {
+            if out.len() == MAX_REFERENCE_LINES { out.push(object(attributes())) }
+            if out.len() < MAX_REFERENCE_LINES { out.push(object(read_reference_line(d, mut s, table, pane, line, sheet))) }
+        }
+    }
+    out
+}

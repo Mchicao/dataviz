@@ -69,6 +69,51 @@ test "placeholders and empty values stay" {
     assert safe("token=environment.a1")? == "token=[REDACTED]"
 }
 
+test "redaction is idempotent without allowing secrets around the placeholder" {
+    let raw_cases: Vec<(str, str)> = [
+        ("https://example.invalid/?token=fake-query-value&keep=1", "https://example.invalid/?token=[REDACTED]&keep=1"),
+        ("[token=fake-query-value]", "[token=[REDACTED]]"),
+        ("password=\"hunter2\"", "password=[REDACTED]"),
+        ("token=\"secret123\"", "token=\"[REDACTED]\""),
+        ("Server=db;Password=s3cret;User Id=bob", "Server=db;Password=[REDACTED];User Id=[REDACTED]"),
+        ("Authorization: Bearer abcdefgh12345", "Authorization: Bearer [REDACTED]"),
+        ("Authorization: Basic ZXhhbXBsZQ==", "Authorization: Basic [REDACTED]"),
+        ("Authorization: Digest username=\"example\", response=\"sample\"", "Authorization: Digest [REDACTED]"),
+        ("https://user:pass@example.invalid/data", "https://[REDACTED]@example.invalid/data"),
+    ]
+    for (raw, expected) in raw_cases {
+        let first = sanitize(raw, "src", rules()?)
+        assert first.text == expected
+        assert first.report.redactions > 0
+        let second = sanitize(first.text, "src", rules()?)
+        assert second.text == first.text
+        assert second.report.redactions == 0
+        assert second.report.findings.is_empty()
+    }
+    let secret_cases: Vec<(str, str)> = [
+        ("token=[REDACTED]real", "token=[REDACTED]"),
+        ("token=pre[REDACTED]", "token=[REDACTED]"),
+        ("token=pre[REDACTED]post", "token=[REDACTED]"),
+        ("[token=[REDACTED]real]", "[token=[REDACTED]]"),
+        ("token=[redacted]", "token=[REDACTED]]"),
+        ("token=[REDACTED", "token=[REDACTED]"),
+        ("token=\"[REDACTED]real\"", "token=\"[REDACTED]\""),
+        ("token=\"pre[REDACTED]\"", "token=\"[REDACTED]\""),
+        ("password=\"[REDACTED]real\"", "password=[REDACTED]"),
+        ("Server=db;Pwd=[REDACTED]real", "Server=db;Pwd=[REDACTED]"),
+        ("Authorization: Digest [REDACTED]real", "Authorization: Digest [REDACTED]"),
+    ]
+    for (input, expected) in secret_cases {
+        let first = sanitize(input, "src", rules()?)
+        assert first.text == expected
+        assert first.report.redactions == 1
+        assert first.report.findings.len() == 1
+        let second = sanitize(first.text, "src", rules()?)
+        assert second.text == first.text
+        assert second.report.redactions == 0
+    }
+}
+
 test "a quoted value must close on its own line" {
     assert safe("password='abc\ndef'")? == "password=[REDACTED]\ndef'"
     assert redactions("password='abc\ndef'")? == 1

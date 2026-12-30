@@ -7,6 +7,7 @@ priv struct Bindings {
     pills: Vec<Listed>
     listed: Vec<str>
     totals: Vec<Listed>
+    alongs: Alongs
     has_every_row: bool
     unavailable: Option<str>
 }
@@ -53,13 +54,13 @@ priv fn bind(mut bindings: Bindings, role: str, field: str, reference: str, aggr
     add_role(mut bindings.roles, role, alias)
 }
 
-priv fn share_totals(c: Compiler, attrs: Py, filters: Vec<u64>) -> Vec<Listed> fails { Fail } {
+priv fn share_totals(c: Compiler, attrs: Py, filters: Vec<u64>, alongs: Alongs) -> Vec<Listed> fails { Fail } {
     let out: Vec<Listed> = []
     for index in filters {
         let filter = c.request.filters[index].clone()
         if !(filter.top_n is .Absent) { return [] }
         let is_chosen = is_set(filter.attrs, "operator") || is_set(filter.attrs, "manual_reason")
-        if is_chosen && is_aggregate_filter(filter)? { return [] }
+        if listed_for(alongs.measures, filter.name).is_none() && is_chosen && is_aggregate_filter(filter)? { return [] }
     }
     for total in items_at(attr(attrs, "panes"), "totals") {
         out.push(Listed { pill: text_or(total, "pill")?, reference: text_or(total, "measure")? })
@@ -76,14 +77,32 @@ priv fn total_of(c: Compiler, totals: Vec<Listed>, pill: str, datasource: Option
     .None
 }
 
+priv fn is_attribute(pill: str) -> bool {
+    let prefixes = pill_prefixes(pill)
+    !prefixes.is_empty() && prefixes[0] == "attr"
+}
+
+priv fn is_grouped(bindings: Bindings, reference: str) -> bool {
+    let .Some(projection) = bindings.projections.get_cloned(reference) else { return false }
+    projection.operation.is_none()
+}
+
 priv fn bind_pill(c: Compiler, mut bindings: Bindings, role: str, pill: str, reference: str, datasource: Option<str>, forecast: bool) fails { Fail } {
     if total_of(c, bindings.totals, pill, datasource) is .Some(total) {
         bind(mut bindings, role, pill, total, .None, forecast)?
         return
     }
+    if !forecast {
+        if listed_for(bindings.alongs.measures, pill) is .Some(measure) {
+            bind(mut bindings, role, pill, measure, .None, forecast)?
+            return
+        }
+        if listed_for(bindings.alongs.refused, pill).is_some() { return }
+    }
     let bound = reference.clone()
     let aggregation: Option<str> = .None
     let metric = strip_prefix(reference, "measure:") ?? ""
+    if reference.starts_with("field:") && is_attribute(pill) && !is_grouped(bindings, reference) { refuse(mut bindings, PILL_AGGREGATION) }
     match read_pill(c, pill, reference, forecast) {
         .Own => (),
         .Aggregated(operation) => { aggregation = .Some(operation.clone()) }
@@ -106,13 +125,18 @@ priv fn bind_measures(c: Compiler, mut bindings: Bindings, role: str, measures: 
 
 priv fn names_measures(c: Compiler, index: u64) -> bool { c.request.filters[index].logical == "Measure Names" }
 
-priv fn measure_names_pills(c: Compiler, filter: SourceFilter, datasource: Option<str>) -> Vec<Listed> fails { Fail } {
+priv fn measure_names_pills(c: Compiler, filter: SourceFilter, datasource: Option<str>, alongs: Alongs) -> Vec<Listed> fails { Fail } {
     if filter.logical != "Measure Names" { return [] }
     let operator = text_or(filter.attrs, "operator")?
     if operator != "eq" && operator != "in" { return [] }
     let pills: Vec<Listed> = []
     for value in items_at(filter.attrs, "values") {
         let pill = text_of(value)?
+        if listed_for(alongs.refused, pill).is_some() { continue }
+        if listed_for(alongs.measures, pill) is .Some(measure) {
+            pills.push(Listed { pill, reference: measure })
+            continue
+        }
         let name = lookup_field(c.lookups, datasource, logical(pill))
         let reference = neutral_ref(c, name, datasource)
         let is_measure = reference.starts_with("measure:")
@@ -192,11 +216,20 @@ priv fn is_local(pill: str, datasource: Option<str>) -> bool {
     datasource == .Some(found.source.clone())
 }
 
-priv fn listed_measures(c: Compiler, attrs: Py, filters: Vec<u64>, datasource: Option<str>, mut work: u64) -> Vec<Listed> fails { Fail } {
+priv fn listed_measures(
+    c: Compiler, attrs: Py, filters: Vec<u64>, datasource: Option<str>, alongs: Alongs, mut work: u64,
+) -> Vec<Listed> fails { Fail } {
     let placed = placed_pills(c, attrs, filters)?
     let measures: Vec<Repeated> = []
     let positions = std.BTreeMap.new<str, u64>()
     for pill in texts_at(attrs, "measure_values")? {
+        if listed_for(alongs.refused, pill).is_some() { continue }
+        if listed_for(alongs.measures, pill) is .Some(measure) {
+            if placed.contains(instance(pill)) { continue }
+            spend(mut work, measures.len() + 1)?
+            measures.push(Repeated { reference: measure, pills: [pill.clone()] })
+            continue
+        }
         let name = lookup_field(c.lookups, datasource, logical(pill))
         let reference = neutral_ref(c, name, datasource)
         let is_measure = reference.starts_with("measure:")
@@ -263,23 +296,25 @@ priv fn blend_reason(c: Compiler, attrs: Py, filters: Vec<u64>, datasource: Opti
 }
 
 priv fn read_bindings(c: Compiler, attrs: Py, filters: Vec<u64>, datasource: Option<str>, forecast: bool, mut work: u64) -> Bindings fails { Fail } {
+    let alongs = read_alongs(c, attrs, datasource)?
     let bindings = Bindings {
         roles: [],
         projections: std.BTreeMap.new<str, Projection>(),
         fixed: [],
         pills: [],
         listed: [],
-        totals: share_totals(c, attrs, filters)?,
+        totals: share_totals(c, attrs, filters, alongs)?,
+        alongs: move alongs,
         has_every_row: is_set(attrs, "disaggregated"),
         unavailable: blend_reason(c, attrs, filters, datasource)?,
     }
     let lists_all = lists_every_measure(c, attrs, filters)
     let measures: Vec<Listed> = []
     if lists_all {
-        measures = listed_measures(c, attrs, filters, datasource, mut work)?
+        measures = listed_measures(c, attrs, filters, datasource, bindings.alongs, mut work)?
     } else {
         for index in filters {
-            for listed in measure_names_pills(c, c.request.filters[index], datasource)? { measures.push(listed.clone()) }
+            for listed in measure_names_pills(c, c.request.filters[index], datasource, bindings.alongs)? { measures.push(listed.clone()) }
         }
     }
     let order = hand_order(attrs)?
@@ -314,6 +349,16 @@ priv fn read_bindings(c: Compiler, attrs: Py, filters: Vec<u64>, datasource: Opt
     if !value_axis.is_empty() && !is_encoded { bind_measures(c, mut bindings, value_axis, measures, datasource, forecast, mut work)? }
     let is_bound = is_text || is_encoded || !value_axis.is_empty()
     let is_lost = !lists_all && measures.is_empty() && shows_measure_values(attrs)? && !has_measure(bindings.roles)
+    if !bindings.alongs.refused.is_empty() {
+        let blocked = !has_measure(bindings.roles)
+        for index in filters {
+            if listed_for(bindings.alongs.refused, c.request.filters[index].name).is_some() { blocked = true }
+        }
+        if blocked {
+            let reason = bindings.alongs.refused[0].reference.clone()
+            refuse(mut bindings, reason)
+        }
+    }
     if is_lost || (lists_all && (measures.is_empty() || !is_bound)) { refuse(mut bindings, LISTED_MEASURES) }
     bindings
 }

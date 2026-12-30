@@ -1,4 +1,4 @@
-mod json;
+use dataviz_json::ordered as json;
 mod rubric;
 
 use json::{JVal, Limits, parse, write_jval};

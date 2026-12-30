@@ -1,0 +1,138 @@
+namespace dv.service_query_check
+
+priv const TAG_MODEL: str = "{'entities':[{'name':'fact','fields':[{'name':'k'},{'name':'amount'}]},{'name':'tags','fields':[{'name':'k'},{'name':'label'}]}],'relationships':[{'from_entity':'fact','to_entity':'tags','from_fields':['k'],'to_fields':['k'],'cardinality':'many_to_many','cross_filter':'both'}]}"
+
+priv const CHAIN_MODEL: str = "{'entities':[{'name':'orders','fields':[{'name':'id'},{'name':'region_id'},{'name':'amount'}]},{'name':'regions','fields':[{'name':'id'},{'name':'name'},{'name':'country_id'}]},{'name':'countries','fields':[{'name':'id'},{'name':'name'}]}],'relationships':[{'from_entity':'orders','to_entity':'regions','from_fields':['region_id'],'to_fields':['id']},{'from_entity':'regions','to_entity':'countries','from_fields':['country_id'],'to_fields':['id']}]}"
+
+priv fn by_tag(label: str) -> dv.service_query.QuerySpec fails { dv.service_core.ServiceError } {
+    let filter = if label.is_empty() { "" } else { ",'filters':[{'op':'eq','expression':${field("tags", "label")},'values':['$label']}]" }
+    spec("{'from_datasource':'fact','group_by':[${col("k")}],'select':[${picked("k", col("k"))},${picked("total", agg("sum", col("amount")))},${picked("n", agg("count", col("amount")))}],'sort_by':[{'expression':${col("k")},'direction':'asc'}]$filter}")?
+}
+
+priv fn many_to_many(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let fact = stored(root, "fact", "{'name':'fact','columns':['k','amount'],'rows':[{'k':1,'amount':10},{'k':1,'amount':20},{'k':2,'amount':30},{'k':null,'amount':40}]}")?
+    let tags = stored(root, "tags", "{'name':'tags','columns':['k','label'],'rows':[{'k':1,'label':'a'},{'k':1,'label':'a'},{'k':2,'label':'b'},{'k':null,'label':'a'}]}")?
+    let snapshots: Vec<dv.service_query.PreparedSnapshot> = [fact, tags]
+    let listed = spec("{'from_datasource':'fact','select':[${picked("k", col("k"))},${picked("amount", col("amount"))}],'sort_by':[{'expression':${col("amount")},'direction':'asc'}],'filters':[{'op':'eq','expression':${field("tags", "label")},'values':['a']}]}")?
+    expect_rows("a many-to-many filter keeps one row per fact", try ask(root, 50, 1, canned(TAG_MODEL, snapshots.clone()), listed), "[{'k':1,'amount':10},{'k':1,'amount':20}]")
+    let cases: Vec<(str, str)> = [("a", "[{'k':1,'total':30,'n':2}]"), ("b", "[{'k':2,'total':30,'n':1}]"), ("z", "[]"), ("", "[{'k':1,'total':30,'n':2},{'k':2,'total':30,'n':1},{'k':null,'total':40,'n':1}]")]
+    for (label, wanted) in cases {
+        let q = by_tag(label)?
+        expect_rows("facts grouped by their tag [$label]", try ask(root, 50, 1, canned(TAG_MODEL, snapshots), q), wanted)
+    }
+    let refused = spec("{'from_datasource':'fact','select':[${picked("k", col("k"))},${picked("label", field("tags", "label"))}]}")?
+    expect_error("a many-to-many column cannot be selected", try ask(root, 50, 1, canned(TAG_MODEL, snapshots.clone()), refused), 422, "UNSUPPORTED_QUERY", "")
+    let policy = TAG_MODEL.replace("'relationships':[", "'rls_intents':[{'entity':'tags','roles':['owners'],'expression':${bin("eq", col("label"), lit("'a'"))}}],'relationships':[")
+    let every = by_tag("")?
+    expect_rows("a policy on a many-to-many table hides facts without a visible tag", try ask(root, 50, 1, canned(policy, snapshots.clone()), every), "[{'k':1,'total':30,'n':2}]")
+    let tagged = spec("{'from_datasource':'tags','select':[${picked("label", col("label"))}],'sort_by':[{'expression':${col("label")},'direction':'asc'}],'filters':[{'op':'gte','expression':${field("fact", "amount")},'values':[10]}]}")?
+    expect_rows("the many side filters its tags without repeating them", try ask(root, 50, 1, canned(TAG_MODEL, snapshots.clone()), tagged.clone()), "[{'label':'a'},{'label':'a'},{'label':'b'}]")
+    let unique = TAG_MODEL.replace("'cardinality':'many_to_many'", "'cardinality':'many_to_one'")
+    expect_error("a repeated key on the one side is refused", try ask(root, 50, 1, canned(unique, snapshots), tagged), 500, "RUNTIME_MATERIALIZATION_ERROR", "Duplicate key violates one-side relationship uniqueness.")
+}
+
+priv fn labels_above(clause: str, least: str) -> dv.service_query.QuerySpec fails { dv.service_core.ServiceError } {
+    spec("{'from_datasource':'tags','select':[${picked("label", col("label"))}],'sort_by':[{'expression':${col("label")},'direction':'asc'}],'$clause':[{'op':'gte','expression':${field("fact", "amount")},'values':[$least]}]}")?
+}
+
+priv fn one_way_many_to_many(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let fact_rows = "{'name':'fact','columns':['k','amount'],'rows':[{'k':1,'amount':10},{'k':1,'amount':20},{'k':2,'amount':30},{'k':null,'amount':40}]}"
+    let tag_rows = "{'name':'tags','columns':['k','label'],'rows':[{'k':1,'label':'a'},{'k':1,'label':'a'},{'k':2,'label':'b'},{'k':null,'label':'c'}]}"
+    let snapshots: Vec<dv.service_query.PreparedSnapshot> = [stored(root, "fact", fact_rows)?, stored(root, "tags", tag_rows)?]
+    let one_way = TAG_MODEL.replace("'cross_filter':'both'", "'cross_filter':'single'")
+    let undirected = TAG_MODEL.replace(",'cross_filter':'both'", "")
+    let every = "[{'label':'a'},{'label':'a'},{'label':'b'},{'label':'c'}]"
+    let second = "[{'label':'b'}]"
+    let amounts = spec("{'from_datasource':'fact','select':[${picked("amount", col("amount"))}],'sort_by':[{'expression':${col("amount")},'direction':'asc'}],'filters':[{'op':'eq','expression':${field("tags", "label")},'values':['a']}]}")?
+    let cases: Vec<(str, str, str)> = [("single", one_way.clone(), every), ("both", TAG_MODEL.clone(), second.clone()), ("no direction", undirected, second.clone())]
+    for (direction, model, wanted) in cases {
+        let inputs = canned(model, snapshots)
+        for clause in ["filters", "selections"] {
+            let q = labels_above(clause, "30")?
+            let held_rows = held("fact", fact_rows)?
+            held_rows.insert("tags", table(tag_rows, "tags")?)
+            let memory = provide { dv.service_query.VisualQueryRunner.Memory(model_of(model)?, held_rows, no_parameters(), limits(50)) } {
+                try dv.service_query.VisualQueryRunner.execute_visual(q)
+            }
+            expect_rows("$clause from the filtered table in memory [$direction]", memory, wanted)
+            expect_rows("$clause from the filtered table [$direction]", try ask(root, 50, 1, inputs, q), wanted)
+        }
+        expect_rows("a filter reaches the filtered table [$direction]", try ask(root, 50, 1, inputs, amounts), "[{'amount':10},{'amount':20}]")
+    }
+    let policy = "'rls_intents':[{'entity':'fact','roles':['owners'],'expression':${bin("eq", col("amount"), lit("30"))}}],'relationships':["
+    let guarded_cases: Vec<(str, str, str)> = [(one_way.clone(), "10", second.clone()), (one_way.clone(), "99", second.clone()), (TAG_MODEL.clone(), "10", second.clone()), (TAG_MODEL.clone(), "99", "[]")]
+    for (model, least, wanted) in guarded_cases {
+        let guarded = model.replace("'relationships':[", policy)
+        let q = labels_above("filters", least)?
+        expect_rows("a policy still crosses a many-to-many relationship [$least]", try ask(root, 50, 1, canned(guarded, snapshots), q), wanted)
+    }
+    let tagged = one_way.replace("'relationships':[", "'rls_intents':[{'entity':'tags','roles':['owners'],'expression':${bin("eq", col("label"), lit("'b'"))}}],'relationships':[")
+    expect_rows("a filter cannot widen a policy on its table", try ask(root, 50, 1, canned(tagged, snapshots.clone()), amounts), "[]")
+    let unknown = labels_above("filters", "30")?
+    unknown.filters[0].expression.name = "missing"
+    expect_error("an unknown field is not ignored", try ask(root, 50, 1, canned(one_way, snapshots), unknown), 400, "BAD_REQUEST", "missing")
+}
+
+priv fn two_hop_chain(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let orders = stored(root, "orders", "{'name':'orders','columns':['id','region_id','amount'],'rows':[{'id':1,'region_id':10,'amount':10},{'id':2,'region_id':10,'amount':20},{'id':3,'region_id':20,'amount':30},{'id':4,'region_id':30,'amount':40},{'id':5,'region_id':null,'amount':50}]}")?
+    let regions = stored(root, "regions", "{'name':'regions','columns':['id','name','country_id'],'rows':[{'id':10,'name':'North','country_id':100},{'id':20,'name':'South','country_id':999}]}")?
+    let countries = stored(root, "countries", "{'name':'countries','columns':['id','name'],'rows':[{'id':100,'name':'West'}]}")?
+    let snapshots: Vec<dv.service_query.PreparedSnapshot> = [orders, regions, countries]
+    let country = field("countries", "name")
+    let zone = field("regions", "name")
+    let grouped = "{'from_datasource':'orders','group_by':[$country,$zone],'select':[${picked("country", country)},${picked("region", zone)},${picked("total", agg("sum", field("orders", "amount")))}],'sort_by':[{'expression':${col("country")},'direction':'asc'},{'expression':${col("region")},'direction':'asc'}]}"
+    let detail = "{'from_datasource':'orders','select':[${picked("id", field("orders", "id"))},${picked("region", zone)},${picked("country", country)}],'sort_by':[{'expression':${col("id")},'direction':'asc'}]}"
+    let west = "[{'id':1,'region':'North','country':'West'},{'id':2,'region':'North','country':'West'}]"
+    let filtered = detail.replace("'sort_by':", "'filters':[{'op':'eq','expression':$country,'values':['West']}],'sort_by':")
+    let guarded = CHAIN_MODEL.replace("'relationships':[", "'rls_intents':[{'entity':'countries','roles':['owners'],'expression':${bin("eq", col("name"), lit("'West'"))}}],'relationships':[")
+    let cases: Vec<(str, str, str)> = [
+        (CHAIN_MODEL, "[{'country':'West','region':'North','total':30},{'country':null,'region':'South','total':30},{'country':null,'region':null,'total':90}]",
+            "[{'id':1,'region':'North','country':'West'},{'id':2,'region':'North','country':'West'},{'id':3,'region':'South','country':null},{'id':4,'region':null,'country':null},{'id':5,'region':null,'country':null}]"),
+        (guarded, "[{'country':'West','region':'North','total':30}]", west.clone())
+    ]
+    for (model, chained, every) in cases {
+        let c = canned(model, snapshots)
+        expect_rows("a two-hop chain keeps the rows that stop at either hop", try ask(root, 50, 1, c, spec(grouped)?), chained)
+        expect_rows("every row keeps its place along the chain", try ask(root, 50, 1, c, spec(detail)?), every)
+        expect_rows("a filter reaches the far end of a chain", try ask(root, 50, 1, c, spec(filtered)?), west)
+    }
+}
+
+priv fn composite_keys(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let rows = "{'country':'PE','channel':'web','VALUE':1},{'country':'PE','channel':null,'VALUE':2},{'country':null,'channel':'web','VALUE':3},{'country':'CL','channel':'web','VALUE':4}"
+    let sales = stored(root, "sales", "{'name':'sales','columns':['country','channel','amount'],'rows':[${rows.replace("VALUE", "amount")}]}")?
+    let plans = stored(root, "plans", "{'name':'plans','columns':['country','channel','goal'],'rows':[${rows.replace("VALUE", "goal")}]}")?
+    let model = "{'entities':[{'name':'sales','fields':[{'name':'country'},{'name':'channel'},{'name':'amount'}]},{'name':'plans','fields':[{'name':'country'},{'name':'channel'},{'name':'goal'}]}],'relationships':[{'from_entity':'sales','to_entity':'plans','from_fields':['country','channel'],'to_fields':['country','channel']}]}"
+    let q = spec("{'from_datasource':'sales','select':[${picked("amount", col("amount"))},${picked("goal", field("plans", "goal"))}],'sort_by':[{'expression':${col("amount")},'direction':'asc'}]}")?
+    expect_rows("a composite key matches only when every part is present", try ask(root, 50, 1, canned(model, [sales, plans]), q), "[{'amount':1,'goal':1},{'amount':2,'goal':null},{'amount':3,'goal':null},{'amount':4,'goal':4}]")
+}
+
+priv fn one_to_one_keys(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let extra = stored(root, "extra", "{'name':'extra','columns':['id','label'],'rows':[{'id':1,'label':'A'},{'id':2,'label':'B'}]}")?
+    let model = "{'entities':[{'name':'fact','fields':[{'name':'id'},{'name':'amount'}]},{'name':'extra','fields':[{'name':'id'},{'name':'label'}]}],'relationships':[{'from_entity':'fact','to_entity':'extra','from_fields':['id'],'to_fields':['id'],'cardinality':'one_to_one'}]}"
+    let q = spec("{'from_datasource':'fact','select':[${picked("amount", col("amount"))},${picked("label", field("extra", "label"))}],'sort_by':[{'expression':${col("amount")},'direction':'asc'}]}")?
+    let blanks = stored(root, "fact", "{'name':'fact','columns':['id','amount'],'rows':[{'id':1,'amount':10},{'id':null,'amount':20},{'id':null,'amount':30}]}")?
+    expect_rows("blank one-to-one keys may repeat", try ask(root, 50, 1, canned(model, [blanks, extra.clone()]), q), "[{'amount':10,'label':'A'},{'amount':20,'label':null},{'amount':30,'label':null}]")
+    let repeated = stored(root, "fact", "{'name':'fact','columns':['id','amount'],'rows':[{'id':1,'amount':10},{'id':1,'amount':20},{'id':null,'amount':30}]}")?
+    expect_error("a repeated one-to-one key is refused", try ask(root, 50, 1, canned(model, [repeated, extra]), q), 500, "RUNTIME_MATERIALIZATION_ERROR", "Duplicate fact key violates one-to-one relationship.")
+}
+
+priv fn physical_key_types(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let fact = stored(root, "fact", "{'name':'fact','columns':['id','amount'],'rows':[{'id':1,'amount':10}]}")?
+    let dim = stored(root, "dim", "{'name':'dim','columns':['id','label'],'rows':[{'id':'1','label':'A'}]}")?
+    let model = "{'entities':[{'name':'fact','fields':[{'name':'id'},{'name':'amount'}]},{'name':'dim','fields':[{'name':'id'},{'name':'label'}]}],'relationships':[{'from_entity':'fact','to_entity':'dim','from_fields':['id'],'to_fields':['id']}]}"
+    let q = spec("{'from_datasource':'fact','select':[${picked("amount", col("amount"))},${picked("label", field("dim", "label"))}]}")?
+    expect_error("keys of different types are refused", try ask(root, 50, 1, canned(model, [fact, dim]), q), 500, "RUNTIME_MATERIALIZATION_ERROR", "Relationship keys require identical physical types.")
+}
+
+priv fn stored_date_parts(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let model = "{'entities':[{'name':'fact','fields':[{'name':'day'},{'name':'amount'}]},{'name':'days','fields':[{'name':'day'},{'name':'label'}]}],'relationships':[{'from_entity':'fact','to_entity':'days','from_fields':['day'],'to_fields':['day'],'join_key_mode':'date_part'}]}"
+    let q = spec("{'from_datasource':'fact','select':[${picked("label", field("days", "label"))},${picked("amount", col("amount"))}],'sort_by':[{'expression':${col("amount")},'direction':'asc'}]}")?
+    let fact = stored(root, "fact", "{'name':'fact','columns':['day','amount'],'rows':[{'day':'2024-03-01T00:30:00.123456789','amount':3},{'day':null,'amount':9}]}")?
+    let days = stored(root, "days", "{'name':'days','columns':['day','label'],'rows':[{'day':'2024-03-01','label':'Friday'}]}")?
+    let twice = stored(root, "days", "{'name':'days','columns':['day','label'],'rows':[{'day':'2024-03-01','label':'Friday'},{'day':'2024-03-01T10:40:00','label':'Duplicate'}]}")?
+    expect_rows("stored days join on their date", try ask(root, 20, 1, canned(model, [fact.clone(), days.clone()]), q), "[{'label':'Friday','amount':3},{'label':null,'amount':9}]")
+    let guarded = model.replace("'relationships':[", "'rls_intents':[{'entity':'days','roles':['owners'],'expression':{'kind':'literal','value':true,'data_type':'boolean'}}],'relationships':[")
+    expect_rows("a policy on the days hides rows without a day", try ask(root, 20, 1, canned(guarded, [fact.clone(), days]), q), "[{'label':'Friday','amount':3}]")
+    expect_error("a repeated stored day is refused", try ask(root, 20, 1, canned(model, [fact, twice]), q), 500, "RUNTIME_MATERIALIZATION_ERROR", "Duplicate lookup key would cause aggregate fanout.")
+}

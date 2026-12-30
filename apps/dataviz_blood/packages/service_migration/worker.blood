@@ -154,7 +154,7 @@ priv fn correlation_id() -> str needs { std.sys.Random } {
     if (try std.Uuid.v4()) is .Ok(id) { id.text() } else { std.Uuid.nil().text() }
 }
 
-priv fn settle_failure(claim: dv.store_platform.Claim, error: dv.service_core.ServiceError) needs { DurableJobStore, std.Log, std.sys.Random } fails { dv.service_core.ServiceError } {
+priv fn settle_failure(claim: dv.store_platform.Claim, error: dv.service_core.ServiceError) -> bool needs { DurableJobStore, std.Log, std.sys.Random } fails { dv.service_core.ServiceError } {
     let job = claim.job.clone()
     let failure = JobFailureRecord { code: error.code.clone(), message: error.message.clone(), retryable: false }
     if is_unexpected(error) {
@@ -168,7 +168,7 @@ priv fn settle_failure(claim: dv.store_platform.Claim, error: dv.service_core.Se
         ]
         if error.status >= 500 { std.Log.error("job_failed_sanitized", fields) } else { std.Log.warn("job_failed_sanitized", fields) }
     }
-    let _ = DurableJobStore.fail_job(job.tenant_id, job.id, claim.lease_token, failure)?
+    DurableJobStore.fail_job(job.tenant_id, job.id, claim.lease_token, failure)?
 }
 
 pub enum JobFailure {
@@ -199,7 +199,8 @@ priv fn run_claim(claim: dv.store_platform.Claim) needs { ClaimRunner, DurableJo
             fail JobFailure.Lost { message: message.clone() }
         }
         .Err(.Service { error }) => {
-            settle_failure(claim, error) catch { problem => fail JobFailure.Service { error: problem.clone() } }
+            let recorded = settle_failure(claim, error) catch { problem => fail JobFailure.Service { error: problem.clone() } }
+            if !recorded { fail JobFailure.Lost { message: "Job lease was lost while recording failure" } }
         }
     }
 }
@@ -207,7 +208,10 @@ priv fn run_claim(claim: dv.store_platform.Claim) needs { ClaimRunner, DurableJo
 pub fn run_once(tenant_id: str, intervals: WorkerIntervals) -> Option<dv.store_platform.Job>
     needs { ClaimRunner, DurableJobStore, LeaseWatch, WorkerShutdown, std.Log, std.sys.Random, std.tasks.Tasks }
     fails { LeaseLost, dv.service_core.ServiceError } {
-    let _ = DurableJobStore.recover_expired_jobs(tenant_id)?
+    let recovered = DurableJobStore.recover_expired_jobs(tenant_id)?
+    if recovered.failed > 0 {
+        std.Log.error("job_retry_budget_exhausted", [.Uint("failed", recovered.failed.to_u64())])
+    }
     let .Some(claim) = DurableJobStore.claim_job(tenant_id, intervals.lease_seconds)? else { return .None }
     let stopped = std.sync.WaitFlag.new()
     let settled = scope {

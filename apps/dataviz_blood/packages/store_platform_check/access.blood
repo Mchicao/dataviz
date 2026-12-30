@@ -91,6 +91,76 @@ priv fn access_and_request_quotas() needs { sql.Db, std.sys.Random, std.sys.Cloc
     refused(try dv.store_platform.consume_api_request("nobody", "ana", 1), 404, "")?
 }
 
+priv fn membership_locks(tx: dv.store.Tenant, tenant_id: str, granted: bool) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let key = dv.store_platform.advisory_key("dataviz:workspace-membership:$tenant_id")
+    let found = tx.scalar<i64>(
+        "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted=$$2::text::boolean AND ((classid::bigint << 32) | objid::bigint)=$$1::bigint",
+        [sql.int(key), sql.text(if granted { "true" } else { "false" })],
+    )?
+    found ?? 0
+}
+
+priv fn await_membership_lock(tx: dv.store.Tenant, tenant_id: str, granted: bool) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    for _ in 0..200 {
+        if membership_locks(tx, tenant_id, granted)? > 0 { return }
+        let _ = tx.exec("SELECT pg_sleep(0.025)", [])?
+    }
+    fail dv.service_core.ServiceError.internal("failed: the membership lock was never seen")
+}
+
+priv fn revoke_owner(tenant_id: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool {
+        dv.store_platform.workspace_lock(tx, tenant_id)?
+        await_membership_lock(tx, tenant_id, false)?
+        tx.exec("DELETE FROM role_assignments WHERE tenant_id=$$1 AND principal_id='owner'", [sql.text(tenant_id)])? > 0
+    })?
+}
+
+priv fn change_after_lock(tenant_id: str, project_id: str, kind: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| { await_membership_lock(tx, tenant_id, true)? })?
+    if kind == "roles" {
+        dv.store_platform.change_data_role_members(tenant_id, "owner", project_id, "West", ["ana"], [])?
+    } else if kind == "save" {
+        dv.store_platform.save_external_secret(tenant_id, "owner", project_id, secret("server", 1))?
+    } else {
+        let _ = dv.store_platform.delete_external_secret(tenant_id, "owner", project_id, "server")?
+    }
+    true
+}
+
+priv fn revoke_alone(config: sql.pg.PoolConfig, tenant_id: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let outcome: Result<bool, dv.service_core.ServiceError> = try {
+        provide { sql.pg.Open(config) } { try revoke_owner(tenant_id) }
+    } catch { problem => .Err(dv.store.failed(problem)) }
+    match outcome {
+        .Ok(done) => if done { "revoked" } else { "nothing" }
+        .Err(problem) => "${problem.status} ${problem.message} ${problem.detail}"
+    }
+}
+
+priv fn change_alone(config: sql.pg.PoolConfig, tenant_id: str, project_id: str, kind: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let outcome: Result<bool, dv.service_core.ServiceError> = try {
+        provide { sql.pg.Open(config) } { try change_after_lock(tenant_id, project_id, kind) }
+    } catch { problem => .Err(dv.store.failed(problem)) }
+    match outcome {
+        .Ok(_) => "changed"
+        .Err(problem) => "${problem.status}"
+    }
+}
+
+priv fn revocations_stop_waiting_changes(config: sql.pg.PoolConfig) needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    for kind in ["roles", "save", "delete"] {
+        grant_role(seed, "owner", "owner")?
+        let outcomes = scope {
+            let a: std.tasks.Task<str, std.tasks.NoError> = fork { revoke_alone(config, seed.tenant) }
+            let b: std.tasks.Task<str, std.tasks.NoError> = fork { change_alone(config, seed.tenant, seed.project, kind) }
+            [(std.tasks.Task.join<str, std.tasks.NoError>(move a)).ok() ?? "", (std.tasks.Task.join<str, std.tasks.NoError>(move b)).ok() ?? ""]
+        }
+        expect(outcomes[0] == "revoked" && outcomes[1] == "403", "$kind stops after a revocation: ${outcomes[0]} ${outcomes[1]}")?
+    }
+}
+
 priv fn data_roles_belong_to_members() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
     let seed = seed_canonical()?
     let other = seed_canonical()?

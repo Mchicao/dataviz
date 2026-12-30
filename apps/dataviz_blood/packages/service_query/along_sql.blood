@@ -1,0 +1,259 @@
+namespace dv.service_query
+
+priv struct AlongLayers {
+    sql: Sql
+    orders: Vec<Vec<Placed>>
+    levels: std.BTreeMap<str, u64>
+    layers: Vec<Vec<str>>
+    made: std.BTreeMap<str, str>
+}
+
+priv struct AlongInput {
+    text: str
+    kind: Option<PhysicalType>
+    level: u64
+}
+
+priv struct AlongWindow {
+    mark: str
+    sorted: str
+    before: bool
+    after: bool
+}
+
+priv struct AlongCall {
+    text: str
+    kind: Option<PhysicalType>
+}
+
+priv fn declare_column(mut l: AlongLayers, name: str, kind: Option<PhysicalType>) {
+    if kind is .Some(physical_type) {
+        l.sql.fields.insert(name.clone(), PhysicalField { name: name.clone(), physical_type })
+    }
+}
+
+priv fn add_column(mut l: AlongLayers, text: str, level: u64, kind: Option<PhysicalType>) -> Expression {
+    let key = "$level $text"
+    if l.made.get_cloned(key) is .Some(known) { return Expression.field(known) }
+    let name = "${ALONG_COLUMN}w${l.made.len()}"
+    if l.layers.len() == level { l.layers.push([]) }
+    l.layers[level].push("$text AS $name")
+    l.levels.insert(name.clone(), level + 1)
+    declare_column(mut l, name, kind)
+    l.made.insert(key, name.clone())
+    Expression.field(name)
+}
+
+priv fn read_input(l: AlongLayers, mut b: Bindings, e: Expression) -> AlongInput fails { dv.service_core.ServiceError } {
+    let level: u64 = 0
+    for name in field_names(e) { level = std.num.max(level, l.levels.get_cloned(name) ?? 0) }
+    AlongInput { text: render(l.sql, mut b, e)?, kind: kind_of(l.sql, e), level }
+}
+
+priv fn has_position(items: [u64], wanted: u64) -> bool {
+    for item in items {
+        if item == wanted { return true }
+    }
+    false
+}
+
+priv fn along_partition(l: AlongLayers, along: [u64], every: [u64]) -> str {
+    let keys: Vec<str> = [along_column(i) for i in 0..l.orders.len() if !has_position(along, i) && !has_position(every, i)]
+    if keys.is_empty() { "" } else { "PARTITION BY ${joined(keys, ",")} " }
+}
+
+priv fn along_order(l: AlongLayers, along: [u64], is_reversed: bool) -> str {
+    let out: Vec<str> = []
+    for key in along {
+        for placed in l.orders[key] {
+            let direction = if placed.is_desc != is_reversed { "DESC NULLS LAST" } else { "ASC NULLS FIRST" }
+            out.push("${along_column(placed.place)} $direction")
+        }
+    }
+    joined(out, ",")
+}
+
+priv fn positions_at(value: std.json.Value, index: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(items) = value.at_view(index) else { return out }
+    for i in 0..items.len() {
+        if items.at_view(i) is .Some(item) && item.as_u64() is .Some(place) { out.push(place) }
+    }
+    out
+}
+
+priv fn position_call(op: str, mut w: AlongWindow) -> str fails { dv.service_core.ServiceError } {
+    let row = "row_number() OVER (${w.mark}ORDER BY ${w.sorted})"
+    let size = "count(*) OVER (${w.mark})"
+    match op {
+        "index" => {
+            w.before = true
+            row
+        }
+        "first" => {
+            w.before = true
+            "(1-$row)"
+        }
+        "last" => {
+            w.after = true
+            "($size-$row)"
+        }
+        "size" => {
+            w.before = true
+            w.after = true
+            size
+        }
+        _ => fail unsupported(),
+    }
+}
+
+priv fn signed_place(text: str) -> i64 fails { dv.service_core.ServiceError } {
+    let place: Option<i64> = try std.num.parse_i64(text)
+    place ?? fail unsupported()
+}
+
+priv fn lookup_call(place: str, x: str, mut w: AlongWindow) -> str fails { dv.service_core.ServiceError } {
+    let ordered = "${w.mark}ORDER BY ${w.sorted}"
+    if place == "first" {
+        w.before = true
+        return "first_value($x) OVER ($ordered $WHOLE_FRAME)"
+    }
+    if place == "last" {
+        w.after = true
+        return "last_value($x) OVER ($ordered $WHOLE_FRAME)"
+    }
+    let offset = signed_place(place)?
+    w.before = offset < 0
+    w.after = offset > 0
+    if offset < 0 { "lag($x,${0 - offset}) OVER ($ordered)" } else { "lead($x,$offset) OVER ($ordered)" }
+}
+
+priv fn rank_call(method: str, direction: str, input: AlongInput, w: AlongWindow) -> AlongCall fails { dv.service_core.ServiceError } {
+    if !(direction is "asc" | "desc") { fail unsupported() }
+    let x = input.text.clone()
+    let ranked = if input.kind is .Some(.Float64) { steady(x) } else { x.clone() }
+    let by = "${w.mark}ORDER BY $ranked $direction NULLS LAST"
+    let whole = "count($ranked) OVER (${w.mark})"
+    let place = match method {
+        "competition" => "rank() OVER ($by)",
+        "dense" => "dense_rank() OVER ($by)",
+        "modified" => "count($ranked) OVER ($by)",
+        "unique" => "row_number() OVER ($by,${w.sorted})",
+        "percentile" => "CASE WHEN $whole=1 THEN error('A single value has no percentile rank') ELSE (count($ranked) OVER ($by)-1)/($whole-1) END",
+        _ => fail unsupported(),
+    }
+    let kind: PhysicalType = if method == "percentile" { PhysicalType.Float64 } else { PhysicalType.Int64 }
+    AlongCall { text: "CASE WHEN $x IS NOT NULL THEN $place END", kind: .Some(kind) }
+}
+
+priv fn frame_side(text: str, unbounded: str, mut w: AlongWindow) -> str fails { dv.service_core.ServiceError } {
+    if text == "*" { return "UNBOUNDED $unbounded" }
+    let place = signed_place(text)?
+    if place < 0 {
+        w.before = true
+        return "${0 - place} PRECEDING"
+    }
+    if place > 0 {
+        w.after = true
+        return "$place FOLLOWING"
+    }
+    "CURRENT ROW"
+}
+
+priv fn frame_call(name: str, start: str, end: str, input: AlongInput, mut w: AlongWindow) -> AlongCall fails { dv.service_core.ServiceError } {
+    let is_float = input.kind is .Some(.Float64)
+    let kind: Option<PhysicalType> = match name {
+        "sum" | "min" | "max" => input.kind,
+        "avg" | "median" | "product" => .Some(.Float64),
+        "count" => .Some(.Int64),
+        _ => fail unsupported(),
+    }
+    let function = if is_float && name is "sum" | "avg" { "f$name" } else { name.clone() }
+    if start != "*" && end != "*" && signed_place(start)? > signed_place(end)? { fail unsupported() }
+    let from = frame_side(start, "PRECEDING", mut w)?
+    let to = frame_side(end, "FOLLOWING", mut w)?
+    let window = if start == "*" && end == "*" { w.mark.clone() } else { "${w.mark}ORDER BY ${w.sorted} ROWS BETWEEN $from AND $to" }
+    AlongCall { text: "$function(${input.text}) OVER ($window)", kind }
+}
+
+priv fn table_function(op: str, input: Option<AlongInput>, mut w: AlongWindow) -> AlongCall fails { dv.service_core.ServiceError } {
+    let .Some(given) = input else { return AlongCall { text: position_call(op, mut w)?, kind: .Some(.Int64) } }
+    let parts = op.split(":")
+    if parts.len() == 2 && parts[0] == "lookup" { return AlongCall { text: lookup_call(parts[1], given.text, mut w)?, kind: given.kind } }
+    if parts.len() != 3 { fail unsupported() }
+    if parts[0] == "rank" { return rank_call(parts[1], parts[2], given, w)? }
+    frame_call(parts[0], parts[1], parts[2], given, mut w)?
+}
+
+priv fn guarded_call(l: AlongLayers, text: str, w: AlongWindow, along: [u64], every: [u64]) -> str {
+    if every.is_empty() { return text.clone() }
+    let tests: Vec<str> = []
+    for is_reversed in [false, true] {
+        let is_needed = if is_reversed { w.after } else { w.before }
+        if !is_needed { continue }
+        let sorted = along_order(l, along, is_reversed)
+        let own = along_partition(l, along, [])
+        let shared = along_partition(l, along, every)
+        tests.push("row_number() OVER (${own}ORDER BY $sorted)=dense_rank() OVER (${shared}ORDER BY $sorted)")
+    }
+    if tests.is_empty() { text.clone() } else { "CASE WHEN ${joined(tests, " AND ")} THEN $text ELSE $INCOMPLETE_CELLS END" }
+}
+
+priv fn lowered(mut l: AlongLayers, mut b: Bindings, e: Expression) -> Expression fails { dv.service_core.ServiceError } {
+    let children: Vec<Expression> = []
+    for child in e.children { children.push(lowered(mut l, mut b, child)?) }
+    if e.kind != "window" { return Expression.with_children(e, move children) }
+    if children.len() > 1 { fail unsupported() }
+    if e.op == "lookup:0" && children.len() == 1 { return children[0].clone() }
+    let input: Option<AlongInput> = if children.is_empty() { .None } else { .Some(read_input(l, mut b, children[0])?) }
+    let level: u64 = if input is .Some(given) { given.level } else { 0 }
+    let along = positions_at(e.value, 0)
+    let every = positions_at(e.value, 1)
+    let w = AlongWindow { mark: along_partition(l, along, []), sorted: along_order(l, along, false), before: false, after: false }
+    let call = table_function(e.op, input, mut w)?
+    let text = guarded_call(l, call.text, w, along, every)
+    add_column(mut l, text, level, call.kind)
+}
+
+priv fn along_tests(along: Along, mut l: AlongLayers, mut b: Bindings) -> Vec<str> fails { dv.service_core.ServiceError } {
+    let tests: Vec<str> = []
+    for p in along.having {
+        let e = lowered(mut l, mut b, p.expression)?
+        if e.kind != "field_ref" {
+            let input = read_input(l, mut b, e)?
+            e = add_column(mut l, input.text, input.level, input.kind)
+        }
+        let kept = Predicate { op: p.op.clone(), expression: e, values: p.values.clone(), context: p.context }
+        tests.push("(${filter_sql(l.sql, mut b, kept)?})")
+    }
+    tests
+}
+
+priv fn along_statement(along: Along, statement: str, kinds: Vec<Option<PhysicalType>>, q: QuerySpec, mut ctes: Vec<str>, mut b: Bindings) -> str fails { dv.service_core.ServiceError } {
+    let l = AlongLayers {
+        sql: sql_scope(std.BTreeMap.new<str, PhysicalField>(), q), orders: along.orders.clone(), levels: std.BTreeMap.new<str, u64>(),
+        layers: [], made: std.BTreeMap.new<str, str>(),
+    }
+    for i in 0..kinds.len() { declare_column(mut l, along_column(i), kinds[i]) }
+    let shown: Vec<str> = []
+    for i in 0..along.select.len() {
+        let e = along.select[i].clone()
+        let text = if e.kind == "field_ref" { ident(e.name)? } else {
+            let ready = lowered(mut l, mut b, e)?
+            render(l.sql, mut b, ready)?
+        }
+        shown.push("($text) AS ${ident(along.names[i])?}")
+    }
+    let tests = along_tests(along, mut l, mut b)?
+    ctes.push("$ALONG_ROWS AS ($statement)")
+    let rows = ALONG_ROWS
+    for level in 0..l.layers.len() {
+        ctes.push("$ALONG_ROWS$level AS (SELECT *,${joined(l.layers[level], ",")} FROM $rows)")
+        rows = "$ALONG_ROWS$level"
+    }
+    let kept = if tests.is_empty() { "" } else { " WHERE ${joined(tests, " AND ")}" }
+    let order: Vec<str> = []
+    for key in along.sorts { order.push("${key.place + 1} ${if key.is_desc { "DESC NULLS FIRST" } else { "ASC NULLS LAST" }}") }
+    for i in 0..along.orders.len() { order.push(along_column(i)) }
+    "SELECT ${joined(shown, ",")} FROM $rows$kept ORDER BY ${joined(order, ",")}"
+}

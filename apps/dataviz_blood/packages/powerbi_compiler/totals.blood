@@ -1,0 +1,55 @@
+namespace dv.powerbi_compiler
+
+priv fn hides_level(raw: std.json.Value, reference: std.json.Value) -> bool {
+    let .Some(name) = reference.as_str() else { return false }
+    for entry in items_of(at(raw, ["visual", "objects", "subTotals"])) {
+        if text_at(entry, ["selector", "metadata"]) != .Some(name.clone()) { continue }
+        if text_at(entry, ["properties", "levelSubtotalEnabled", "expr", "Literal", "Value"]) == .Some("false") { return true }
+    }
+    false
+}
+
+priv fn total_levels(raw: std.json.Value, axis: str, roles: Vec<RoleRef>) -> std.json.Value {
+    let levels: Vec<std.json.Value> = []
+    let is_row = axis == "row"
+    if style_literal(raw, "subTotals", if is_row { "rowSubtotals" } else { "columnSubtotals" }) == "false" { return list_json(levels) }
+    let is_by_level = style_literal(raw, "subTotals", if is_row { "perRowLevel" } else { "perColumnLevel" }) == "true"
+    let level: u64 = 0
+    for entry in roles {
+        if entry.role != axis && !entry.role.starts_with("${axis}_") { continue }
+        if !(is_by_level && entry.hides_total) { levels.push(count_json(level)) }
+        level += 1
+    }
+    list_json(levels)
+}
+
+priv fn row_position(raw: std.json.Value, rows: std.json.Value) -> str {
+    let has_group_totals = false
+    for level in items_of(rows) {
+        if (level.as_i64() ?? 0) > 0 { has_group_totals = true }
+    }
+    if !has_group_totals { return "" }
+    let current = style_literal(raw, "subTotals", "rowSubtotalsPositionV2")
+    if current == "'Top'" { return "top" }
+    if current == "'Bottom'" || style_literal(raw, "general", "layout") == "'Tabular'" { return "bottom" }
+    let native = style_literal(raw, "subTotals", "rowSubtotalsPosition")
+    if native == "'Top'" { return "top" }
+    if native == "'Bottom'" { return "bottom" }
+    if style_literal(raw, "rowHeaders", "stepped") == "false" { "bottom" } else { "top" }
+}
+
+priv fn shown_totals(native: str, raw: std.json.Value, roles: Vec<RoleRef>) -> Option<std.json.Value> {
+    if roles.is_empty() { return .None }
+    let kind = pbir_visual_kind(native) ?? ""
+    if kind == "matrix" {
+        let levels = total_levels(raw, "row", roles)
+        let position = row_position(raw, levels)
+        let shown = object_json([("rows", levels), ("columns", total_levels(raw, "column", roles))])
+        if position != "" { set_member(mut shown, "row_position", text_json(position)) }
+        return .Some(shown)
+    }
+    if kind != "table" { return .None }
+    let rows: Vec<std.json.Value> = []
+    if style_literal(raw, "total", "totals") != "false" { rows.push(count_json(0)) }
+    .Some(object_json([("rows", list_json(rows)), ("columns", list_json([]))]))
+}

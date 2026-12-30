@@ -53,6 +53,7 @@ export interface ConnectionState {
   dataset_refresh_status?: 'configured' | 'unconfigured';
   migrated_sources?: number;
   migration_warnings?: number;
+  migration_review?: number;
 }
 
 export interface ImportResult {
@@ -99,6 +100,7 @@ function connectionState(value: unknown, locale?: ConnectionsLocale): Connection
       || !value.postgres_profiles.every(postgresProfile)))
     || (value.migrated_sources !== undefined && !positiveInteger(value.migrated_sources))
     || (value.migration_warnings !== undefined && !positiveInteger(value.migration_warnings))
+    || (value.migration_review !== undefined && !positiveInteger(value.migration_review))
     || !Array.isArray(value.sources) || !value.sources.every(managedSource)) {
     throw new Error(connectionCopy(locale).invalidSchema);
   }
@@ -108,7 +110,8 @@ function connectionState(value: unknown, locale?: ConnectionsLocale): Connection
     postgres_status: value.postgres_status ?? 'unconfigured',
     postgres_profiles: value.postgres_profiles ?? [], dataset_refresh_status: value.dataset_refresh_status ?? 'unconfigured',
     ...(value.migrated_sources === undefined ? {} : { migrated_sources: value.migrated_sources }),
-    ...(value.migration_warnings === undefined ? {} : { migration_warnings: value.migration_warnings }) };
+    ...(value.migration_warnings === undefined ? {} : { migration_warnings: value.migration_warnings }),
+    ...(value.migration_review === undefined ? {} : { migration_review: value.migration_review }) };
 }
 
 function importResult(value: unknown, projectId: string, locale?: ConnectionsLocale): ImportResult {
@@ -132,6 +135,9 @@ function importResult(value: unknown, projectId: string, locale?: ConnectionsLoc
     ...(typeof value.source_rows === 'number' ? { source_rows: value.source_rows, target_rows: value.source_rows } : {}) };
 }
 
+export const isTabularConflict = (error: unknown): error is Error =>
+  error instanceof Error && 'code' in error && error.code === 'TABULAR_CONFLICT';
+
 export class ConnectionsApi {
   private readonly config: ConnectionsConfig;
 
@@ -147,45 +153,44 @@ export class ConnectionsApi {
     });
     const body: unknown = await response.json().catch(() => null);
     if (!response.ok) {
-      if (response.status === 409 && record(body) && body.error === 'TABULAR_CONFLICT') {
-        throw Object.assign(new Error(connectionCopy(this.config.locale).tabularConflict), { code: 'TABULAR_CONFLICT' });
-      }
-      if (record(body) && body.error === 'POSTGRES_SOURCES_UNCONFIGURED') {
-        throw new Error(connectionCopy(this.config.locale).postgresUnconfigured);
-      }
-      if (record(body) && body.error === 'POSTGRES_SCHEMA_DRIFT') {
-        throw new Error(connectionCopy(this.config.locale).postgresSchemaDrift);
-      }
+      const texts = connectionCopy(this.config.locale);
+      const fail = (message: string, code?: string): never => { throw Object.assign(new Error(message), { status: response.status, ...(code ? { code } : {}) }); };
+      if (response.status === 409 && record(body) && body.error === 'TABULAR_CONFLICT') { fail(texts.tabularConflict, 'TABULAR_CONFLICT'); }
+      if (record(body) && body.error === 'POSTGRES_SOURCES_UNCONFIGURED') { fail(texts.postgresUnconfigured); }
+      if (record(body) && body.error === 'POSTGRES_SCHEMA_DRIFT') { fail(texts.postgresSchemaDrift); }
       if (resource === 'data-sources' && record(body) && typeof body.error === 'string') {
-        const reason = connectionCopy(this.config.locale).migrated.errors[body.error];
-        if (reason) { throw Object.assign(new Error(reason), { code: body.error }); }
+        const reason = texts.migrated.errors[body.error];
+        const table = typeof body.detail === 'string' && body.detail ? `${body.detail}: ` : '';
+        if (reason) { fail(`${table}${reason}`, body.error); }
       }
+      if (record(body) && body.error === 'DATA_SOURCES_BUSY') { fail(texts.migrated.errors.DATA_SOURCES_BUSY); }
       if (path.startsWith('/bind?') && record(body) && body.error === 'INVALID_MODEL_CSV' && typeof body.detail === 'string') {
         const detail = body.detail;
         if (this.config.locale === 'es') {
-          throw new Error(detail.replace(/^Missing CSV columns: /, 'Faltan columnas en el CSV: ')
+          fail(detail.replace(/^Missing CSV columns: /, 'Faltan columnas en el CSV: ')
             .replace(/^CSV row (\d+), column (.*): expected (.*)\.$/, 'Fila $1, columna $2 del CSV. Se esperaba $3.')
             .replace(/^Ambiguous CSV header for (.*)\. Use one distinct header per model column\.$/, 'Encabezado ambiguo para $1. Usa un encabezado distinto por columna.')
             .replace('Include a header and at least one data row.', 'Incluye encabezados y al menos una fila de datos.'));
         }
-        throw new Error(detail);
+        fail(detail);
       }
-      if (response.status === 413 && resource === 'tabular-sources' && path !== '/postgres') {
+      if (response.status === 413 && resource === 'tabular-sources') {
+        if (path === '/postgres') { fail(texts.postgresBudget); }
         const es = this.config.locale === 'es';
         if (path === '/prepare') {
-          throw new Error(es ? 'La preparación admite hasta 8 MiB y 100.000 filas. Reduce los datos o los pasos.' : 'Preparation accepts up to 8 MiB and 100,000 rows. Reduce the data or steps.');
+          fail(es ? 'La preparación admite hasta 8 MiB y 100.000 filas. Reduce los datos o los pasos.' : 'Preparation accepts up to 8 MiB and 100,000 rows. Reduce the data or steps.');
         }
-        throw new Error(es ? 'El CSV supera los límites de importación. Máximo de 64 MiB, 1.000.000 de filas, 128 columnas y 1 MiB por celda. Reduce los datos si se supera el límite de memoria o tiempo.'
+        fail(es ? 'El CSV supera los límites de importación. Máximo de 64 MiB, 1.000.000 de filas, 128 columnas y 1 MiB por celda. Reduce los datos si se supera el límite de memoria o tiempo.'
           : 'CSV import limit exceeded. Maximum 64 MiB, 1,000,000 rows, 128 columns and 1 MiB per cell. Reduce the data if memory or time limits are exceeded.');
       }
-      const message = connectionCopy(this.config.locale).http(response.status);
+      const message = texts.http(response.status);
       if (path === '/prepare' && record(body) && typeof body.error === 'string' && [400, 422].includes(response.status)) {
         const index = body.step_index;
         const prefix = typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 && index < 64
           ? `${this.config.locale === 'es' ? 'Paso' : 'Step'} ${index + 1}: ` : '';
-        throw new Error(`${prefix}${stepReason(body.error, this.config.locale ?? 'en') || message}`);
+        fail(`${prefix}${stepReason(body.error, this.config.locale ?? 'en') || message}`);
       }
-      throw new Error(message);
+      fail(message);
     }
     return body;
   }

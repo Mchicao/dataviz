@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
-import { VisualAuthoringEditor, createAuthoringDocument } from '../src/authoring';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { createAuthoringDocument } from '../src/authoring/seed';
 
 afterEach(cleanup);
 

@@ -15,6 +15,41 @@ export interface BookmarkCaptureExtras {
   scopeKey?: string;
 }
 
+function buildBookmarkSnapshot(
+  name: string,
+  targetPageId: string,
+  activeFilters: Record<string, FilterCondition>,
+  activeSelections: Record<string, unknown>,
+  parameterStates: ParameterStateMap,
+  description?: string,
+  extras?: BookmarkCaptureExtras,
+): BookmarkSnapshot {
+  return {
+    activeDrills: extras?.activeDrills ? structuredClone(extras.activeDrills) : {},
+    activeFilters: structuredClone(activeFilters),
+    activeSelections: structuredClone(activeSelections),
+    analysis: structuredClone(extras?.analysis ?? {}),
+    createdAt: new Date().toISOString(),
+    ...(description === undefined ? {} : { description }),
+    id: `bm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    ...(extras?.mapViews && Object.keys(extras.mapViews).length > 0
+      ? { mapViews: structuredClone(extras.mapViews) }
+      : {}),
+    name: name.trim(),
+    navigatorMarkSelections: extras?.navigatorMarkSelections
+      ? structuredClone(extras.navigatorMarkSelections)
+      : {},
+    navigatorSelections: extras?.navigatorSelections
+      ? { ...extras.navigatorSelections }
+      : {},
+    parameterStates: structuredClone(parameterStates),
+    schemaVersion: INTERACTION_IR_SCHEMA_VERSION,
+    ...(extras?.scopeKey ? { scopeKey: extras.scopeKey } : {}),
+    slicerValues: extras?.slicerValues ? { ...extras.slicerValues } : {},
+    targetPageId,
+  };
+}
+
 export class BookmarkStore {
   private bookmarks = new Map<string, BookmarkSnapshot>();
 
@@ -41,32 +76,16 @@ export class BookmarkStore {
     if (!name || !name.trim()) {
       throw new Error('Bookmark name cannot be empty');
     }
-    const id = `bm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const snapshot: BookmarkSnapshot = {
-      activeDrills: extras?.activeDrills ? structuredClone(extras.activeDrills) : {},
-      activeFilters: structuredClone(activeFilters),
-      activeSelections: structuredClone(activeSelections),
-      analysis: structuredClone(extras?.analysis ?? {}),
-      createdAt: new Date().toISOString(),
-      description,
-      id,
-      ...(extras?.mapViews && Object.keys(extras.mapViews).length > 0
-        ? { mapViews: structuredClone(extras.mapViews) }
-        : {}),
-      name: name.trim(),
-      navigatorMarkSelections: extras?.navigatorMarkSelections
-        ? structuredClone(extras.navigatorMarkSelections)
-        : {},
-      navigatorSelections: extras?.navigatorSelections
-        ? { ...extras.navigatorSelections }
-        : {},
-      parameterStates: structuredClone(parameterStates),
-      schemaVersion: INTERACTION_IR_SCHEMA_VERSION,
-      ...(extras?.scopeKey ? { scopeKey: extras.scopeKey } : {}),
-      slicerValues: extras?.slicerValues ? { ...extras.slicerValues } : {},
+    const snapshot = buildBookmarkSnapshot(
+      name,
       targetPageId,
-    };
-    this.bookmarks.set(id, snapshot);
+      activeFilters,
+      activeSelections,
+      parameterStates,
+      description,
+      extras,
+    );
+    this.bookmarks.set(snapshot.id, snapshot);
     return structuredClone(snapshot);
   }
 
@@ -196,28 +215,14 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
     setBookmarks(store.list());
   }, [scopeKey, initialBookmarks, store]);
 
-  const buildDraft = (): BookmarkSnapshot => ({
-    activeDrills: currentAppState.activeDrills ? structuredClone(currentAppState.activeDrills) : {},
-    activeFilters: structuredClone(currentAppState.activeFilters),
-    activeSelections: structuredClone(currentAppState.activeSelections),
-    analysis: structuredClone(currentAppState.analysis ?? {}),
-    createdAt: new Date().toISOString(),
-    id: `bm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    ...(currentAppState.mapViews && Object.keys(currentAppState.mapViews).length > 0
-      ? { mapViews: structuredClone(currentAppState.mapViews) }
-      : {}),
-    name: newBookmarkName.trim(),
-    navigatorMarkSelections: currentAppState.navigatorMarkSelections
-      ? structuredClone(currentAppState.navigatorMarkSelections)
-      : {},
-    navigatorSelections: currentAppState.navigatorSelections
-      ? { ...currentAppState.navigatorSelections }
-      : {},
-    parameterStates: structuredClone(currentAppState.parameterStates),
-    schemaVersion: INTERACTION_IR_SCHEMA_VERSION,
-    ...(scopeKey ? { scopeKey } : {}),
-    slicerValues: currentAppState.slicerValues ? { ...currentAppState.slicerValues } : {},
-    targetPageId: currentAppState.currentPageId,
+  const captureExtras = (): BookmarkCaptureExtras => ({
+    activeDrills: currentAppState.activeDrills,
+    analysis: currentAppState.analysis,
+    mapViews: currentAppState.mapViews,
+    navigatorMarkSelections: currentAppState.navigatorMarkSelections,
+    navigatorSelections: currentAppState.navigatorSelections,
+    scopeKey,
+    slicerValues: currentAppState.slicerValues,
   });
 
   const handleCapture = async (e: React.FormEvent) => {
@@ -228,7 +233,16 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
     if (remoteMode && onCreateBookmark) {
       setBusy(true);
       try {
-        const created = await onCreateBookmark(buildDraft());
+        const draft = buildBookmarkSnapshot(
+          newBookmarkName,
+          currentAppState.currentPageId,
+          currentAppState.activeFilters,
+          currentAppState.activeSelections,
+          currentAppState.parameterStates,
+          undefined,
+          captureExtras(),
+        );
+        const created = await onCreateBookmark(draft);
         updateName('');
         onCaptured?.(created.id);
         setBusy(false);
@@ -246,15 +260,7 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
       currentAppState.activeSelections,
       currentAppState.parameterStates,
       undefined,
-      {
-        activeDrills: currentAppState.activeDrills,
-        analysis: currentAppState.analysis,
-        mapViews: currentAppState.mapViews,
-        navigatorMarkSelections: currentAppState.navigatorMarkSelections,
-        navigatorSelections: currentAppState.navigatorSelections,
-        scopeKey,
-        slicerValues: currentAppState.slicerValues,
-      },
+      captureExtras(),
     );
     const updated = store.list();
     setBookmarks(updated);
@@ -355,7 +361,7 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
           >
             <strong>{bm.name}</strong>
             <small>
-              {`${tr('Página', 'Page')}: ${pageTitle?.(bm.targetPageId) ?? bm.targetPageId} | ${tr('Filtros', 'Filters')}: ${filterCount}${remoteMode || bm.authored ? ` | ${visibilitySummary(bm)}` : ''}`}
+              {`${tr('Página', 'Page')}: ${pageTitle?.(bm.targetPageId) ?? bm.targetPageId} | ${bm.valuesWithheld ? tr('Filtros no incluidos', 'Filters not included') : `${tr('Filtros', 'Filters')}: ${filterCount}`}${remoteMode || bm.authored ? ` | ${visibilitySummary(bm)}` : ''}`}
             </small>
           </div>
           {canModify && (

@@ -287,7 +287,10 @@ async fn grant_creates_draft_and_cache_observes_apply_and_rollback() {
     let second = s.call(PROJECT, "inspect_project", json!({})).await.unwrap();
     assert_eq!(second["head"]["checksum"], REGION);
     assert_eq!(second["semantic"]["counts"]["parameters"], 1);
+    let reads_before = store.reads.load(SeqCst);
     let history = s.call(PROJECT, "list_versions", json!({})).await.unwrap();
+    assert_eq!(store.reads.load(SeqCst), reads_before);
+    assert_eq!(*store.history_principals.lock().await, vec!["agent-a"]);
     assert_eq!(history["versions"][0]["id"], result["applied_version_id"]);
     assert!(history["versions"][0].get("semantic").is_none());
     *store.head.lock().await = head();

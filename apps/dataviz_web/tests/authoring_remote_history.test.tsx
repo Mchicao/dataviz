@@ -1,7 +1,10 @@
 import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AuthoringEntry, createAuthoringDocument, getHeadVersion, VisualAuthoringEditor } from '../src/authoring';
+import AuthoringEntry from '../src/authoring/AuthoringEntry';
+import { createAuthoringDocument } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
 import { RemoteHistory } from '../src/authoring/remoteHistory';
 import { RENDER_PLAN_SCHEMA_VERSION, RUNTIME_RESULTS_SCHEMA_VERSION } from '../src/runtime/types';
 
@@ -57,16 +60,30 @@ async function history() {
 }
 
 describe('bounded remote authoring history', () => {
-it.each([502, 503])('reports HTTP %s for a non-JSON history error', async (status) => {
-  const client = new RemoteHistory(async () => new Response('<html>Unavailable</html>', { status }), 'project', () => true);
-  await expect(client.bootstrap()).rejects.toThrow(`HTTP ${status}`);
+it.each([502, 503])('explains a non-JSON HTTP %s history error without the status', async (status) => {
+  const failing = () => new RemoteHistory(async () => new Response('<html>Unavailable</html>', { status }), 'project', () => true);
+  await expect(failing().bootstrap()).rejects.toThrow(/historial|history/);
+  await expect(failing().bootstrap()).rejects.not.toThrow(/HTTP|Unavailable/);
+});
+
+it.each([
+  [403, 'ACCESS_DENIED', 'No tienes permiso para hacer esto'],
+  [401, 'OIDC_TOKEN_INVALID', 'Inicia sesión de nuevo'],
+  [409, 'AUTHORING_VERSION_INVALID', 'no se puede mostrar'],
+  [503, 'AUTHORING_READ_UNAVAILABLE', 'Reintenta en unos minutos'],
+])('names the cause of an HTTP %s history read instead of its code', async (status, code, text) => {
+  const client = new RemoteHistory(async () => response({ error: code }, status), 'project', () => true);
+  const failure = await client.bootstrap().catch((error: unknown) => error as Error);
+  expect(failure.message).toContain(text);
+  expect(failure.message).not.toMatch(/HTTP|[A-Z_]{4,}/);
 });
 
 it('waits for a verified project, retries a failed read and reuses the loaded head for editing', async () => {
   const api = service();
   api.fail('v1000');
   render(<AuthoringEntry remote={{ endpoint: 'https://synthetic.test', fetchImpl: api.impl, projectId: 'project' }} />);
-  expect((await screen.findByRole('alert')).textContent).toContain('AUTHORING_VERSION_INVALID');
+  expect((await screen.findByRole('alert')).textContent).toContain('no se puede mostrar');
+  expect(screen.queryByRole('alert')?.textContent).not.toContain('AUTHORING_VERSION_INVALID');
   expect(screen.queryByTestId('authoring-editor-root')).toBeNull();
   expect(runtimeReads(api)).toEqual([]);
   api.fail('');
@@ -119,7 +136,7 @@ it.each(['v999', 'versions'])('keeps the working head on failed %s reads and sup
   await history();
   api.fail(failed);
   fireEvent.click(screen.getByRole('button', { name: failed === 'versions' ? 'Cargar más versiones' : 'Ver versión 999' }));
-  await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('AUTHORING_VERSION_INVALID'));
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('no se puede mostrar'));
   expect(screen.getByText(/Versión de trabajo v1000/)).toBeTruthy();
   expect(api.calls.some(({ init }) => init?.method === 'POST')).toBe(false);
   api.fail('');

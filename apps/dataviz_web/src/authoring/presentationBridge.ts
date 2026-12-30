@@ -8,16 +8,18 @@ import type {
   PresentationVisualIntent,
   VisualFormatSettings,
   VisualLayoutSpec,
+  VisualSort,
 } from './types';
-import { FIGURE_FORMS } from '../runtime/types';
-import type { FigureSpec } from '../runtime/types';
-import { parseCustomVisualSpec } from '../visuals/custom/spec';
-import { ANALYSIS_PBIR_TYPES, analysisKindForPbirType } from './analysisRoles';
-import type { CustomVisualSpec } from '../visuals/custom/spec';
+import { jsonEqual } from './jsonEqual';
+import { isCellFormats } from '../runtime/cellFormats';
+import { matrixTotals } from '../runtime/matrixTotals';
+import type { InterpretedVisual } from '../runtime/types';
+import { ANALYSIS_PBIR_TYPES } from './analysisRoles';
+import { DEFAULT_PALETTE, PRESENTATION_IR_SCHEMA_VERSION, displayStyle, formatsOf, hiddenSort, readStringRecord, SHOWN_PARTS, sortOf, visualFromIR } from './presentationReader';
+import type { Sorted } from './presentationReader';
 
-const PRESENTATION_IR_SCHEMA_VERSION = '1.0.0' as const;
+export { chosenAccent, presentationFromIR, visualFromIR } from './presentationReader';
 
-const DEFAULT_PALETTE = ['#2563EB', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6'];
 const KIND_TO_INTENT: Record<string, PresentationVisualIntent> = {
   area: 'area',
   bar: 'bar',
@@ -65,7 +67,7 @@ const KIND_TO_INTENT: Record<string, PresentationVisualIntent> = {
   sunburst: 'sunburst',
   word_cloud: 'word_cloud',
 };
-const QUERY_METADATA_KEYS = ['query_limit', 'data_reduction', 'sort_by_columns', 'query_unavailable_reason'] as const;
+const QUERY_METADATA_KEYS = ['query_limit', 'data_reduction', 'sort_by_columns'] as const;
 
 const EDITOR_ROLE_TO_CANONICAL: Record<string, PresentationFieldRole> = {
   category: 'x_axis',
@@ -136,10 +138,13 @@ function bindingFor(ref: string, role: string, visualId: string, index: number):
   };
 }
 
+const HORIZONTAL_BAR_ROLE: Partial<Record<string, CanonicalDataBinding['role']>> = { value: 'x_axis', x_axis: 'y_axis' };
+
 function reuseBindings(
   fresh: readonly CanonicalDataBinding[],
   base: CanonicalVisualPresentation | undefined,
-): { bindings: CanonicalDataBinding[]; unchanged: boolean } {
+  sameKind: boolean,
+): { bindings: CanonicalDataBinding[]; sorts?: Record<string, string>; unchanged: boolean } {
   const previous = base?.bindings ?? [];
   const same = (left: CanonicalDataBinding, right: CanonicalDataBinding) => (
     left.role === right.role && left.field_name === right.field_name
@@ -148,10 +153,18 @@ function reuseBindings(
     return { bindings: [...previous], unchanged: true };
   }
   const pool = [...previous];
+  const before = readStringRecord(base?.properties?.sort_by_columns) ?? {};
+  const sorts: Record<string, string> = {};
   const bindings = fresh.map((binding) => {
-    const index = pool.findIndex((candidate) => same(candidate, binding));
-    if (index === -1) {return binding;}
+    const exact = pool.findIndex((candidate) => same(candidate, binding));
+    const turned = sameKind ? undefined : HORIZONTAL_BAR_ROLE[binding.role];
+    const index = exact === -1 && turned ? pool.findIndex((candidate) => same(candidate, { ...binding, role: turned })) : exact;
+    if (index === -1) {
+      const twin = sameKind && binding.role === 'label' && previous.find(({ field_name }) => field_name === binding.field_name);
+      return twin ? { ...binding, aggregation: twin.aggregation, display_name: twin.display_name } : binding;
+    }
     const [match] = pool.splice(index, 1);
+    if (match.binding_id in before) {sorts[binding.binding_id] = before[match.binding_id];}
     return {
       ...binding,
       aggregation: match.aggregation,
@@ -160,32 +173,96 @@ function reuseBindings(
       sort_order: match.sort_order,
     };
   });
-  return { bindings, unchanged: false };
+  return { bindings, sorts: Object.keys(sorts).length > 0 ? sorts : undefined, unchanged: false };
 }
 
-const EDITOR_OWNED_PROPERTIES = ['custom_visual_spec', 'map_style', 'shape', 'show_data_labels', 'show_category_labels'] as const;
+function withSort(visual: Sorted, sort: VisualSort | undefined): Sorted {
+  if (jsonEqual(sortOf(visual), sort)) {return visual;}
+  const { bindings } = visual;
+  const hidden = bindings.findIndex((binding) => sort && hiddenSort(visual, binding) === sort.by);
+  const target = hidden === -1 ? bindings.findIndex((binding) => binding.field_name === sort?.by) : hidden;
+  const { sort_by_columns: columns, ...properties } = visual.properties;
+  const kept = Object.entries(readStringRecord(columns) ?? {})
+    .filter(([id]) => hidden !== -1 || id !== bindings[target]?.binding_id || !hiddenSort(visual, bindings[target]));
+  return {
+    bindings: bindings.map((binding, index) => ({
+      ...binding,
+      sort_order: index === target ? sort?.direction ?? null
+        : index > target && (binding.role === 'series' || binding.role === 'color') ? binding.sort_order : null,
+    })),
+    properties: kept.length > 0 ? { ...properties, sort_by_columns: Object.fromEntries(kept) } : properties,
+  };
+}
+
+function withFormats(bindings: CanonicalDataBinding[], formats: Readonly<Record<string, string>> = {}): CanonicalDataBinding[] {
+  const current = formatsOf(bindings);
+  return bindings.map((binding) => (formats[binding.field_name] === current[binding.field_name]
+    ? binding : { ...binding, format_string: formats[binding.field_name] ?? null }));
+}
+
+function chosenStyle(format: VisualFormatSettings, base: CanonicalVisualPresentation | undefined, sameKind: boolean, tableau = false): Record<string, unknown> {
+  const before = displayStyle(base);
+  const { background_color: painted } = before;
+  const style = sameKind ? before : painted === undefined ? {} : { background_color: painted };
+  const hasLabel = Boolean(base?.bindings.some((binding) => /^label(?:_\d+)?$/.test(binding.role)));
+  for (const key of SHOWN_PARTS) {
+    const fallback = !(key === 'show_data_labels' && tableau && !hasLabel);
+    const shown = format[key] ?? fallback;
+    if (shown !== (style[key] ?? fallback)) {style[key] = shown;}
+  }
+  const background = format.background_color;
+  if (background.toLowerCase() !== (base?.style.background_color ?? '#FFFFFF').toLowerCase()) {style.background_color = background;}
+  return style;
+}
+
+const EDITOR_OWNED_PROPERTIES = ['custom_visual_spec', 'map_style', 'shape', 'show_data_labels', 'show_category_labels', 'display_style'] as const;
 
 function carriedProperties(
   base: CanonicalVisualPresentation | undefined,
   sameKind: boolean,
+  sameTitle: boolean,
   unchangedBindings: boolean,
 ): Record<string, unknown> {
   const carried: Record<string, unknown> = { ...base?.properties };
   for (const key of EDITOR_OWNED_PROPERTIES) {delete carried[key];}
   if (!unchangedBindings) {for (const key of QUERY_METADATA_KEYS) {delete carried[key];}}
   if (!sameKind) {delete carried.pbir_visual_type;}
+  if (!sameTitle) {delete carried.paragraphs;}
   return carried;
 }
 
-export function visualToIR(visual: VisualLayoutSpec, base?: CanonicalVisualPresentation): CanonicalVisualPresentation {
+export function visualToIR(visual: VisualLayoutSpec, base?: CanonicalVisualPresentation, tableau = false): CanonicalVisualPresentation {
   const sameKind = base !== undefined && visualFromIR(base).kind === visual.kind;
   const fresh = Object.entries(visual.data_roles)
     .map(([role, ref], index) => bindingFor(ref, role, visual.id, index))
     .filter((binding): binding is CanonicalDataBinding => binding !== null);
-  const { bindings, unchanged } = reuseBindings(fresh, sameKind ? base : undefined);
-  const carried = carriedProperties(base, sameKind, unchanged);
+  const reused = reuseBindings(fresh, base, sameKind);
+  const reason = base?.properties.query_unavailable_reason ?? visual.queryBlock;
+  const missing = reason === 'the data source no longer has a field that this visual uses'
+    || reason === 'a field this visual uses has the same name in more than one data source';
+  const formats = base && !sameKind ? formatsOf(reused.bindings) : visual.number_formats;
+  const { bindings, properties: carried } = withSort({
+    bindings: withFormats(reused.bindings, formats),
+    properties: { ...carriedProperties(base, sameKind, base?.title === visual.title, sameKind && reused.unchanged), ...(sameKind && reused.sorts && { sort_by_columns: reused.sorts }) },
+  }, visual.sort);
+  if (missing && base && fresh.some((item) => !base.bindings.some((previous) => previous.field_name === item.field_name))) {
+    delete carried.query_unavailable_reason;
+  } else if (reason !== undefined) {carried.query_unavailable_reason = reason;}
   const analysisTag = ANALYSIS_PBIR_TYPES[visual.kind];
   const baseStyle = base?.style;
+  const display_style = chosenStyle(visual.format_settings, base, sameKind, tableau);
+  if (!reused.unchanged && visual.kind === 'matrix' && display_style.totals) {
+    const totals = display_style.totals as NonNullable<InterpretedVisual['totals']>;
+    const rowDepth = bindings.filter(({ role }) => role === 'row').length;
+    const columnDepth = bindings.filter(({ role }) => role === 'column').length;
+    const kept = matrixTotals(totals, rowDepth, columnDepth);
+    if (kept) {display_style.totals = kept;} else {delete display_style.totals;}
+  }
+  if (!reused.unchanged && isCellFormats(display_style.cell_formats)) {
+    const values = new Set(bindings.filter(({ role }) => /^value(?:_\d+)?$/.test(role)).map(({ field_name }) => field_name));
+    const kept = Object.entries(display_style.cell_formats).filter(([ref]) => values.has(ref.slice(ref.indexOf(':') + 1)));
+    if (kept.length) {display_style.cell_formats = Object.fromEntries(kept);} else {delete display_style.cell_formats;}
+  }
   return {
     accessibility: base ? { ...base.accessibility } : accessibility(),
     bindings,
@@ -199,6 +276,7 @@ export function visualToIR(visual: VisualLayoutSpec, base?: CanonicalVisualPrese
     is_visible: base?.is_visible ?? true,
     properties: {
       ...carried,
+      ...(Object.keys(display_style).length > 0 ? { display_style } : {}),
       editor_data_roles: { ...visual.data_roles },
       editor_kind: visual.kind,
       editor_name: visual.name,
@@ -222,81 +300,6 @@ export function visualToIR(visual: VisualLayoutSpec, base?: CanonicalVisualPrese
     subtitle: base?.subtitle ?? '',
     title: visual.title,
     visual_id: visual.id,
-  };
-}
-
-function readStringRecord(value: unknown): Record<string, string> | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {return null;}
-  const entries = Object.entries(value);
-  if (!entries.every(([key, item]) => key && typeof item === 'string')) {return null;}
-  return Object.fromEntries(entries) as Record<string, string>;
-}
-
-function isFigure(value: unknown): value is FigureSpec {
-  return typeof value === 'object' && value !== null && 'form' in value && FIGURE_FORMS.some((form) => form === value.form);
-}
-
-export function visualFromIR(visual: CanonicalVisualPresentation): VisualLayoutSpec {
-  const properties = visual.properties ?? {};
-  const kind = typeof properties.editor_kind === 'string'
-    ? properties.editor_kind
-    : visual.intent === 'kpi_card'
-      ? 'kpi'
-      : visual.intent === 'pivot_matrix'
-        ? 'matrix'
-        : visual.intent === 'slicer_filter'
-          ? 'slicer'
-          : visual.intent === 'custom_visual'
-            ? analysisKindForPbirType(properties.pbir_visual_type) ?? 'custom_visual'
-            : visual.intent;
-  const storedRoles = readStringRecord(properties.editor_data_roles);
-  const dataRoles = storedRoles ?? visual.bindings.reduce<Record<string, string>>((roles, binding) => {
-    const role = binding.role === 'x_axis' && !['custom_visual', 'density', 'polygon'].includes(kind) ? 'category' : binding.role;
-    let key = role;
-    for (let index = 2; key in roles; index += 1) {key = `${role}_${index}`;}
-    roles[key] = `field:${binding.field_name}`;
-    return roles;
-  }, {});
-  const format: VisualFormatSettings = {
-    accent_color: visual.style.primary_color,
-    background_color: visual.style.background_color,
-    show_title: typeof properties.editor_show_title === 'boolean'
-      ? properties.editor_show_title
-      : true,
-    show_data_labels: typeof properties.editor_show_data_labels === 'boolean'
-      ? properties.editor_show_data_labels
-      : true,
-    show_category_labels: typeof properties.editor_show_category_labels === 'boolean'
-      ? properties.editor_show_category_labels
-      : true,
-    text_color: visual.style.text_color,
-  };
-  let custom_spec: CustomVisualSpec | undefined;
-  if (properties.custom_visual_spec !== undefined && properties.custom_visual_spec !== null) {
-    try {
-      custom_spec = parseCustomVisualSpec(properties.custom_visual_spec);
-    } catch {
-      custom_spec = undefined;
-    }
-  }
-  return {
-    data_roles: dataRoles,
-    format_settings: format,
-    geometry: {
-      height: visual.geometry.height,
-      width: visual.geometry.width,
-      x: visual.geometry.x,
-      y: visual.geometry.y,
-    },
-    id: visual.visual_id,
-    kind,
-    name: typeof properties.editor_name === 'string' ? properties.editor_name : visual.visual_id,
-    title: visual.title,
-    ...(custom_spec ? { custom_spec } : {}),
-    ...(isFigure(properties.shape) ? { figure: properties.shape } : {}),
-    ...(properties.map_style === 'density' ? { map_style: properties.map_style } : {}),
-    ...(visual.is_visible === false ? { hidden: true as const } : {}),
-    ...(visual.geometry.z_index ? { layer: visual.geometry.z_index } : {}),
   };
 }
 
@@ -331,31 +334,6 @@ export function presentationToIR(
   };
 }
 
-export function presentationFromIR(ir: PresentationIR, activePageId?: string | null): PresentationSnapshot {
-  if (ir.schema_version !== PRESENTATION_IR_SCHEMA_VERSION) {
-    throw new Error(`Incompatible PresentationIR schema_version: ${ir.schema_version}`);
-  }
-  if (!ir.pages || ir.pages.length === 0) {
-    return {
-      canvas: {
-        background_color: '#FFFFFF',
-        height: 760,
-        width: 1200,
-      },
-      visuals: [],
-    };
-  }
-  const page = (activePageId ? ir.pages.find((p) => p.page_id === activePageId) : null) ?? ir.pages[0];
-  return {
-    canvas: {
-      background_color: page.theme?.background_color ?? ir.theme?.background_color ?? '#FFFFFF',
-      height: page.height ?? 760,
-      width: page.width ?? 1200,
-    },
-    visuals: page.visuals.map(visualFromIR),
-  };
-}
-
 export function updatePresentationIRFromSnapshot(
   baseIR: PresentationIR | null | undefined,
   snapshot: PresentationSnapshot,
@@ -370,7 +348,8 @@ export function updatePresentationIRFromSnapshot(
 
   const existingPage = existingPageIndex === -1 ? null : baseIR.pages[existingPageIndex];
   const baseVisuals = new Map<string, CanonicalVisualPresentation>(existingPage?.visuals.map((visual) => [visual.visual_id, visual]));
-  const updatedVisuals = snapshot.visuals.map((visual) => visualToIR(visual, baseVisuals.get(visual.id)));
+  const tableau = baseIR.metadata?.origin === 'tableau';
+  const updatedVisuals = snapshot.visuals.map((visual) => visualToIR(visual, baseVisuals.get(visual.id), tableau));
   const updatedPage = {
     accessibility: existingPage ? existingPage.accessibility : accessibility(),
     display_name: existingPage ? existingPage.display_name : 'Canvas',

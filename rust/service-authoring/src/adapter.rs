@@ -32,8 +32,6 @@ pub const MCP_TOOL_NAMES: &[&str] = &[
     "knowledge_search",
     "knowledge_get_document",
 ];
-pub const MCP_DURABLE_WRITE_TOOLS: &[&str] =
-    &["analysis_propose_dashboard", "request_authoring_proposal"];
 pub const MCP_AUTHORING_PREVIEW_TOOLS: &[&str] = &["validate_operations", "preview_operations"];
 pub(crate) const OP_KEYS: [&str; 3] = ["semantic_ops", "presentation_ops", "interaction_ops"];
 

@@ -14,6 +14,7 @@ pub struct ImportTarget {
     pub base_version: i64
     pub base_checksum: str
     pub idempotency_key: str
+    pub scheduled: bool = false
 }
 
 pub struct CsvCommit {
@@ -34,7 +35,7 @@ pub fn ImportTarget.request(target: ImportTarget, datasource: str, identity: std
     ImportRequest {
         tenant_id: target.tenant_id.clone(), project_id: target.project_id.clone(), datasource: datasource.clone(), principal_id: target.principal_id.clone(),
         base_version: target.base_version, base_checksum: target.base_checksum.clone(), idempotency_key: target.idempotency_key.clone(),
-        request_identity: identity.clone(), create_schema: .None, retyped: [], preparation: .None,
+        request_identity: identity.clone(), create_schema: .None, retyped: [], preparation: .None, scheduled: target.scheduled,
     }
 }
 
@@ -43,13 +44,12 @@ priv fn no_finalizer(tx: dv.store.Tenant, version: dv.service_core.Version, rows
 priv fn verified_snapshot(tenant_id: str, datasource: str, data: TypedTable, schema: Vec<PhysicalField>) -> VerifiedSnapshot
     needs { SnapshotStorage } fails { dv.service_core.ServiceError } {
     let prepared = SnapshotStorage.prepare(tenant_id, datasource, data, schema)?
-    let restored = SnapshotStorage.load(tenant_id, prepared.manifest, data.name, prepared.manifest_sha256)?
+    let (target, rows) = SnapshotStorage.stored_digest(tenant_id, prepared.manifest, prepared.manifest_sha256)?
     let source = canonical_frames_digest(schema, data.batches)?
-    let target = canonical_frames_digest(schema, restored.batches)?
-    if data.row_count != restored.row_count || source.sha256 != target.sha256 {
+    if data.row_count != rows || source.sha256 != target {
         fail runtime_materialization_error("Imported snapshot failed source/target integrity verification.")
     }
-    VerifiedSnapshot { prepared, rows: restored.row_count, sha256: source.sha256 }
+    VerifiedSnapshot { prepared, rows, sha256: source.sha256 }
 }
 
 priv fn check_state(request: ImportRequest, state: SourceState) fails { dv.service_core.ServiceError } {
@@ -137,9 +137,10 @@ pub fn ManagedSources.finish_import(
     changed.insert(request.datasource.clone(), verified.prepared.clone())
     let entity_schema: Option<Vec<PhysicalField>> = if plan.retyped || request.create_schema.is_some() { .Some(plan.schema.clone()) } else { .None }
     let done = commit_draft(request, plan.request_sha, changed, data.row_count, entity_schema, authorize, finalize)?
-    if done.replayed { return ImportResult { version: done.version, replayed: true, source_rows: .None, target_rows: .None, logical_content_sha256: .None } }
+    if done.replayed { return ImportResult { version: done.version, replayed: true, source_rows: .None, target_rows: .None, logical_content_sha256: .None, checked_at: done.checked_at } }
     ImportResult {
         version: done.version, replayed: false, source_rows: .Some(data.row_count), target_rows: .Some(verified.rows), logical_content_sha256: .Some(verified.sha256),
+        checked_at: done.checked_at,
     }
 }
 
@@ -169,7 +170,7 @@ pub fn ManagedSources.commit_tabular_csv(service: ManagedSources, target: Import
         }
     }
     finished = true
-    SourceFreshness.materialized(target.tenant_id, target.project_id, result.version, [request.datasource.clone()])
+    SourceFreshness.materialized(target.tenant_id, target.project_id, result.version.id, result.checked_at, [request.datasource.clone()])
     result
 }
 
@@ -226,7 +227,7 @@ pub fn ManagedSources.import_tabular_postgres(
         }
     }
     finished = true
-    SourceFreshness.materialized(target.tenant_id, target.project_id, result.version, [request.datasource.clone()])
+    SourceFreshness.materialized(target.tenant_id, target.project_id, result.version.id, result.checked_at, [request.datasource.clone()])
     result
 }
 
@@ -264,7 +265,7 @@ pub fn ManagedSources.bind_sources(
     let request_sha = request_sha256(request)?
     let datasources = [table.name.clone() for table in tables]
     if check_replay(request, request_sha, authorize, finalize)? is .Some(replay) {
-        SourceFreshness.materialized(request.tenant_id, request.project_id, replay.version, datasources)
+        SourceFreshness.materialized(request.tenant_id, request.project_id, replay.version.id, replay.checked_at, datasources)
         return replay.clone()
     }
     let state = tabular_source_state(request.tenant_id, request.project_id, .None)?
@@ -285,7 +286,7 @@ pub fn ManagedSources.bind_sources(
     }
     let done = commit_draft(request, request_sha, changed, rows, .None, authorize, finalize)?
     finished = true
-    SourceFreshness.materialized(request.tenant_id, request.project_id, done.version, datasources)
+    SourceFreshness.materialized(request.tenant_id, request.project_id, done.version.id, done.checked_at, datasources)
     let counted: Option<u64> = if done.replayed { .None } else { .Some(rows) }
-    ImportResult { version: done.version, replayed: done.replayed, source_rows: counted, target_rows: counted, logical_content_sha256: .None }
+    ImportResult { version: done.version, replayed: done.replayed, source_rows: counted, target_rows: counted, logical_content_sha256: .None, checked_at: done.checked_at }
 }

@@ -41,6 +41,7 @@ priv struct Datasource {
 priv struct Calculation {
     name: str
     logical: str
+    owner: str
     attrs: Py
     grouped: bool
     unsupported: Option<str>
@@ -87,7 +88,6 @@ priv struct Source {
 
 priv struct Request {
     origin: str
-    today: i64
     source: Source
     metrics: std.BTreeMap<str, str>
     entities: std.BTreeMap<str, str>
@@ -101,6 +101,7 @@ priv struct Request {
     parameters: Vec<Parameter>
     filters: Vec<SourceFilter>
     actions: Vec<Action>
+    workbook_style: Py
 }
 
 priv fn closed(value: std.json.Value, keys: Vec<str>) fails { Fail } {
@@ -233,7 +234,9 @@ priv fn read_calculation(item: std.json.Value) -> Calculation fails { Fail } {
         if !flag(classification, "supported")? { unsupported = .Some(reason) }
     }
     let name = string(item, "name")?
-    Calculation { name: name.clone(), logical: logical(name), attrs: attributes(item)?, grouped, unsupported }
+    let attrs = attributes(item)?
+    let owner = dv.pycompat.strip_brackets(text_or(attrs, "owner")?)
+    Calculation { name: name.clone(), logical: logical(name), owner, attrs, grouped, unsupported }
 }
 
 priv fn read_parameter(item: std.json.Value) -> Parameter fails { Fail } {
@@ -289,20 +292,21 @@ priv fn read_sets(mut request: Request, model: std.json.Value) fails { Fail } {
     }
 }
 
-priv fn read_today(value: std.json.Value) -> i64 fails { Fail } {
-    let today = count_of(take(value, "today")?)?
-    if today < 1 || today > MAX_ORDINAL.to_u64() { fail refused("today ordinal range") }
-    today.to_i64()
-}
-
 priv fn read_request(value: std.json.Value) -> Request fails { Fail } {
-    closed(value, ["protocol", "origin", "today", "source", "model", "dashboards", "worksheets", "datasources", "calculations", "parameters", "filters", "actions"])?
+    let keys: Vec<str> = ["protocol", "origin", "today", "source", "model", "dashboards", "worksheets", "datasources", "calculations", "parameters", "filters", "actions"]
+    let workbook_style: Py = .Map([])
+    if value.get_view("workbook_style") is .Some(raw) {
+        keys.push("workbook_style")
+        workbook_style = decode(raw, 0)?
+    }
+    closed(value, keys)?
     if !is_text_at(value, "protocol", PROTOCOL) { fail refused("protocol") }
+    let today = count_of(take(value, "today")?)?
+    if today < 1 || today > 3652059 { fail refused("today ordinal range") }
     let model = take(value, "model")?
     closed(model, ["metrics", "parameters", "fields"])?
     let request = Request {
         origin: string(value, "origin")?,
-        today: read_today(value)?,
         source: read_source(take(value, "source")?)?,
         metrics: std.BTreeMap.new<str, str>(),
         entities: std.BTreeMap.new<str, str>(),
@@ -316,6 +320,7 @@ priv fn read_request(value: std.json.Value) -> Request fails { Fail } {
         parameters: [],
         filters: [],
         actions: [],
+        workbook_style,
     }
     read_metrics(mut request, model)?
     read_sets(mut request, model)?

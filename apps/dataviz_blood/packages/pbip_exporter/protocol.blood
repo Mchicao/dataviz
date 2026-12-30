@@ -4,7 +4,6 @@ priv const MAX_INPUT_BYTES: u64 = 1073741824
 priv const MAX_OUTPUT_BYTES: u64 = 536870912
 priv const MAX_ESCAPE_BYTES: u64 = 6
 priv const RECORD_BYTES: u64 = 256
-priv const DATASET_KEYS: str = ":{\"name\":,\"columns\":,\"rows\":}"
 
 priv fn error_response(code: str, message: str, is_value_error: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
@@ -74,42 +73,6 @@ priv fn read_request(input: [u8]) -> ExportRequest fails { ExportError } {
 
 priv fn input_limit() -> ExportError { ExportError { code: .InputLimit, message: "input byte budget exceeded" } }
 
-priv fn text_size(content: str, exact: bool, mut spare: std.bytes.Bytes) -> u64 {
-    if !exact { return content.len() * MAX_ESCAPE_BYTES + 2 }
-    spare.clear()
-    std.json.push_str(mut spare, content)
-    spare.len()
-}
-
-priv fn cell_size(value: std.json.Value, exact: bool, mut spare: std.bytes.Bytes) -> u64 {
-    match value {
-        .Number(number) => number.text.len(),
-        .Str(content) => text_size(content, exact, mut spare),
-        _ => {
-            spare.clear()
-            write_compact(mut spare, value)
-            spare.len()
-        }
-    }
-}
-
-priv fn separators(count: u64) -> u64 { if count == 0 { 2 } else { count + 1 } }
-
-priv fn datasets_size(datasets: Vec<Dataset>, exact: bool) -> u64 {
-    let spare = std.bytes.Bytes.new()
-    let total = separators(datasets.len())
-    for dataset in datasets {
-        total += DATASET_KEYS.len() + text_size(dataset.key, exact, mut spare) + text_size(dataset.name, exact, mut spare)
-        total += separators(dataset.columns.len()) + separators(dataset.rows.len())
-        for column in dataset.columns { total += text_size(column, exact, mut spare) }
-        for row in dataset.rows {
-            total += separators(row.len())
-            for cell in row { total += cell_size(cell, exact, mut spare) }
-        }
-    }
-    total
-}
-
 priv fn project_bound(project: Project) -> u64 {
     let total = (project.display_name.len() + project.origin.len() + project.source_model.len()) * MAX_ESCAPE_BYTES + RECORD_BYTES
     for file in project.files { total += (file.relative_path.len() + file.content.len() + file.kind.len()) * MAX_ESCAPE_BYTES + RECORD_BYTES }
@@ -117,10 +80,8 @@ priv fn project_bound(project: Project) -> u64 {
     total
 }
 
-pub fn build_files(input: [u8], move datasets: Vec<Dataset>) -> Vec<ProjectFile> fails { ExportError } {
+pub fn build_files(input: [u8], move datasets: Vec<Dataset>) -> Project needs { TableRows } fails { ExportError } {
     let request = read_request(input)?
-    let left = MAX_INPUT_BYTES - input.len()
-    if datasets_size(datasets, false) > left && datasets_size(datasets, true) > left { fail input_limit() }
     request.datasets = datasets
     if request.model.is_empty() { fail invalid("missing model for build_project") }
     let project = build_project(move request)?
@@ -129,12 +90,12 @@ pub fn build_files(input: [u8], move datasets: Vec<Dataset>) -> Vec<ProjectFile>
         write_project(mut out, project)
         if out.len() > MAX_OUTPUT_BYTES { fail ExportError { code: .OutputLimit, message: "output byte budget exceeded" } }
     }
-    project.files
+    project
 }
 
 pub fn refusal(error: ExportError) -> std.bytes.Bytes { error_response(error.code.text(), error.message, error.is_value_error) }
 
-pub fn process(input: [u8]) -> std.bytes.Bytes fails { ExportError } {
+pub fn process(input: [u8]) -> std.bytes.Bytes needs { TableRows } fails { ExportError } {
     let request = read_request(input)?
     let out = std.bytes.Bytes.new()
     match request.operation {
@@ -152,7 +113,7 @@ pub fn process(input: [u8]) -> std.bytes.Bytes fails { ExportError } {
 }
 
 pub fn run(input: [u8]) -> std.bytes.Bytes {
-    let response = process(input) catch { problem => return refusal(problem) }
+    let response = provide { TableRows.Held } { process(input) catch { problem => refusal(problem) } }
     if response.len() > MAX_OUTPUT_BYTES { return error_response("output_limit", "output byte budget exceeded", false) }
     response
 }

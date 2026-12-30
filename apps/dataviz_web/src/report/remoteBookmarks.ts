@@ -1,12 +1,11 @@
 import type { Dispatch, SetStateAction } from 'react';
 import type { BookmarkSnapshot, BookmarkVisibility } from '../visuals/advanced/types';
+import { bookmarkFromRemote, bookmarkStateToRemotePayload } from './bookmarks';
 
 type Client = typeof import('../runtime/client');
-type Codec = typeof import('./bookmarks');
 
 export function remoteBookmarkActions(
-  { createRemoteBookmark, deleteRemoteBookmark, shareRemoteBookmark }: Client,
-  { bookmarkFromRemote, bookmarkStateToRemotePayload }: Codec,
+  { createRemoteBookmark, deleteRemoteBookmark, describeRuntimeError, listRemoteBookmarks, shareRemoteBookmark }: Client,
   options: Parameters<Client['createRemoteBookmark']>[0],
   scopeKey: string,
   setSaved: Dispatch<SetStateAction<BookmarkSnapshot[]>>,
@@ -22,6 +21,13 @@ export function remoteBookmarkActions(
       const mapped = bookmarkFromRemote(created, scopeKey);
       setSaved((current) => [mapped, ...current.filter((item) => item.id !== mapped.id)]);
       return mapped;
+    },
+    list: async (signal: AbortSignal): Promise<BookmarkSnapshot[]> => {
+      try {
+        return (await listRemoteBookmarks({ ...options, signal })).map((item) => bookmarkFromRemote(item, scopeKey));
+      } catch (error) {
+        throw new Error(describeRuntimeError(error), { cause: error });
+      }
     },
     remove: async (bookmarkId: string): Promise<void> => {
       await deleteRemoteBookmark(options, bookmarkId);

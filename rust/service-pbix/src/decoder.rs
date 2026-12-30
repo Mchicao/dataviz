@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::io::{BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,15 +15,14 @@ use sha2::{Digest, Sha256};
 use crate::abf::AbfDataModel;
 use crate::archive::open_bounded_archive;
 use crate::error::{
-    DecodeBudget, HydrationLimits, PROTOCOL, PbixModelError, PbixResult, ROW_GROUP_BYTES,
-    ROW_GROUP_ROWS, WORKER_CHUNK_ROWS,
+    DecodeBudget, HydrationLimits, MemoryReservation, PROTOCOL, PbixModelError, PbixResult,
+    ROW_GROUP_BYTES, ROW_GROUP_ROWS, Reserved, WORKER_CHUNK_ROWS,
 };
-use crate::metadata::{MetadataLimits, TempSqliteDb, extract_metadata};
+use crate::metadata::{ExtractedMetadata, MetadataLimits, TempSqliteDb, extract_metadata};
 use crate::schema::{prepare_scaled_offsets, query_column_schema, verify_measures};
 use crate::security::sanitize_model;
 use crate::types::{
-    DatasetColumn, MaterializedDataset, PbixModelHydration, PbixModelMetadata, PbixModelOutput,
-    SourceStatus, pbix_to_physical_type,
+    DatasetColumn, MaterializedDataset, PbixModelHydration, PbixModelOutput, SourceStatus,
 };
 use crate::values::{build_arrow_schema, materialize_column_slice};
 use crate::vertipaq::{ColumnDecoder, ColumnSchemaEntry};
@@ -52,27 +51,7 @@ pub fn decoder_sha256() -> String {
     hex::encode(hasher.finalize())
 }
 
-fn hash_file_sha256(path: &Path) -> PbixResult<(String, usize)> {
-    let mut file = File::open(path).map_err(|_| PbixModelError::failed("IOError"))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut total = 0usize;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|_| PbixModelError::failed("IOError"))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total = total
-            .checked_add(n)
-            .ok_or_else(|| PbixModelError::budget("output_limit"))?;
-    }
-    Ok((hex::encode(hasher.finalize()), total))
-}
-
-fn read_datamodel_member(path: &Path, budget: &DecodeBudget) -> PbixResult<Vec<u8>> {
+fn read_datamodel_member(path: &Path, budget: &DecodeBudget) -> PbixResult<Reserved<Vec<u8>>> {
     let mut file = File::open(path).map_err(|_| PbixModelError::invalid("invalid_path"))?;
     let mut archive = open_bounded_archive(&mut file, "PBIX", 20_000, MAX_DATA_MODEL_BYTES)?;
     let mut dm_index: Option<usize> = None;
@@ -107,7 +86,7 @@ fn read_datamodel_member(path: &Path, budget: &DecodeBudget) -> PbixResult<Vec<u
         .map_err(|_| PbixModelError::invalid("BadZipFile"))?;
     let expected_size =
         usize::try_from(member.size()).map_err(|_| PbixModelError::budget("MemoryError"))?;
-    let _res = budget.reserve_memory(expected_size)?;
+    let memory = budget.reserve_memory(expected_size)?;
     let mut out = Vec::with_capacity(expected_size);
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -118,12 +97,12 @@ fn read_datamodel_member(path: &Path, budget: &DecodeBudget) -> PbixResult<Vec<u
         if n == 0 {
             break;
         }
-        if out.len().saturating_add(n) > budget.memory_cap() {
-            return Err(PbixModelError::budget("MemoryError"));
+        if n > expected_size - out.len() {
+            return Err(PbixModelError::invalid("BadZipFile"));
         }
         out.extend_from_slice(&buf[..n]);
     }
-    Ok(out)
+    Ok(memory.hold(out))
 }
 
 fn for_each_column<T: Send>(
@@ -189,8 +168,9 @@ pub fn decode_pbix_model_sync(
         return Err(PbixModelError::invalid("invalid_path"));
     }
 
-    let dm_bytes = read_datamodel_member(path, &budget)?;
-    let abf = AbfDataModel::from_reader(std::io::Cursor::new(dm_bytes), &budget)?;
+    let packed = read_datamodel_member(path, &budget)?;
+    let abf = AbfDataModel::from_reader(std::io::Cursor::new(packed.as_slice()), &budget)?;
+    drop(packed);
     decode_data_model(&abf, limits, staging_dir, &budget)
 }
 
@@ -213,16 +193,14 @@ pub fn decode_model_cache_sync(
     decode_data_model(&abf, limits, staging_dir, &budget)
 }
 
-fn decode_data_model(
+fn read_metadata(
     abf: &AbfDataModel,
     limits: &HydrationLimits,
-    staging_dir: Option<&Path>,
     budget: &DecodeBudget,
-) -> PbixResult<PbixModelOutput> {
-    let sqlite_bytes = abf.get_slice("metadata.sqlitedb", budget)?;
-    let db = TempSqliteDb::open_from_bytes(&sqlite_bytes)?;
-    drop(sqlite_bytes);
-
+) -> PbixResult<(ExtractedMetadata, Vec<ColumnSchemaEntry>)> {
+    let image = abf.get_slice("metadata.sqlitedb", budget)?;
+    let db = TempSqliteDb::open_from_bytes(&image, budget)?;
+    drop(image);
     let extracted = extract_metadata(
         db.conn(),
         &MetadataLimits {
@@ -231,10 +209,20 @@ fn decode_data_model(
             max_cells: limits.max_cells,
         },
     )?;
+    Ok((extracted, query_column_schema(db.conn())?))
+}
+
+fn decode_data_model(
+    abf: &AbfDataModel,
+    limits: &HydrationLimits,
+    staging_dir: Option<&Path>,
+    budget: &DecodeBudget,
+) -> PbixResult<PbixModelOutput> {
+    let read = read_metadata(abf, limits, budget);
+    budget.check_deadline()?;
+    let (extracted, schema_rows) = read?;
     let (model, scan) = sanitize_model(&extracted.model)?;
-    let schema_rows = query_column_schema(db.conn())?;
     let scaled_offsets = prepare_scaled_offsets(&schema_rows)?;
-    drop(db);
 
     let schema_by_table: HashMap<String, Vec<ColumnSchemaEntry>> = {
         let mut map: HashMap<String, Vec<ColumnSchemaEntry>> = HashMap::new();
@@ -272,22 +260,15 @@ fn decode_data_model(
         return Err(PbixModelError::invalid("schema_table_mismatch"));
     }
 
-    let owned_lease = if staging_dir.is_none() {
-        let dir = tempfile::Builder::new()
+    let (target_dir, owned_lease) = if let Some(dir) = staging_dir {
+        std::fs::create_dir_all(dir).map_err(|_| PbixModelError::failed("IOError"))?;
+        (dir.to_path_buf(), None)
+    } else {
+        let lease = tempfile::Builder::new()
             .prefix("dataviz-pbix-")
             .tempdir()
             .map_err(|_| PbixModelError::failed("TempFileError"))?;
-        Some(Arc::new(dir))
-    } else {
-        None
-    };
-    let target_dir: PathBuf = match (staging_dir, owned_lease.as_ref()) {
-        (Some(dir), _) => {
-            std::fs::create_dir_all(dir).map_err(|_| PbixModelError::failed("IOError"))?;
-            dir.to_path_buf()
-        }
-        (None, Some(lease)) => lease.path().to_path_buf(),
-        (None, None) => return Err(PbixModelError::failed("TempFileError")),
+        (lease.path().to_path_buf(), Some(Arc::new(lease)))
     };
 
     let mut datasets: BTreeMap<String, MaterializedDataset> = BTreeMap::new();
@@ -341,7 +322,6 @@ fn decode_data_model(
             .ok_or_else(|| PbixModelError::budget("max_cells"))?;
 
         let mut col_specs: Vec<(String, String)> = Vec::with_capacity(cols_arr.len());
-        let mut physical_types: Vec<String> = Vec::with_capacity(cols_arr.len());
         for col in cols_arr {
             let cname = col
                 .get("name")
@@ -351,10 +331,7 @@ fn decode_data_model(
                 .get("dataType")
                 .and_then(Value::as_str)
                 .ok_or_else(|| PbixModelError::invalid("invalid_table_schema"))?;
-            let phys = pbix_to_physical_type(dtype)
-                .ok_or_else(|| PbixModelError::invalid("invalid_table_schema"))?;
             col_specs.push((cname.to_owned(), dtype.to_owned()));
-            physical_types.push(phys.to_owned());
         }
 
         let schema_entries = schema_by_table
@@ -421,37 +398,43 @@ fn decode_data_model(
             {
                 return Err(PbixModelError::invalid("row_count_mismatch"));
             }
-            let mut columns = for_each_column(decoders.len(), seg_len, |index| {
-                let ids = decoders[index].decode_segment_ids(seg_idx, budget)?;
-                let mut whole = nonnull_whole[index];
-                let mut arrays = VecDeque::with_capacity(seg_len.div_ceil(WORKER_CHUNK_ROWS));
-                for chunk in ids.chunks(WORKER_CHUNK_ROWS) {
-                    budget.check_deadline()?;
-                    arrays.push_back(materialize_column_slice(
+            let mut cursors = decoders
+                .iter()
+                .map(|dec| dec.open_segment_ids(seg_idx))
+                .collect::<PbixResult<Vec<_>>>()?;
+            let mut offset = 0usize;
+            while offset < seg_len {
+                budget.check_deadline()?;
+                let window = (seg_len - offset).min(WORKER_CHUNK_ROWS);
+                let results = for_each_column(decoders.len(), window, |index| {
+                    let mut cursor = cursors[index];
+                    let ids = cursor.next_window(window, budget)?;
+                    let mut whole = nonnull_whole[index];
+                    let array = materialize_column_slice(
                         &decoders[index],
                         &col_specs[index].1,
-                        chunk,
+                        ids.as_slice(),
                         &mut whole,
-                    )?);
-                }
-                Ok((arrays, whole))
-            })?;
-            for (flag, (_, whole)) in nonnull_whole.iter_mut().zip(&columns) {
-                *flag = *whole;
-            }
-            for _ in 0..seg_len.div_ceil(WORKER_CHUNK_ROWS) {
-                budget.check_deadline()?;
-                let arrays = columns
-                    .iter_mut()
-                    .map(|(arrays, _)| arrays.pop_front())
-                    .collect::<Option<Vec<ArrayRef>>>()
-                    .ok_or_else(|| PbixModelError::invalid("row_count_mismatch"))?;
+                        budget,
+                    )?;
+                    Ok((array, cursor, whole))
+                })?;
+                let (arrays, _memory): (Vec<ArrayRef>, Vec<MemoryReservation>) = results
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (array, cursor, whole))| {
+                        cursors[index] = cursor;
+                        nonnull_whole[index] = whole;
+                        array.into_parts()
+                    })
+                    .unzip();
                 let batch = RecordBatch::try_new(Arc::clone(&arrow_schema), arrays)
                     .map_err(|_| PbixModelError::failed("ArrowError"))?;
                 writer
                     .write(&batch)
                     .map_err(|_| PbixModelError::failed("ParquetError"))?;
                 seen_rows += batch.num_rows();
+                offset += window;
                 let current_file_len = std::fs::metadata(&parquet_path)
                     .map(|m| m.len() as usize)
                     .unwrap_or(0);
@@ -467,7 +450,10 @@ fn decode_data_model(
         if seen_rows != expected_count {
             return Err(PbixModelError::invalid("row_count_mismatch"));
         }
-        let (file_sha256, file_bytes) = hash_file_sha256(&parquet_path)?;
+        let file_bytes = std::fs::metadata(&parquet_path)
+            .ok()
+            .and_then(|info| usize::try_from(info.len()).ok())
+            .ok_or_else(|| PbixModelError::failed("IOError"))?;
         total_parquet_bytes = total_parquet_bytes
             .checked_add(file_bytes)
             .filter(|&b| b <= limits.max_output_bytes)
@@ -489,9 +475,6 @@ fn decode_data_model(
                 schema: schema_cols,
                 row_count: expected_count,
                 aliases: BTreeMap::new(),
-                file_sha256,
-                file_bytes,
-                column_types: physical_types,
                 whole_day_columns,
             },
         );
@@ -511,13 +494,8 @@ fn decode_data_model(
     let _ = verify_measures(&model)?;
     budget.check_deadline()?;
 
-    let typed_model: PbixModelMetadata = serde_json::from_value(model.clone())
-        .map_err(|_| PbixModelError::invalid("invalid_table_schema"))?;
-
     Ok(PbixModelOutput {
         model,
-        typed_model,
-        row_counts: extracted.counts,
         hydration: PbixModelHydration {
             datasets,
             sources,
@@ -539,12 +517,4 @@ pub async fn decode_model_cache(
     })
     .await
     .map_err(|_| PbixModelError::failed("RuntimeError"))?
-}
-
-pub fn check_archive_readable(path: &Path) -> PbixResult<bool> {
-    let mut file = File::open(path).map_err(|_| PbixModelError::invalid("invalid_path"))?;
-    let total = file
-        .seek(SeekFrom::End(0))
-        .map_err(|_| PbixModelError::invalid("invalid_path"))?;
-    Ok(total > 0)
 }

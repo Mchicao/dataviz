@@ -148,7 +148,7 @@ priv fn run_queries(c: QueryConfig, tenant: str, version: str, row: std.json.Val
 
 priv fn answer(r: Request, mut sources: Sources, c: QueryConfig, asked: QuerySpec) -> Dataset needs { std.Log, QueryReads, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
     let q = asked.clone()
-    let hidden = project_sort_keys(mut q)
+    let hidden = project_sort_keys(r.model, mut q)
     sources.needs_role = false
     let data = run_query(r, mut sources, c, q) catch {
         problem => {
@@ -164,7 +164,7 @@ priv fn answer(r: Request, mut sources: Sources, c: QueryConfig, asked: QuerySpe
 
 priv fn bound_snapshot(r: Request, mut sources: Sources, owner: str) -> PreparedSnapshot needs { QueryReads, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
     if sources.snapshots.get_cloned(owner) is .Some(found) { return found }
-    let found = QueryReads.snapshot_query_metadata(r.tenant, r.version, owner)?
+    let found = QueryReads.snapshot_query_metadata(r.tenant, r.version, owner, member(r.row, "runtime_revision").as_str())?
     keep_snapshot(r, mut sources, owner, found)?
 }
 
@@ -183,7 +183,7 @@ priv fn bound_snapshots(r: Request, mut sources: Sources, owners: [str]) -> Vec<
     }
     if missing.len() > 1 {
         check_deadline(r.end)?
-        let found = QueryReads.snapshot_query_metadata_batch(r.tenant, r.version, missing)?
+        let found = QueryReads.snapshot_query_metadata_batch(r.tenant, r.version, missing, member(r.row, "runtime_revision").as_str())?
         if found.len() != missing.len() { fail invalid() }
         for i in 0..missing.len() {
             check_deadline(r.end)?
@@ -210,11 +210,12 @@ priv fn unbound() -> dv.service_core.ServiceError { material("Relationships requ
 priv fn run_query(r: Request, mut sources: Sources, c: QueryConfig, move q: QuerySpec) -> Dataset needs { std.Log, QueryReads, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
     validate(q)?
     q.expand_relative_dates(r.model, r.anchor)?
+    ignore_one_way_filters(r.model, mut q)
     let plan = plan_relationships(r.model, q.clone(), std.sys.Clock.wall())?
     sources.needs_role = need_a_role(r.hidden, plan.owners)
     let cap = QueryEngine.limits().max_result_rows
     if member(r.row, "dataset_binding_sha256").is_null() {
-        if plan.owners.len() > 1 || plan.context { fail unbound() }
+        if plan.owners.len() > 1 || plan.context || plan.along.is_some() { fail unbound() }
         let data = legacy_dataset(r, mut sources, q.from_datasource, c.max_query_rows)?
         return execute_rows(q, r.model, data, request_access(r), cap, r.end)?
     }
@@ -226,7 +227,8 @@ priv fn run_bound_query(r: Request, mut sources: Sources, c: QueryConfig, storag
     let snapshots = bound_snapshots(r, mut sources, plan.owners)?
     if snapshots.is_empty() { fail invalid() }
     let first = snapshots[0].clone()
-    let single = snapshots.len() == 1 && !plan.context
+    let is_plain = !plan.context && plan.along.is_none()
+    let single = snapshots.len() == 1 && is_plain
     let refused = unsupported()
     if !(single && references_shadow(q, r.model, first.manifest.schema)) {
         let work = Work {
@@ -240,7 +242,7 @@ priv fn run_bound_query(r: Request, mut sources: Sources, c: QueryConfig, storag
         }
     }
     if refused.code != "UNSUPPORTED_QUERY" || compares_moments(plan) { fail refused }
-    if snapshots.len() > 1 && !plan.context && plan.blends.is_empty() { return execute_lookups(r, c, storage, plan, snapshots, cap)? }
+    if snapshots.len() > 1 && is_plain && plan.blends.is_empty() { return execute_lookups(r, c, storage, plan, snapshots, cap)? }
     if !r.model.rls_intents.is_empty() { fail insecure() }
     if !single { fail refused }
     if first.manifest.total_rows > c.max_query_rows { fail oversized(q.from_datasource, c.max_query_rows) }

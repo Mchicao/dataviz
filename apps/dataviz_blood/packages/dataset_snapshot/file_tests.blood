@@ -38,6 +38,24 @@ test "files with other encodings, codecs and time types load with the content ha
     }
 }
 
+test "a verified file that already exists is refused and kept" {
+    let fixture = named_fixture("tiny")?
+    let data = decoded(fixture.file)?
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/data.parquet", data)?
+        std.sys.Fs.write("/out/verified.ipc", std.slice.to_vec(std.bytes.of_str("kept")))?
+        let answer = std.json.Value.parse(process(std.bytes.of_str(load_text(fixture, data.view_of()))))?
+        assert given_text(answer, "code") == .Some("invalid_staging_dir")
+        let limits = Limits {}
+        let schema = parse_schema_list(std.json.Value.parse(fixture.schema)?, limits.max_columns)?
+        let file = LoadFileInput { path: "/data.parquet", sha256: digest_of(data.view_of()), bytes: data.len(), rows: fixture.rows }
+        let refused = try load_snapshot("/out", schema, fixture.logical, fixture.rows, [file], limits, Deadline.start(30000))
+        assert refused is .Err(SnapshotError { code, .. }) && code == "staging_write_failed"
+        assert std.sys.Fs.read("/out/verified.ipc")? == std.slice.to_vec(std.bytes.of_str("kept"))
+    }
+}
+
 priv fn wrongly_accepted(name: str, whole_byte: bool) -> (Vec<u64>, u64)
     fails { std.NotFound, std.Malformed, std.sys.IoError, std.json.Bad } {
     let fixture = named_fixture(name)?

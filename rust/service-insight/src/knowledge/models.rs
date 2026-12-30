@@ -210,7 +210,7 @@ fn is_valid_connector_id(value: &str) -> bool {
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn is_valid_node_path(value: &str) -> bool {
+pub(crate) fn is_valid_node_path(value: &str) -> bool {
     (1..=512).contains(&value.chars().count()) && !value.chars().any(char::is_control)
 }
 
@@ -366,6 +366,20 @@ pub fn check_scalar_metadata(value: &str, label: &str) -> ServiceResult<()> {
         )));
     }
     Ok(())
+}
+
+pub(crate) fn check_display_name(value: &str) -> ServiceResult<()> {
+    if value.trim().is_empty() || value.chars().count() > 512 {
+        return Err(ServiceError::bad_request(
+            "display_name must be a non-empty string (<= 512 chars)",
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(ServiceError::bad_request(
+            "display_name must not contain control characters",
+        ));
+    }
+    check_scalar_metadata(value, "display_name")
 }
 
 pub fn check_secret_free_node(node: &Value, label: &str) -> ServiceResult<()> {
@@ -570,6 +584,19 @@ fn default_active_state() -> AssetState {
 }
 
 impl KnowledgeAsset {
+    pub(crate) fn check_text(&self) -> ServiceResult<()> {
+        check_display_name(&self.display_name)?;
+        if let Some(desc) = &self.description {
+            if desc.chars().count() > 4000 {
+                return Err(ServiceError::bad_request(
+                    "description must be a string (<= 4000 chars)",
+                ));
+            }
+            check_scalar_metadata(desc, "description")?;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> ServiceResult<()> {
         if self.schema_version != KNOWLEDGE_SCHEMA_VERSION {
             return Err(ServiceError::bad_request("unsupported schema_version"));
@@ -580,25 +607,7 @@ impl KnowledgeAsset {
                 "asset_id must be a lowercase UUID string",
             ));
         }
-        if self.display_name.trim().is_empty() || self.display_name.chars().count() > 512 {
-            return Err(ServiceError::bad_request(
-                "display_name must be a non-empty string (<= 512 chars)",
-            ));
-        }
-        if self.display_name.chars().any(char::is_control) {
-            return Err(ServiceError::bad_request(
-                "display_name must not contain control characters",
-            ));
-        }
-        check_scalar_metadata(&self.display_name, "display_name")?;
-        if let Some(ref desc) = self.description {
-            if desc.chars().count() > 4000 {
-                return Err(ServiceError::bad_request(
-                    "description must be a string (<= 4000 chars)",
-                ));
-            }
-            check_scalar_metadata(desc, "description")?;
-        }
+        self.check_text()?;
         if !is_sha256_hex(&self.content_fingerprint) {
             return Err(ServiceError::bad_request(
                 "content_fingerprint must be a 64-char lowercase SHA-256 hex",

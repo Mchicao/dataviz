@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use regex::RegexBuilder;
 use serde_json::{Map, Number, Value, json};
@@ -14,10 +14,31 @@ const CATEGORIES: [(&str, &str); 3] = [
     ("groupings", "grouping"),
 ];
 
+const MEASURE_PROPERTIES: [&str; 17] = [
+    "annotation",
+    "changedProperty",
+    "dataCategory",
+    "dataType",
+    "description",
+    "detailRowsDefinition",
+    "displayFolder",
+    "errorMessage",
+    "extendedProperty",
+    "formatString",
+    "formatStringDefinition",
+    "isHidden",
+    "isSimpleMeasure",
+    "kpi",
+    "lineageTag",
+    "sourceLineageTag",
+    "state",
+];
+
 pub struct Measure {
     pub name: String,
     pub spec: Map<String, Value>,
     pub generated: Option<Map<String, Value>>,
+    pub is_duplicated: bool,
     pub execution: Option<(String, String)>,
     pub table: Option<String>,
 }
@@ -50,17 +71,21 @@ fn number_version(number: &Number) -> Option<i64> {
         .find(|candidate| *candidate as f64 == version)
 }
 
-fn manifest_index(source: &str) -> Res<Map<String, Value>> {
+fn manifest_index(source: &str) -> Res<(Map<String, Value>, HashSet<String>)> {
     let manifest = document(source, "manifest_json")?;
     let mut index = Map::new();
+    let mut duplicated = HashSet::new();
     for item in array(&manifest, "manifest_not_list")? {
         let entry = object(item, "manifest_item_not_object")?;
         let name = entry
             .get("name")
             .ok_or_else(|| Fail::Oracle("KeyError", "name".to_owned()))?;
-        index.insert(text(name), item.clone());
+        let name = text(name);
+        if index.insert(name.clone(), item.clone()).is_some() {
+            duplicated.insert(name);
+        }
     }
-    Ok(index)
+    Ok((index, duplicated))
 }
 
 fn field(map: &Map<String, Value>, key: &str, reason: &'static str) -> Res<String> {
@@ -80,7 +105,7 @@ pub fn plan(oracle_source: &str, manifest_source: Option<&str>) -> Res<Plan> {
     let Some(manifest_source) = manifest_source else {
         return Ok(plan);
     };
-    let index = manifest_index(manifest_source)?;
+    let (index, duplicated) = manifest_index(manifest_source)?;
     let declared = match plan.oracle.get("measures") {
         None => Vec::new(),
         Some(value) => array(value, "measures_not_list")?.clone(),
@@ -110,6 +135,7 @@ pub fn plan(oracle_source: &str, manifest_source: Option<&str>) -> Res<Plan> {
             }
         }
         plan.measures.push(Measure {
+            is_duplicated: duplicated.contains(&name),
             name,
             spec,
             generated,
@@ -145,25 +171,171 @@ fn strings(value: &Value, reason: &'static str) -> Res<Vec<String>> {
         .collect()
 }
 
+fn indent_width(line: &str) -> usize {
+    line.chars().take_while(|ch| is_space(*ch)).count()
+}
+
+fn is_blank(line: &str) -> bool {
+    line.chars().all(is_space)
+}
+
+fn is_measure_property(line: &str) -> bool {
+    let word = line
+        .trim_start_matches(is_space)
+        .split(|ch: char| is_space(ch) || ch == ':' || ch == '=')
+        .next()
+        .unwrap_or_default();
+    MEASURE_PROPERTIES.contains(&word)
+}
+
+fn fenced_expression<'a>(first: &'a str, lines: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut body = Vec::new();
+    for line in std::iter::once(first).chain(lines) {
+        let line = line.trim_end_matches(is_space);
+        if let Some(last) = line.strip_suffix("```") {
+            body.push(last);
+            return Some(body.join("\n"));
+        }
+        body.push(line);
+    }
+    None
+}
+
+fn plain_expression<'a>(
+    first: &'a str,
+    lines: impl Iterator<Item = &'a str>,
+    base: usize,
+) -> String {
+    let children: Vec<&str> = lines
+        .map(|line| line.trim_end_matches(is_space))
+        .take_while(|line| line.is_empty() || indent_width(line) > base)
+        .collect();
+    let depth = children
+        .iter()
+        .filter(|line| !line.is_empty())
+        .map(|line| indent_width(line))
+        .min()
+        .unwrap_or_default();
+    let mut body = vec![first];
+    body.extend(
+        children
+            .into_iter()
+            .take_while(|line| indent_width(line) != depth || !is_measure_property(line)),
+    );
+    body.join("\n")
+}
+
+fn measure_expression(indent: &str, rest: &str) -> Option<String> {
+    let mut lines = rest.split('\n');
+    let first = lines.next().unwrap_or_default().trim_matches(is_space);
+    let expression = if let Some(opened) = first.strip_prefix("```") {
+        fenced_expression(opened, lines)?
+    } else {
+        let base = indent_width(indent.rsplit('\n').next().unwrap_or_default());
+        plain_expression(first, lines, base)
+    };
+    (!is_blank(&expression)).then(|| expression.trim_matches(is_space).to_owned())
+}
+
 fn read_dax(name: &str, files: &[&str]) -> Res<Option<String>> {
     let quoted = regex::escape(name);
     let space = r"[\s\x1c-\x1f]";
-    let pattern = format!(
-        "(?m)^{space}*measure{space}+(?:'{quoted}'|\"{quoted}\"|{quoted}){space}*={space}*(.+)$"
-    );
+    let pattern =
+        format!("(?m)^({space}*)measure{space}+(?:'{quoted}'|\"{quoted}\"|{quoted}){space}*=");
     let regex = RegexBuilder::new(&pattern)
         .build()
         .map_err(|_| Fail::Reject("measure_regex"))?;
     for file in files {
-        if let Some(found) = regex.captures(file).and_then(|captures| captures.get(1)) {
-            return Ok(Some(found.as_str().trim_matches(is_space).to_owned()));
+        let expression = regex.captures(file).and_then(|captures| {
+            let whole = captures.get(0)?;
+            measure_expression(captures.get(1)?.as_str(), &file[whole.end()..])
+        });
+        if expression.is_some() {
+            return Ok(expression);
         }
     }
     Ok(None)
 }
 
-fn squeeze(value: &str) -> String {
-    value.chars().filter(|ch| !is_space(*ch)).collect()
+fn needs_gap(left: char, right: char) -> bool {
+    let is_word =
+        |ch: char| !ch.is_ascii() || ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.');
+    (is_word(left) && is_word(right))
+        || matches!(
+            (left, right),
+            ('<', '=' | '>')
+                | ('>' | '=', '=')
+                | ('&', '&')
+                | ('|', '|')
+                | ('-', '-')
+                | ('/', '/' | '*')
+                | ('"', '"')
+                | ('\'', '\'')
+        )
+}
+
+fn comment_end(chars: &[char], start: usize) -> Option<usize> {
+    let rest = &chars[start..];
+    match rest {
+        ['/', '/', ..] | ['-', '-', ..] => Some(
+            rest.iter()
+                .position(|ch| matches!(ch, '\n' | '\r'))
+                .map_or(chars.len(), |length| start + length),
+        ),
+        ['/', '*', body @ ..] => Some(
+            body.windows(2)
+                .position(|pair| pair == ['*', '/'])
+                .map_or(chars.len(), |length| start + length + 4),
+        ),
+        _ => None,
+    }
+}
+
+fn canonical_dax(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::new();
+    let mut has_gap = false;
+    let mut at = 0;
+    while let Some(&ch) = chars.get(at) {
+        if is_space(ch) {
+            has_gap = true;
+            at += 1;
+            continue;
+        }
+        if let Some(end) = comment_end(&chars, at) {
+            has_gap = true;
+            at = end;
+            continue;
+        }
+        if has_gap
+            && out
+                .chars()
+                .next_back()
+                .is_some_and(|last| needs_gap(last, ch))
+        {
+            out.push(' ');
+        }
+        has_gap = false;
+        out.push(ch);
+        at += 1;
+        let close = match ch {
+            '"' | '\'' => ch,
+            '[' => ']',
+            _ => continue,
+        };
+        while let Some(&inner) = chars.get(at) {
+            out.push(inner);
+            at += 1;
+            if inner == close {
+                if chars.get(at) != Some(&close) {
+                    break;
+                }
+                out.push(close);
+                at += 1;
+            }
+        }
+    }
+    out
 }
 
 struct ContextEntry {
@@ -218,13 +390,22 @@ fn execution_errors(
             report.get("errors").unwrap_or(&Value::Null),
             "bad_execution_context",
         )?;
-        index.insert(
-            context_name.to_owned(),
-            ContextEntry {
-                kinds: context_kinds(declaration),
-                failed: !context_errors.is_empty(),
-            },
-        );
+        if declaration
+            .get("name")
+            .is_some_and(|name| text(name) != context_name)
+        {
+            return reject("bad_execution_context");
+        }
+        let entry = index
+            .entry(context_name.to_owned())
+            .or_insert(ContextEntry {
+                kinds: [false; 3],
+                failed: false,
+            });
+        for (known, declared) in entry.kinds.iter_mut().zip(context_kinds(declaration)) {
+            *known |= declared;
+        }
+        entry.failed |= !context_errors.is_empty();
         errors.extend(
             context_errors
                 .iter()
@@ -261,6 +442,7 @@ pub fn report(plan: &Plan, input: &ReportInput<'_>) -> Res<Value> {
         candidates.insert(table.as_str(), texts);
     }
     let mut measures = Map::new();
+    let mut reported: HashMap<&str, Vec<String>> = HashMap::new();
     let mut index: HashMap<String, ContextEntry> = HashMap::new();
     for (measure, execution) in plan.measures.iter().zip(input.executions) {
         let mut errors = Vec::new();
@@ -277,6 +459,9 @@ pub fn report(plan: &Plan, input: &ReportInput<'_>) -> Res<Value> {
             }
             _ => return reject("execution_mismatch"),
         }
+        if measure.is_duplicated {
+            errors.push("medida duplicada en el manifiesto generado".to_owned());
+        }
         let mut dax = Value::Null;
         if let Some(table) = &measure.table {
             let files = candidates.get(table.as_str()).cloned().unwrap_or_default();
@@ -284,7 +469,7 @@ pub fn report(plan: &Plan, input: &ReportInput<'_>) -> Res<Value> {
             match read_dax(&measure.name, &files)? {
                 None => errors.push("medida ausente en TMDL".to_owned()),
                 Some(actual) => {
-                    if squeeze(&actual) != squeeze(&text(expected)) {
+                    if canonical_dax(&actual) != canonical_dax(&text(expected)) {
                         errors.push(format!(
                             "DAX esperado={} actual={}",
                             repr(expected),
@@ -295,6 +480,9 @@ pub fn report(plan: &Plan, input: &ReportInput<'_>) -> Res<Value> {
                 }
             }
         }
+        let known = reported.entry(measure.name.as_str()).or_default();
+        known.retain(|error| !errors.contains(error));
+        known.append(&mut errors);
         measures.insert(
             measure.name.clone(),
             json!({
@@ -302,7 +490,7 @@ pub fn report(plan: &Plan, input: &ReportInput<'_>) -> Res<Value> {
                 "expected": measure.spec.get("expected").cloned().unwrap_or(Value::Null),
                 "dax": dax,
                 "contexts": {},
-                "errors": errors,
+                "errors": known,
             }),
         );
     }
@@ -332,6 +520,7 @@ fn visual_coverage(
     index: &HashMap<String, ContextEntry>,
 ) -> Res<(Map<String, Value>, Vec<Value>)> {
     let mut coverage = Map::new();
+    let mut seen: HashMap<String, u64> = HashMap::new();
     let mut gaps = Vec::new();
     let visuals = oracle.get("visuals").unwrap_or(&Value::Null);
     if !truthy(visuals) {
@@ -385,7 +574,14 @@ fn visual_coverage(
             );
         }
         entry.insert("complete".to_owned(), json!(complete));
-        coverage.insert(label, Value::Object(entry));
+        let mut key = label.clone();
+        let count = seen.entry(label.clone()).or_insert(0_u64);
+        *count += 1;
+        while coverage.contains_key(&key) {
+            *count += u64::from(key != label);
+            key = format!("{label} ({count})");
+        }
+        coverage.insert(key, Value::Object(entry));
     }
     Ok((coverage, gaps))
 }

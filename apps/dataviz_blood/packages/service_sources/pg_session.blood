@@ -3,7 +3,6 @@ namespace dv.service_sources
 pub const EXTRACT_BATCH_SIZE: u64 = 256
 pub const EXTRACT_CURSOR_NAME: str = "dv_extract_cursor"
 
-priv const FETCH_BATCH_SQL: str = "FETCH FORWARD 256 FROM dv_extract_cursor"
 priv const CLOSE_CURSOR_SQL: str = "CLOSE dv_extract_cursor"
 priv const BEGIN_READ_ONLY_SQL: str = "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ"
 priv const SET_TIMEOUT_SQL: str = "SELECT set_config('statement_timeout', $$1::text, true)"
@@ -17,7 +16,7 @@ pub shareable service PostgresSessions {
     fn refresh_timeout(session: u64, timeout_ms: u64) fails { dv.service_core.ServiceError }
     fn discover_relation(session: u64, schema_name: str, table_name: str, column_limit: u64) -> PostgresTableInfo fails { dv.service_core.ServiceError }
     fn open_stream(session: u64, statement: str, params: Vec<PredicateValue>) fails { dv.service_core.ServiceError }
-    fn fetch_batch(session: u64, schema: Vec<PhysicalField>) -> Option<Batch> fails { dv.service_core.ServiceError }
+    fn fetch_batch(session: u64, schema: Vec<PhysicalField>, timeout_ms: u64) -> Option<Batch> fails { dv.service_core.ServiceError }
     fn close(session: u64)
 }
 
@@ -127,9 +126,14 @@ priv fn run_extract(mut session: ExtractSession, statement: str, params: Vec<pg.
     }
 }
 
-priv fn set_timeout(mut session: ExtractSession, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+priv fn set_deadline(mut session: ExtractSession, timeout_ms: u64) -> u64 needs { std.sys.Clock } {
     let millis = std.num.min<u64>(std.num.max<u64>(timeout_ms, 1), MAX_TIMEOUT_MILLIS)
     session.expires = after_millis(millis + ANSWER_GRACE_MILLIS)
+    millis
+}
+
+priv fn set_timeout(mut session: ExtractSession, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let millis = set_deadline(mut session, timeout_ms)
     let _ = run_extract(mut session, SET_TIMEOUT_SQL, [pg.Param.text("$millis")])?
 }
 
@@ -211,9 +215,29 @@ priv fn open_cursor(mut session: ExtractSession, statement: str, params: Vec<Pre
     session.cursor_open = true
 }
 
-priv fn fetch_rows(mut session: ExtractSession, schema: Vec<PhysicalField>) -> Option<Batch> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+@inline
+priv fn send_fetch<T>(millis: u64, send: |str| -> T from { send }) -> T {
+    send("SET LOCAL statement_timeout = $millis; FETCH FORWARD $EXTRACT_BATCH_SIZE FROM $EXTRACT_CURSOR_NAME")
+}
+
+priv fn fetch_rows(mut session: ExtractSession, schema: Vec<PhysicalField>, timeout_ms: u64) -> Option<Batch> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
     if !session.cursor_open { return .None }
-    let found = run_extract(mut session, FETCH_BATCH_SQL, [])?
+    let millis = set_deadline(mut session, timeout_ms)
+    let expires = session.expires
+    let outcome = send_fetch<Result<Vec<pg.QueryResult>, pg.Error>>(millis, { statement =>
+        before<Vec<pg.QueryResult>>(expires, || -> Result<Vec<pg.QueryResult>, pg.Error> { try session.conn.simple_query(statement) })
+    })
+    let results = match move outcome {
+        .Ok(replies) => move replies,
+        .Err(problem) => {
+            let mapped = extract_problem(problem, expires)
+            roll_back(mut session)
+            fail mapped
+        }
+    }
+    if results.len() != 2 { fail unreadable() }
+    let last: Option<pg.QueryResult> = try results.pop()
+    let found = last ?? fail unreadable()
     if found.rows.is_empty() { return .None }
     let pg.QueryResult { fields, rows, .. } = move found
     let decoded: Result<Batch, dv.service_core.ServiceError> = try batch_from_rows(PgRows { fields, rows }, schema)
@@ -293,8 +317,8 @@ pub layer PostgresSessions.VerifiedTls(authorities: Option<str>): PostgresSessio
     fn open_stream(session: u64, statement: str, params: Vec<PredicateValue>) fails { dv.service_core.ServiceError } {
         on_extract<()>(table, session, |mut open: ExtractSession| -> Result<(), dv.service_core.ServiceError> { try open_cursor(mut open, statement, params) })?
     }
-    fn fetch_batch(session: u64, schema: Vec<PhysicalField>) -> Option<Batch> fails { dv.service_core.ServiceError } {
-        on_extract<Option<Batch>>(table, session, |mut open: ExtractSession| -> Result<Option<Batch>, dv.service_core.ServiceError> { try fetch_rows(mut open, schema) })?
+    fn fetch_batch(session: u64, schema: Vec<PhysicalField>, timeout_ms: u64) -> Option<Batch> fails { dv.service_core.ServiceError } {
+        on_extract<Option<Batch>>(table, session, |mut open: ExtractSession| -> Result<Option<Batch>, dv.service_core.ServiceError> { try fetch_rows(mut open, schema, timeout_ms) })?
     }
     fn close(session: u64) { close_extract(move take_extract(table, session, true)) }
 }

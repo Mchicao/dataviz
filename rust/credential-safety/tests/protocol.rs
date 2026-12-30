@@ -80,6 +80,93 @@ fn placeholders_and_empty_values_are_not_redacted() {
 }
 
 #[test]
+fn redaction_is_idempotent_without_allowing_secrets_around_the_placeholder() {
+    for (raw, expected) in [
+        (
+            "https://example.invalid/?token=fake-query-value&keep=1",
+            "https://example.invalid/?token=[REDACTED]&keep=1",
+        ),
+        ("[token=fake-query-value]", "[token=[REDACTED]]"),
+        ("password=\"hunter2\"", "password=[REDACTED]"),
+        ("token=\"secret123\"", "token=\"[REDACTED]\""),
+        (
+            "Server=db;Password=s3cret;User Id=bob",
+            "Server=db;Password=[REDACTED];User Id=[REDACTED]",
+        ),
+        (
+            "Authorization: Bearer abcdefgh12345",
+            "Authorization: Bearer [REDACTED]",
+        ),
+        (
+            "Authorization: Basic ZXhhbXBsZQ==",
+            "Authorization: Basic [REDACTED]",
+        ),
+        (
+            "Authorization: Digest username=\"example\", response=\"sample\"",
+            "Authorization: Digest [REDACTED]",
+        ),
+        (
+            "https://user:pass@example.invalid/data",
+            "https://[REDACTED]@example.invalid/data",
+        ),
+    ] {
+        let (first, first_report) = sanitize_text(raw, "src");
+        assert_eq!(first, expected, "{raw}");
+        assert!(first_report.redactions > 0, "{raw}");
+        let (second, second_report) = sanitize_text(&first, "src");
+        assert_eq!(second, first, "{raw}");
+        assert_eq!(second_report.redactions, 0, "{raw}");
+        assert!(second_report.findings.is_empty(), "{raw}");
+    }
+    for (input, expected) in [
+        ("token=[REDACTED]real", "token=[REDACTED]"),
+        ("token=pre[REDACTED]", "token=[REDACTED]"),
+        ("token=pre[REDACTED]post", "token=[REDACTED]"),
+        ("[token=[REDACTED]real]", "[token=[REDACTED]]"),
+        ("token=[redacted]", "token=[REDACTED]]"),
+        ("token=[REDACTED", "token=[REDACTED]"),
+        ("token=\"[REDACTED]real\"", "token=\"[REDACTED]\""),
+        ("token=\"pre[REDACTED]\"", "token=\"[REDACTED]\""),
+        ("password=\"[REDACTED]real\"", "password=[REDACTED]"),
+        ("Server=db;Pwd=[REDACTED]real", "Server=db;Pwd=[REDACTED]"),
+        (
+            "Authorization: Digest [REDACTED]real",
+            "Authorization: Digest [REDACTED]",
+        ),
+    ] {
+        let (safe, report) = sanitize_text(input, "src");
+        assert_eq!(safe, expected, "{input}");
+        assert_eq!(report.redactions, 1, "{input}");
+        assert_eq!(report.findings.len(), 1, "{input}");
+        let (again, again_report) = sanitize_text(&safe, "src");
+        assert_eq!(again, safe, "{input}");
+        assert_eq!(again_report.redactions, 0, "{input}");
+    }
+    let clean = call(json!({
+        "op": "sanitize_json_value",
+        "source": "doc",
+        "nodes": [
+            ["d", ["password", "token"], [false, false]],
+            ["s", REDACTED],
+            ["s", "[REDACTED]real"],
+        ],
+    }));
+    assert_eq!(clean["status"], "ok");
+    assert_eq!(
+        clean["result"]["nodes"],
+        json!([["d", 2], ["s", REDACTED], ["s", REDACTED]])
+    );
+    assert_eq!(clean["result"]["report"]["redactions"], 1);
+    assert_eq!(
+        clean["result"]["report"]["findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn quoted_value_requires_closing_quote_on_same_line() {
     let (safe, report) = sanitize_text("password='abc\ndef'", "src");
     assert_eq!(safe, "password=[REDACTED]\ndef'");

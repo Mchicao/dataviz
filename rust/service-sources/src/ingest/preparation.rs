@@ -225,7 +225,6 @@ pub struct PreparedCommitPayload {
 #[derive(Debug, Clone)]
 pub enum PreparationResponse {
     Preview(PreparationPreview),
-    Recipe(RecipeResponse),
     Commit(PreparedCommitPayload),
 }
 

@@ -57,22 +57,53 @@ priv fn mark_detail(visual: Visual) -> Vec<str> {
 
 priv fn datasource_of(visual: Visual) -> str { if visual.query is .Some(query) { query.datasource.clone() } else { "" } }
 
+priv fn is_excluded(parts: Vec<str>, sheet: str) -> bool {
+    let wanted = dv.pycompat.strip(sheet)
+    let pieces = sheet.split(",")
+    let size = pieces.len()
+    for start in 0..parts.len() {
+        if start + size > parts.len() { break }
+        let name = parts[start].clone()
+        for i in start + 1..start + size { name.push(",${parts[i]}") }
+        if dv.pycompat.strip(name) == wanted { return true }
+    }
+    false
+}
+
 priv fn action_targets(page: Dashboard, attrs: Py, visuals: Vec<Visual>, sheets: Vec<u64>) -> Option<Vec<u64>> fails { Fail } {
     let target = text_or(attrs, "command_target")?
-    let excluded = [dv.pycompat.strip(name) for name in text_or(attrs, "command_exclude")?.split(",")]
+    let excluded = text_or(attrs, "command_exclude")?.split(",")
     let is_page = target.is_empty() || target == page.source
-    let targets = [index for index in sheets if (is_page || visuals[index].sheet == target) && !holds_text(excluded, visuals[index].sheet)]
+    let targets = [index for index in sheets if (is_page || visuals[index].sheet == target) && !is_excluded(excluded, visuals[index].sheet)]
     if is_page || !targets.is_empty() { .Some(targets) } else { .None }
 }
 
-priv fn filter_action(page: Dashboard, id: str, attrs: Py, visuals: Vec<Visual>, sources: Vec<u64>, sheets: Vec<u64>, mut out: PageActions) -> Option<str> fails { Fail } {
-    let .Some(targets) = action_targets(page, attrs, visuals, sheets)? else { return .Some(FILTER_ACTION) }
+priv fn filters_by_every_field(c: Compiler, attrs: Py, source: Visual) -> bool fails { Fail } {
+    let special = text_or(attrs, "command_special_fields")?
+    if special == "all" { return true }
+    let chosen = chosen_fields(c, text_or(attrs, "command_field_captions")?, datasource_of(source))
+    if chosen.is_empty() { return special.is_empty() }
+    let detail = mark_detail(source)
+    is_covered(chosen, detail) && is_covered(detail, chosen)
+}
+
+priv fn filter_action(c: Compiler, page: Dashboard, id: str, attrs: Py, visuals: Vec<Visual>, sources: Vec<u64>, sheets: Vec<u64>, mut out: PageActions) -> Option<str> fails { Fail } {
+    let targets = action_targets(page, attrs, visuals, sheets)?
+    let outcome: Option<str> = .None
+    if attr(attrs, "auto_clear") is .Bool(clears) && !clears { outcome = .Some(CLEARED_ACTION) }
     for position in 0..sources.len() {
         let source = visuals[sources[position]].name.clone()
-        let names = [visuals[index].name.clone() for index in targets if visuals[index].name != source]
-        out.rules.push(Rule { id: numbered(id, position), source, targets: names, behavior: "filter", field: "" })
+        let names: Vec<str> = []
+        if targets is .Some(items) {
+            if filters_by_every_field(c, attrs, visuals[sources[position]])? {
+                names = [visuals[index].name.clone() for index in items if visuals[index].name != source]
+            } else { outcome = .Some(FIELDS_ACTION) }
+        } else { outcome = .Some(FILTER_ACTION) }
+        if sheets.len() == 1 { continue }
+        let behavior = if names.is_empty() { "none" } else { "filter" }
+        out.rules.push(Rule { id: numbered(id, position), source, targets: names, behavior, field: "" })
     }
-    .None
+    outcome
 }
 
 priv fn shared_detail(detail: Vec<str>, known: Vec<str>, chosen: Vec<str>) -> Vec<str> {
@@ -156,7 +187,7 @@ priv fn page_actions(c: Compiler, page: Dashboard, visuals: Vec<Visual>, mut wor
         let hover: Option<str> = if is_hover { .Some(CLICKED_ACTION) } else { .None }
         let reason: Option<str> = .None
         if kind == "filter" {
-            reason = filter_action(page, id, action.attrs, visuals, sources, sheets, mut out)?
+            reason = filter_action(c, page,id, action.attrs, visuals, sources, sheets, mut out)?
             if reason.is_none() { reason = hover }
         } else if kind == "highlight" {
             reason = highlight_action(c, page, id, action.attrs, visuals, sources, sheets, mut out)?

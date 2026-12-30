@@ -3,13 +3,15 @@ import type { Scalar } from '../../runtime/types';
 import type { VisualProps } from './types';
 import { columnForRef, datePartText, dateText, formatScalar } from './data';
 import { tr } from '../../uiText';
-import { refNames } from './chartPrimitives';
+import { refNames, useChartMarks, visualSid } from './chartPrimitives';
 import { inkOn } from './markPrimitives';
 import { measureColor } from './measureColor';
+import { cellFormat, EXACT_NUMBER } from './cellFormat';
 import { linkFor } from './imageLink';
 import { displayTitle } from './title';
 import { useVisualWindow } from './useVisualWindow';
 import { SideScroll, useSideRoom } from './sideScroll';
+import { NoTotals, totalKey, useTotals } from './totals';
 
 const roleLabels = (): Readonly<Record<string, string>> => ({
   filter_target: tr('Filtro', 'Filter'),
@@ -31,10 +33,11 @@ function friendlyRoleName(roleName: string): string {
 }
 
 const DISPLAY_ROW_LIMIT = 100;
-const shadeStyle = (fill: string | undefined): React.CSSProperties => (fill ? { background: fill, color: inkOn(fill) } : {});
+const shadeStyle = (fill: string | undefined): React.CSSProperties => (fill ? { backgroundColor: fill, color: inkOn(fill) } : {});
 
-export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, selectedFieldRef, selectedValue, onDataSelect }) => {
-  const { visual, footer, onScroll } = useVisualWindow(first, paging);
+export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, totalsSource, selectedFieldRef, selectedValue, onDataSelect }) => {
+  const { visual, footer, loadMore, onScroll } = useVisualWindow(first, paging);
+  const totals = useTotals(first, totalsSource);
   const [start, setStart] = React.useState(0);
   const source = Object.values(first.roles)[0]?.data;
   React.useLayoutEffect(() => setStart(0), [source]);
@@ -42,9 +45,11 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
   const entries = Object.entries(visual.roles);
   const twins = visual.kind === 'table' ? entries.filter(([name, role]) => /^color(?:_\d+)?$/.test(name) && entries.some(([other, { ref }]) => other !== name && !other.startsWith('color') && ref === role.ref)) : [];
   const tints = new Map(twins.map(([, role]) => [role.ref, measureColor(role, visual)]));
+  const incomplete = footer || (visual.row_limited && visual === first);
   const cols = entries.filter((entry) => !twins.includes(entry)).map(([roleName, role]) => {
     const values = columnForRef(role.ref, role.data);
     return {
+      paint: cellFormat(incomplete ? undefined : visual.cell_formats?.[role.ref], values),
       key: roleName,
       name: visual.role_labels?.[role.ref] ?? (paging || visual.kind === 'matrix' || visual.kind === 'custom_visual' || visual.kind === 'map'
         || ('value_2' in visual.roles && /^value(?:_\d+)?$/.test(roleName))
@@ -61,11 +66,57 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
       ? cols.find((column) => column.numeric) : undefined;
   const formatOf = (column: (typeof cols)[number]) => visual.role_formats?.[column.ref] ?? (column === formattedColumn ? visual.format_string : null);
   const frame = React.useRef<HTMLElement>(null);
+  const tableRef = React.useRef<HTMLTableElement>(null);
   const room = useSideRoom(frame);
-  useWholeRows(frame, [source, cols.length, title, room !== null]);
+  useWholeRows(frame, [source, cols.length, title, room !== null, totals.shown]);
+  const selectableColumn = onDataSelect
+    ? cols.find((column) => column.ref.startsWith('field:') && ['label', 'category', 'detail', 'y_axis'].includes(column.key))
+      ?? cols.find((column) => column.ref.startsWith('field:'))
+    : undefined;
+  const rowCount = cols.reduce((m, c) => Math.max(m, c.values.length), 0);
+  const rowHeight = 30;
+  const scrollable = Boolean(paging) || rowCount > DISPLAY_ROW_LIMIT;
+  const from = Math.min(start, Math.max(0, rowCount - DISPLAY_ROW_LIMIT));
+  const displayedRowCount = Math.min(rowCount - from, DISPLAY_ROW_LIMIT);
+  const onEdge = (direction: 'up' | 'down' | 'home' | 'end'): boolean => {
+    if (direction === 'home') {
+      if (from > 0) {
+        setStart(0);
+        return true;
+      }
+      return false;
+    }
+    if (direction === 'end') {
+      if (from + displayedRowCount < rowCount) {
+        setStart(Math.max(0, rowCount - DISPLAY_ROW_LIMIT));
+        return true;
+      }
+      loadMore?.();
+      return false;
+    }
+    if (direction === 'up') {
+      if (from > 0) {
+        setStart(Math.max(0, from - Math.floor(DISPLAY_ROW_LIMIT / 2)));
+        return true;
+      }
+      return false;
+    }
+    if (from + displayedRowCount < rowCount) {
+      setStart(Math.min(rowCount - DISPLAY_ROW_LIMIT, from + Math.floor(DISPLAY_ROW_LIMIT / 2)));
+      return true;
+    }
+    loadMore?.();
+    return false;
+  };
+  useChartMarks(tableRef, {
+    hint: tr('Usa las flechas para moverte entre filas.', 'Use arrow keys to move between rows.'),
+    hintId: `${visualSid(visual.name)}-hint`,
+    onEdge,
+    scrollRef: frame,
+  });
   const zoneHeight = Number(visual.geometry.height ?? Number.POSITIVE_INFINITY);
   if (zoneHeight < 32) {
-    return <div className="dv-table dv-table--compact" role="note" style={compactLabelStyle}>{title}</div>;
+    return <div className="dv-table dv-table--compact" role="note" style={compactLabelStyle} title={title}>{title}</div>;
   }
   if (zoneHeight < 80) {
     const values = cols
@@ -80,7 +131,7 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
         aria-label={`${title}: ${values.map((entry) => formatCell(entry.value, entry.format)).join(', ')}`}
         style={compactMetricStyle}
       >
-        {!sentence && <span style={{ flex: '1 1 0', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</span>}
+        {!sentence && <span style={{ flex: '1 1 0', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={title}>{title}</span>}
         {values.map((entry, index) => (
           <strong key={index} style={{ fontVariantNumeric: 'tabular-nums', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: sentence ? 'normal' : 'nowrap' }} title={formatCell(entry.value, entry.format)}>
             {formatCell(entry.value, entry.format)}
@@ -90,31 +141,71 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
     );
   }
 
-  const selectableColumn = onDataSelect
-    ? cols.find((column) => column.ref.startsWith('field:') && ['label', 'category', 'detail', 'y_axis'].includes(column.key))
-      ?? cols.find((column) => column.ref.startsWith('field:'))
-    : undefined;
-  const rowCount = cols.reduce((m, c) => Math.max(m, c.values.length), 0);
-  const rowHeight = 30;
-  const scrollable = Boolean(paging) || rowCount > DISPLAY_ROW_LIMIT;
-  const from = Math.min(start, Math.max(0, rowCount - DISPLAY_ROW_LIMIT));
-  const displayedRowCount = Math.min(rowCount - from, DISPLAY_ROW_LIMIT);
+  const total = totals.values?.get(totalKey([], []));
+  const labelled = cols.find(({ ref }) => total?.[ref] === undefined);
+  let hasSelectable = false;
+  const renderedRows = Array.from({ length: displayedRowCount }, (_, index) => {
+    const i = from + index;
+    const selectedColumn = selectedFieldRef
+      ? cols.find((column) => column.ref === selectedFieldRef)
+      : undefined;
+    const isSelected = selectedColumn && selectedValue !== undefined
+      ? String(selectedColumn.values[i]) === String(selectedValue)
+      : false;
+    const selectableValue = selectableColumn?.values[i];
+    const activate = selectableColumn && selectableValue !== null && selectableValue !== undefined
+      ? () => onDataSelect?.(visual, selectableColumn.ref, selectableValue as string | number, i)
+      : undefined;
+    if (activate) {hasSelectable = true;}
+    return (
+      <tr
+        aria-rowindex={scrollable ? i + 2 : undefined}
+        style={scrollable ? { height: rowHeight } : undefined}
+        aria-selected={isSelected || undefined}
+        className={isSelected ? 'dv-table-row--selected' : undefined}
+        data-dv-mark={activate ? `${i}:${String(selectableValue)}` : undefined}
+        data-dv-selected={activate && isSelected ? 'true' : undefined}
+        data-dv-y={activate ? i : undefined}
+        data-selectable={activate ? 'true' : undefined}
+        key={i}
+        onClick={activate}
+        onKeyDown={activate ? (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            if (!event.repeat) {activate();}
+          }
+        } : undefined}
+        tabIndex={activate ? 0 : undefined}
+      >
+        {cols.map((c) => {
+          const text = formatCell(c.values[i], formatOf(c), c.ref);
+          const paint = isSelected ? undefined : c.paint(c.values[i]);
+          const tint = isSelected || paint?.backgroundColor ? undefined : shadeStyle(tints.get(c.ref)?.fillAt(i));
+          return (
+            <td key={c.key} style={{ ...align(c.alignRight, cellStyle), ...tint, ...paint }} title={text}>
+              {linkFor(c.values[i]) ?? text}
+            </td>
+          );
+        })}
+      </tr>
+    );
+  });
 
   return (
     <figure
       className="dv-table"
       ref={frame}
       onScroll={scrollable ? ({ currentTarget }) => {
-        setStart(Math.max(0, Math.floor(currentTarget.scrollTop / rowHeight) - 20));
+        setStart(Math.min(Math.max(0, rowCount - DISPLAY_ROW_LIMIT), Math.max(0, Math.floor(currentTarget.scrollTop / rowHeight) - 20)));
         onScroll(currentTarget);
       } : undefined}
       aria-label={room && title ? title : undefined}
-      tabIndex={scrollable || room ? 0 : undefined}
-      style={scrollable ? { ...tableFrameStyle, paddingBlock: 0 } : tableFrameStyle}
+      tabIndex={!hasSelectable && (scrollable || room) ? 0 : undefined}
+      style={scrollable || totals.shown ? { ...tableFrameStyle, paddingBlock: 0 } : tableFrameStyle}
     >
-      <table style={tableStyle} aria-label={room && title ? title : undefined} aria-rowcount={scrollable ? (footer ? -1 : rowCount + 1) : undefined}>
+      <table ref={tableRef} style={tableStyle} aria-label={room && title ? title : undefined} aria-rowcount={scrollable ? (footer ? -1 : rowCount + 1) : undefined}>
         {room ? <caption style={{ ...captionStyle, overflow: 'visible' }}><SideScroll frame={frame} room={room}>{title}</SideScroll></caption>
-          : title && <caption style={captionStyle}>{title}</caption>}
+          : title && <caption style={captionStyle} title={title}>{title}</caption>}
         {cols.length === 0 ? (
           <tbody>
             <tr>
@@ -142,56 +233,29 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
                 <tr>
                   <td colSpan={cols.length} style={cellStyle}>{tr('Sin filas.', 'No rows.')}</td>
                 </tr>
-              ) : (
-                Array.from({ length: displayedRowCount }, (_, index) => {
-                  const i = from + index;
-                  const selectedColumn = selectedFieldRef
-                    ? cols.find((column) => column.ref === selectedFieldRef)
-                    : undefined;
-                  const isSelected = selectedColumn && selectedValue !== undefined
-                    ? String(selectedColumn.values[i]) === String(selectedValue)
-                    : false;
-                  const selectableValue = selectableColumn?.values[i];
-                  const activate = selectableColumn && selectableValue !== null && selectableValue !== undefined
-                    ? () => onDataSelect?.(visual, selectableColumn.ref, selectableValue as string | number, i)
-                    : undefined;
-                  return (
-                  <tr
-                    aria-rowindex={scrollable ? i + 2 : undefined}
-                    style={scrollable ? { height: rowHeight } : undefined}
-                    aria-selected={isSelected || undefined}
-                    className={isSelected ? 'dv-table-row--selected' : undefined}
-                    data-selectable={activate ? 'true' : undefined}
-                    key={i}
-                    onClick={activate}
-                    onKeyDown={activate ? (event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault();
-                        activate();
-                      }
-                    } : undefined}
-                    tabIndex={activate ? 0 : undefined}
-                  >
-                    {cols.map((c) => (
-                      <td key={c.key} style={{ ...align(c.alignRight, cellStyle), ...shadeStyle(tints.get(c.ref)?.fillAt(i)) }}>
-                        {linkFor(c.values[i]) ?? formatCell(c.values[i], formatOf(c), c.ref)}
-                      </td>
-                    ))}
-                  </tr>
-                  );
-                })
-              )}
+              ) : renderedRows}
               {rowCount > from + displayedRowCount && <tr aria-hidden="true" style={{ height: (rowCount - from - displayedRowCount) * rowHeight }} />}
             </tbody>
+            {totals.shown && rowCount > 0 && (
+              <tfoot>
+                <tr>
+                  {cols.map((c) => (
+                    <td key={c.key} style={align(c.alignRight, totalStyle)}>
+                      {c === labelled ? 'Total' : formatCell(total?.[c.ref] ?? '', formatOf(c), c.ref)}
+                    </td>
+                  ))}
+                </tr>
+              </tfoot>
+            )}
           </>
         )}
       </table>
+      {totals.failed && <NoTotals />}
       {footer}
     </figure>
   );
 };
 
-const EXACT_NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const FRACTIONAL = /[.eE]/;
 
 function isNumericColumn(values: readonly Scalar[]): boolean {
@@ -207,7 +271,7 @@ function fitWholeRows(frame: HTMLElement) {
   const available = frame.clientHeight;
   if (frame.scrollHeight > available) {
     let bottom = Number(getComputedStyle(frame).paddingTop.replace('px', '')) || 0;
-    for (const part of frame.querySelectorAll<HTMLElement>('caption, thead')) {bottom += part.offsetHeight;}
+    for (const part of frame.querySelectorAll<HTMLElement>('caption, thead, tfoot')) {bottom += part.offsetHeight;}
     let whole = 0;
     for (const row of frame.querySelectorAll<HTMLElement>('tbody tr:not([aria-hidden])')) {
       if (bottom + row.offsetHeight > available) {break;}
@@ -316,6 +380,10 @@ const cellStyle: React.CSSProperties = {
   padding: 'clamp(0.25rem, 0.55vw, 0.35rem) clamp(0.35rem, 0.8vw, 0.5rem)',
   textOverflow: 'ellipsis',
   whiteSpace: 'nowrap',
+};
+
+const totalStyle: React.CSSProperties = {
+  ...cellStyle, background: 'var(--dv-card-bg, #fff)', borderTop: '1px solid var(--dv-card-border, #d8e0e7)', bottom: 0, fontWeight: 600, position: 'sticky',
 };
 
 const align = (numeric: boolean, style: React.CSSProperties): React.CSSProperties => (

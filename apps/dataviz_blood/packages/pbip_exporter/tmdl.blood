@@ -3,19 +3,35 @@ namespace dv.pbip_exporter
 pub struct Rendered {
     pub content: str
     pub notes: Vec<str>
+    pub losses: Vec<(str, str)> = []
 }
 
 priv struct Block {
     lines: Vec<str> = []
     notes: Vec<str> = []
+    losses: Vec<(str, str)> = []
 }
 
 priv fn Block.note(mut b: Block, content: str) { b.notes.push(content.clone()) }
 
+priv fn Block.lose(mut b: Block, name: str, loss: str) {
+    if !loss.is_empty() { b.losses.push((name.clone(), loss.clone())) }
+}
+
 priv fn Block.line(mut b: Block, content: str) { b.lines.push(content.clone()) }
 
-priv fn Block.render(b: Block) -> Rendered {
-    Rendered { content: "${trim_end(std.text.join(b.lines, "\n"))}\n", notes: b.notes.clone() }
+priv fn Block.render(move b: Block) -> Rendered {
+    while !b.lines.is_empty() {
+        let last = b.lines.len() - 1
+        let shown = trim_end(b.lines[last])
+        if !shown.is_empty() {
+            b.lines[last] = "$shown\n"
+            break
+        }
+        b.lines.truncate(last)
+    }
+    let content = std.text.join(b.lines, "\n")
+    Rendered { content, notes: b.notes.clone(), losses: b.losses.clone() }
 }
 
 priv fn column_type(neutral: str) -> str {
@@ -68,13 +84,15 @@ priv fn column_declaration(mut b: Block, field: Field, entity: str) fails { Expo
     }
     let source = if field.data_type == "string" { add_as_concat(field.expression[0], true) } else { field.expression[0].clone() }
     let translated = expression_to_dax(source, entity)?
+    let dax = if source.kind == "opaque" { translated.dax.clone() } else { laid_out(translated.dax) }
     for note in translated.notes { b.note(note) }
-    if !translated.dax.contains("\n") {
-        b.line("\tcolumn $name = ${translated.dax}")
+    b.lose(field.name, translated.loss)
+    if !dax.contains("\n") {
+        b.line("\tcolumn $name = $dax")
         return
     }
     b.line("\tcolumn $name = ```")
-    for line in translated.dax.split("\n") { b.line("\t\t$line") }
+    for line in dax.split("\n") { b.line("\t\t$line") }
     b.line("\t\t```")
 }
 
@@ -88,7 +106,20 @@ priv fn column_block(mut b: Block, field: Field, entity: str) fails { ExportErro
     b.line("\t\tdataType: ${column_type(field.data_type)}")
     b.line("\t\tlineageTag: ${stable_uuid("column", field.name)}")
     b.line("\t\tsummarizeBy: none")
+    if !field.expression.is_empty() {
+        let expr = field.expression[0].clone()
+        if expr.kind == "func" && (expr.name is "date_trunc" | "parse_date") && expr.children.len() == 2 {
+            let pattern = match (expr.children[1].value.as_str() ?? "") {
+                "month" => "MMM yyyy",
+                "month_name" => "MMMM",
+                "year" => "yyyy",
+                _ => "yyyy-MM-dd",
+            }
+            b.line("\t\tformatString: $pattern")
+        }
+    }
     if field.expression.is_empty() { b.line("\t\tsourceColumn: ${field.name}") }
+    if !field.sort_by_column.is_empty() { b.line("\t\tsortByColumn: ${reference_part(field.sort_by_column)}") }
     if field.hidden { b.line("\t\tisHidden: true") }
     let prefix = "case_sensitive_surrogate_for:"
     if field.description.starts_with(prefix) {
@@ -134,29 +165,44 @@ priv fn is_moment(entity: Entity, column: str) -> bool {
     entity.fields.any(|field| field.name == column && field.expression.is_empty() && field.data_type is "date" | "datetime" | "time")
 }
 
-priv fn records_json(entity: Entity, dataset: Dataset) -> std.bytes.Bytes {
+priv const PART_BYTES: u64 = 16777216
+
+priv fn closed_part(mut raw: std.bytes.Bytes) -> str {
+    raw.push_str(if raw.is_empty() { "[]" } else { "]" })
+    let payload = std.enc.base64_str(gzip(raw.view_of()).view_of(), .Standard)
+    raw.clear()
+    payload
+}
+
+priv fn record_parts(entity: Entity, dataset: Dataset) -> Vec<str> needs { TableRows } fails { ExportError } {
     let keys: Vec<str> = []
     for i in 0..dataset.columns.len() {
         keys.push("${if i == 0 { "" } else { "," }}${compact_json(string_value(dataset.columns[i]))}:")
     }
     let moments = [is_moment(entity, column) for column in dataset.columns]
-    let out = std.bytes.Bytes.new()
-    out.push_byte('[')
-    for i in 0..dataset.rows.len() {
-        out.push_str(if i == 0 { "{" } else { ",{" })
+    let parts: Vec<str> = []
+    let raw = std.bytes.Bytes.new()
+    let record = std.bytes.Bytes.new()
+    dataset.each_row([], { row, at =>
+        record.clear()
+        record.push_byte('{')
         for j in 0..keys.len() {
-            if j >= dataset.rows[i].len() { break }
-            out.push_str(keys[j])
-            if moments[j] && dataset.rows[i][j].as_str() is .Some(text) && is_time_of_day(text) {
-                write_compact(mut out, string_value("${TIME_ONLY_DATE}T$text"))
+            record.push_str(keys[j])
+            let value = dataset.cell(row, j, at)
+            if moments[j] && value.as_str() is .Some(text) && is_time_of_day(text) {
+                write_compact(mut record, string_value("${TIME_ONLY_DATE}T$text"))
             } else {
-                write_finite(mut out, dataset.rows[i][j])
+                write_finite(mut record, value)
             }
         }
-        out.push_byte('}')
-    }
-    out.push_byte(']')
-    out
+        record.push_byte('}')
+        if !raw.is_empty() && raw.len() + record.len() > PART_BYTES { parts.push(closed_part(mut raw)) }
+        raw.push_byte(if raw.is_empty() { '[' } else { ',' })
+        raw.push_bytes(record.view_of())
+        true
+    })?
+    parts.push(closed_part(mut raw))
+    parts
 }
 
 priv fn physical_type(neutral: str) -> str {
@@ -188,7 +234,7 @@ priv fn is_empty_parameter(dataset: Dataset) -> bool {
     dataset.rows[0][0].as_str().is_some() && dataset.rows[0][0].as_str() == .Some("")
 }
 
-priv fn partition_block(mut b: Block, entity: Entity, dataset: Dataset, is_parameter: bool) {
+priv fn partition_block(mut b: Block, entity: Entity, dataset: Dataset, is_parameter: bool) needs { TableRows } fails { ExportError } {
     b.line("\tpartition ${quote_table(entity.name)} = m")
     b.line("\t\tmode: import")
     b.line("\t\tsource =")
@@ -196,11 +242,19 @@ priv fn partition_block(mut b: Block, entity: Entity, dataset: Dataset, is_param
     if is_parameter && is_empty_parameter(dataset) {
         b.line("\t\t\t\tSource = #table({\"Value\"}, {{\"\"}}),")
     } else {
-        let payload = std.enc.base64_str(gzip(records_json(entity, dataset).view_of()).view_of(), .Standard)
-        let columns = ["\"${column.replace("\"", "\"\"")}\"" for column in dataset.columns]
-        b.line("\t\t\t\tPayload = Binary.FromText(\"$payload\", BinaryEncoding.Base64),")
-        b.line("\t\t\t\tRows = Json.Document(Binary.Decompress(Payload, Compression.GZip)),")
-        b.line("\t\t\t\tSource = Table.FromRecords(Rows, {${std.text.join(columns, ", ")}}, MissingField.UseNull),")
+        let parts = record_parts(entity, dataset)?
+        let columns = std.text.join(["\"${column.replace("\"", "\"\"")}\"" for column in dataset.columns], ", ")
+        if parts.len() == 1 {
+            b.lines.push("\t\t\t\tPayload = Binary.FromText(\"${parts[0]}\", BinaryEncoding.Base64),")
+            b.line("\t\t\t\tRows = Json.Document(Binary.Decompress(Payload, Compression.GZip)),")
+            b.line("\t\t\t\tSource = Table.FromRecords(Rows, {$columns}, MissingField.UseNull),")
+        } else {
+            b.line("\t\t\t\tParts = {")
+            for i in 0..parts.len() { b.lines.push("\t\t\t\t\t\"${parts[i]}\"${if i + 1 < parts.len() { "," } else { "" }}") }
+            b.line("\t\t\t\t},")
+            b.line("\t\t\t\tRead = (part) => Table.FromRecords(Json.Document(Binary.Decompress(Binary.FromText(part, BinaryEncoding.Base64), Compression.GZip)), {$columns}, MissingField.UseNull),")
+            b.line("\t\t\t\tSource = Table.Combine(List.Transform(Parts, Read), {$columns}),")
+        }
     }
     b.line("\t\t\t\tTyped = Table.TransformColumnTypes(Source, {${column_transformations(entity, dataset)}}, \"en-US\")")
     b.line("\t\t\tin")
@@ -214,8 +268,23 @@ pub fn python_lines(content: str) -> Vec<str> {
     out
 }
 
+priv fn property_text(value: str) -> str {
+    if value.contains("\"") || dv.pycompat.strip(value) != value { quoted_text(value) } else { value.clone() }
+}
+
+priv fn measure_translation(measure: Metric) -> Translation fails { ExportError } {
+    if measure.written.is_empty() {
+        let translated = formula_to_dax(measure.expression, measure.entity, measure.window_axis)?
+        if measure.expression.kind != "opaque" { translated.dax = laid_out(translated.dax) }
+        return translated
+    }
+    let written = measure.written[0].clone()
+    if written.reason.is_empty() { return Translation { dax: written.dax.clone(), notes: [], loss: "" } }
+    Translation { dax: "BLANK()", notes: [written.reason.clone()], loss: "formula_blank" }
+}
+
 priv fn measure_block(mut b: Block, measure: Metric) fails { ExportError } {
-    let translated = expression_to_dax(measure.expression, measure.entity)?
+    let translated = measure_translation(measure)?
     let name = quote_table(measure.name)
     if translated.dax.contains("\n") || std.text.char_count(translated.dax) > 80 {
         b.line("\tmeasure $name = ```")
@@ -225,19 +294,25 @@ priv fn measure_block(mut b: Block, measure: Metric) fails { ExportError } {
         b.line("\tmeasure $name = ${translated.dax}")
     }
     b.line("\t\tlineageTag: ${stable_uuid("measure", measure.name)}")
-    if !measure.format_string.is_empty() { b.line("\t\tformatString: ${measure.format_string}") }
+    if !measure.format_string.is_empty() { b.line("\t\tformatString: ${property_text(power_bi_format(measure.format_string))}") }
     if measure.hidden { b.line("\t\tisHidden: true") }
     if !translated.notes.is_empty() {
         b.line("\t\tannotation PBI_Bridge_DaxNote = \"${std.text.join(translated.notes, "; ").replace("\"", "'")}\"")
     }
     b.line("")
     for note in translated.notes { b.note(note) }
+    b.lose(measure.name, translated.loss)
 }
 
 priv fn parameter_measure(mut b: Block, parameter: Parameter) fails { ExportError } {
     let table = quote_table("_Parameter_${parameter.name}")
     let fallback: std.json.Value = if parameter.default_value.is_array() { .Null } else { parameter.default_value.clone() }
-    let translated = expression_to_dax(Expression { kind: "literal", value: fallback }, "")?
+    let data_type = match parameter.data_type { "date" => "date", "datetime" => "timestamp", _ => "unknown" }
+    let plain = Expression { kind: "literal", value: fallback.clone() }
+    let typed = Expression { kind: "literal", value: fallback.clone(), data_type }
+    let translated = if fallback.is_null() { expression_to_dax(plain, "")? } else {
+        expression_to_dax(typed, "") catch { ExportError { .. } => expression_to_dax(plain, "")? }
+    }
     b.line("\tmeasure ${quote_table(parameter.name)} = SELECTEDVALUE($table[Value], ${translated.dax})")
     b.line("\t\tlineageTag: ${stable_uuid("parameter-measure", parameter.name)}")
     b.line("\t\tannotation BI_Bridge_ParameterMeasure = true")
@@ -260,7 +335,7 @@ priv fn parameter_metadata(mut b: Block, parameter: Parameter) {
 
 pub fn render_table(
     entity: Entity, dataset: Dataset, measures: Vec<Metric>, parameters: Vec<Parameter>, definition: Vec<Parameter>,
-) -> Rendered fails { ExportError } {
+) -> Rendered needs { TableRows } fails { ExportError } {
     let b = Block {}
     b.line("table ${quote_table(entity.name)}")
     b.line("\tlineageTag: ${stable_uuid("table", entity.name)}")
@@ -269,19 +344,11 @@ pub fn render_table(
     if entity.fields.is_empty() && measures.is_empty() {
         b.note("tabla ${dv.pycompat.repr(entity.name)} sin columnas ni medidas")
     }
-    let present = std.BTreeMap.new<str, ()>()
-    for column in dataset.columns { present.insert(column.clone(), ()) }
-    for field in entity.fields {
-        if field.expression.is_empty() && !present.contains(field.name) {
-            b.note("physical field ${entity.name}.${field.name} omitted: not present in materialized dataset")
-            continue
-        }
-        column_block(mut b, field, entity.name)?
-    }
-    partition_block(mut b, entity, dataset, !definition.is_empty())
+    for field in entity.fields { column_block(mut b, field, entity.name)? }
+    partition_block(mut b, entity, dataset, !definition.is_empty())?
     for measure in measures { measure_block(mut b, measure)? }
     for parameter in parameters { parameter_measure(mut b, parameter)? }
-    b.render()
+    Block.render(move b)
 }
 
 priv fn reference_part(name: str) -> str {
@@ -328,7 +395,7 @@ pub fn render_relationships(relationships: Vec<Relationship>) -> Rendered {
     let b = Block {}
     for rel in relationships { relationship_block(mut b, rel) }
     if b.lines.is_empty() { return Rendered { content: "", notes: b.notes.clone() } }
-    b.render()
+    Block.render(move b)
 }
 
 pub fn render_model(model: SemanticModel, extra_tables: Vec<str>, strategy: str) -> Rendered fails { ExportError } {
@@ -354,5 +421,5 @@ pub fn render_model(model: SemanticModel, extra_tables: Vec<str>, strategy: str)
         }
         b.line("")
     }
-    b.render()
+    Block.render(move b)
 }

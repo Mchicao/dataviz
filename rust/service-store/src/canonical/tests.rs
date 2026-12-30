@@ -42,18 +42,6 @@ fn job_fingerprint_matches_python_and_unifies_equal_numbers() {
 }
 
 #[test]
-fn runtime_tokens_match_python() {
-    assert_eq!(
-        runtime_materialization_token("ten\"ñ", "v😀", "12:(0,1)"),
-        "6fb21fc9c708df6e0f6d09a78aa49a97dcf57cb647e6901705873eba82ff8dac"
-    );
-    assert_eq!(
-        runtime_materialization_token("t\u{7f}", "v", "1:(0,1)"),
-        "cae2bb8f6d644bf217592a350717d0ea77647a0056ef33d6b220675c005b566c"
-    );
-}
-
-#[test]
 fn advisory_keys_match_python() {
     assert_eq!(
         advisory_key("dataviz:lifecycle:tenant-a"),

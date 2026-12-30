@@ -222,6 +222,28 @@ pub(super) fn from_hydration_datasets(
         .collect()
 }
 
+fn fill_missing_tables(
+    hydration: &mut PowerBiHydration,
+    datasets: Datasets,
+    sources: Vec<(String, SourceStatus)>,
+) {
+    for (name, status) in sources {
+        let filled = datasets.contains_key(&name) && !hydration.datasets.contains_key(&name);
+        match hydration
+            .sources
+            .iter_mut()
+            .find(|(known, _)| *known == name)
+        {
+            Some((_, known)) if filled => *known = status,
+            Some(_) => {}
+            None => hydration.sources.push((name, status)),
+        }
+    }
+    for (name, dataset) in datasets {
+        hydration.datasets.entry(name).or_insert(dataset);
+    }
+}
+
 pub(super) async fn hydrate_model_cache(
     model_cache: Option<&Path>,
     mut hydration: PowerBiHydration,
@@ -255,18 +277,7 @@ pub(super) async fn hydrate_model_cache(
             )));
         }
     };
-    for (name, ds) in decoded.datasets {
-        hydration.datasets.entry(name).or_insert(ds);
-    }
-    for (name, status) in decoded.sources {
-        if !hydration
-            .sources
-            .iter()
-            .any(|(existing, _)| existing == &name)
-        {
-            hydration.sources.push((name, status));
-        }
-    }
+    fill_missing_tables(&mut hydration, decoded.datasets, decoded.sources);
     if hydration.decoder_sha256.is_none() {
         hydration.decoder_sha256 = decoded.decoder_sha256;
     }
@@ -280,6 +291,68 @@ pub(super) async fn hydrate_model_cache(
 mod tests {
     use super::*;
 
+    fn dataset(name: &str, row_count: usize) -> MaterializedDataset {
+        MaterializedDataset {
+            name: name.to_owned(),
+            parquet_path: Path::new("rows.parquet").to_owned(),
+            schema: Vec::new(),
+            row_count,
+            aliases: BTreeMap::new(),
+            omitted_columns: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_table_filled_from_the_cache_is_no_longer_reported_as_missing() {
+        let state = |name: &str, status: &str, rows| {
+            let reason = (status != "materialized").then(|| "connector_not_supported".to_owned());
+            let state = SourceStatus {
+                status: status.to_owned(),
+                reason,
+                rows,
+                partitions: 1,
+            };
+            (name.to_owned(), state)
+        };
+        let mut hydration = PowerBiHydration {
+            sources: vec![
+                state("Orders", "external_data_required", None),
+                state("Regions", "materialized", Some(3)),
+                state("Lost", "external_data_required", None),
+            ],
+            ..PowerBiHydration::default()
+        };
+        hydration
+            .datasets
+            .insert("Regions".to_owned(), dataset("Regions", 3));
+        let cached = ["Orders", "Regions", "Dates"];
+        fill_missing_tables(
+            &mut hydration,
+            cached
+                .map(|name| (name.to_owned(), dataset(name, 9)))
+                .into(),
+            cached
+                .map(|name| state(name, "materialized", Some(9)))
+                .into(),
+        );
+        let rows: Vec<_> = hydration
+            .sources
+            .iter()
+            .map(|(name, status)| (name.as_str(), status.is_materialized(), status.rows))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Orders", true, Some(9)),
+                ("Regions", true, Some(3)),
+                ("Lost", false, None),
+                ("Dates", true, Some(9)),
+            ]
+        );
+        assert_eq!(hydration.datasets.len(), 3);
+        assert_eq!(hydration.datasets["Regions"].row_count, 3);
+    }
+
     async fn hydrate_with_cache(
         cache: &[u8],
         datasets: &[&str],
@@ -290,17 +363,9 @@ mod tests {
         std::fs::write(&path, cache).unwrap();
         let mut hydration = PowerBiHydration::default();
         for name in datasets {
-            hydration.datasets.insert(
-                (*name).to_owned(),
-                MaterializedDataset {
-                    name: (*name).to_owned(),
-                    parquet_path: folder.path().join("rows.parquet"),
-                    schema: Vec::new(),
-                    row_count: 3,
-                    aliases: BTreeMap::new(),
-                    omitted_columns: Vec::new(),
-                },
-            );
+            hydration
+                .datasets
+                .insert((*name).to_owned(), dataset(name, 3));
         }
         let limits = HydrationLimits {
             max_seconds,

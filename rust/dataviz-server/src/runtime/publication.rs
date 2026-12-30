@@ -7,6 +7,8 @@ use dataviz_service_insight::PostgresKnowledgeRegistry;
 use st::{PublicationCandidate as Candidate, PublicationKind as Kind};
 use uuid::Uuid;
 
+const MAX_LOGGED_OMISSIONS: usize = 20;
+
 fn decide(mut request: Value) -> ServiceResult<Value> {
     request["protocol"] = json!(governance::PROTOCOL);
     let response = governance::run(&serde_json::to_vec(&request).map_err(ServiceError::internal)?);
@@ -107,12 +109,22 @@ impl Runtime {
         let projected = PostgresKnowledgeRegistry::new(self.store.database().clone())
             .project_published_version(&record.tenant_id, &record.project_id, record.target_version)
             .await;
-        if let Err(error) = projected {
-            tracing::warn!(
+        match projected {
+            Ok(version) if !version.omitted.is_empty() => {
+                let shown = version.omitted.len().min(MAX_LOGGED_OMISSIONS);
+                tracing::warn!(
+                    publication = %record.id,
+                    omitted = version.omitted.len(),
+                    nodes = %version.omitted[..shown].join(","),
+                    "knowledge_projection_incomplete"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
                 publication = %record.id,
                 error_code = %error.code,
                 "knowledge_projection_failed"
-            );
+            ),
         }
     }
     async fn check_snapshot(&self, c: &Candidate) -> ServiceResult<Value> {

@@ -1,5 +1,274 @@
 namespace dv.core_pbi_analyzers
 
+test "text with several styles starts from its first run" {
+    let single = json(r##"{"visualType":"textbox","objects":{"general":[{"properties":{"paragraphs":[{"horizontalTextAlignment":"right","textRuns":[{"value":"abc","textStyle":{"color":"#AABBCC"}},{"value":"12345","textStyle":{"color":"#112233","fontSize":"16px","fontWeight":"bold","fontStyle":"italic","textDecoration":"underline"}},{"value":"def","textStyle":{"color":"#aabbcc"}}]}]}}]}}"##)
+    let style = std.json.object().finish()
+    text_style(single, mut style)
+    assert visual_title(single, "textbox") == .Some("abc12345def")
+    assert at(style, "text_color").as_str() == .Some("#AABBCC")
+    assert at(style, "font_size_pt").as_f64() == .Some(10.5)
+    assert !has(style, "bold") && !has(style, "italic")
+    assert at(style, "text_align").as_str() == .Some("right")
+    let line = head(at(style, "paragraphs"))
+    let runs = list_or_empty(at(line, "runs"))
+    assert at(line, "align").as_str() == .Some("right") && runs.len() == 3
+    assert at(runs[0], "text").as_str() == .Some("abc") && at(runs[0], "color").as_str() == .Some("#AABBCC")
+    assert at(runs[0], "font_size_pt").as_f64() == .Some(10.5) && !has(runs[0], "bold")
+    assert at(runs[1], "underline").as_bool() == .Some(true) && !has(runs[0], "underline")
+    assert at(runs[1], "font_size_pt").as_f64() == .Some(12.0) && at(runs[1], "bold").as_bool() == .Some(true)
+}
+
+priv fn boxed(paragraphs: str) -> std.json.Value {
+    json("{\"visualType\":\"textbox\",\"objects\":{\"general\":[{\"properties\":{\"paragraphs\":$paragraphs}}]}}")
+}
+
+test "a text box keeps its words around calculated values" {
+    let value = r#"{"value":{"propertyIdentifier":{"objectName":"values","propertyName":"expr"},"selector":{"id":"Value"}}}"#
+    let choice = r#"{"cases":[{"textRuns":[{"value":"At "}]}],"defaultCase":{"textRuns":[]}}"#
+    let single = boxed("[{\"textRuns\":[$choice]},{\"textRuns\":[$value,{\"value\":\" had the highest rate at \"},$value]},{\"textRuns\":[]},{\"textRuns\":[{\"value\":\"Last month\",\"textStyle\":{\"fontWeight\":\"bold\"}}]}]")
+    assert visual_title(single, "textbox") == .Some("… had the highest rate at …\n\nLast month")
+    let style = std.json.object().finish()
+    text_style(single, mut style)
+    assert at(style, "calculated_text").as_bool() == .Some(true)
+    assert list_or_empty(at(style, "paragraphs")).len() == 3
+    let title = r#""vcObjects":{"title":[{"properties":{"show":{"expr":{"Literal":{"Value":"true"}}},"text":{"expr":{"Literal":{"Value":"'Rates'"}}}}}]}"#
+    let titled = json("{$title,\"visualType\":\"textbox\",\"objects\":{\"general\":[{\"properties\":{\"paragraphs\":[{\"textRuns\":[$value,{\"value\":\" won\"}]}]}}]}}")
+    assert visual_title(titled, "textbox") == .Some("Rates\n… won")
+    for only_values in ["[{\"textRuns\":[$value]}]", "[{\"textRuns\":[$choice]}]", r#"[{"textRuns":[{"value":"Plain"}]}]"#] {
+        let found = std.json.object().finish()
+        text_style(boxed(only_values), mut found)
+        assert !has(found, "calculated_text")
+        assert (visual_title(boxed(only_values), "textbox") ?? "") == (if only_values.contains("Plain") { "Plain" } else { "" })
+    }
+}
+
+test "calculated text keeps heading style and strips editor anchors" {
+    let value = r#"{"value":{"propertyIdentifier":{"objectName":"values","propertyName":"expr"},"selector":{"id":"Value"}}}"#
+    let choice = r#"{"cases":[{"textRuns":[{"value":"At "}]}],"defaultCase":{"textRuns":[]}}"#
+    let title = r#""vcObjects":{"title":[{"properties":{"show":{"expr":{"Literal":{"Value":"true"}}},"text":{"expr":{"Literal":{"Value":"'Rates'"}}},"fontColor":{"solid":{"color":{"expr":{"ThemeDataColor":{"ColorId":3,"Percent":0}}}}},"fontSize":{"expr":{"Literal":{"Value":"10D"}}},"alignment":{"expr":{"Literal":{"Value":"'Center'"}}}}}]}"#
+    let paragraphs = "[{\"textRuns\":[$choice,{\"value\":\"\u{feff}\u{feff}\"}]},{\"textRuns\":[$value,{\"value\":\" led at \"},$value]},{\"textRuns\":[{\"value\":\"\u{feff}\u{feff}\",\"textStyle\":{\"fontWeight\":\"bold\",\"color\":\"#252423\"}}]},{\"textRuns\":[{\"value\":\"Top group was \u{feff}\u{feff}\",\"textStyle\":{\"fontFamily\":\"Segoe UI Semibold\",\"fontSize\":\"13.3333px\",\"color\":\"#252423\"}},$value]}]"
+    let single = json("{$title,\"visualType\":\"textbox\",\"objects\":{\"general\":[{\"properties\":{\"paragraphs\":$paragraphs}}]}}")
+    assert visual_title(single, "textbox") == .Some("Rates\n… led at …\n\nTop group was …")
+    let style = std.json.object().finish()
+    text_style(single, mut style)
+    assert at(style, "calculated_text").as_bool() == .Some(true)
+    assert as_u64(along(style, ["text_color", "ColorId"])) == .Some(3)
+    assert at(style, "font_size_pt").as_f64() == .Some(10.0)
+    assert !has(style, "bold")
+    let lines = list_or_empty(at(style, "paragraphs"))
+    assert lines.len() == 4
+    assert at(lines[0], "align").as_str() == .Some("center")
+    let heading = head(at(lines[0], "runs"))
+    assert at(heading, "text").as_str() == .Some("Rates")
+    assert at(heading, "font_size_pt").as_f64() == .Some(10.0)
+    assert as_u64(along(heading, ["color", "ColorId"])) == .Some(3)
+    let first_body = list_or_empty(at(lines[1], "runs"))
+    assert first_body.len() == 3 && at(first_body[1], "text").as_str() == .Some(" led at ")
+    assert at(head(at(lines[2], "runs")), "text").as_str() == .Some("")
+    let styled_run = head(at(lines[3], "runs"))
+    assert at(styled_run, "text").as_str() == .Some("Top group was ")
+    assert at(styled_run, "bold").as_bool() == .Some(true)
+    assert at(styled_run, "color").as_str() == .Some("#252423")
+
+    let narrative = with_member(single, "visualType", text("aiNarratives"))
+    assert visual_title(narrative, "aiNarratives") == .Some("Rates\n… led at …\n\nTop group was …")
+    let narrative_style = std.json.object().finish()
+    text_style(narrative, mut narrative_style)
+    assert at(narrative_style, "calculated_text").as_bool() == .Some(true)
+    assert list_or_empty(at(narrative_style, "paragraphs")).len() == 4
+
+    let anchor_only = boxed(r##"[{"textRuns":[{"value":"Plain"}]},{"textRuns":[{"value":"\ufeff\ufeff","textStyle":{"fontWeight":"bold","color":"#252423"}}]}]"##)
+    assert visual_title(anchor_only, "textbox") == .Some("Plain")
+    let plain_style = std.json.object().finish()
+    text_style(anchor_only, mut plain_style)
+    assert plain_style.len() == 0
+
+    for only_anchors in ["[{\"textRuns\":[$choice,{\"value\":\"\u{feff}\u{feff}\"}]}]", "[{\"textRuns\":[$value,{\"value\":\"\u{feff}\u{feff}\"}]}]"] {
+        let empty = boxed(only_anchors)
+        assert visual_title(empty, "textbox").is_none()
+        let empty_style = std.json.object().finish()
+        text_style(empty, mut empty_style)
+        assert !has(empty_style, "calculated_text")
+    }
+}
+
+priv const MEASURE_TEXT_BOX: str = r##"{"visualType":"textbox","objects":{"general":[{"properties":{"paragraphs":[{"textRuns":[{"value":"Literal … adjusted by "},{"value":{"propertyIdentifier":{"objectName":"values","propertyName":"expr"},"selector":{"id":"Value"}}},{"value":" % ?"}]}]}}],"values":[{"properties":{"expr":{"expr":{"Aggregation":{"Expression":{"Column":{"Expression":{"Subquery":{"Query":{"Version":2,"From":[{"Name":"s","Entity":"Sales","Type":0}],"Select":[{"Measure":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Total"},"Name":"Sales.Total"}]}}},"Property":"Sales.Total"}},"Function":3},"Annotations":{"NaturalLanguage":{"version":1}}}},"formatString":{"expr":{"Literal":{"Value":"'0'"}}}},"selector":{"id":"Value"}}]}}"##
+
+test "a text box names its only direct measure" {
+    let single = json(MEASURE_TEXT_BOX)
+    let style = std.json.object().finish()
+    text_style(single, mut style)
+    assert visual_title(single, "textbox") == .Some("Literal … adjusted by … % ?")
+    assert at(style, "calculated_text").as_bool() == .Some(true)
+    assert at(style, "font_size_pt").as_f64() == .Some(10.5)
+    assert equal(at(style, "inline_measure"), json(r#"{"entity":"Sales","property":"Total","format_string":"0"}"#))
+    assert equal(at(style, "paragraphs"), json(r#"[{"runs":[{"text":"Literal … adjusted by ","font_size_pt":10.5},{"text":"…","font_size_pt":10.5,"measure_ref":"measure:Total"},{"text":" % ?","font_size_pt":10.5}]}]"#))
+
+    let plain_run = r#""selector":{"id":"Value"}}},{"value":" % ?"}"#
+    let styled_run = r##""selector":{"id":"Value"}},"textStyle":{"fontWeight":"bold","color":"#112233","fontSize":"16px"}},{"value":" % ?"}"##
+    let marked = std.json.object().finish()
+    text_style(json(MEASURE_TEXT_BOX.replace(plain_run, styled_run)), mut marked)
+    let runs = list_or_empty(at(head(at(marked, "paragraphs")), "runs"))
+    assert runs.len() == 3 && at(runs[1], "measure_ref").as_str() == .Some("measure:Total")
+    assert at(runs[1], "bold").as_bool() == .Some(true) && at(runs[1], "color").as_str() == .Some("#112233")
+    assert at(runs[1], "font_size_pt").as_f64() == .Some(12.0)
+}
+
+test "a text box with any other calculation names no measure" {
+    let from = r#"{"Name":"s","Entity":"Sales","Type":0}"#
+    let selected = r#"{"Measure":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Total"},"Name":"Sales.Total"}"#
+    let run = r#"{"value":{"propertyIdentifier":{"objectName":"values","propertyName":"expr"},"selector":{"id":"Value"}}}"#
+    for change in [
+        (r#"],"values":["#, r#",{"properties":{"paragraphs":[{"textRuns":[{"value":"More"}]}]}}],"values":["#),
+        (r#""values":[{"#, r#""values":[{"properties":{},"selector":{"id":"Other"}},{"#),
+        (r#"{"value":" % ?"}"#, run.clone()),
+        (r#"{"value":" % ?"}"#, r#"{"cases":[],"defaultCase":{"textRuns":[]}}"#),
+        (run.clone(), r#"{"cases":[],"value":{"propertyIdentifier":{"objectName":"values","propertyName":"expr"},"selector":{"id":"Value"}}}"#),
+        (run, r#"{"value":{"propertyIdentifier":{"objectName":"values","propertyName":"expr"},"selector":{"id":"Other"}}}"#),
+        (r#""propertyName":"expr""#, r#""propertyName":"other""#),
+        (r#""objectName":"values""#, r#""objectName":"other""#),
+        (r#"{"Literal":{"Value":"'0'"}}"#, r#"{"Measure":{}}"#),
+        (r#""Function":3"#, r#""Function":0"#),
+        (r#""Property":"Sales.Total""#, r#""Property":"Sales.Other""#),
+        (r#""Version":2"#, r#""Version":2,"Where":[]"#),
+        (r#""Version":2"#, r#""Version":2,"OrderBy":[]"#),
+        (r#""Version":2"#, r#""Version":2,"Top":1"#),
+        (from.clone(), "$from,$from"),
+        (r#""Type":0"#, r#""Type":2"#),
+        (r#""Type":0"#, r#""Type":0,"Schema":"extension""#),
+        (selected.clone(), "$selected,$selected"),
+        (r#""Select":[{"Measure""#, r#""Select":[{"Column""#),
+        (r#""Source":"s""#, r#""Source":"t""#),
+        (r#""Property":"Total""#, r#""Property":"""#),
+    ] {
+        let changed = MEASURE_TEXT_BOX.replace(change.0, change.1)
+        assert changed != MEASURE_TEXT_BOX
+        let style = std.json.object().finish()
+        text_style(json(changed), mut style)
+        assert !has(style, "inline_measure") && !has(style, "inline_measures") && !has(style, "paragraphs")
+        assert at(style, "calculated_text").as_bool() == .Some(true)
+    }
+}
+
+priv const NUMBERED_RUN: str = r#"{"value":{"propertyIdentifier":{"objectName":"values","propertyName":"expr"},"selector":{"id":"Value<n>"}}}"#
+
+priv const NUMBERED_VALUE: str = r#"{"properties":{"expr":{"expr":{"Aggregation":{"Expression":{"Column":{"Expression":{"Subquery":{"Query":{"Version":2,"From":[{"Name":"s","Entity":"Sales","Type":0}],"Select":[{"Measure":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Total <n>"},"Name":"Sales.Total <n>"}]}}},"Property":"Sales.Total <n>"}},"Function":3}}},"formatString":{"expr":{"Literal":{"Value":"'0.<n>'"}}}},"selector":{"id":"Value<n>"}}"#
+
+priv fn several_measures_text_box(count: u64) -> str {
+    let paragraphs: Vec<str> = []
+    let values: Vec<str> = []
+    for i in 0..count {
+        let shown = NUMBERED_RUN.replace("<n>", "${i + 1}")
+        paragraphs.push("{\"textRuns\":[{\"value\":\"Part ${i + 1}: \"},$shown]}")
+        values.push(NUMBERED_VALUE.replace("<n>", "${count - i}"))
+    }
+    "{\"visualType\":\"textbox\",\"objects\":{\"general\":[{\"properties\":{\"paragraphs\":[${std.text.join(paragraphs, ",")}]}}],\"values\":[${std.text.join(values, ",")}]}}"
+}
+
+test "a text box names several measures in run order" {
+    let raw = several_measures_text_box(2)
+    let changed = raw.replace(r#","formatString":{"expr":{"Literal":{"Value":"'0.2'"}}}"#, "")
+    assert changed != raw
+    let style = std.json.object().finish()
+    text_style(json(changed), mut style)
+    assert at(style, "calculated_text").as_bool() == .Some(true)
+    assert at(style, "font_size_pt").as_f64() == .Some(10.5) && !has(style, "inline_measure")
+    assert equal(at(style, "inline_measures"), json(r#"[{"entity":"Sales","property":"Total 1","format_string":"0.1"},{"entity":"Sales","property":"Total 2"}]"#))
+    assert equal(at(style, "paragraphs"), json(r#"[{"runs":[{"text":"Part 1: ","font_size_pt":10.5},{"text":"…","font_size_pt":10.5,"measure_ref":"measure:Total 1"}]},{"runs":[{"text":"Part 2: ","font_size_pt":10.5},{"text":"…","font_size_pt":10.5,"measure_ref":"measure:Total 2"}]}]"#))
+
+    for i in 0..9u64 {
+        let amount = i + 1
+        let found = std.json.object().finish()
+        text_style(json(several_measures_text_box(amount)), mut found)
+        let named = list_or_empty(at(found, "inline_measures"))
+        let lines = list_or_empty(at(found, "paragraphs"))
+        assert has(found, "inline_measure") == (amount == 1)
+        assert has(found, "inline_measures") == (amount > 1 && amount <= 8)
+        assert has(found, "paragraphs") == (amount <= 8)
+        if amount > 1 && amount <= 8 { assert named.len() == amount && lines.len() == amount }
+        for at_run in 0..named.len() {
+            let runs = list_or_empty(at(lines[at_run], "runs"))
+            assert at(named[at_run], "property").as_str() == .Some("Total ${at_run + 1}")
+            assert at(runs[1], "measure_ref").as_str() == .Some("measure:Total ${at_run + 1}")
+        }
+    }
+}
+
+test "a text box names several measures only when all are distinct and direct" {
+    let raw = several_measures_text_box(3)
+    let run = NUMBERED_RUN.replace("<n>", "2")
+    let value = NUMBERED_VALUE.replace("<n>", "2")
+    let other = NUMBERED_VALUE.replace("<n>", "1")
+    for change in [
+        (run.clone(), r#"{"value":"plain"}"#),
+        (run.clone(), NUMBERED_RUN.replace("<n>", "1")),
+        (run.clone(), r#"{"cases":[]}"#),
+        (run, NUMBERED_RUN.replace("Value<n>", "value2")),
+        ("$value,", ""),
+        ("$value,", "$value,$value,"),
+        (value, other),
+        (r#""Property":"Total 3""#, r#""Property":"Total 1""#),
+        (r#""Property":"Total 3""#, r#""Property":"TOTAL 1""#),
+        (r#""Property":"Sales.Total 3""#, r#""Property":"Sales.Other""#),
+        (r#""Name":"Sales.Total 3""#, r#""Name":"Sales.Other""#),
+    ] {
+        let changed = raw.replace(change.0, change.1)
+        assert changed != raw
+        let style = std.json.object().finish()
+        text_style(json(changed), mut style)
+        assert !has(style, "inline_measure") && !has(style, "inline_measures") && !has(style, "paragraphs")
+        assert at(style, "calculated_text").as_bool() == .Some(true)
+    }
+}
+
+test "text with one style keeps no separate runs" {
+    let single = json(r##"{"visualType":"textbox","objects":{"general":[{"properties":{"paragraphs":[{"textRuns":[{"value":"One","textStyle":{"fontSize":"14px"}},{"value":" ","textStyle":{"fontSize":"30px"}}]},{"textRuns":[{"value":"Two","textStyle":{}}]}]}}]}}"##)
+    let style = std.json.object().finish()
+    text_style(single, mut style)
+    assert !has(style, "paragraphs") && at(style, "font_size_pt").as_f64() == .Some(10.5)
+}
+
+test "imported text uses default button state and both title shapes" {
+    let button = json(r#"{"visualType":"actionButton","objects":{"text":[{"properties":{"show":{"expr":{"Literal":{"Value":"true"}}}}},{"selector":{"id":"default"},"properties":{"text":{"expr":{"Literal":{"Value":"'Go'"}}},"fontSize":{"expr":{"Literal":{"Value":"'13'"}}},"fontColor":{"solid":{"color":{"expr":{"ThemeDataColor":{"ColorId":2,"Percent":0.5}}}}}}},{"selector":{"id":"hover"},"properties":{"fontSize":32}}]}}"#)
+    let style = std.json.object().finish()
+    text_style(button, mut style)
+    assert visual_title(button, "actionButton") == .Some("Go")
+    assert at(style, "font_size_pt").as_f64() == .Some(13.0)
+    assert along(style, ["text_color", "Percent"]).as_f64() == .Some(0.5)
+    let props = json(r#"{"fontFamily":"Segoe (Bold)","alignment":{"expr":{"Literal":{"Value":"'Center'"}}},"fontColor":{"solid":{"color":{"expr":{"Measure":{}}}}}}"#)
+    for key in ["vcObjects", "visualContainerObjects"] {
+        let single = record([(key.clone(), record([("title", array([record([("properties", props.clone())])]))]))])
+        let title = std.json.object().finish()
+        text_style(single, mut title)
+        assert at(title, "bold").as_bool() == .Some(true)
+        assert at(title, "text_align").as_str() == .Some("center")
+        assert !has(title, "text_color")
+    }
+    let doc = json(r#"{"visualStyles":{"card":{"*":{"title":[{"fontFamily":"Segoe (Bold)"}]}}}}"#)
+    let theme = merge_report_theme(.None, .Some(doc), .None) ?? .Null
+    assert along(theme, ["visual_text", "card", "bold"]).as_bool() == .Some(true)
+}
+
+test "custom theme wildcard preserves base type rules" {
+    let base = json(r#"{"visualStyles":{"actionButton":{"*":{"background":[{"show":false}]}}}}"#)
+    let custom = json(r#"{"visualStyles":{"*":{"*":{"background":[{"show":true}]}}}}"#)
+    let merged = merge_report_theme(.None, .Some(base), .Some(custom)) ?? .Null
+    assert along(merged, ["visual_backgrounds", "actionButton", "show"]).as_bool() == .Some(false)
+    assert along(merged, ["visual_backgrounds", "*", "show"]).as_bool() == .Some(true)
+}
+
+test "theme candidates are bounded and unique and palette slots survive invalid entries" {
+    let packages = json(r#"[{"name":"SharedResources","items":[{"name":"T","path":"A.json"},{"name":"T","path":"a.json"},{"name":"T","path":"../bad"},{"name":"T","path":"B.json"},{"name":"T","path":"C.json"},{"name":"T","path":"D.json"},{"name":"T","path":"E.json"}]}]"#)
+    let paths = report_theme_paths(json(r#"{"baseTheme":{"name":"T"},"customTheme":{"name":"T"}}"#), packages)
+    assert paths.0 == ["SharedResources/A.json", "SharedResources/B.json", "SharedResources/C.json", "SharedResources/D.json"]
+    assert paths.1.is_empty()
+    let doc = json(r##"{"dataColors":[42," ","#BBBBBB"]}"##)
+    let merged = merge_report_theme(.None, .Some(doc), .None) ?? .Null
+    assert shown(at(merged, "data_colors")) == r##"[null,null,"#BBBBBB"]"##
+    let group = json(r##"{"singleVisualGroup":{"objects":{"background":[{"properties":{"show":true,"color":{"solid":{"color":"#123456"}}}}]}}}"##)
+    assert shown(visual_payload(group) ?? .Null) == r##"{"show":true,"color":"#123456"}"##
+}
+
 priv fn json(source: str) -> std.json.Value {
     std.json.Value.parse(source) catch { std.json.Bad { .. } => text("bad fixture") }
 }
@@ -70,6 +339,14 @@ test "shape objects and bounded deneb literals survive projection" {
     assert along(deneb, ["raw_payload", "deneb_spec"]).as_str() == .Some("'{}'")
 }
 
+test "inverted axes and line types survive projection" {
+    let objects = r#"{"valueAxis":[{"properties":{"invertAxis":{"expr":{"Literal":{"Value":"true"}}}}}],"lineStyles":[{"properties":{"lineChartType":{"expr":{"Literal":{"Value":"'step'"}}},"strokeWidth":{"expr":{"Literal":{"Value":"3L"}}}}},{"properties":{"showMarker":{"expr":{"Literal":{"Value":"true"}}}}}]}"#
+    let line = one_visual("{\"name\":\"v\",\"singleVisual\":{\"visualType\":\"lineChart\",\"objects\":$objects}}")
+    assert shown(along(line, ["raw_payload", "pbix_style"])) == r#"{"valueAxis.invertAxis":"true","lineStyles":[{"properties":{"lineChartType":{"expr":{"Literal":{"Value":"'step'"}}}},"selector":null}]}"#
+    let card = one_visual("{\"name\":\"v\",\"singleVisual\":{\"visualType\":\"card\",\"objects\":$objects}}")
+    assert along(card, ["raw_payload", "pbix_style"]).is_null()
+}
+
 test "a display-only hidden measure requires exact group membership" {
     let query = sales_query("${selected("Column", "s", "Month")},${selected("Measure", "s", "Color")}")
     let single = "{\"projections\":{\"Values\":[{\"queryRef\":\"Month\"}]}}"
@@ -130,6 +407,16 @@ test "measure and ranking filters survive projection" {
     let condition = "{\"In\":{\"Expressions\":[$area],\"Table\":{\"SourceRef\":{\"Source\":\"sub\"}}}}"
     let ranking = "{\"Version\":2,\"From\":$from,\"Where\":[{\"Condition\":$condition}]}"
     assert shown(at(first_filter(json(ranking)), "type")) == "TopN"
+    let level = r#"{"HierarchyLevel":{"Expression":{"Hierarchy":{"Expression":{"SourceRef":{"Source":"s"}},"Hierarchy":"Dates"}},"Level":"Region"}}"#
+    let owner = single("expression", json(level))
+    let selection = with_member(json(level), "Name", text("Region")).encode()
+    let by_level = ranking.replace(selected("Column", "s", "Region"), selection).replace(area, level)
+    let found = projected_filters(json(by_level), .Some(owner.clone())) ?? []
+    assert found.len() == 1 && dv.json.same(found[0], with_member(first_filter(json(ranking)), "pbix_hierarchy", text("Dates")))
+    assert projected_filters(json(by_level.replace(selection, selection.replace("Region", "Other"))), .Some(owner.clone())).is_none()
+    let categorical = where("{\"In\":{\"Expressions\":[$area],\"Values\":[[{\"Literal\":{\"Value\":\"'East'\"}}]]}}")
+    let projected = projected_filters(categorical, .Some(owner)) ?? []
+    assert projected.len() == 1 && dv.json.same(projected[0], with_member(first_filter(categorical), "pbix_hierarchy", text("Dates")))
     assert first_filter(json(ranking.replace("\"Top\":5", "\"Top\":5,\"Where\":[{}]"))).is_null()
     assert first_filter(json(ranking.replace("\"Top\":5", "\"Top\":5,\"Skip\":1"))).is_null()
     for item in [("0", "TopN"), ("5", "TopN"), ("3", ""), ("4", "")] {
@@ -215,6 +502,17 @@ test "scoped filters never leak raw metadata" {
     assert amount.encode() == "-2"
 }
 
+test "tab order uses the desktop layout and ignores invalid values" {
+    let source = r#"{"sections":[{"name":"p","visualContainers":[{"config":{"name":"a","layouts":[{"id":1,"position":{"tabOrder":8}},{"id":0,"position":{"tabOrder":-4}}]}},{"config":{"name":"b"},"tabOrder":0},{"config":{"name":"c"},"tabOrder":"bad"},{"config":{"name":"d","layouts":[{"id":0,"position":{"tabOrder":1}}]},"tabOrder":7}]}]}"#
+    let visuals = list_or_empty(at(head(pages(source)), "children"))
+    assert as_i64(along(visuals[0], ["raw_payload", "tabOrder"])) == .Some(-4)
+    assert as_i64(along(visuals[0], ["raw_payload", "z"])) == .Some(0)
+    assert as_i64(along(visuals[1], ["raw_payload", "tabOrder"])) == .Some(0)
+    assert !has(at(visuals[2], "raw_payload"), "tabOrder")
+    assert as_i64(along(visuals[3], ["raw_payload", "tabOrder"])) == .Some(1)
+    assert as_i64(along(visuals[3], ["raw_payload", "z"])) == .Some(7)
+}
+
 test "groups offset their members and refuse loops" {
     let group = "{\"x\":10,\"y\":5.5,\"config\":{\"name\":\"g\",\"singleVisualGroup\":{}}}"
     let member = "{\"x\":1,\"y\":2,\"config\":{\"name\":\"v\",\"parentGroupName\":\"g\"}}"
@@ -262,6 +560,8 @@ test "actions resolve only to visible pages" {
     assert acted("$kind,${literal_property("navigationSection", "p")}", "{}") == "page p null"
     assert acted("$kind,${literal_property("navigationSection", "tip")}", "{}") == "page null navigation page is missing"
     assert acted(literal_property("type", "Back"), "{}") == "back null null"
+    assert acted(literal_property("type", "ClearAllSlicers"), "{}") == "clear_filters null null"
+    assert acted(literal_property("type", "ApplyAllSlicers"), "{}") == "apply_filters null null"
     assert acted(literal_property("type", "WebUrl"), "{}") == "web_url null external actions are not supported"
     assert acted("\"other\":1", "{}") == "unsupported null action type is not a literal"
     let drill = "${literal_property("type", "Drillthrough")},${literal_property("drillthroughSection", "p")}"
@@ -273,6 +573,7 @@ test "bookmarks refuse states that would change data or display" {
     let state = "\"activeSection\":\"p\""
     let bookmark = "{\"name\":\"b\",\"explorationState\":{$state}}"
     assert acted(action_text, bookmark) == "bookmark p null"
+    assert acted(action_text, bookmark.replace("\"p\"", "\"gone\"")) == "bookmark gone null"
     assert acted(action_text, "{}") == "bookmark null bookmark is missing"
     assert acted(action_text, bookmark.replace("\"p\"", "\"tip\"")) == "bookmark null bookmark page is missing"
     assert acted(action_text, bookmark.replace(state, "$state,\"x\":1")) == "bookmark null bookmark state is not supported"
@@ -286,6 +587,76 @@ test "bookmarks refuse states that would change data or display" {
 
 priv fn page_bookmark(name: str, state: str) -> str { "{\"name\":\"$name\",\"displayName\":\"Go $name\",\"explorationState\":{\"activeSection\":\"p\"$state}}" }
 
+priv fn saved_query_action(visual: str, predicate: str) -> std.json.Value {
+    let field = "{\"Column\":{\"Expression\":{\"SourceRef\":{\"Source\":\"s\"}},\"Property\":\"Region\"}}"
+    let selected = field.replace("{\"Column\"", "{\"Name\":\"original\",\"Column\"")
+    let query = "{\"From\":[{\"Name\":\"s\",\"Entity\":\"Sales\",\"Type\":0}],\"Select\":[$selected],\"OrderBy\":[{\"Direction\":1,\"Expression\":$field}]}"
+    let single = "{\"prototypeQuery\":$query,\"projections\":{\"Category\":[{\"queryRef\":\"original\",\"active\":true}]}}"
+    let cards = "[{\"filter\":{\"Where\":[{\"Condition\":{\"In\":{\"Values\":[[{\"Literal\":{\"Value\":\"'East'\"}}]]}}}]},\"isLockedInViewMode\":true}]"
+    let page = json("{\"name\":\"p\",\"filters\":$cards,\"visualContainers\":[{\"filters\":$cards,\"config\":{\"name\":\"v\",\"singleVisual\":$single}}]}")
+    let sections = std.BTreeMap.new<str, Section>()
+    sections.insert("p", section(page))
+    let state = "{\"filters\":{\"byExpr\":[$predicate]},\"visualContainers\":{\"v\":$visual}}"
+    let bookmarks = json("[{\"name\":\"b\",\"explorationState\":{\"activeSection\":\"p\",\"sections\":{\"p\":$state}}}]")
+    let report = Report { sections, pages: [page.clone()], bookmarks }
+    bookmark_action(.Some("b"), report, "p")
+}
+
+test "bookmark accepts only the authored query and filters" {
+    let field = "{\"Column\":{\"Expression\":{\"SourceRef\":{\"Entity\":\"Sales\"}},\"Property\":\"Region\"}}"
+    let card = "{\"filter\":{\"Where\":[{\"Condition\":{\"In\":{\"Values\":[[{\"Literal\":{\"Value\":\"'East'\"}}]]}}}]}}"
+    let visual = "{\"filters\":{\"byExpr\":[$card]},\"singleVisual\":{\"orderBy\":[{\"Direction\":1,\"Expression\":$field}],\"activeProjections\":{\"Category\":[$field]},\"display\":{\"mode\":\"hidden\"}}}"
+    let sort = "[{\"Direction\":1,\"Expression\":$field}]"
+    let command = "{\"Commands\":[{\"SemanticQueryDataShapeCommand\":{\"Query\":{\"OrderBy\":$sort}}}]}"
+    let definition = json("{\"single\":{\"prototypeQuery\":{\"OrderBy\":$sort}},\"query\":$command}")
+    assert authored_query("orderBy", json(sort), definition) == .Some(true)
+    let conflicting = with_member(definition, "query", json(command.replace("\"Direction\":1", "\"Direction\":2")))
+    assert authored_query("orderBy", json(sort), conflicting) != .Some(true)
+    let accepted = saved_query_action(visual, card)
+    assert at(accepted, "reason").is_null()
+    assert is_text(head(along(accepted, ["visibility", "hidden"])), "v")
+    let changed = "{\"filter\":{\"Where\":[]}}"
+    assert is_text(at(saved_query_action(visual, changed), "reason"), DATA_STATE)
+    assert is_text(at(saved_query_action(visual.replace(card, changed), card), "reason"), DATA_STATE)
+    assert is_text(at(saved_query_action(visual.replace("\"Direction\":1", "\"Direction\":2"), card), "reason"), DATA_STATE)
+    let other = field.replace("Sales", "Other")
+    assert is_text(at(saved_query_action(visual.replace("[$field]", "[$other]"), card), "reason"), DATA_STATE)
+    assert is_text(at(saved_query_action(visual.replace("\"display\"", "\"expansionStates\":[],\"display\""), card), "reason"), DATA_STATE)
+}
+
+priv fn slicer_bookmark(options: str, slicer: str) -> std.json.Value {
+    let page = json(r#"{"name":"p","visualContainers":[{"config":{"name":"s","singleVisual":{"visualType":"slicer","objects":{"general":[{"properties":{"filter":{"filter":{"Where":["East"]}}}}]}}}},{"config":{"name":"v","singleVisual":{"visualType":"card"}}}]}"#)
+    let sections = std.BTreeMap.new<str, Section>()
+    sections.insert("p", section(page))
+    let bookmarks = json("[{\"name\":\"b\",\"options\":$options,\"explorationState\":{\"activeSection\":\"p\",\"sections\":{\"p\":{\"visualContainers\":{\"s\":$slicer}}}}}]")
+    let report = Report { sections, pages: [page.clone()], bookmarks }
+    bookmark_action(.Some("b"), report, "p")
+}
+
+test "bookmark with data returns its visuals to the authored state" {
+    let saved = r#"{"singleVisual":{"objects":{"merge":{"general":[{"properties":{"filter":{"filter":{"Where":["East"]}}}}]}}}}"#
+    let only = r#"{"applyOnlyToTargetVisuals":true,"targetVisualNames":["s"]}"#
+    let all = slicer_bookmark("{}", saved)
+    assert is_bool(at(all, "resets_data"), true) && at(all, "reason").is_null() && !has(all, "reset_visuals")
+    assert is_text(head(at(slicer_bookmark(only, saved), "reset_visuals")), "s")
+    assert is_text(head(at(slicer_bookmark(only.replace("\"s\"", "\"v\""), "{}"), "reset_visuals")), "v")
+    let changed = saved.replace("East", "West")
+    let quiet = slicer_bookmark(r#"{"suppressData":true}"#, changed)
+    assert at(quiet, "reason").is_null() && !has(quiet, "resets_data")
+    assert is_text(at(slicer_bookmark("{}", changed), "reason"), DATA_STATE)
+    assert is_text(at(slicer_bookmark("{}", "{}"), "reason"), DATA_STATE)
+}
+
+test "bookmark ignores deleted sections and keeps the destination" {
+    let source = r#"[{"name":"a","displayName":"Go","explorationState":{"activeSection":"gone","sections":{"old":{"visualContainers":{"removed":{}}}}}}]"#
+    for target in ["p", "gone"] {
+        let data = if target == "gone" { source.replace("\"old\"", "\"p\"") } else { source.replace("gone", target) }
+        let actions = pbir_navigator(json("{}"), json(data), [("p", false)], "p")
+        assert shown(at(actions[0], "target_page")) == target
+        assert at(actions[0], "reason").is_null() && at(actions[0], "visibility").is_null()
+    }
+}
+
 test "a bookmark navigator lists the bookmarks of its group" {
     let groups = "{\"name\":\"g\",\"children\":[${page_bookmark("a", "")},${page_bookmark("b", ",\"x\":1")}]},${page_bookmark("c", "")}"
     let refused = "Go b bookmark state is not supported"
@@ -296,30 +667,6 @@ test "a bookmark navigator lists the bookmarks of its group" {
         let labels: Vec<str> = ["${shown(at(item, "label"))} ${shown(at(item, "reason"))}" for item in list_or_empty(found)]
         assert std.text.join(labels, ",") == expected
     }
-}
-
-test "partial builds keep the class of an unreadable layout" {
-    let base = "\"name\":\"n\",\"data_model_member_present\":true,\"layout_meta\":{\"member_present\":true},\"unsupported\":[]"
-    for (layout_text, class) in [
-        ("{\"sections\":\"x\"}", "AttributeError"),
-        ("{\"sections\":null}", "TypeError"),
-        ("{\"sections\":[1]}", "AttributeError"),
-        ("{\"sections\":[{\"displayName\":1}]}", "ValueError"),
-        ("{\"sections\":[{\"name\":\"\"}]}", "ValueError"),
-        ("{\"sections\":[{\"visualContainers\":0}]}", "TypeError"),
-        ("[]", "ValueError"),
-    ] {
-        let built = result("pbix_partial_build_ast", "{$base,\"sanitized_layout\":$layout_text}")
-        assert shown(at(head(along(built, ["metadata", "unsupported_elements"])), "cause")) == "layout_unreadable: $class"
-    }
-    let good = "{\"sections\":[{\"visualContainers\":[{\"config\":\"{\\\"singleVisual\\\":{\\\"visualType\\\":[1,null]}}\"}]}]}"
-    let built = result("pbix_partial_build_ast", "{$base,\"sanitized_layout\":$good}")
-    assert along(built, ["metadata", "layout"]).encode() == "{\"member_present\":true,\"pages\":1,\"visuals\":1}"
-    let page = head(at(head(along(built, ["root", "children"])), "children"))
-    assert shown(at(page, "name")) == "section_0"
-    assert shown(at(head(at(page, "children")), "name")) == "[1, None]"
-    let ids = "{$base,\"sanitized_layout\":{},\"node_ids\":{\"report_layout\":\"sn_0123456789ABCDEF\"}}"
-    assert shown(result("pbix_partial_build_ast", ids)) == "invalid_payload"
 }
 
 test "paths are sanitized in the Rust order" {
@@ -392,12 +739,94 @@ test "requests outside the contract name the same reason as Rust" {
     assert refusal(good.replace("{}", "{\"a\":[${"1,".repeat(499000)}1]}")) == "unknown_operation"
 }
 
-priv fn reencoded(input: str, duplicates: dv.json.Duplicates) -> str {
-    let .Some(value) = parse(input, duplicates) else { return "none" }
+priv fn reencoded(input: str) -> str {
+    let .Some(value) = parse(input) else { return "none" }
     value.encode()
 }
 
 test "embedded numbers keep the serde text" {
-    assert reencoded("[1E5,1e-07,1.50,-0,1e+3]", .Reject) == "[1e+5,1e-07,1.50,-0,1e+3]"
-    assert reencoded("{\"a\":1,\"b\":2,\"a\":3}", .LastWins) == "{\"a\":3,\"b\":2}"
+    assert reencoded("[1E5,1e-07,1.50,-0,1e+3]") == "[1e+5,1e-07,1.50,-0,1e+3]"
+}
+
+test "pages follow the saved ordinal and a missing one is zero" {
+    for item in [
+        ("1 2 -", "p2 p0 p1"),
+        ("10 9 0", "p2 p1 p0"),
+        ("1 0 1 0", "p1 p3 p0 p2"),
+        ("- - -", "p0 p1 p2"),
+    ] {
+        let sections: Vec<str> = []
+        for ordinal in item.0.split(" ") {
+            let saved = if ordinal == "-" { "" } else { ",\"ordinal\":$ordinal" }
+            sections.push("{\"name\":\"p${sections.len()}\"$saved}")
+        }
+        let ordered = pages("{\"sections\":[${std.text.join(sections, ",")}]}")
+        let found = [at(at(page, "attributes"), "page_id").as_str() ?? "" for page in list_or_empty(ordered)]
+        assert std.text.join(found, " ") == item.1
+    }
+}
+
+test "hidden pages are named as in PBIR" {
+    for item in [
+        ("{}", "null"),
+        ("{\"visibility\":0,\"type\":2}", "null"),
+        ("{\"visibility\":1}", "{\"visibility\":\"HiddenInViewMode\"}"),
+        ("{\"type\":1}", "null"),
+        ("{\"visibility\":1,\"type\":1}", "{\"visibility\":\"HiddenInViewMode\"}"),
+    ] {
+        let page = head(pages("{\"sections\":[{\"name\":\"p\",\"config\":${std.json.encode(item.0)}}]}"))
+        assert shown(at(page, "raw_payload")) == item.1
+    }
+}
+
+test "page pictures are kept where the report declares them" {
+    let picture = r#"{"image":{"scaling":"'Fit'","url":{"expr":{"ResourcePackageItem":{"PackageName":"RegisteredResources","PackageType":1,"ItemName":"sky.png"}}}}}"#
+    for item in [
+        ("{\"background\":[{\"properties\":{\"image\":$picture}}]}", "{\"pbix_page_images\":{\"background\":$picture}}"),
+        ("{\"outspace\":[{\"properties\":{\"image\":$picture,\"transparency\":{\"expr\":{\"Literal\":{\"Value\":\"0D\"}}}}}]}", "{\"pbix_outspace\":{\"transparency\":\"0D\"},\"pbix_page_images\":{\"outspace\":$picture}}"),
+        ("{\"background\":[{\"properties\":{}}]}", "null"),
+    ] {
+        let config = "{\"objects\":${item.0}}"
+        let page = head(pages("{\"sections\":[{\"name\":\"p\",\"config\":${std.json.encode(config)}}]}"))
+        assert shown(at(page, "raw_payload")) == item.1
+    }
+}
+
+test "visual and page backgrounds keep theme colors and transparency" {
+    let page_cfg = r#"{"objects":{"background":[{"properties":{"color":{"solid":{"color":{"expr":{"Literal":{"Value":"'#222431'"}}}}},"transparency":{"expr":{"Literal":{"Value":"0D"}}}}}],"outspace":[{"properties":{"color":{"solid":{"color":{"expr":{"ThemeDataColor":{"ColorId":0,"Percent":-0.1}}}}},"transparency":{"expr":{"Literal":{"Value":"10D"}}}}}]}}"#
+    let btn_cfg = r#"{"name":"btn","singleVisual":{"visualType":"actionButton","vcObjects":{"background":[{"properties":{"show":{"expr":{"Literal":{"Value":"false"}}},"color":{"solid":{"color":{"expr":{"ThemeDataColor":{"ColorId":9,"Percent":0.0}}}}},"transparency":{"expr":{"Literal":{"Value":"70D"}}}}}]}}}"#
+    let card_cfg = r#"{"name":"card","singleVisual":{"visualType":"card","vcObjects":{"background":[{"properties":{"show":{"expr":{"Literal":{"Value":"true"}}},"color":{"solid":{"color":{"expr":{"Literal":{"Value":"'#E6E6E6'"}}}}}}}]}}}"#
+    let src = "{\"sections\":[{\"name\":\"p\",\"config\":${std.json.encode(page_cfg)},\"visualContainers\":[{\"config\":${std.json.encode(btn_cfg)}},{\"config\":${std.json.encode(card_cfg)}}]}]}"
+    let page = head(pages(src))
+    assert shown(at(at(page, "raw_payload"), "pbix_background")) == r##"{"color":"#222431","transparency":"0D"}"##
+    assert shown(at(at(page, "raw_payload"), "pbix_outspace")) == r#"{"color":{"ColorId":0,"Percent":-0.1},"transparency":"10D"}"#
+    let visuals = list_or_empty(at(page, "children"))
+    assert shown(at(at(visuals[0], "raw_payload"), "pbix_background")) == r#"{"show":"false","color":{"ColorId":9,"Percent":0.0},"transparency":"70D"}"#
+    assert shown(at(at(visuals[1], "raw_payload"), "pbix_background")) == r##"{"show":"true","color":"#E6E6E6"}"##
+}
+
+test "computed formatting keeps the fields it names" {
+    let tint = r#"{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Tint"}}"#
+    let values = "[{\"properties\":{\"backColor\":{\"solid\":{\"color\":{\"expr\":$tint}}}},\"selector\":{\"metadata\":\"Sum(Sales.Amount)\"}}]"
+    let query = r#"{"From":[{"Name":"s","Entity":"Sales","Type":0}],"Select":[{"Aggregation":{"Expression":{"Column":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Amount"}},"Function":0},"Name":"Sum(Sales.Amount)"}]}"#
+    let objects = "{\"values\":$values,\"general\":[{\"properties\":{\"filter\":$tint}}],\"trend\":[{\"properties\":{}}],\"legend\":[]}"
+    let visual = one_visual("{\"name\":\"a\",\"singleVisual\":{\"visualType\":\"tableEx\",\"objects\":$objects,\"prototypeQuery\":$query}}")
+    let expected = "{\"objects\":{\"values\":$values,\"trend\":[{\"properties\":{}}]},\"fields\":{\"Sum(Sales.Amount)\":{\"Aggregation\":{\"Expression\":{\"Column\":{\"Expression\":{\"SourceRef\":{\"Entity\":\"Sales\"}},\"Property\":\"Amount\"}},\"Function\":0}}}}"
+    assert along(visual, ["raw_payload", "pbix_format"]).encode() == expected
+}
+
+test "the totals settings of tables and matrices survive projection" {
+    let off = r#"{"expr":{"Literal":{"Value":"false"}}}"#
+    let table = one_visual("{\"name\":\"t\",\"singleVisual\":{\"visualType\":\"tableEx\",\"objects\":{\"total\":[{\"properties\":{\"totals\":$off}}]}}}")
+    assert shown(along(table, ["raw_payload", "pbix_style"])) == r#"{"total.totals":"false"}"#
+    let matrix = one_visual("{\"name\":\"m\",\"singleVisual\":{\"visualType\":\"pivotTable\",\"objects\":{\"subTotals\":[{\"properties\":{\"levelSubtotalEnabled\":$off},\"selector\":{\"metadata\":\"Region\"}},{\"properties\":{\"columnSubtotals\":$off}}]}}}")
+    assert shown(along(matrix, ["raw_payload", "pbix_style"])) == r#"{"subTotals.columnSubtotals":"false"}"#
+    let bottom = r#"{"expr":{"Literal":{"Value":"'Bottom'"}}}"#
+    let tabular = r#"{"expr":{"Literal":{"Value":"'Tabular'"}}}"#
+    let placed = one_visual("{\"name\":\"p\",\"singleVisual\":{\"visualType\":\"pivotTable\",\"objects\":{\"general\":[{\"properties\":{\"layout\":$tabular}}],\"rowHeaders\":[{\"properties\":{\"stepped\":$off}}],\"subTotals\":[{\"properties\":{\"rowSubtotalsPosition\":$bottom,\"rowSubtotalsPositionV2\":$bottom}}]}}}")
+    let style = along(placed, ["raw_payload", "pbix_style"])
+    assert along(style, ["general.layout"]).as_str() == .Some("'Tabular'")
+    assert along(style, ["rowHeaders.stepped"]).as_str() == .Some("false")
+    assert along(style, ["subTotals.rowSubtotalsPosition"]).as_str() == .Some("'Bottom'")
+    assert along(style, ["subTotals.rowSubtotalsPositionV2"]).as_str() == .Some("'Bottom'")
 }

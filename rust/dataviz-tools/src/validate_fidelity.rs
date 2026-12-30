@@ -167,7 +167,7 @@ fn normalize_model(raw: &Value) -> Outcome<Value> {
         .map(|items| {
             items
                 .iter()
-                .map(|item| json!({"name": str_field(item, "name")}))
+                .map(|item| json!({"name": str_field(item, "name"), "entity": str_field(item, "entity")}))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -263,7 +263,19 @@ fn normalize_presentation(raw: &Value) -> Outcome<Value> {
                                 .and_then(Value::as_array)
                                 .map(|bs| {
                                     bs.iter()
-                                        .map(|b| json!({"field_name": str_field(b, "field_name")}))
+                                        .map(|b| {
+                                            let entity =
+                                                ["entity", "entity_name", "table", "table_name"]
+                                                    .iter()
+                                                    .map(|key| str_field(b, key))
+                                                    .find(|name| !name.is_empty())
+                                                    .unwrap_or_default();
+                                            json!({
+                                                "field_name": str_field(b, "field_name"),
+                                                "role": str_field(b, "role"),
+                                                "entity": entity,
+                                            })
+                                        })
                                         .collect::<Vec<_>>()
                                 })
                                 .unwrap_or_default();
@@ -864,4 +876,18 @@ pub fn run(args: &[String], streams: &mut Streams<'_>) -> Outcome {
             "{USAGE_LINE}\ndataviz-tools validate-fidelity: error: argument command: invalid choice: '{other}' (choose from assess, verify)"
         ))),
     }
+}
+
+#[test]
+fn fidelity_inputs_preserve_binding_identity() {
+    let presentation = normalize_presentation(&json!({"pages":[{"visuals":[{"bindings":[
+        {"field_name":"Id", "role":"x_axis", "table":"Orders", "display_name":"Caption"}
+    ]}]}]}))
+    .unwrap();
+    assert_eq!(
+        presentation["pages"][0]["visuals"][0]["bindings"][0],
+        json!({"field_name":"Id", "role":"x_axis", "entity":"Orders"})
+    );
+    let model = normalize_model(&json!({"metrics":[{"name":"Total", "entity":"Sales"}]})).unwrap();
+    assert_eq!(model["metrics"][0]["entity"], "Sales");
 }

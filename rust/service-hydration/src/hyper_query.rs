@@ -22,18 +22,18 @@ const SPILL_PARTS: usize = 4;
 const ROW_NUMBER: &str = "ctid";
 const SHARED_COLLATION: &str = " COLLATE \"en_US_CI\"";
 
-pub(crate) fn list_hyper_tables(
-    connection: &Connection,
-) -> Result<Vec<TableName>, PackagedDataError> {
+fn list_hyper_tables(connection: &Connection) -> Result<Vec<TableName>, PackagedDataError> {
     let catalog = Catalog::new(connection);
-    let schemas = catalog
-        .get_schema_names(None::<&str>)
-        .map_err(|err| PackagedDataError::new(format!("Failed to list Hyper schemas: {err}")))?;
+    let schemas = catalog.get_schema_names(None::<&str>).map_err(|err| {
+        PackagedDataError::hyper_engine(format!("Failed to list Hyper schemas: {err}"))
+    })?;
     let mut tables = Vec::new();
     for schema_name in schemas {
         let table_names = catalog
             .get_table_names(schema_name.as_str())
-            .map_err(|err| PackagedDataError::new(format!("Failed to list Hyper tables: {err}")))?;
+            .map_err(|err| {
+                PackagedDataError::hyper_engine(format!("Failed to list Hyper tables: {err}"))
+            })?;
         for table_name in table_names {
             let qualified = TableName::try_new(&table_name)
                 .and_then(|t| t.with_schema(&schema_name))
@@ -93,6 +93,7 @@ fn parse_bracket_segment(input: &str) -> Option<(String, &str)> {
 struct Relationship {
     tables: [String; 2],
     keys: Option<[String; 2]>,
+    unique: [bool; 2],
 }
 
 fn relationships(
@@ -113,20 +114,27 @@ fn relationships(
         .filter(|edge| edge["tag"] == "relationship")
         .filter_map(|edge| {
             let parts = nested(&edge);
-            let endpoint = |tag: &str| {
+            let attribute = |tag: &str, name: &str| {
                 parts
                     .iter()
                     .find(|part| part["tag"] == tag)
-                    .and_then(|part| part["attrib"]["object-id"].as_str())
+                    .and_then(|part| part["attrib"][name].as_str())
                     .map(ToOwned::to_owned)
             };
+            let endpoint = |tag: &str| attribute(tag, "object-id");
+            let unique = ["first-end-point", "second-end-point"]
+                .map(|tag| attribute(tag, "unique-key").as_deref() == Some("true"));
             let tables = [endpoint("first-end-point")?, endpoint("second-end-point")?];
             let keys = parts
                 .iter()
                 .find(|part| part["tag"] == "expression")
                 .filter(|_| parts.len() == 3)
                 .and_then(|expression| relationship_keys(expression, &tables, bindings));
-            Some(Relationship { tables, keys })
+            Some(Relationship {
+                tables,
+                keys,
+                unique,
+            })
         })
         .collect()
 }
@@ -160,7 +168,14 @@ fn relationship_root(relationships: &[Relationship], current: &str) -> String {
         .iter()
         .take(1)
         .flat_map(|edge| edge.tables.iter().map(String::as_str));
-    std::iter::once(current)
+    let many = match relationships {
+        [edge] if edge.unique[0] != edge.unique[1] => {
+            Some(edge.tables[usize::from(edge.unique[0])].as_str())
+        }
+        _ => None,
+    };
+    many.into_iter()
+        .chain([current])
         .chain(ends)
         .find(|table| {
             relationships
@@ -173,7 +188,7 @@ fn relationship_root(relationships: &[Relationship], current: &str) -> String {
 
 fn lookup_keys(relationships: &[Relationship], root: &str) -> BTreeMap<String, (String, String)> {
     let mut found: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
-    for Relationship { tables, keys } in relationships {
+    for Relationship { tables, keys, .. } in relationships {
         let [first, second] = tables;
         let (table, at) = match (first == root, second == root) {
             (true, false) => (second, 0),
@@ -192,14 +207,6 @@ fn lookup_keys(relationships: &[Relationship], root: &str) -> BTreeMap<String, (
         .into_iter()
         .filter_map(|(table, keys)| Some((table, keys?)))
         .collect()
-}
-
-pub fn parse_hyper_lookup_keys(
-    graph: &Value,
-    root: &str,
-    bindings: &BTreeMap<String, (String, String)>,
-) -> BTreeMap<String, (String, String)> {
-    lookup_keys(&relationships(graph, bindings), root)
 }
 
 pub struct HyperLoad<'a> {
@@ -223,7 +230,7 @@ pub struct HyperRows {
     pub omitted: Vec<String>,
 }
 
-pub(crate) fn textual(source: String, column: &ColumnDefinition) -> (String, ColumnDefinition) {
+fn textual(source: String, column: &ColumnDefinition) -> (String, ColumnDefinition) {
     match column.type_name().to_ascii_lowercase().as_str() {
         "time" | "interval" => (
             format!("CAST({source} AS TEXT)"),
@@ -279,7 +286,7 @@ impl Iterator for SpilledRows {
         Some(
             batch
                 .map_err(|err| {
-                    PackagedDataError::new(format!("Failed to read Hyper extract: {err}"))
+                    PackagedDataError::hyper_engine(format!("Failed to read Hyper extract: {err}"))
                 })
                 .and_then(|batch| {
                     rename_batches(vec![batch], &self.headers, &self.definitions)?
@@ -299,7 +306,7 @@ fn spill_rows(
     definitions: Vec<ColumnDefinition>,
 ) -> Result<(SchemaRef, SpilledRows, usize), PackagedDataError> {
     let failed = |err: &dyn std::fmt::Display| {
-        PackagedDataError::new(format!("Failed to export Hyper extract: {err}"))
+        PackagedDataError::hyper_engine(format!("Failed to export Hyper extract: {err}"))
     };
     std::fs::create_dir_all(directory).map_err(|err| failed(&err))?;
     let folder = tempfile::Builder::new()
@@ -373,7 +380,9 @@ fn is_text(column: &ColumnDefinition) -> bool {
 fn count_rows(connection: &Connection, relation: &str) -> Result<usize, PackagedDataError> {
     let rows = connection
         .execute_scalar_query::<i64>(&format!("SELECT COUNT(*) FROM {relation}"))
-        .map_err(|err| PackagedDataError::new(format!("Failed to count Hyper rows: {err}")))?
+        .map_err(|err| {
+            PackagedDataError::hyper_engine(format!("Failed to count Hyper rows: {err}"))
+        })?
         .unwrap_or(0);
     usize::try_from(rows).map_err(|_| PackagedDataError::new("Invalid negative row count"))
 }
@@ -530,7 +539,7 @@ pub fn load_hyper_rows(
             PackagedDataError::new("Federation tables do not match the Hyper extract")
         })?;
         let definition = catalog.get_table_definition(table.clone()).map_err(|err| {
-            PackagedDataError::new(format!("Failed to inspect Hyper table: {err}"))
+            PackagedDataError::hyper_engine(format!("Failed to inspect Hyper table: {err}"))
         })?;
         let escaped_alias = escape_name(&aliases[leaf])
             .map_err(|err| PackagedDataError::new(format!("Invalid SQL alias: {err}")))?;
@@ -718,7 +727,7 @@ pub fn load_hyper_rows(
             let raw_batches = connection
                 .execute_query_to_batches(&select(""))
                 .map_err(|err| {
-                    PackagedDataError::new(format!("Failed to query Hyper extract: {err}"))
+                    PackagedDataError::hyper_engine(format!("Failed to query Hyper extract: {err}"))
                 })?;
             let (schema, batches) = rename_batches(raw_batches, &headers, &definitions)?;
             let count = batches.iter().map(RecordBatch::num_rows).sum();
@@ -796,7 +805,7 @@ pub fn hyper_relation_sql(
     ))
 }
 
-pub(crate) fn rename_batches(
+fn rename_batches(
     batches: Vec<RecordBatch>,
     headers: &[String],
     definitions: &[ColumnDefinition],
@@ -924,12 +933,61 @@ fn sql_type_name_to_arrow(type_name: &str) -> DataType {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn relationships_become_lookup_keys() {
+        let graph = json!({
+            "tag": "object-graph",
+            "children": [{
+                "tag": "relationships",
+                "children": [{
+                    "tag": "relationship",
+                    "children": [
+                        {
+                            "tag": "expression",
+                            "attrib": {"op": "="},
+                            "children": [
+                                {"tag": "expression", "attrib": {"op": "[Invoice]"}},
+                                {"tag": "expression", "attrib": {"op": "[Ref]"}}
+                            ]
+                        },
+                        {"tag": "first-end-point", "attrib": {"object-id": "Lines_A"}},
+                        {"tag": "second-end-point", "attrib": {"object-id": "Flags_B"}}
+                    ]
+                }]
+            }]
+        });
+        let rel_bindings = BTreeMap::from([
+            (
+                "Invoice".to_owned(),
+                ("Lines_A".to_owned(), "id".to_owned()),
+            ),
+            ("Ref".to_owned(), ("Flags_B".to_owned(), "id".to_owned())),
+        ]);
+        let lookups = lookup_keys(&relationships(&graph, &rel_bindings), "Lines_A");
+        assert_eq!(
+            lookups,
+            BTreeMap::from([(
+                "Flags_B".to_owned(),
+                ("Invoice".to_owned(), "Ref".to_owned())
+            )])
+        );
+
+        let unbound = BTreeMap::from([(
+            "Invoice".to_owned(),
+            ("Lines_A".to_owned(), "id".to_owned()),
+        )]);
+        assert!(lookup_keys(&relationships(&graph, &unbound), "Lines_A").is_empty());
+        assert!(lookup_keys(&relationships(&graph, &rel_bindings), "Third").is_empty());
+    }
 
     #[test]
     fn the_table_that_every_relationship_touches_is_the_root() {
         let edge = |first: &str, second: &str| Relationship {
             tables: [first.to_owned(), second.to_owned()],
             keys: None,
+            unique: [false, false],
         };
         let star = [edge("Map", "Orders"), edge("Orders", "People")];
         assert_eq!(relationship_root(&star, "Map"), "Orders");
@@ -937,6 +995,13 @@ mod tests {
         assert_eq!(relationship_root(&pair, "Fact"), "Fact");
         assert_eq!(relationship_root(&pair, "Dim"), "Dim");
         assert_eq!(relationship_root(&pair, "Other"), "Dim");
+        for (unique, root) in [([true, false], "Fact"), ([true, true], "Dim")] {
+            let marked = [Relationship {
+                unique,
+                ..edge("Dim", "Fact")
+            }];
+            assert_eq!(relationship_root(&marked, "Dim"), root);
+        }
         let chain = [edge("A", "B"), edge("B", "C"), edge("C", "D")];
         assert_eq!(relationship_root(&chain, "A"), "A");
         assert_eq!(relationship_root(&[], "A"), "A");

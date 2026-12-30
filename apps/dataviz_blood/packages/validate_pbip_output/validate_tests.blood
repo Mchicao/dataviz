@@ -142,6 +142,21 @@ test "a report referenced by the pbip file wins over the folder" {
     assert field(other, "errores") == "[\"POCAS_PAGINAS\"]"
 }
 
+test "projections require resolved targets" {
+    let source = "{\"SourceRef\":{\"Entity\":\"Sales\"}}"
+    for bad in ["{}", "{\"field\":{\"Measure\":{\"Property\":\"Total Sales\"}}}", "{\"field\":{\"Column\":{\"Expression\":$source}}}"] {
+        let f = with_visual(visual("\"card\"", "\"Y\":{\"projections\":[$bad]}"))
+        assert field(f, "errores") == "[\"BINDING_ROTO_1\",\"VISUAL_VACIO_1\"]"
+    }
+    let col = "{\"Column\":{\"Expression\":$source,\"Property\":\"Amount\"}}"
+    let measure = "{\"Measure\":{\"Expression\":$source,\"Property\":\"Total Sales\"}}"
+    let level = "{\"HierarchyLevel\":{\"Expression\":{\"Hierarchy\":{\"Expression\":$source,\"Hierarchy\":\"Sales\"}},\"Level\":\"Amount\"}}"
+    for good in ["{\"Aggregation\":{\"Function\":0,\"Expression\":$col}}", level, "{\"Expression\":$measure}", "{\"Expression\":$col}", measure] {
+        let f = with_visual(visual("\"card\"", "\"Y\":{\"projections\":[{\"field\":$good}]}"))
+        assert field(f, "errores") == "[]"
+    }
+}
+
 test "bindings count broken fields, empty visuals and invalid series" {
     let source = "\"Expression\":{\"SourceRef\":{\"Entity\":\"Sales\"}}"
     let measure = "{\"field\":{\"Measure\":{$source,\"Property\":\"TOTAL SALES\"}}}"
@@ -149,14 +164,61 @@ test "bindings count broken fields, empty visuals and invalid series" {
     let y = "\"Y\":{\"projections\":[$measure,$average,${column("Other", "Amount")},{},1]}"
     let series = "\"Series\":{\"projections\":[$measure,${column("Sales", "AMOUNT")}]}"
     let f = with_visual(visual("\"barChart\"", "$y,$series,\"X\":[]"))
-    assert field(f, "errores") == "[\"BINDING_ROTO_2\",\"ROL_INVALIDO_SERIES_1\"]"
+    assert field(f, "errores") == "[\"BINDING_ROTO_4\",\"ROL_INVALIDO_SERIES_1\"]"
     assert field(f, "mensaje") == "❌ Fallo semántico, de bindings o visuales vacíos"
     assert field(with_visual(visual("\"card\"", "")), "errores") == "[\"VISUAL_VACIO_1\"]"
+    assert field(with_visual(visual("\"shape\"", "")), "errores") == "[]"
     assert field(with_visual("{}"), "errores") == "[\"VISUAL_VACIO_1\"]"
     assert field(with_visual(visual("\"textbox\"", "")), "errores") == "[]"
     for unusable in ["[]", "{", "{\"a\":1e999}", "{\"a\":\"\\ud800\"}", "\u{feff}{}", ""] {
         assert field(with_visual(unusable), "errores") == "[]"
     }
+}
+
+test "references outside the projections need a model object" {
+    let amount = column("Sales", "Amount")
+    for (name, expected) in [("Gone", "[\"BINDING_ROTO_1\"]"), ("AMOUNT", "[]")] {
+        let used = "{\"Column\":{\"Expression\":{\"SourceRef\":{\"Entity\":\"Sales\"}},\"Property\":\"$name\"}}"
+        let aliased = used.replace("{\"Entity\":\"Sales\"}", "{\"Source\":\"s\"}")
+        let state = "\"queryState\":{\"Y\":{\"projections\":[$amount]}}"
+        let filter = "{\"From\":[{\"Name\":\"s\",\"Entity\":\"Sales\"}],\"Where\":[{\"Condition\":$aliased}]}"
+        for document in [
+            "{\"visual\":{\"visualType\":\"card\",\"query\":{$state,\"sortDefinition\":{\"sort\":[{\"field\":$used}]}}}}",
+            "{\"visual\":{\"visualType\":\"card\",\"query\":{$state},\"objects\":{\"dataPoint\":[{\"fill\":{\"FillRule\":{\"Input\":$used}}}]}}}",
+            "{\"visual\":{\"visualType\":\"card\",\"query\":{$state}},\"filterConfig\":{\"filters\":[{\"field\":$used,\"filter\":$filter}]}}",
+        ] {
+            assert field(with_visual(document), "errores") == expected
+        }
+    }
+    let state = "\"queryState\":{\"Y\":{\"projections\":[$amount]}}"
+    for source in ["{\"Source\":\"x\"}", "{\"Entity\":\"Sales\",\"Schema\":\"extension\"}"] {
+        let used = "{\"Column\":{\"Expression\":{\"SourceRef\":$source},\"Property\":\"Gone\"}}"
+        let document = "{\"visual\":{\"visualType\":\"card\",\"query\":{$state}},\"filterConfig\":{\"filters\":[{\"field\":$used}]}}"
+        assert field(with_visual(document), "errores") == "[]"
+    }
+}
+
+test "names with Tableau words are not residual syntax" {
+    for line in [
+        "column 'End'", "column End", "sourceColumn: End", "measure 'Case Exclude 1 (copy)' = SUM(Sales[Amount])",
+        "table '_Parameter_Choose Fixed Dims (copy)'", "partition Case = calculated",
+        "measure Pick = SELECTEDVALUE('_Parameter_Choose Fixed Dims (copy)'[Value], 2)", "VAR x = 'It''s the END'[Then]",
+    ] {
+        assert !is_residual_line(line)
+    }
+    for line in [
+        "measure Case = IF [a] THEN 1", "measure 'Case' = {FIXED [a] : SUM([b])}", "'Sales'[a] THEN 'Sales'[b]",
+        "column End = ELSEIF", "END", "CASE: x",
+    ] {
+        assert is_residual_line(line)
+    }
+}
+
+test "pictures are not blank visuals" {
+    for source in ["\"general\":[{\"properties\":{\"imageUrl\":{\"expr\":{}}}}]", "\"image\":[{\"properties\":{\"sourceFile\":{\"image\":{}}}}]"] {
+        assert field(with_visual("{\"visual\":{\"visualType\":\"image\",\"objects\":{$source}}}"), "errores") == "[]"
+    }
+    assert field(with_visual("{\"visual\":{\"visualType\":\"image\",\"objects\":{}}}"), "errores") == "[\"VISUAL_VACIO_1\"]"
 }
 
 test "repeated roles count once with the last value" {
@@ -208,23 +270,45 @@ test "residual lines skip comments and name file and line" {
     let head = "table Sales\r\n// THEN\r/// END\n  /* THEN\nEND\n*/ ok\n/* a */ THEN\nx // THEN\n"
     let f = healthy()
     f.semantic = model("${head}y THEN // z\n/* THEN */\nELSEIF\n\tcolumn Amount")
-    assert field(f, "dax_residuals") == "[\"Sales.tmdl:9\",\"Sales.tmdl:11\"]"
-    assert field(f, "errores") == "[\"DAX_TABLEAU_RESIDUAL_2\"]"
+    assert field(f, "dax_residuals") == "[\"Sales.tmdl:7\",\"Sales.tmdl:9\",\"Sales.tmdl:11\"]"
+    assert field(f, "errores") == "[\"DAX_TABLEAU_RESIDUAL_3\"]"
     f.semantic = model("$SALES${"THEN\n".repeat(60)}")
     assert field(f, "errores") == "[\"DAX_TABLEAU_RESIDUAL_60\"]"
     let result = answer(request(f)).get("resultado")?
     assert result.get("dax_residuals")?.len() == 50
 }
 
+test "quoted comment markers and line comments before block openers preserve code" {
+    let content = "table Sales\n\tcolumn Amount\n\tmeasure U = \"https://x\" & THEN\n\tmeasure B = \"/* literal\" & ELSEIF\n\tmeasure L = 1 // /* not block\n\tmeasure Next = THEN\n"
+    let f = healthy()
+    f.semantic = model(content)
+    assert field(f, "exito") == "false"
+    assert field(f, "dax_residuals") == "[\"Sales.tmdl:3\",\"Sales.tmdl:4\",\"Sales.tmdl:6\"]"
+    assert field(f, "errores") == "[\"DAX_TABLEAU_RESIDUAL_3\"]"
+    f.semantic = model("table Sales\n  -- End color by region\nVAR x = 1 -- just in CASE\nIF [a] THEN 1 -- end\n[a--b] THEN 1\n\"--\" & ELSEIF")
+    assert field(f, "dax_residuals") == "[\"Sales.tmdl:4\",\"Sales.tmdl:5\",\"Sales.tmdl:6\"]"
+}
+
 test "model objects follow the TMDL declaration expression" {
-    let content = "table 'My table X'\r\n\r\n\tcolumn \"Quoted\"\n column\n Next\n\tMeasure Upper\n\tmeasure Ñandú=1\n\tcolumns no\n\tcolumn ' '\n"
+    let content = "\n/// leading comment\ntable 'My table X'\r\n\r\n\tcolumn \"Quoted\"\n column\n Next\n\tMeasure Upper\n\tmeasure Ñandú=1\n\tcolumns no\n\tcolumn ' '\n"
     let file = SourceFile { filename: "a.tmdl", readable: true, content }
     let source = SemanticModel { found: true, tables_dir_exists: true, tables_entries: [], tmdl_files: [file], model_bim_exists: false }
     let objects = model_objects(source)
-    for name in ["My X.Quoted", "My X.quoted", "My X.Next", "My X.Ñandú", "My X.ñandú"] { assert objects.contains(name) }
-    assert !objects.contains("My X.Upper")
-    assert !objects.contains("My X.no")
+    for name in ["My table X.Quoted", "My table X.quoted", "My table X.Next", "My table X.Ñandú", "My table X.ñandú"] {
+        assert objects.contains(name)
+    }
+    assert !objects.contains("My table X.Upper")
+    assert !objects.contains("My table X.no")
     assert objects.len() == 6
+}
+
+test "table names containing table prefix and escaped apostrophes are preserved" {
+    let content = "\n\ntable 'Stable data'\n\tcolumn 'Customer''s Amount'\n"
+    let file = SourceFile { filename: "s.tmdl", readable: true, content }
+    let source = SemanticModel { found: true, tables_dir_exists: true, tables_entries: [], tmdl_files: [file], model_bim_exists: false }
+    let objects = model_objects(source)
+    assert objects.contains("Stable data.Customer's Amount")
+    assert objects.contains("Stable data.customer's amount")
 }
 
 test "declarations match without crossing an earlier one" {
@@ -236,10 +320,15 @@ test "declarations match without crossing an earlier one" {
     assert declared_names("x column a\ncolumn").is_empty()
 }
 
-test "a missing model skips the binding checks" {
+test "missing or bim-only semantic inventory does not false-pass or skip visual checks" {
     let f = with_visual(visual("\"card\"", ""))
     f.semantic = "{\"found\":true,\"tables_dir_exists\":false,\"tables_entries\":[],\"tmdl_files\":[],\"model_bim_exists\":true}"
-    assert field(f, "errores") == "[]"
+    assert field(f, "exito") == "false"
+    assert field(f, "errores") == "[\"VALIDACION_SEMANTICA_NO_DISPONIBLE_BIM\",\"VISUAL_VACIO_1\"]"
+    let unparsed = with_visual(visual("\"card\"", ""))
+    unparsed.semantic = "{\"found\":true,\"tables_dir_exists\":true,\"tables_entries\":[\"Sales.tmdl\"],\"tmdl_files\":[{\"filename\":\"Sales.tmdl\",\"readable\":false,\"content\":\"\"}],\"model_bim_exists\":false}"
+    assert field(unparsed, "exito") == "false"
+    assert field(unparsed, "errores") == "[\"SIN_INVENTARIO_SEMANTICO\",\"VISUAL_VACIO_1\"]"
 }
 
 test "malformed documents name the same reason as Rust" {

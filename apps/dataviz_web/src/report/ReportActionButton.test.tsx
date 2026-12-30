@@ -63,12 +63,60 @@ function plan(): RuntimePayload['plan'] {
 }
 
 describe('report action buttons', () => {
+  it('keeps imported button and chart title styles separate from the automatic ink', async () => {
+    const base = plan();
+    const visuals = base.visuals.map((item) => ({ ...item, properties: {
+      background_color: '#111111', text_color: item.name === 'nav_btn' ? '#ABCDEF' : '#4477AA', vertical_align: 'top',
+    } }));
+    const view = render(<App initialPayload={{
+      plan: { ...base, metadata: { ...base.metadata, pbi_backgrounds: true }, visuals },
+      results: { schema_version: '2.0.0', visuals: { detail_card: { 'measure:Sales': [42] }, region_chart: { 'field:Region': ['East'], 'measure:Sales': [42] } } },
+    }} />);
+    const button = await view.findByRole('button', { name: 'Open detail' });
+    const article = button.closest('article')!;
+    expect(article.style.getPropertyValue('--pbi-color')).toBe('#ABCDEF');
+    expect(article.style.getPropertyValue('--pbi-vertical')).toBe('start');
+    expect(article.dataset.pbiText).toContain('--pbi-phone');
+    const chart = view.container.querySelector<HTMLElement>('[data-visual="region_chart"]')!;
+    expect(chart.style.getPropertyValue('--pbi-color')).toBe('#4477AA');
+    expect(chart.style.getPropertyValue('--dv-ink')).toBe('#f1f5f9');
+    expect(chart.dataset.pbiText).not.toContain('--pbi-phone');
+    view.unmount();
+  });
+
   it('derives only button actions whose target page exists', () => {
     expect([...reportActionsFromPlan(plan())]).toEqual([
       ['nav_btn', { kind: 'page', targetPageId: 'detail' }],
       ['drill_btn', { fields: ['Region'], kind: 'drillthrough', targetPageId: 'detail' }],
       ['back_btn', { kind: 'back' }],
     ]);
+  });
+
+  it('leaves hidden pages out of the tabs and still opens them from a button', () => {
+    const base = plan();
+    const show = (hidden_pages: string[]) => render(<App initialPayload={{
+      plan: { ...base, metadata: { ...base.metadata, hidden_pages }, visuals: [...base.visuals, { kind: 'text_box', name: 'note', page: 'notes', title: 'Note' }] },
+      results: { schema_version: '2.0.0', visuals: { detail_card: { 'measure:Sales': [42] }, region_chart: { 'field:Region': ['East'], 'measure:Sales': [42] } } },
+    }} />);
+    const tabs = () => [...document.querySelectorAll('.dv-page-nav button')].map((tab) => tab.textContent);
+    const page = () => document.querySelector<HTMLElement>('.dv-page')?.dataset.page;
+
+    const first = show(['detail']);
+    expect(tabs()).toEqual(['Overview', 'notes']);
+    fireEvent.click(screen.getByRole('button', { name: 'Open detail' }));
+    expect(page()).toBe('detail');
+    expect(document.querySelector('.dv-page-nav [aria-current]')).toBeNull();
+    first.unmount();
+
+    const landing = show(['overview', 'detail']);
+    expect(page()).toBe('notes');
+    expect(tabs()).toEqual([]);
+    expect(screen.queryByText('Volver a Overview')).toBeNull();
+    landing.unmount();
+
+    show(['overview', 'detail', 'notes']);
+    expect(page()).toBe('overview');
+    expect(tabs()).toEqual(['Overview', 'Detail', 'notes']);
   });
 
   it('keeps a button whose page is empty in the source report, without opening it', () => {
@@ -172,7 +220,11 @@ describe('report action buttons', () => {
       .toEqual({ ...lists, kind: 'bookmark', targetPageId: null });
     expect(reportActionsFromPlan(withBookmark({ target_page_id: 'detail' })).get('nav_btn'))
       .toEqual({ hide: [], kind: 'bookmark', show: [], targetPageId: 'detail' });
-    expect(reportActionsFromPlan(withBookmark({ parameters: lists, target_page_id: 'missing' })).size).toBe(0);
+    expect(reportActionsFromPlan(withBookmark({ parameters: lists, target_page_id: 'missing' })).get('nav_btn'))
+      .toEqual({ ...lists, kind: 'bookmark', targetPageId: null, missingPageId: 'missing' });
+    expect(reportActionsFromPlan(withBookmark({ parameters: { resets_data: true } })).get('nav_btn')?.kind).toBe('bookmark');
+    expect(reportActionsFromPlan(withBookmark({ parameters: { reset_visuals: ['region'], resets_data: true } })).get('nav_btn'))
+      .toMatchObject({ reset: ['region'] });
     expect(reportActionsFromPlan(withBookmark({ target_page_id: null })).size).toBe(0);
   });
 });

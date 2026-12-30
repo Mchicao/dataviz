@@ -1,0 +1,58 @@
+namespace dv.service_migration
+
+priv fn shift_group(selection: str) -> CalculationGroup {
+    CalculationGroup {
+        table: "Shift",
+        columns: [CalculationColumn { name: "Item", source: .Some("Name") }, CalculationColumn { name: "Order", source: .Some("Ordinal") }],
+        items: [
+            ("PY", "CALCULATE(SELECTEDMEASURE(), Dates[Year] = 1) // last"),
+            ("Diff", "VAR x = selectedmeasure ( ) /* SELECTEDMEASURE() */ RETURN x - SELECTEDMEASURE()"),
+            ("Name", "SELECTEDMEASURENAME()"),
+            ("Is", "IF(ISSELECTEDMEASURE([Sales]), 1)"),
+            ("Again", "CALCULATE(SELECTEDMEASURE(), 'Shift'[Item] = \"PY\")"),
+            ("Alias", "SUMX(ADDCOLUMNS(T, \"Sales\", 1), SELECTEDMEASURE())"),
+        ],
+        selections: [selection.clone()],
+    }
+}
+
+priv fn shift_items(selection: str) -> CalculationItems { CalculationItems.new([shift_group(selection)], ["Sales", "A]b"]) }
+
+test "a chosen item is written around the measure" {
+    let items = shift_items("SELECTEDMEASURE( )")
+    let cases: Vec<(str, str)> = [
+        ("// note\ncalculate ( [Sales], 'shift'[ITEM] = \"py\" )", "// note\nCALCULATE([Sales], Dates[Year] = 1) // last"),
+        ("CALCULATE([A]]b], Shift[Item] = \"Diff\")", "VAR x = [A]]b] /* SELECTEDMEASURE() */ RETURN x - [A]]b]"),
+        ("1 + CALCULATE([Sales], T[a] = 1, Shift[Item] = \"PY\", ALL(T))", "1 + CALCULATE((\nCALCULATE([Sales], Dates[Year] = 1) // last\n), T[a] = 1, ALL(T))"),
+        ("VAR y = 1 RETURN CALCULATE([Sales], Shift[Item] = \"PY\") - y", "VAR y = 1 RETURN CALCULATE((\nCALCULATE([Sales], Dates[Year] = 1) // last\n)) - y"),
+    ]
+    for (expression, expected) in cases { assert items.inlined(expression) == .Some(expected.clone()) }
+}
+
+test "uses of a calculation group without an exact meaning are left alone" {
+    let items = shift_items("SELECTEDMEASURE( )")
+    let cases: Vec<str> = [
+        "[Sales]",
+        "SELECTEDVALUE(Shift[Item])",
+        "CALCULATE([Sales], Shift[Item] = \"Other\")",
+        "CALCULATE([Sales], Shift[Order] = \"PY\")",
+        "CALCULATE([Sales], Shift[Item] = T[a])",
+        "CALCULATE([Unknown], Shift[Item] = \"PY\")",
+        "CALCULATE(T[Sales], Shift[Item] = \"PY\")",
+        "CALCULATE([Sales] + 1, Shift[Item] = \"PY\")",
+        "CALCULATE([Sales], Shift[Item] = \"Name\")",
+        "CALCULATE([Sales], Shift[Item] = \"Is\")",
+        "CALCULATE([Sales], Shift[Item] = \"Again\")",
+        "CALCULATE([Sales], Shift[Item] = \"Alias\")",
+        "VAR x = 1 RETURN CALCULATE([Sales], Shift[Item] = \"Diff\") - x",
+        "CALCULATE([Sales], Shift[Item] = \"PY\", ALL(Shift))",
+        "CALCULATE([Sales], Shift[Item] = \"PY\") + COUNTROWS(Shift)",
+        "CALCULATE([Sales], Shift[Item] = \"PY\"",
+    ]
+    for expression in cases { assert items.inlined(expression).is_none() }
+    let chosen = "CALCULATE([Sales], Shift[Item] = \"PY\")"
+    assert shift_items("SELECTEDMEASURE() * 2").inlined(chosen).is_none()
+    let long = chosen.clone()
+    while long.len() <= MAX_FORMULA_BYTES { long.push("          ") }
+    assert items.inlined(long).is_none()
+}

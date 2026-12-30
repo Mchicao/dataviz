@@ -1,4 +1,4 @@
-import { parseLocalCsv } from "../authoring/csv";
+import { parseLocalCsv } from '../authoring/csv';
 
 export const DEMO_PERIOD = "2026-01-01 / 2026-03-31";
 export const DEMO_VERSION = "clinic-x-2026-q1-v2";

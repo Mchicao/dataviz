@@ -1,7 +1,9 @@
 mod aggregations;
 mod compiler;
+mod stacking;
 pub use aggregations::add_role_aggregations;
-pub use compiler::{SHARED_FORMAT_KINDS, analysis_plan, needs_operands, role_formats};
+pub use compiler::{SHARED_FORMAT_KINDS, analysis_plan, needs_operands, role_formats, role_labels};
+pub use stacking::{Layer, stacking};
 
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -58,6 +60,35 @@ pub fn compares_measures(operator: &str, values: &[Value]) -> bool {
         [] => operator == "is_not_null",
         [value] => {
             value.is_number() && matches!(operator, "eq" | "ne" | "gt" | "gte" | "lt" | "lte")
+        }
+        _ => false,
+    }
+}
+
+pub fn chooses_table_values(measure: &Value, operator: &str, values: &[Value]) -> bool {
+    measure["kind"] == "window"
+        && measure["op"]
+            .as_str()
+            .is_some_and(|op| op.starts_with("along:"))
+        && matches!(operator, "eq" | "ne" | "in" | "not_in")
+        && !values.is_empty()
+        && values
+            .iter()
+            .all(|value| value.is_number() || value.is_boolean() || value.is_string())
+}
+
+const DATE_PARTS: [&str; 6] = ["year", "quarter", "month", "week", "weekday", "day"];
+
+pub fn is_date_part(expression: &Value) -> bool {
+    let name = expression["name"].as_str().unwrap_or("").to_lowercase();
+    match expression["kind"].as_str() {
+        Some("func") => DATE_PARTS.contains(&name.as_str()),
+        Some("field_ref") => {
+            name.ends_with("year")
+                || name
+                    .strip_suffix(')')
+                    .and_then(|name| name.rsplit_once('('))
+                    .is_some_and(|(_, part)| DATE_PARTS.contains(&part))
         }
         _ => false,
     }
@@ -271,9 +302,7 @@ pub fn validate_display(visual: &Value) -> Result<()> {
     }
     for key in ["fill", "stroke"] {
         if let Some(color) = shape.get(key)
-            && !color.as_str().is_some_and(|s| {
-                s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
-            })
+            && !is_hex_color(color)
         {
             return Err("invalid shape color".into());
         }
@@ -398,7 +427,7 @@ pub fn filter_reach<'a>(
     let mut filtered_by: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for [from, to, cardinality, cross_filter] in active_relationships {
         filtered_by.entry(from).or_default().insert(to);
-        if cross_filter != "single" || cardinality != "many_to_one" {
+        if cross_filter != "single" || !matches!(cardinality, "many_to_one" | "many_to_many") {
             filtered_by.entry(to).or_default().insert(from);
         }
     }
@@ -505,6 +534,54 @@ pub fn related_lookups<'a>(
     (!related.is_empty()).then_some(Value::Object(related))
 }
 
+pub fn bridged_lookups<'a>(active_relationships: impl Iterator<Item = &'a Value>) -> Option<Value> {
+    let mut links: BTreeMap<[&str; 2], usize> = BTreeMap::new();
+    let mut linked: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
+    for relationship in active_relationships {
+        let [from, to] =
+            ["from_entity", "to_entity"].map(|key| relationship[key].as_str().unwrap_or_default());
+        *links.entry(pair(from, to)).or_default() += 1;
+        let one_key = ["from_fields", "to_fields"].into_iter().all(|key| {
+            relationship[key]
+                .as_array()
+                .is_some_and(|names| names.len() == 1)
+        });
+        if one_key
+            && relationship["cardinality"] == "many_to_one"
+            && relationship["join_key_mode"] != "date_part"
+        {
+            linked
+                .entry(to)
+                .or_default()
+                .push((from, relationship["cross_filter"] == "both"));
+        }
+    }
+    let mut found: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
+    for (bridge, tables) in linked {
+        let once: Vec<(&str, bool)> = tables
+            .into_iter()
+            .filter(|(table, _)| links.get(&pair(table, bridge)) == Some(&1))
+            .collect();
+        for (fact, _) in &once {
+            for (entity, _) in once.iter().filter(|(name, both)| *both && name != fact) {
+                *found.entry(*fact).or_default().entry(*entity).or_default() += 1;
+            }
+        }
+    }
+    let bridged: Map<String, Value> = found
+        .into_iter()
+        .filter_map(|(fact, entities)| {
+            let names: Vec<&str> = entities
+                .into_iter()
+                .filter(|(_, bridges)| *bridges == 1)
+                .map(|(name, _)| name)
+                .collect();
+            (!names.is_empty()).then(|| (fact.to_owned(), json!(names)))
+        })
+        .collect();
+    (!bridged.is_empty()).then_some(Value::Object(bridged))
+}
+
 fn looks_up(lookups: &Value, fact: &str, entity: &str) -> bool {
     lookups[fact]
         .as_array()
@@ -537,6 +614,7 @@ pub fn filters_sources(
 }
 
 pub struct FilterScope {
+    sources: BTreeSet<String>,
     filtered_by: Option<BTreeSet<String>>,
 }
 
@@ -545,13 +623,21 @@ impl FilterScope {
         let mut filtered_by = sources.clone();
         for source in sources {
             let Some(reach) = filter_reach[source.as_str()].as_array() else {
-                return Self { filtered_by: None };
+                return Self {
+                    sources: sources.clone(),
+                    filtered_by: None,
+                };
             };
             filtered_by.extend(reach.iter().filter_map(Value::as_str).map(str::to_owned));
         }
         Self {
+            sources: sources.clone(),
             filtered_by: (!sources.is_empty()).then_some(filtered_by),
         }
+    }
+
+    pub fn ranks_hidden(&self, function: &str, entity: &str) -> bool {
+        function == "sum" && self.sources.contains(entity)
     }
 
     pub fn excludes_field(&self, entity: &str) -> bool {
@@ -597,10 +683,33 @@ pub fn query_source<'a>(sources: &'a BTreeSet<String>, lookups: &Value) -> Optio
 
 pub const MAX_FACTS: usize = 8;
 
+pub fn disconnected(
+    groups: &BTreeSet<String>,
+    used: &BTreeSet<String>,
+    filter_reach: &Value,
+) -> BTreeSet<String> {
+    let stands_alone = |table: &String| {
+        filter_reach.as_object().is_some_and(|reach| {
+            reach
+                .get(table)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+                && !reach
+                    .keys()
+                    .any(|other| looks_up(filter_reach, other, table))
+        })
+    };
+    let read = groups.intersection(used);
+    read.filter(|table| stands_alone(table)).cloned().collect()
+}
+
 pub fn query_facts(
     read: &BTreeSet<String>,
     groups: &BTreeSet<String>,
+    apart: &BTreeSet<String>,
     lookups: &Value,
+    bridged: &Value,
+    related: Option<&Value>,
 ) -> std::result::Result<Vec<String>, String> {
     let facts: Vec<String> = read
         .iter()
@@ -617,11 +726,30 @@ pub fn query_facts(
             "visual query reads more than {MAX_FACTS} fact tables"
         ));
     }
-    for group in groups {
-        if let Some(fact) = facts
+    let reached = |fact: &String, table: &String| fact == table || looks_up(lookups, fact, table);
+    let linked = groups.difference(apart);
+    let missing = linked.clone().find_map(|group| {
+        let fact = facts
             .iter()
-            .find(|fact| *fact != group && !looks_up(lookups, fact, group))
-        {
+            .find(|fact| !reached(fact, group) && !looks_up(bridged, fact, group))?;
+        Some((group, fact))
+    });
+    if let Some((group, fact)) = missing {
+        let repeated = related.is_some_and(|related| {
+            let near = |fact: &String, table: &String| {
+                reached(fact, table) || looks_up(related, fact, table)
+            };
+            let holds_groups = |fact: &String| {
+                linked
+                    .clone()
+                    .all(|group| near(fact, group) || looks_up(bridged, fact, group))
+            };
+            facts.iter().any(holds_groups)
+                && !facts
+                    .iter()
+                    .any(|fact| read.difference(apart).all(|table| near(fact, table)))
+        });
+        if !repeated {
             return Err(format!(
                 "grouping by a field of '{group}' needs one active many-to-one path from '{fact}'"
             ));
@@ -630,26 +758,42 @@ pub fn query_facts(
     Ok(facts)
 }
 
+pub fn needs_a_measure(filters: &[Value]) -> bool {
+    filters.iter().any(|filter| {
+        filter["op"] == "is_not_null"
+            && matches!(
+                filter["expression"]["kind"].as_str(),
+                Some("agg" | "measure_ref")
+            )
+    })
+}
+
 pub fn related_source<'a>(
     sources: &'a BTreeSet<String>,
     read: &BTreeSet<String>,
     groups: &BTreeSet<String>,
+    apart: &BTreeSet<String>,
     lookups: &Value,
     related: &Value,
 ) -> Option<&'a str> {
     let measured: BTreeSet<&String> = read.difference(groups).collect();
-    let covering: Vec<&String> = sources
+    let joined: Vec<&'a String> = sources
         .iter()
+        .filter(|table| measured.is_empty() || !apart.contains(*table))
+        .collect();
+    let covering: Vec<&'a String> = joined
+        .iter()
+        .copied()
         .filter(|fact| {
             (measured.is_empty() || measured.contains(fact))
-                && sources.iter().all(|other| {
-                    other == *fact
+                && joined.iter().all(|other| {
+                    other == fact
                         || looks_up(lookups, fact, other)
                         || looks_up(related, fact, other)
                 })
         })
         .collect();
-    let shown: Vec<&String> = covering
+    let shown: Vec<&'a String> = covering
         .iter()
         .copied()
         .filter(|fact| groups.contains(*fact))
@@ -678,12 +822,37 @@ pub fn constant_source<'a>(
     first
 }
 
+fn reads_aggregate(filter: &Value) -> bool {
+    matches!(
+        filter["expression"]["kind"].as_str(),
+        Some("agg" | "measure_ref" | "modify")
+    )
+}
+
 pub fn reads_rows_only(filters: &[Value]) -> bool {
-    filters.iter().all(|filter| {
-        !matches!(
-            filter["expression"]["kind"].as_str(),
-            Some("agg" | "measure_ref" | "modify")
-        )
+    !filters.iter().any(reads_aggregate)
+}
+
+pub const HIDDEN_RANKING: &str =
+    "ranking by a field outside the visual has no exact query translation";
+
+pub fn is_hidden_ranking_exact(query: &Value) -> bool {
+    let filters = query["filters"].as_array().map_or(&[][..], Vec::as_slice);
+    let groups = query["group_by"].as_array().map_or(&[][..], Vec::as_slice);
+    let hidden = filters
+        .iter()
+        .map(|filter| &filter["expression"])
+        .find(|e| {
+            e["kind"] == "modify" && e["name"] == "rank_desc" && !groups.contains(&e["children"][0])
+        });
+    hidden.is_none_or(|rank| {
+        query["facts"].is_null()
+            && rank["children"][1]["children"][0]["entity"] == query["from_datasource"]
+            && filters
+                .iter()
+                .filter(|filter| reads_aggregate(filter))
+                .count()
+                == 1
     })
 }
 
@@ -705,6 +874,49 @@ pub fn custom_spec(value: &Value) -> Result<dataviz_custom_visual::CustomVisualS
         | dataviz_custom_visual::Error::Type(message) => message.into(),
     })
 }
+
+const MAX_FORMATTING_ENTRIES: usize = 256;
+const MAX_FORMATTING_BYTES: usize = 64 << 10;
+
+pub fn fits_native_formatting(entries: &[Value]) -> bool {
+    entries.len() <= MAX_FORMATTING_ENTRIES
+        && serde_json::to_vec(entries).is_ok_and(|bytes| bytes.len() <= MAX_FORMATTING_BYTES)
+}
+
+fn check_native_formatting(value: &Value) -> Result<()> {
+    let entries = value.as_array().ok_or("native formatting")?;
+    for entry in entries {
+        keys(entry, &["card", "properties"], &["selector"])?;
+        text(entry, "card")?;
+        if !entry["properties"].is_object()
+            || entry
+                .get("selector")
+                .is_some_and(|value| !value.is_object())
+        {
+            return Err("native formatting".into());
+        }
+    }
+    if !fits_native_formatting(entries) {
+        return Err("native formatting".into());
+    }
+    Ok(())
+}
+
+pub const VISUAL_PROPERTIES: [&str; 13] = [
+    "shape",
+    "map_style",
+    "image",
+    "query_limit",
+    "data_reduction",
+    "custom_visual_spec",
+    "sort_by_columns",
+    "pbir_visual_type",
+    "analysis_target",
+    "shown_by_action",
+    "keep_blank_rows",
+    "display_style",
+    "native_formatting",
+];
 
 const SECONDARY_ROLES: [&str; 6] = ["series", "color", "column", "tooltip", "size", "label"];
 const DATA_REDUCTION_DEFAULTS: [(&str, &str, Option<u64>); 31] = [
@@ -749,12 +961,9 @@ pub fn blank_rules(mut query: Value, native_type: &str, keeps_blank_rows: bool) 
     }
     let groups = query["group_by"].as_array().map_or(&[][..], Vec::as_slice);
     let measured = query["select"].as_array().is_some_and(|items| {
-        items.iter().any(|item| {
-            !groups.contains(&item["expression"])
-                && !item["alias"]
-                    .as_str()
-                    .is_some_and(|name| name.starts_with("__sort_"))
-        })
+        items
+            .iter()
+            .any(|item| !groups.contains(&item["expression"]) && !is_sort_key(item))
     });
     let omits = !groups.is_empty() && measured && !keeps_blank_rows;
     let sorted = query["sort_by"]
@@ -773,6 +982,24 @@ const LINE_COMBOS: [&str; 2] = [
     "lineStackedColumnComboChart",
 ];
 
+const SHOWN_PARTS: [&str; 3] = ["show_category_labels", "show_data_labels", "show_title"];
+
+fn is_hex_color(color: &Value) -> bool {
+    color.as_str().is_some_and(|s| {
+        s == "transparent"
+            || ((s.len() == 7 || s.len() == 9)
+                && s.starts_with('#')
+                && s[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
+const STYLED_PARTS: [&str; 4] = [
+    "font_family",
+    "underline",
+    "title_background_color",
+    "color",
+];
+
 pub fn apply_display(visual: &mut Value, properties: &Value) {
     if properties["pbir_visual_type"] == "lineStackedColumnComboChart" {
         visual["stacked"] = Value::Bool(true);
@@ -782,12 +1009,116 @@ pub fn apply_display(visual: &mut Value, properties: &Value) {
         .into_iter()
         .flatten()
     {
-        if key == "show_category_labels" {
-            visual["properties"] = json!({(key):value});
-        } else {
+        if matches!(
+            key.as_str(),
+            "background_color"
+                | "text_color"
+                | "font_size_pt"
+                | "bold"
+                | "italic"
+                | "text_align"
+                | "vertical_align"
+        ) || SHOWN_PARTS.contains(&key.as_str())
+        {
+            visual["properties"][key] = value.clone();
+        } else if key == "totals" {
+            visual[key] = exact_totals(&visual["query"], value);
+        } else if !STYLED_PARTS.contains(&key.as_str()) {
             visual[key] = value.clone();
         }
     }
+}
+
+fn is_sort_key(item: &Value) -> bool {
+    item["alias"]
+        .as_str()
+        .and_then(|name| name.strip_prefix("__sort_"))
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn exact_totals(query: &Value, asked: &Value) -> Value {
+    let list = |key: &str| query[key].as_array().map_or(&[][..], Vec::as_slice);
+    let shows = |axis: &str| {
+        asked[axis]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    };
+    let groups = list("group_by");
+    let is_measured = list("select")
+        .iter()
+        .any(|item| !is_sort_key(item) && !groups.contains(&item["expression"]));
+    if !is_measured || groups.is_empty() || !(shows("rows") || shows("columns")) {
+        return json!({"rows": [], "columns": []});
+    }
+    if !reads_rows_only(list("filters")) {
+        return json!({"rows": [], "columns": [], "unavailable": true});
+    }
+    asked.clone()
+}
+
+pub fn loses_totals(visual: &Value) -> bool {
+    visual["totals"]["unavailable"] == true
+}
+
+fn check_totals(totals: &Value) -> Result<()> {
+    keys(totals, &["rows", "columns"], &["row_position"])?;
+    if totals
+        .get("row_position")
+        .is_some_and(|position| !matches!(position.as_str(), Some("top" | "bottom")))
+    {
+        return Err("row subtotal position".into());
+    }
+    for axis in ["rows", "columns"] {
+        let levels = totals[axis].as_array().ok_or("totals")?;
+        let is_ordered = levels
+            .windows(2)
+            .all(|pair| pair[0].as_u64() < pair[1].as_u64());
+        if !is_ordered
+            || !levels
+                .iter()
+                .all(|level| level.as_u64().is_some_and(|n| n < 64))
+        {
+            return Err("totals".into());
+        }
+    }
+    Ok(())
+}
+
+fn is_solid(value: &Value) -> bool {
+    is_hex_color(value) && value.as_str().is_some_and(|color| color.len() == 7)
+}
+
+fn check_cell_formats(formats: &Value) -> Result<()> {
+    let entries = formats.as_object().ok_or("cell formats")?;
+    if !(1..=MAX_FORMATTING_ENTRIES).contains(&entries.len()) {
+        return Err("cell formats".into());
+    }
+    for (field, format) in entries {
+        if !matches!(field.split_once(':'), Some(("field" | "measure", name)) if !name.is_empty() && !name.contains(['\r', '\n']))
+            || keys(format, &[], &["bars", "scale"])?.is_empty()
+        {
+            return Err("cell format".into());
+        }
+        if let Some(bars) = format.get("bars") {
+            keys(bars, &["positive"], &["negative", "reverse"])?;
+            if !is_solid(&bars["positive"])
+                || !bars.get("negative").is_none_or(is_solid)
+                || !bars.get("reverse").is_none_or(Value::is_boolean)
+            {
+                return Err("cell bars".into());
+            }
+        }
+        if let Some(scale) = format.get("scale") {
+            keys(scale, &["min", "max"], &["null_as_zero"])?;
+            if !is_solid(&scale["min"])
+                || !is_solid(&scale["max"])
+                || !scale.get("null_as_zero").is_none_or(Value::is_boolean)
+            {
+                return Err("cell scale".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_display_style(style: &Value) -> Result<()> {
@@ -798,11 +1129,32 @@ fn check_display_style(style: &Value) -> Result<()> {
             "slicer_style",
             "selection_mode",
             "show_category_labels",
+            "show_data_labels",
+            "show_title",
+            "background_color",
+            "text_color",
+            "font_size_pt",
+            "bold",
+            "italic",
+            "text_align",
+            "vertical_align",
             "second_axis",
             "horizontal",
             "connect_by",
+            "font_family",
+            "underline",
+            "title_background_color",
+            "color",
+            "totals",
+            "cell_formats",
         ],
     )?;
+    if let Some(totals) = style.get("totals") {
+        check_totals(totals)?;
+    }
+    if let Some(formats) = style.get("cell_formats") {
+        check_cell_formats(formats)?;
+    }
     let named = |key: &str, names: &[&str]| {
         style
             .get(key)
@@ -812,10 +1164,28 @@ fn check_display_style(style: &Value) -> Result<()> {
     if !axis.is_null() {
         keys(axis, &[], &["show", "start", "end"])?;
     }
-    let labels = &style["show_category_labels"];
     if !named("slicer_style", &["dropdown", "list", "buttons", "range"])
         || !named("selection_mode", &["single", "multi", "range"])
-        || !(labels.is_null() || labels.is_boolean())
+        || !SHOWN_PARTS
+            .iter()
+            .all(|key| style[*key].is_null() || style[*key].is_boolean())
+        || !style.get("background_color").is_none_or(is_hex_color)
+        || !["text_color", "color"]
+            .iter()
+            .all(|key| style.get(*key).is_none_or(is_solid))
+        || !style.get("title_background_color").is_none_or(is_hex_color)
+        || !style.get("font_family").is_none_or(|font| {
+            font.as_str()
+                .is_some_and(|name| (1..=128).contains(&name.len()))
+        })
+        || style
+            .get("font_size_pt")
+            .is_some_and(|v| v.as_f64().is_none_or(|n| !(1.0..=400.0).contains(&n)))
+        || ["bold", "italic", "underline"]
+            .iter()
+            .any(|k| style.get(*k).is_some_and(|v| !v.is_boolean()))
+        || !named("text_align", &["left", "center", "right"])
+        || !named("vertical_align", &["top", "middle", "bottom"])
         || !(style["horizontal"].is_null() || style["horizontal"].is_boolean())
         || !style.get("connect_by").is_none_or(|field| {
             field
@@ -1029,7 +1399,12 @@ fn validate(request: &Value) -> Result<()> {
             "parameters",
             "filters",
         ],
-        &["lookups", "related_lookups", "filter_reach"],
+        &[
+            "lookups",
+            "related_lookups",
+            "bridged_lookups",
+            "filter_reach",
+        ],
     )?;
     if model["schema_version"] != "2.0.0" {
         return Err("model version".into());
@@ -1149,8 +1524,14 @@ fn validate(request: &Value) -> Result<()> {
                         "bindings",
                         "properties",
                     ],
-                    &[],
+                    &["tab_order"],
                 )?;
+                if visual
+                    .get("tab_order")
+                    .is_some_and(|order| order.as_i64().is_none())
+                {
+                    return Err("tab_order".into());
+                }
                 for key in ["visual_id", "intent", "title"] {
                     text(visual, key)?;
                 }
@@ -1172,28 +1553,15 @@ fn validate(request: &Value) -> Result<()> {
                     return Err("z_index".into());
                 }
                 text(geometry, "layout_mode")?;
-                keys(
-                    &visual["properties"],
-                    &[],
-                    &[
-                        "query_limit",
-                        "data_reduction",
-                        "query_unavailable_reason",
-                        "pbir_visual_type",
-                        "analysis_target",
-                        "custom_visual_spec",
-                        "image",
-                        "shape",
-                        "map_style",
-                        "shown_by_action",
-                        "sort_by_columns",
-                        "keep_blank_rows",
-                        "display_style",
-                    ],
-                )?;
+                let known: Vec<&str> =
+                    [&VISUAL_PROPERTIES[..], &["query_unavailable_reason"]].concat();
+                keys(&visual["properties"], &[], &known)?;
                 validate_display(visual)?;
                 if let Some(style) = visual["properties"].get("display_style") {
                     check_display_style(style)?;
+                }
+                if let Some(entries) = visual["properties"].get("native_formatting") {
+                    check_native_formatting(entries)?;
                 }
                 if visual["properties"]
                     .get("keep_blank_rows")
@@ -1230,12 +1598,18 @@ fn validate(request: &Value) -> Result<()> {
                             "sort_order",
                             "format_string",
                         ],
-                        &["binding_id"],
+                        &["binding_id", "display_name"],
                     )?;
                     for key in ["field_name", "role"] {
                         text(binding, key)?;
                     }
-                    for key in ["binding_id", "aggregation", "sort_order", "format_string"] {
+                    for key in [
+                        "binding_id",
+                        "aggregation",
+                        "sort_order",
+                        "format_string",
+                        "display_name",
+                    ] {
                         if !binding[key].is_null() {
                             text(binding, key)?;
                         }

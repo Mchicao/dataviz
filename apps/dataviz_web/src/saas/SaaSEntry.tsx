@@ -6,6 +6,7 @@ import type { AuthController } from '../auth/controller';
 import { parseAuthBootstrap } from '../auth/config';
 import { LOADING_TEXT, useDemoLang } from '../language';
 import { isSaaSPath, saaSRoute } from './routes';
+import { hasUnsavedEdits } from './unsavedEdits';
 import { readProjectAccess } from './projectAccess';
 import { CanConnectData } from '../connections/missingData';
 import './saas.css';
@@ -13,6 +14,7 @@ import './saas.css';
 const InvitationPage = lazy(async () => ({ default: (await import('./InvitationPage')).InvitationPage }));
 const WorkspacePages = lazy(() => import('./WorkspacePages'));
 const loadWorkspaceApi = () => import('./workspaceApi');
+const loadKeepFocus = () => import('../keepFocus');
 const ViewerEntry = lazy(() => import('../ViewerEntry'));
 const bootstrap = window as unknown as { __DATAVIZ_CONFIG__?: { auth?: unknown } };
 const defaultController = createAuthController(parseAuthBootstrap(bootstrap.__DATAVIZ_CONFIG__?.auth, location.origin));
@@ -22,6 +24,7 @@ function ProjectViewer({ controller, apiBase, projectId, versionId, locale }: {
 }) {
   const [name, setName] = useState<string>();
   const [editable, setEditable] = useState<string>();
+  const [published, setPublished] = useState<string>();
   useEffect(() => {
     if (!projectId) { return; }
     const pending = new AbortController();
@@ -30,6 +33,7 @@ function ProjectViewer({ controller, apiBase, projectId, versionId, locale }: {
         if (!pending.signal.aborted && access.permissions.includes('author') && access.permissions.includes('manage_connections')) {
           setEditable(projectId);
         }
+        if (!pending.signal.aborted) { setPublished(access.publishedVersionId); }
         if (access.projectName) { return access.projectName; }
         const { findProjectName, workspaceApi } = await loadWorkspaceApi();
         return findProjectName(workspaceApi(controller, apiBase), projectId, pending.signal);
@@ -39,6 +43,10 @@ function ProjectViewer({ controller, apiBase, projectId, versionId, locale }: {
     return () => pending.abort();
   }, [controller, apiBase, projectId]);
   return <CanConnectData.Provider value={!!projectId && editable === projectId}>
+    {projectId && published && published !== versionId && <p role="status" className="dv-saas-published">
+      {locale === 'es' ? 'Esta no es la versión publicada del informe.' : 'This is not the published version of the report.'}{' '}
+      <a href={`/app/view?version=${encodeURIComponent(published)}&project=${encodeURIComponent(projectId)}`}>{locale === 'es' ? 'Abrir la versión publicada' : 'Open the published version'}</a>
+    </p>}
     <ViewerEntry locale={locale} reportName={name} endpoint={`${apiBase}/api/versions/${encodeURIComponent(versionId)}/runtime`} fetchImpl={controller.fetch} persistBookmarks={false} remoteBookmarks />
   </CanConnectData.Provider>;
 }
@@ -53,22 +61,32 @@ function Shell() {
   const navigate = useCallback((path: string, replace = false) => {
     const url = new URL(path, location.origin);
     if (url.origin !== location.origin) { throw new Error('Invalid application route'); }
-    if (!isSaaSPath(url.pathname, callbackPath)) { location.assign(`${url.pathname}${url.search}${url.hash}`); return; }
+    if (!isSaaSPath(url.pathname, callbackPath) || hasUnsavedEdits()) { location.assign(`${url.pathname}${url.search}${url.hash}`); return; }
     history[replace ? 'replaceState' : 'pushState'](null, '', `${url.pathname}${url.search}${url.hash}`);
     setHref(url.href);
   }, [callbackPath]);
   useEffect(() => {
     const changed = () => {
-      if (isSaaSPath(location.pathname, callbackPath)) { setHref(location.href); }
+      if (isSaaSPath(location.pathname, callbackPath)) {
+        const next = location.href;
+        if (next !== href && hasUnsavedEdits()) { history.pushState(null, '', href); location.assign(next); return; }
+        setHref(next);
+      }
       else { location.reload(); }
     };
     window.addEventListener('popstate', changed);
     return () => window.removeEventListener('popstate', changed);
-  }, [callbackPath]);
+  }, [callbackPath, href]);
   useEffect(() => {
     if (firstRoute.current) { firstRoute.current = false; return; }
     main.current?.focus();
   }, [href]);
+  useEffect(() => {
+    let release: (() => void) | undefined;
+    let left = false;
+    void loadKeepFocus().then(({ keepFocusInside }) => { if (!left && main.current) { release = keepFocusInside(main.current); } });
+    return () => { left = true; release?.(); };
+  }, []);
   const apiBase = controller.config.kind === 'oidc' ? controller.config.apiOrigins[0] : location.origin;
   const url = new URL(href);
   const route = saaSRoute(url);

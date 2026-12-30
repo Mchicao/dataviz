@@ -1,0 +1,442 @@
+namespace dv.pbip_exporter
+
+priv fn typed_columns() -> Vec<(str, str)> {
+    [
+        ("d", "date"), ("e", "date"), ("t", "datetime"), ("u", "datetime"), ("n", "decimal"), ("k", "integer"),
+        ("s", "string"), ("b", "boolean"),
+    ]
+}
+
+priv fn parsed_calculation(formula: str) -> str {
+    let request = "{\"protocol\":\"dataviz.tableau_formula.v1\",\"formula\":${compact_json(string_value(formula))}}"
+    let reply = dv.tableau_formula.run(std.bytes.of_str(request)).to_str() catch { std.Malformed { .. } => return "null" }
+    let found = compact_json(any_value(parsed(reply), "expression"))
+    for (name, kind) in typed_columns() {
+        found = found.replace("\"data_type\":\"unknown\",\"name\":\"$name\"", "\"data_type\":\"$kind\",\"name\":\"$name\"")
+    }
+    found
+}
+
+priv fn exported_columns(expressions: Vec<str>) -> std.json.Value {
+    let fields: Vec<str> = []
+    let names: Vec<str> = []
+    for (name, kind) in typed_columns() {
+        fields.push("{\"name\":\"$name\",\"data_type\":\"$kind\"}")
+        names.push("\"$name\"")
+    }
+    for i in 0..expressions.len() {
+        fields.push("{\"name\":\"Case $i\",\"data_type\":\"decimal\",\"expression\":${expressions[i]}}")
+    }
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[${std.text.join(fields, ",")}]}]}"
+    let datasets = "{\"T\":{\"name\":\"T\",\"columns\":[${std.text.join(names, ",")}],\"rows\":[]}}"
+    any_value(project_output(model, datasets, ""), "project")
+}
+
+priv fn table_lines(project: std.json.Value) -> Vec<str> {
+    for file in values(project, "files") {
+        if text(file, "relative_path", "") == "m.SemanticModel/definition/tables/T.tmdl" {
+            let content = text(file, "content", "")
+            return [line.clone() for line in content.split("\n")]
+        }
+    }
+    []
+}
+
+priv fn shown_lines(project: std.json.Value, expressions: Vec<str>) -> Vec<str> {
+    let lines = table_lines(project)
+    for i in 0..expressions.len() {
+        let shown = expression_to_dax(build_expression(parsed(expressions[i])), "T") catch { ExportError { } => continue }
+        lines.push("\tcolumn 'Case $i' = ${shown.dax}")
+    }
+    lines
+}
+
+priv fn export_notes(project: std.json.Value) -> str {
+    let notes = [text(finding, "detail", "") for finding in values(project, "approximations")]
+    std.text.join(notes, "\n")
+}
+
+priv fn checked_notes(cases: Vec<(str, str)>) -> str {
+    let expressions: Vec<str> = []
+    for (formula, _) in cases { expressions.push(parsed_calculation(formula)) }
+    let project = exported_columns(expressions)
+    let lines = shown_lines(project, expressions)
+    let i: u64 = 0
+    for (_, expected) in cases {
+        let declaration = "\tcolumn 'Case $i' = $expected"
+        assert lines.any(|line| line == declaration)
+        i += 1
+    }
+    export_notes(project)
+}
+
+test "text dates are checked before accepting a date" {
+    let project = exported_columns([parsed_calculation("DATE([s] + ', 2020')"), parsed_calculation("DATETIME([s])"), parsed_calculation("DATEPARSE('MM/dd/yyyy',[s])")])
+    assert !export_notes(project).contains("BLANK")
+    let table = std.text.join(table_lines(project), "\n")
+    for part in ["d-MMM, yyyy", "MM/dd/yyyy", "yyyy-MM-dd HH:nn:ss", "EXACT(LOWER(FORMAT", "IFERROR("] { assert table.contains(part) }
+    assert !table.contains("DATEVALUE(")
+    assert !table.contains("GENERATESERIES")
+    assert table.split("VAR __mon =").len() == 3
+    assert table.split("TRIM(__source)").len() == 3
+    assert table.contains("dd-MMM, yyyy")
+    assert table.contains("__dt >= DATE(1900, 3, 1)")
+    let strict = parse_text_date("d-MMM, yyyy", "[s]", false) ?? ""
+    assert !strict.contains("TRIM(") && !strict.contains("dd-MMM, yyyy")
+}
+
+test "dates are moved by whole units" {
+    let cases: Vec<(str, str)> = [
+        ("DATEADD('day', 3, [d])", "IF(ISBLANK('T'[d]), BLANK(), 'T'[d] + 3)"),
+        ("DATEADD('day', -3, [t])", "IF(ISBLANK('T'[t]), BLANK(), 'T'[t] + -3)"),
+        ("DATEADD('week', 2, [t])", "IF(ISBLANK('T'[t]), BLANK(), 'T'[t] + 7 * 2)"),
+        ("DATEADD('month', 1, [d])", "IF(ISBLANK('T'[d]), BLANK(), EDATE('T'[d], 1))"),
+        (
+            "DATEADD('month', 1, [t])",
+            "IF(ISBLANK('T'[t]), BLANK(), EDATE(DATE(YEAR('T'[t]), MONTH('T'[t]), DAY('T'[t])), 1) + ('T'[t] - DATE(YEAR('T'[t]), MONTH('T'[t]), DAY('T'[t]))))",
+        ),
+        ("DATEADD('quarter', 1, [d])", "(VAR __count0 = (1 * 3) RETURN IF(ISBLANK('T'[d]) || ISBLANK(__count0), BLANK(), EDATE('T'[d], __count0)))"),
+        (
+            "DATEADD('year', [k], [d])",
+            "(VAR __count0 = ('T'[k] * 12) RETURN IF(ISBLANK('T'[d]) || ISBLANK(__count0), BLANK(), EDATE('T'[d], __count0)))",
+        ),
+        ("DATEADD('day', [n], [d])", "IF(ISBLANK('T'[d]) || ISBLANK('T'[n]), BLANK(), 'T'[d] + TRUNC('T'[n]))"),
+        ("DATEADD('hour', 5, [t])", "IF(ISBLANK('T'[t]), BLANK(), 'T'[t] + 5 / 24)"),
+        ("DATEADD('month', 1, #2024-01-31#)", "(EDATE(DATE(2024, 1, 31), 1))"),
+        (
+            "DATEADD('day', 1, DATEADD('day', 2, [d]))",
+            "(VAR __date0 = IF(ISBLANK('T'[d]), BLANK(), 'T'[d] + 2) RETURN IF(ISBLANK(__date0), BLANK(), __date0 + 1))",
+        ),
+    ]
+    let notes = checked_notes(cases)
+    assert !notes.contains("date_add")
+}
+
+test "dates are truncated without inventing a day for blanks" {
+    let cases: Vec<(str, str)> = [
+        ("DATETRUNC('year', [d])", "IF(ISBLANK('T'[d]), BLANK(), DATE(YEAR('T'[d]), 1, 1))"),
+        ("DATETRUNC('quarter', [t])", "IF(ISBLANK('T'[t]), BLANK(), DATE(YEAR('T'[t]), (QUARTER('T'[t]) - 1) * 3 + 1, 1))"),
+        ("DATETRUNC('month', [t])", "IF(ISBLANK('T'[t]), BLANK(), DATE(YEAR('T'[t]), MONTH('T'[t]), 1))"),
+        ("DATETRUNC('week', [t])", "IF(ISBLANK('T'[t]), BLANK(), DATE(YEAR('T'[t]), MONTH('T'[t]), DAY('T'[t])) - WEEKDAY('T'[t], 1) + 1)"),
+        (
+            "DATETRUNC('week', [d], 'monday')",
+            "IF(ISBLANK('T'[d]), BLANK(), DATE(YEAR('T'[d]), MONTH('T'[d]), DAY('T'[d])) - WEEKDAY('T'[d], 2) + 1)",
+        ),
+        ("DATETRUNC('day', [t])", "IF(ISBLANK('T'[t]), BLANK(), DATE(YEAR('T'[t]), MONTH('T'[t]), DAY('T'[t])))"),
+    ]
+    let notes = checked_notes(cases)
+    assert !notes.contains("BLANK")
+}
+
+test "date parts of a blank stay blank" {
+    let cases: Vec<(str, str)> = [
+        ("DATEPART('year', [t])", "IF(ISBLANK('T'[t]), BLANK(), YEAR('T'[t]))"),
+        ("DATEPART('quarter', [t])", "IF(ISBLANK('T'[t]), BLANK(), QUARTER('T'[t]))"),
+        ("DATEPART('month', [t])", "IF(ISBLANK('T'[t]), BLANK(), MONTH('T'[t]))"),
+        ("DATEPART('day', [t])", "IF(ISBLANK('T'[t]), BLANK(), DAY('T'[t]))"),
+        ("DATEPART('hour', [t])", "IF(ISBLANK('T'[t]), BLANK(), HOUR('T'[t]))"),
+        ("DATEPART('minute', [t])", "IF(ISBLANK('T'[t]), BLANK(), MINUTE('T'[t]))"),
+        ("DATEPART('second', [t])", "IF(ISBLANK('T'[t]), BLANK(), SECOND('T'[t]))"),
+        ("YEAR([d])", "IF(ISBLANK('T'[d]), BLANK(), YEAR('T'[d]))"),
+        ("YEAR(#2024-01-31#)", "YEAR(DATE(2024, 1, 31))"),
+        ("MONTH(DATEADD('day', 1, [d]))", "(VAR __date0 = IF(ISBLANK('T'[d]), BLANK(), 'T'[d] + 1) RETURN IF(ISBLANK(__date0), BLANK(), MONTH(__date0)))"),
+    ]
+    let notes = checked_notes(cases)
+    assert !notes.contains("BLANK")
+}
+
+test "text of a blank stays blank" {
+    let cases: Vec<(str, str)> = [
+        ("STR([n])", "IF(ISBLANK('T'[n]), BLANK(), FORMAT('T'[n], \"\"))"),
+        ("STR(5)", "FORMAT(5, \"\")"),
+        ("STR(YEAR([d]))", "(VAR __value0 = IF(ISBLANK('T'[d]), BLANK(), YEAR('T'[d])) RETURN IF(ISBLANK(__value0), BLANK(), FORMAT(__value0, \"\")))"),
+        ("ISNULL(STR([n]))", "ISBLANK(IF(ISBLANK('T'[n]), BLANK(), FORMAT('T'[n], \"\")))"),
+    ]
+    let notes = checked_notes(cases)
+    assert !notes.contains("BLANK")
+}
+
+test "date differences count the units tableau counts" {
+    let cases: Vec<(str, str)> = [
+        ("DATEDIFF('day', [d], [t])", "IF(ISBLANK('T'[d]) || ISBLANK('T'[t]), BLANK(), DATEDIFF('T'[d], 'T'[t], DAY))"),
+        (
+            "DATEDIFF('week', [d], [t])",
+            "(VAR __value0 = DIVIDE((VAR __start2 = IF(ISBLANK('T'[d]), BLANK(), DATE(YEAR('T'[d]), MONTH('T'[d]), DAY('T'[d])) - WEEKDAY('T'[d], 1) + 1) VAR __end2 = IF(ISBLANK('T'[t]), BLANK(), DATE(YEAR('T'[t]), MONTH('T'[t]), DAY('T'[t])) - WEEKDAY('T'[t], 1) + 1) RETURN IF(ISBLANK(__start2) || ISBLANK(__end2), BLANK(), DATEDIFF(__start2, __end2, DAY))), 7) RETURN IF(ISBLANK(__value0), BLANK(), TRUNC(__value0)))",
+        ),
+        ("DATEDIFF('month', [d], [e])", "IF(ISBLANK('T'[d]) || ISBLANK('T'[e]), BLANK(), DATEDIFF('T'[d], 'T'[e], MONTH))"),
+        ("DATEDIFF('quarter', [t], [u])", "IF(ISBLANK('T'[t]) || ISBLANK('T'[u]), BLANK(), DATEDIFF('T'[t], 'T'[u], QUARTER))"),
+        ("DATEDIFF('year', #2024-01-31#, [t])", "IF(ISBLANK('T'[t]), BLANK(), DATEDIFF(DATE(2024, 1, 31), 'T'[t], YEAR))"),
+        ("DATEPART('weekday', [t])", "IF(ISBLANK('T'[t]), BLANK(), WEEKDAY('T'[t], 1))"),
+        ("YEAR([d]) + 1", "(VAR __left0 = IF(ISBLANK('T'[d]), BLANK(), YEAR('T'[d])) RETURN IF(ISBLANK(__left0), BLANK(), __left0 + 1))"),
+        (
+            "(YEAR([e]) - YEAR([d])) * 12 + (MONTH([e]) - MONTH([t]))",
+            "(VAR __left0 = (IF(ISBLANK('T'[d]) || ISBLANK('T'[e]), BLANK(), DATEDIFF('T'[d], 'T'[e], YEAR)) * 12) VAR __right0 = (VAR __left1 = IF(ISBLANK('T'[e]), BLANK(), MONTH('T'[e])) VAR __right1 = IF(ISBLANK('T'[t]), BLANK(), MONTH('T'[t])) RETURN IF(ISBLANK(__left1) || ISBLANK(__right1), BLANK(), __left1 - __right1)) RETURN IF(ISBLANK(__left0) || ISBLANK(__right0), BLANK(), __left0 + __right0))",
+        ),
+    ]
+    let notes = checked_notes(cases)
+    assert !notes.contains("date_diff")
+}
+
+test "conditional remainder keeps truncation and a blank fallback" {
+    let expressions: Vec<str> = [parsed_calculation("IF INT([n]) % 5 != 0 THEN [n] END")]
+    let project = exported_columns(expressions)
+    assert export_notes(project) == export_notes(exported_columns([]))
+    let table = std.text.join(shown_lines(project, expressions), "\n")
+    for part in ["TRUNC('T'[n])", "SIGN(__dividend", "MOD(ABS(__dividend", "ABS(5)", ", 'T'[n], BLANK())"] { assert table.contains(part) }
+}
+
+test "int truncates numbers and rounds text" {
+    let cases: Vec<(str, str)> = [
+        ("INT([n])", "IF(ISBLANK('T'[n]), BLANK(), TRUNC('T'[n]))"),
+        ("INT(-1.9)", "(TRUNC(-1.9))"),
+        ("INT(NULL)", "BLANK()"),
+        ("INT([n] / [k])", "(VAR __value0 = DIVIDE('T'[n], 'T'[k]) RETURN IF(ISBLANK(__value0), BLANK(), TRUNC(__value0)))"),
+        ("INT(ISNULL([n]))", "(VAR __value0 = ISBLANK('T'[n]) RETURN IF(ISBLANK(__value0), BLANK(), IF(__value0, 1, 0)))"),
+        ("INT([b])", "IF(ISBLANK('T'[b]), BLANK(), IF('T'[b], 1, 0))"),
+        (
+            "INT([s])",
+            "(VAR __text0 = TRIM('T'[s]) VAR __size0 = IF(LEFT(__text0, 1) IN {\"-\", \"+\"}, MID(__text0, 2, LEN(__text0)), __text0) VAR __dot0 = FIND(\".\", __size0 & \".\") VAR __whole0 = LEFT(__size0, __dot0 - 1) VAR __rest0 = MID(__size0, __dot0 + 1, LEN(__size0) + 1) VAR __digits0 = __whole0 & __rest0 RETURN IF(__digits0 = \"\" || SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(__digits0, \"0\", \"\"), \"1\", \"\"), \"2\", \"\"), \"3\", \"\"), \"4\", \"\"), \"5\", \"\"), \"6\", \"\"), \"7\", \"\"), \"8\", \"\"), \"9\", \"\") <> \"\", BLANK(), IF(LEFT(__text0, 1) = \"-\", -1, 1) * (VALUE(\"0\" & __whole0) + IF(LEFT(__rest0, 1) >= \"5\", 1, 0))))",
+        ),
+    ]
+    let notes = checked_notes(cases)
+    assert notes.contains("to_integer de texto: la notación exponencial se exporta como BLANK")
+}
+
+priv fn elapsed_json(start: str, end: str, kind: str) -> str {
+    let first = "{\"kind\":\"field_ref\",\"name\":\"$start\",\"data_type\":\"$kind\"}"
+    let last = "{\"kind\":\"field_ref\",\"name\":\"$end\",\"data_type\":\"$kind\"}"
+    call_json("date_diff", [first, last])
+}
+
+priv fn rounded_json(field: str, op: str, digits: str) -> str {
+    let kind = if field == "k" { "integer" } else { "decimal" }
+    "{\"kind\":\"func\",\"name\":\"round\",\"op\":\"$op\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"$field\",\"entity\":\"T\",\"data_type\":\"$kind\"},{\"kind\":\"literal\",\"value\":$digits}]}"
+}
+
+priv fn even_dax(field: str, scaled: str, restored: str) -> str {
+    let steps = "VAR __whole0 = INT(__scaled0) VAR __rest0 = __scaled0 - __whole0 RETURN (__whole0 + IF(__rest0 > 0.5 || (__rest0 = 0.5 && MOD(__whole0, 2) = 1), 1, 0))$restored"
+    "IF(ISBLANK($field), BLANK(), (VAR __scaled0 = $scaled RETURN IF(ABS(__scaled0) >= 4503599627370496, $field, $steps)))"
+}
+
+test "rounding settles ties like the viewer" {
+    let shown: Vec<str> = [rounded_json("n", "", "2"), rounded_json("n", "", "-1"), rounded_json("n", "", "0"), rounded_json("n", "away", "2"), rounded_json("k", "", "2")]
+    let lines = shown_lines(exported_columns(shown), shown)
+    let expected: Vec<str> = [
+        even_dax("'T'[n]", "'T'[n] * 100", " / 100"), even_dax("'T'[n]", "'T'[n] / 10", " * 10"), even_dax("'T'[n]", "'T'[n]", ""),
+        "ROUND('T'[n], 2)", "ROUND('T'[k], 2)",
+    ]
+    for i in 0..expected.len() { assert has_text(lines, "\tcolumn 'Case $i' = ${expected[i]}") }
+}
+
+test "elapsed days between moments are floored instead of counting midnights" {
+    let lines = table_lines(exported_columns([elapsed_json("t", "u", "datetime"), elapsed_json("d", "e", "date")]))
+    let moments = "\tcolumn 'Case 0' = IF(ISBLANK('T'[t]) || ISBLANK('T'[u]), BLANK(), INT(ROUND('T'[u] - 'T'[t], 8)))"
+    let dates = "\tcolumn 'Case 1' = IF(ISBLANK('T'[d]) || ISBLANK('T'[e]), BLANK(), DATEDIFF('T'[d], 'T'[e], DAY))"
+    assert lines.any(|line| line == moments)
+    assert lines.any(|line| line == dates)
+}
+
+test "conversions without a faithful form stay out with a note" {
+    let cases: Vec<(str, str)> = [
+        ("DATEPART('year', [s])", "year"), ("DATETRUNC('month', [s])", "date_trunc"),
+        ("INT([unlisted])", "to_integer"), ("INT([d])", "to_integer"), ("DATEADD('hour', 1, [d])", "date_add"),
+        ("DATEADD('day', 1, [s])", "date_add"), ("DATEDIFF('year', [s], [d])", "date_diff"),
+    ]
+    for (formula, name) in cases {
+        let notes = checked_notes([(formula.clone(), "BLANK()")])
+        assert notes.contains("$name no tiene equivalente DAX nativo; se emite BLANK explícito")
+    }
+}
+
+priv fn typed_field_json(name: str, kind: str) -> str {
+    "{\"kind\":\"field_ref\",\"name\":\"$name\",\"data_type\":\"$kind\"}"
+}
+
+priv fn joined_json(op: str, left: str, right: str) -> str {
+    "{\"kind\":\"binary\",\"op\":\"$op\",\"children\":[$left,$right]}"
+}
+
+priv fn not_json(inner: str) -> str { "{\"kind\":\"unary\",\"op\":\"not\",\"children\":[$inner]}" }
+
+priv fn chosen_json(test_json: str, yes: str, no: str) -> str {
+    "{\"kind\":\"conditional\",\"children\":[$test_json,$yes,$no]}"
+}
+
+priv fn set_json(members: str) -> str {
+    "{\"kind\":\"set_membership\",\"name\":\"S\",\"entity\":\"s\",\"value\":$members}"
+}
+
+priv fn all_declared(cases: Vec<(str, str)>) -> bool {
+    let expressions: Vec<str> = []
+    for (source, _) in cases { expressions.push(source.clone()) }
+    let lines = shown_lines(exported_columns(expressions), expressions)
+    let i: u64 = 0
+    for (_, expected) in cases {
+        let declaration = "\tcolumn 'Case $i' = $expected"
+        if !lines.any(|line| line == declaration) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn delimiter_call(name: str, pattern: str, last: str) -> str {
+    let source = typed_field_json("s", "string")
+    let regex = literal_json(compact_json(string_value(pattern)))
+    "{\"kind\":\"func\",\"name\":\"$name\",\"children\":[$source,$regex,${literal_json(last)}]}"
+}
+
+test "conditions without a column are not written as filters" {
+    let number = typed_field_json("n", "decimal")
+    let always = literal_json("true")
+    let chosen = "{\"kind\":\"binary\",\"op\":\"eq\",\"children\":[{\"kind\":\"parameter_ref\",\"name\":\"p\"},${literal_json("1")}]}"
+    let positive = "{\"kind\":\"binary\",\"op\":\"gt\",\"children\":[$number,${literal_json("0")}]}"
+    for (conditions, expected) in [
+        (always.clone(), "SUM('T'[n])"),
+        (chosen.clone(), "IF(([p] = 1), SUM('T'[n]), BLANK())"),
+        ("$positive,$always", "CALCULATE(SUM('T'[n]), ('T'[n] > 0))"),
+        ("$chosen,$positive", "IF(([p] = 1), CALCULATE(SUM('T'[n]), ('T'[n] > 0)), BLANK())"),
+    ] {
+        let modified = "{\"kind\":\"modify\",\"children\":[${aggregate_json("sum", number)},$conditions]}"
+        assert expression_to_dax(build_expression(parsed(modified)), "T")?.dax == expected
+    }
+    for (condition, expected) in [(always, "SUM('T'[n])"), (chosen, "IF(([p] = 1), SUM('T'[n]), BLANK())")] {
+        let filtered = "{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[$number,$condition]}"
+        assert expression_to_dax(build_expression(parsed(filtered)), "T")?.dax == expected
+    }
+}
+
+test "grain and lookup respect the query context" {
+    let amount = aggregate_json("sum", typed_field_json("n", "decimal"))
+    let excluded = "{\"kind\":\"lod\",\"name\":\"exclude\",\"children\":[$amount]}"
+    let finer = aggregate_json("avg", level_json("include", amount))
+    let current = "{\"kind\":\"window\",\"name\":\"lookup\",\"children\":[$amount]}"
+    let next_row = "{\"kind\":\"window\",\"name\":\"lookup\",\"children\":[$amount,${literal_json("1")}]}"
+    assert expression_to_dax(build_expression(parsed(excluded)), "T")?.dax == "SUM('T'[n])"
+    assert expression_to_dax(build_expression(parsed(finer)), "T")?.dax == "AVERAGEX(SUMMARIZE('T', 'T'[s]), CALCULATE(SUM('T'[n])))"
+    assert expression_to_dax(build_expression(parsed(current)), "T")?.dax == "SUM('T'[n])"
+    let skipped = expression_to_dax(build_expression(parsed(next_row)), "T")?
+    assert skipped.dax == "BLANK()"
+    assert skipped.loss == "formula_blank"
+    let level = typed_field_json("s", "string")
+    for (body, expected) in [(amount.clone(), "CALCULATE(SUM('T'[n]))"), ("{\"kind\":\"measure_ref\",\"name\":\"m\"}", "[m]")] {
+        let summed = "{\"kind\":\"modify\",\"name\":\"sum_values\",\"children\":[$body,$level]}"
+        assert expression_to_dax(build_expression(parsed(summed)), "T")?.dax == "SUMX(VALUES('T'[s]), $expected)"
+    }
+}
+
+test "calculated text uses delimiter positions and reports unsupported formulas" {
+    let expressions: Vec<str> = [
+        delimiter_call("regexp_extract", "([^\\|]*)\\|([^\\|]*)\\|([^\\|]*)", "1"),
+        delimiter_call("regexp_replace", "[^\\|]", "\"\""),
+        delimiter_call("split", "::", "2"),
+        delimiter_call("regexp_extract", "(.*)", "1"),
+        set_json("[\"a\"]"),
+        "{\"kind\":\"func\",\"name\":\"cast\",\"children\":[${typed_field_json("n", "decimal")}]}",
+    ]
+    let project = exported_columns(expressions)
+    let table = std.text.join(shown_lines(project, expressions), "\n")
+    assert table.contains("VAR __sep0 = \"|\"")
+    assert table.contains("ISBLANK(__src0) || __pos0_2 = 0, BLANK(), MID(__src0, 1,")
+    assert table.contains("REPT(\"|\", LEN(__src0) - LEN(SUBSTITUTE(__src0, \"|\", \"\")))")
+    assert table.contains("VAR __sep0 = \"::\"")
+    assert table.contains("MID(__src0, __pos0_1 + LEN(__sep0),")
+    assert !table.contains("PATHITEM")
+    assert table.contains("column 'Case 3' = BLANK()")
+    assert table.contains("column 'Case 5' = 'T'[n]")
+    assert told_by(project, "formula_blank") == ["Case 3"]
+    assert told_by(project, "formula_approximate") == ["Case 4"]
+}
+
+test "null checks around operands keep the converted shapes" {
+    let null = literal_json("null")
+    let number = typed_field_json("n", "decimal")
+    let first = joined_json("eq", typed_field_json("d", "date"), null)
+    let last = joined_json("eq", typed_field_json("e", "date"), null)
+    let compared = joined_json("gt", parsed_calculation("DATEDIFF('day', [d], [e])"), literal_json("5"))
+    let larger = joined_json("gt", number, literal_json("2"))
+    let tested = chosen_json(joined_json("eq", number, null), null, larger)
+    let cases: Vec<(str, str)> = [
+        (
+            chosen_json(joined_json("or", first, last), null, compared),
+            "IF((ISBLANK('T'[d]) || ISBLANK('T'[e])), BLANK(), (IF(ISBLANK('T'[d]) || ISBLANK('T'[e]), BLANK(), DATEDIFF('T'[d], 'T'[e], DAY)) > 5))",
+        ),
+        (
+            call_json("to_integer", [tested.clone()]),
+            "(VAR __value0 = IF(ISBLANK('T'[n]), BLANK(), ('T'[n] > 2)) RETURN IF(ISBLANK(__value0), BLANK(), IF(__value0, 1, 0)))",
+        ),
+    ]
+    assert all_declared(cases)
+}
+
+test "operators treat blanks zeros and case like the engine" {
+    let number = typed_field_json("n", "decimal")
+    let whole = typed_field_json("k", "integer")
+    let words = typed_field_json("s", "string")
+    let west = literal_json("\"west\"")
+    let folded = "{\"kind\":\"binary\",\"op\":\"eq\",\"data_type\":\"string\",\"children\":[$words,$west]}"
+    let cases: Vec<(str, str)> = [
+        (joined_json("mod", number, whole), "IF(ISBLANK('T'[n]) || ISBLANK('T'[k]), BLANK(), IF('T'[k] = 0, BLANK(), SIGN('T'[n]) * MOD(ABS('T'[n]), ABS('T'[k]))))"),
+        (joined_json("div", number, whole), "DIVIDE('T'[n], 'T'[k])"),
+        (joined_json("sub", number, whole), "IF(ISBLANK('T'[n]) || ISBLANK('T'[k]), BLANK(), 'T'[n] - 'T'[k])"),
+        (joined_json("mul", number, whole), "('T'[n] * 'T'[k])"),
+        (joined_json("concat", words, west), "IF(ISBLANK('T'[s]), BLANK(), 'T'[s] & \"west\")"),
+        (joined_json("eq", number, literal_json("0")), "('T'[n] == 0)"),
+        (joined_json("ne", number, literal_json("0")), "NOT ('T'[n] == 0)"),
+        (joined_json("eq", number, literal_json("5")), "('T'[n] = 5)"),
+        (joined_json("eq", aggregate_json("count", whole), literal_json("0")), "(COUNT('T'[k]) = 0)"),
+        (joined_json("eq", words, west), "EXACT('T'[s], \"west\")"),
+        (joined_json("ne", words, west), "NOT EXACT('T'[s], \"west\")"),
+        (joined_json("eq", words, literal_json("\"\"")), "('T'[s] == \"\")"),
+        (folded, "('T'[s] = \"west\")"),
+        (joined_json("lt", number, literal_json("100")), "IF(ISBLANK('T'[n]), BLANK(), 'T'[n] < 100)"),
+        (joined_json("gt", literal_json("100"), number), "IF(ISBLANK('T'[n]), BLANK(), 100 > 'T'[n])"),
+        (joined_json("lt", literal_json("0"), number), "(0 < 'T'[n])"),
+        (call_json("is_blank", [words.clone()]), "('T'[s] = \"\")"),
+        (call_json("is_blank", [number.clone()]), "ISBLANK('T'[n])"),
+    ]
+    assert all_declared(cases)
+}
+
+test "values outside a set are false instead of unknown" {
+    let cases: Vec<(str, str)> = [
+        (set_json("[\"E\"]"), "IF([s] IN {\"E\"}, TRUE(), FALSE())"),
+        (not_json(set_json("[\"E\"]")), "NOT IF([s] IN {\"E\"}, TRUE(), FALSE())"),
+        (set_json("[]"), "FALSE()"),
+        (not_json(set_json("[]")), "NOT FALSE()"),
+    ]
+    assert all_declared(cases)
+}
+
+priv fn keeps_case_variants(expression: str) -> bool {
+    let label = "{\"name\":\"Label\",\"data_type\":\"string\",\"expression\":$expression}"
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[{\"name\":\"s\",\"data_type\":\"string\"},$label]}]}"
+    let datasets = "{\"T\":{\"name\":\"T\",\"columns\":[\"s\"],\"rows\":[[\"Ab\"],[\"AB\"],[\"x\"],[null]]}}"
+    let visual = "{\"visual_id\":\"v\",\"intent\":\"table\",\"bindings\":[{\"binding_id\":\"b\",\"field_name\":\"Label\",\"role\":\"x_axis\"}]}"
+    let pages = "[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[$visual]}]"
+    for file in project_files(model, datasets, ",\"presentation\":{\"schema_version\":\"1.0.0\",\"pages\":$pages}") {
+        if text(file, "content", "").contains("PBI_Bridge_CaseOriginal = \"Label\"") { return true }
+    }
+    false
+}
+
+test "calculated text keeps case variants behind three valued conditions" {
+    assert keeps_case_variants(parsed_calculation("IF [s] <> 'x' THEN [s] ELSE 'other' END"))
+    let source = typed_field_json("s", "string")
+    let other = literal_json("\"other\"")
+    let null = literal_json("null")
+    let yes = literal_json("true")
+    let no = literal_json("false")
+    let present = joined_json("ne", source, null)
+    let different = joined_json("ne", source, literal_json("\"x\""))
+    assert keeps_case_variants(chosen_json(joined_json("and", present, different), source, other))
+    let cases: Vec<(str, bool)> = [
+        (joined_json("and", yes, yes), true), (joined_json("and", yes, null), false), (joined_json("and", null, no), false),
+        (joined_json("or", null, yes), true), (joined_json("or", no, null), false), (joined_json("or", no, no), false),
+        (not_json(no), true), (not_json(yes), false), (not_json(null), true),
+        (not_json(joined_json("and", null, no)), true), (null.clone(), false),
+    ]
+    for (condition, holds) in cases {
+        assert keeps_case_variants(chosen_json(condition, source, other)) == holds
+        assert keeps_case_variants(chosen_json(condition, other, source)) != holds
+    }
+}

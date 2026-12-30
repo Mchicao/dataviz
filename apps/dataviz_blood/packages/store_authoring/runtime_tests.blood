@@ -30,16 +30,6 @@ test "job materialization is validated before any write" {
     assert refused is .Err(problem) && problem.message == "canonical version materialization requires all three IRs together"
 }
 
-test "the legacy dataset wire requires name, columns and rows" {
-    assert is_legacy_dataset_wire(.None)
-    for content in ["{}", "{\"sales\":{\"name\":\"sales\",\"columns\":[],\"rows\":[]}}"] {
-        assert is_legacy_dataset_wire(.Some(stored_json(content)?))
-    }
-    for content in ["[]", "{\"sales\":[]}", "{\"sales\":{\"name\":\"sales\",\"rows\":[]}}"] {
-        assert !is_legacy_dataset_wire(.Some(stored_json(content)?))
-    }
-}
-
 priv fn viewed(plan: str, presentation: Option<str>, interaction: Option<str>) -> str fails { dv.service_core.ServiceError } {
     let shown: Option<std.json.Value> = .None
     let acting: Option<std.json.Value> = .None
@@ -48,22 +38,49 @@ priv fn viewed(plan: str, presentation: Option<str>, interaction: Option<str>) -
     viewer_plan(stored_json(plan)?, shown, acting).encode()
 }
 
+test "viewers learn what could not be converted" {
+    for (reason, cause) in [
+        ("Its data is not shown because one of its filters could not be converted.", "unsupported_visual_filter"),
+        ("Its data is not shown because its original order could not be reproduced.", "unsupported_sort"),
+        ("source sort has no exact query translation", "unsupported_sort"),
+        ("Its data is not shown because it uses fields or calculations that could not be converted.", "unsupported_fields"),
+        ("PBIX projections unavailable for this model", "unsupported_fields"),
+        ("Its data is not shown because a filter on its page could not be converted.", "unsupported_visual_filter"),
+        ("Its data is not shown because a filter on the whole report could not be converted.", "unsupported_visual_filter"),
+        ("page filter has no exact query translation", "unsupported_visual_filter"),
+        ("another private cause", "none"),
+    ] { assert (unconverted(reason) ?? "none") == cause }
+}
+
+test "viewer query issues use only known causes and visible names" {
+    let plan = r#"{"visuals":[{"name":"a"},{"name":"b","kind":"key_influencers","data_roles":{"value":"measure:Score"}},{"name":"c"},{"name":"d"}],"metadata":{"diagnostics":[{"kind":"query","name":"c","reason":"private field needs one active many-to-one path"},{"kind":"query","name":"d","reason":"unknown private cause"},{"kind":"query","name":"hidden","reason":"unambiguous entity"}]}}"#
+    let presentation = r#"{"pages":[{"visuals":[{"visual_id":"a","properties":{"query_unavailable_reason":"visual filter has no exact query translation"}}]}]}"#
+    let issues = query_issues(stored_json(plan)?, .Some(stored_json(presentation)?))
+    assert dv.semantic_authoring.list_value(issues).encode() == r#"[{"name":"a","reason":"unsupported_visual_filter"},{"name":"b","reason":"measure_influencer_target"},{"name":"c","reason":"missing_relationship"}]"#
+}
+
 test "the viewer plan only exposes navigation metadata" {
     let interaction = Option.Some(
-        r#"{"pages":[{"page_id":"p","navigations":[{"kind":"url","trigger_source_id":"v"},{"kind":"back","trigger_source_id":"v","x":1}],"drills":[{"target_visual_id":"v","drill_through_page_id":"q"},{"target_visual_id":"w","drill_through_page_id":null}]},{"page_id":"z"}]}"#,
+        r#"{"pages":[{"page_id":"p","navigations":[{"kind":"url","trigger_source_id":"v"},{"kind":"back","trigger_source_id":"v","x":1},{"kind":"clear_filters","trigger_source_id":"w"},{"kind":"apply_filters","trigger_source_id":"u"}],"drills":[{"target_visual_id":"v","drill_through_page_id":"q"},{"target_visual_id":"w","drill_through_page_id":null}]},{"page_id":"z"}]}"#,
     )
     let plan = r#"{"visuals":[],"metadata":{"t":1}}"#
-    assert viewed(plan, .None, interaction)? == r#"{"visuals":[],"metadata":{"t":1,"interaction_ir":{"pages":[{"page_id":"p","navigations":[{"kind":"back","trigger_source_id":"v","target_page_id":null}],"drills":[{"target_visual_id":"v","hierarchy_levels":null,"drill_through_page_id":"q","allow_drill_down":null,"allow_drill_up":null}]}]}}}"#
+    assert viewed(plan, .None, interaction)? == r#"{"visuals":[],"metadata":{"t":1,"interaction_ir":{"pages":[{"page_id":"p","navigations":[{"kind":"back","trigger_source_id":"v","target_page_id":null},{"kind":"clear_filters","trigger_source_id":"w","target_page_id":null},{"kind":"apply_filters","trigger_source_id":"u","target_page_id":null}],"drills":[{"target_visual_id":"v","hierarchy_levels":null,"drill_through_page_id":"q","allow_drill_down":null,"allow_drill_up":null}]}]}}}"#
     assert viewed(plan, .None, .None)? == plan
     for unchanged in [r#"{"metadata":{"interaction_ir":{}}}"#, r#"{"metadata":[]}"#, "[]"] {
         assert viewed(unchanged, .None, interaction)? == unchanged
     }
 }
 
+test "the viewer plan names the visuals that filter nothing" {
+    let interaction = r#"{"pages":[{"page_id":"p","cross_filters":[{"id":"r","source_visual_id":"off","target_visual_ids":["t"],"behavior":"none"},{"source_visual_id":"off","behavior":"none"},{"source_visual_id":"scoped","behavior":"none"},{"source_visual_id":"mixed","behavior":"none"},{"source_visual_id":"mixed","behavior":"filter"},{"source_visual_id":"default","behavior":"none"},{"source_visual_id":"default"},{"source_visual_id":"lit","behavior":"highlight"},{"source_visual_id":"hidden","behavior":"none"}]},{"page_id":"q","cross_filters":[{"source_visual_id":"mixed","behavior":"filter"}]}]}"#
+    let viewed_plan = viewed(r#"{"visuals":[{"name":"off"},{"name":"[\"p\",\"scoped\"]"},{"name":"mixed"},{"name":"default"},{"name":"lit"}]}"#, .None, .Some(interaction))?
+    assert viewed_plan.ends_with(r#""metadata":{"interaction_ir":{"pages":[{"page_id":"p","navigations":[],"drills":[],"cross_filters":[{"source_visual_id":"off","behavior":"none"},{"source_visual_id":"scoped","behavior":"none"}]}]}}}"#)
+}
+
 test "the viewer plan carries the visuals a bookmark button sets" {
-    let interaction = r#"{"pages":[{"page_id":"p","navigations":[{"kind":"bookmark","trigger_source_id":"a","parameters":{"show":["x"],"hide":[],"other":1}},{"kind":"bookmark","trigger_source_id":"b","target_page_id":"q","parameters":{}},{"kind":"back","trigger_source_id":"c","parameters":{"show":["x"],"label":"L"}},{"kind":"bookmark","trigger_source_id":"d","parameters":{"label":"Sales","show":["x"],"other":1}},{"kind":"bookmark","trigger_source_id":"e","parameters":{"label":""}}]}]}"#
+    let interaction = r#"{"pages":[{"page_id":"p","navigations":[{"kind":"bookmark","trigger_source_id":"a","parameters":{"show":["x"],"hide":[],"other":1}},{"kind":"bookmark","trigger_source_id":"b","target_page_id":"q","parameters":{}},{"kind":"back","trigger_source_id":"c","parameters":{"show":["x"],"label":"L"}},{"kind":"bookmark","trigger_source_id":"d","parameters":{"label":"Sales","show":["x"],"other":1}},{"kind":"bookmark","trigger_source_id":"e","parameters":{"label":""}},{"kind":"bookmark","trigger_source_id":"f","parameters":{"resets_data":true,"other":1}},{"kind":"bookmark","trigger_source_id":"g","parameters":{"show":["x"],"hide":[],"resets_data":true,"reset_visuals":["x"]}}]}]}"#
     let viewed_plan = viewed(r#"{"visuals":[]}"#, .None, .Some(interaction))?
-    assert viewed_plan.contains(r#""navigations":[{"kind":"bookmark","trigger_source_id":"a","target_page_id":null,"parameters":{"show":["x"],"hide":[]}},{"kind":"bookmark","trigger_source_id":"b","target_page_id":"q"},{"kind":"back","trigger_source_id":"c","target_page_id":null},{"kind":"bookmark","trigger_source_id":"d","target_page_id":null,"parameters":{"label":"Sales","show":["x"],"hide":null}},{"kind":"bookmark","trigger_source_id":"e","target_page_id":null}]"#)
+    assert viewed_plan.contains(r#""navigations":[{"kind":"bookmark","trigger_source_id":"a","target_page_id":null,"parameters":{"show":["x"],"hide":[]}},{"kind":"bookmark","trigger_source_id":"b","target_page_id":"q"},{"kind":"back","trigger_source_id":"c","target_page_id":null},{"kind":"bookmark","trigger_source_id":"d","target_page_id":null,"parameters":{"label":"Sales","show":["x"],"hide":null}},{"kind":"bookmark","trigger_source_id":"e","target_page_id":null},{"kind":"bookmark","trigger_source_id":"f","target_page_id":null,"parameters":{"resets_data":true}},{"kind":"bookmark","trigger_source_id":"g","target_page_id":null,"parameters":{"show":["x"],"hide":[],"resets_data":true,"reset_visuals":["x"]}}]"#)
 }
 
 test "the viewer plan carries page names and chosen colors" {
@@ -71,11 +88,45 @@ test "the viewer plan carries page names and chosen colors" {
     assert viewed("{\"visuals\":[]}", .Some(presentation), .None)? == "{\"visuals\":[],\"metadata\":{\"page_titles\":{\"resumen\":\"Resumen de Ventas\"},\"visual_accents\":{\"palette\":\"#7C3AED\",\"primary\":\"#ff0000\"}}}"
 }
 
+test "the viewer plan carries the look a visual declares" {
+    let zone = r##"{"visual_id":"zone","style":{"border_width_px":1.5,"border_color":"#4E79A7","color_palette":["#2563EB"]},"properties":{"paragraphs":[{"align":"center","runs":[{"text":"Sales","bold":true}]}],"display_style":{"font_family":"Arial","underline":true,"bold":true,"color":"#59A14F"}}}"##
+    let chart = r##"{"visual_id":"chart","style":{"border_width_px":0.0,"border_color":"#E5E7EB","color_palette":["#1F77B4","#FF7F0E"]},"properties":{"series_colors":{"East":"#FF0000"},"color_scale":{"min_color":"#000000","max_color":"#FFFFFF"},"axes":{"value":{"show":false,"reversed":true}},"axis_ranges":{"y_axis":{"start":700.0,"end":1200.0}},"shared_axis":["y_axis","y_axis_2"],"line_type":"step_after","label_color":"#B4B4B4","reference_lines":[{"compute":"constant","value":5.0}]}}"##
+    let plain = r##"{"visual_id":"plain","style":{"border_width_px":0.0,"border_color":"#E5E7EB","color_palette":["#2563EB"]},"properties":{"display_style":{"bold":true,"font_size_pt":18.0}}}"##
+    let presentation = "{\"pages\":[{\"page_id\":\"p\",\"name\":\"p\",\"visuals\":[$zone,$chart,$plain]}]}"
+    assert viewed(r#"{"visuals":[{"name":"zone"},{"name":"chart"},{"name":"plain"},{"name":"other"}]}"#, .Some(presentation), .None)? == r##"{"visuals":[{"name":"zone","look":{"paragraphs":[{"align":"center","runs":[{"text":"Sales","bold":true}]}],"font_family":"Arial","underline":true,"color":"#59A14F","border":{"color":"#4E79A7","width":1.5}}},{"name":"chart","look":{"series_colors":{"East":"#FF0000"},"color_scale":{"min_color":"#000000","max_color":"#FFFFFF"},"axes":{"value":{"show":false,"reversed":true}},"axis_ranges":{"y_axis":{"start":700.0,"end":1200.0}},"shared_axis":["y_axis","y_axis_2"],"line_type":"step_after","label_color":"#B4B4B4","reference_lines":[{"compute":"constant","value":5.0}],"color_palette":["#1F77B4","#FF7F0E"]}},{"name":"plain"},{"name":"other"}],"metadata":{"visual_accents":{"chart":"#1F77B4"}}}"##
+}
+
+test "the viewer plan names the hidden pages" {
+    let presentation = r#"{"pages":[{"page_id":"a","name":"a","is_hidden":true},{"page_id":"b","name":"b","is_hidden":false},{"page_id":"c","name":"c"}]}"#
+    assert viewed("{\"visuals\":[]}", .Some(presentation), .None)? == r#"{"visuals":[],"metadata":{"hidden_pages":["a"]}}"#
+}
+
 test "the viewer plan carries the dashboard title" {
     let named = Option.Some(r#"{"title":"Sales overview","pages":[]}"#)
     assert viewed("{\"visuals\":[]}", named, .None)? == r#"{"visuals":[],"metadata":{"title":"Sales overview"}}"#
     let kept = r#"{"visuals":[],"metadata":{"title":"Kept"}}"#
     assert viewed(kept, named, .None)? == kept
+}
+
+test "the viewer plan carries only marked page backgrounds" {
+    let pages = r##"[{"page_id":"dark","name":"dark","theme":{"background_color":"#222431"}},{"page_id":"white","name":"white","theme":{"background_color":"#ffffff"}},{"page_id":"unsafe","name":"unsafe","theme":{"background_color":"url(x)"}}]"##
+    for origin in ["power_bi", "tableau", "studio"] {
+        let plan = "{\"visuals\":[],\"metadata\":{\"origin\":\"$origin\"}}"
+        let old = "{\"metadata\":{\"origin\":\"$origin\"},\"pages\":$pages}"
+        assert viewed(plan, .Some(old), .None)? == plan
+    }
+    let presentation = "{\"metadata\":{\"pbi_backgrounds\":true},\"pages\":$pages}"
+    assert viewed("{\"visuals\":[]}", .Some(presentation.clone()), .None)? == r##"{"visuals":[],"metadata":{"pbi_backgrounds":true,"page_backgrounds":{"dark":"#222431","white":"#ffffff"}}}"##
+    let kept = r##"{"visuals":[],"metadata":{"pbi_backgrounds":true,"page_backgrounds":{"dark":"#111111"}}}"##
+    assert viewed(kept, .Some(presentation), .None)? == kept
+}
+
+test "the viewer plan carries stored page pictures" {
+    let digest = std.text.repeat("a", 64)
+    let pages = "[{\"page_id\":\"sky\",\"name\":\"sky\",\"width\":1280.0,\"height\":720.0,\"properties\":{\"image\":{\"alt\":\"\",\"fit\":\"contain\",\"sha256\":\"$digest\",\"content_type\":\"image/png\",\"opacity\":0.5}}},{\"page_id\":\"unsafe\",\"name\":\"unsafe\",\"properties\":{\"image\":{\"sha256\":\"../a\"}}},{\"page_id\":\"plain\",\"name\":\"plain\",\"properties\":{}}]"
+    let marked = viewed("{\"visuals\":[]}", .Some("{\"metadata\":{\"pbi_backgrounds\":true},\"pages\":$pages}"), .None)?
+    assert marked.contains("\"page_images\":{\"sky\":{\"sha256\":\"$digest\",\"content_type\":\"image/png\",\"fit\":\"contain\",\"opacity\":0.5,\"width\":1280.0,\"height\":720.0}}")
+    assert !viewed("{\"visuals\":[]}", .Some("{\"metadata\":{},\"pages\":$pages}"), .None)?.contains("page_images")
 }
 
 priv fn provenance(origin: str) -> Option<str> {

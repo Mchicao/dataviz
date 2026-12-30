@@ -1,7 +1,11 @@
 mod generator;
 mod model;
 
-use model::{Fail, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_STRING, WORK_BUDGET, Work, parse_request};
+pub use generator::{VisualDaxQuery, generate_dax_queries};
+pub use model::{
+    Fail, MAX_ITEMS, Res, Visual, Work, expect_str, parse_case_surrogates, parse_visual, reject,
+};
+use model::{MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_STRING, WORK_BUDGET, parse_request};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -30,7 +34,12 @@ fn execute(input: &[u8], deadline: Instant) -> Result<Value, Fail> {
     let value = dataviz_json::parse(input, &limits).map_err(Fail::Reject)?;
     let mut work = Work::new(WORK_BUDGET, deadline);
     let request = parse_request(value, PROTOCOL, &mut work)?;
-    let queries = generator::generate_dax_queries(&request, &mut work)?;
+    let queries = generate_dax_queries(
+        &request.visuals,
+        &request.known_measures,
+        &request.case_surrogates,
+        &mut work,
+    )?;
     let payload: Vec<Value> = queries
         .into_iter()
         .map(|q| {

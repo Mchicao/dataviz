@@ -1,0 +1,130 @@
+namespace dv.service_migration
+
+priv fn viewed_bindings(sorts: str) -> Vec<std.json.Value> {
+    let selected = r#"{"alias":"Region","expression":{"kind":"field_ref","name":"Region"}},{"alias":"City","expression":{"kind":"field_ref","name":"City"}},{"alias":"Sales","expression":{"kind":"measure_ref","name":"Sales"}}"#
+    let roles = r#"{"y_axis":"field:Region","y_axis_2":"field:City","x_axis":"measure:Sales"}"#
+    let plan = "{\"visuals\":[{\"name\":\"Page::Sheet\",\"data_roles\":$roles,\"query\":{\"select\":[$selected],\"sort_by\":[$sorts]}}]}"
+    let bindings = r#"{"binding_id":"Page::Sheet::y_axis_0","sort_order":"asc"},{"binding_id":"Page::Sheet::y_axis_2_1"},{"binding_id":"Page::Sheet::x_axis_2"}"#
+    let presentation = "{\"pages\":[{\"visuals\":[{\"visual_id\":\"Page::Sheet\",\"bindings\":[$bindings]},{\"visual_id\":\"Page::Text\"}]}]}"
+    let view = exported_view(document_of(presentation), document_of(plan))
+    let visuals = items_of(first_of(member(view, "pages")), "visuals")
+    assert visuals[1].encode() == r#"{"visual_id":"Page::Text"}"#
+    assert member(member(visuals[0], "properties"), "query_sort").encode() == "[$sorts]"
+    items_of(visuals[0], "bindings")
+}
+
+priv fn viewed_orders(sorts: str) -> Vec<str> { [text_of(binding, "sort_order") for binding in viewed_bindings(sorts)] }
+
+test "exported fields keep the order of the viewer" {
+    let territory = r#"{"expression":{"kind":"field_ref","name":"Region"},"direction":"asc"}"#
+    let city = r#"{"expression":{"kind":"field_ref","name":"City"},"direction":"desc"}"#
+    let sales = r#"{"expression":{"kind":"measure_ref","name":"Sales"},"direction":"desc"}"#
+    let hidden = r#"{"expression":{"kind":"field_ref","name":"Hidden"},"direction":"asc"}"#
+    assert viewed_orders("$territory,$city") == ["asc", "desc", ""]
+    assert viewed_orders("$sales,$territory") == ["", "", "desc"]
+    assert viewed_orders("$hidden,$territory") == ["", "", ""]
+    assert viewed_orders("") == ["", "", ""]
+}
+
+priv fn viewed_positions(intent: str, roles: str) -> str {
+    let names: Vec<str> = ["value", "row", "row_10", "row_2", "label", "color"]
+    let bindings = ["{\"binding_id\":\"v::${name}_0\"}" for name in names]
+    let presentation = "{\"pages\":[{\"visuals\":[{\"visual_id\":\"v\",\"intent\":\"$intent\",\"bindings\":[${std.text.join(bindings, ",")}]}]}]}"
+    let view = exported_view(document_of(presentation), document_of("{\"visuals\":[{\"name\":\"v\",\"data_roles\":$roles}]}"))
+    let visual = first_of(member(first_of(member(view, "pages")), "visuals"))
+    std.text.join([member(binding, "position").encode() for binding in items_of(visual, "bindings")], ",")
+}
+
+test "exported tables keep the column order of the viewer" {
+    let known = r#"{"value":"measure:Sales","row":"field:Region","row_10":"field:City","row_2":"field:State","label":"measure:Profit","color":"measure:Profit"}"#
+    for intent in ["table", "custom_visual"] { assert viewed_positions(intent, known) == "4,0,5,3,2,1" }
+    for (intent, roles) in [("bar", known), ("table", r#"{"value":"measure:Sales"}"#)] {
+        assert !viewed_positions(intent, roles).contains("0")
+    }
+}
+
+test "a declared hidden sort reaches the exporter" {
+    let plan = document_of(r#"{"visuals":[{"name":"v","data_roles":{"row":"field:Month","row_2":"field:Region"},"query":{"select":[{"alias":"Month","expression":{"kind":"field_ref","name":"Month"}},{"alias":"Region","expression":{"kind":"field_ref","name":"Region"}},{"alias":"__sort_0","expression":{"kind":"field_ref","name":"Number"}}],"sort_by":[{"expression":{"kind":"field_ref","name":"Number"},"direction":"desc"},{"expression":{"kind":"field_ref","name":"Region"},"direction":"asc"}]}}]}"#)
+    let first = "[${first_of(member(member(first_of(member(plan, "visuals")), "query"), "sort_by")).encode()}]"
+    for (sorts, orders, hidden) in [(r#"{"v::row_0":"T.Number"}"#, ["desc", "asc"], "null"), ("null", ["", ""], first)] {
+        let presentation = document_of("{\"pages\":[{\"visuals\":[{\"visual_id\":\"v\",\"properties\":{\"sort_by_columns\":$sorts},\"bindings\":[{\"binding_id\":\"v::row_0\",\"sort_order\":\"asc\"},{\"binding_id\":\"v::row_2_1\",\"sort_order\":\"asc\"}]}]}]}")
+        let visual = first_of(member(first_of(member(exported_view(presentation, plan), "pages")), "visuals"))
+        assert [text_of(binding, "sort_order") for binding in items_of(visual, "bindings")] == orders
+        assert member(member(visual, "properties"), "hidden_sorts").encode() == hidden
+    }
+}
+
+priv fn hidden_names(names: str, shown: u64) -> Option<str> {
+    let sorts = ["{\"expression\":{\"kind\":\"field_ref\",\"name\":\"$name\"},\"direction\":\"asc\"}" for name in names.split(",")]
+    let query = document_of("{\"select\":[{\"alias\":\"Region\",\"expression\":{\"kind\":\"field_ref\",\"name\":\"Region\"}},{\"alias\":\"City\",\"expression\":{\"kind\":\"field_ref\",\"name\":\"City\"}}],\"sort_by\":[${std.text.join(sorts, ",")}]}")
+    let .Some(hidden) = hidden_sorts(query, shown) else { return .None }
+    .Some(std.text.join([text_of(member(sort, "expression"), "name") for sort in hidden], ","))
+}
+
+test "hidden sorts are exported only right after the shown ones" {
+    assert hidden_names("Region,City", 2).is_none()
+    assert hidden_names("Profit,Sales,City", 0) == .Some("Profit,Sales")
+    assert hidden_names("Region,Profit,Sales,City", 1) == .Some("Profit,Sales")
+    assert hidden_names("Region,Profit,City,Sales", 1) == .Some("")
+}
+
+priv fn viewed_formats(formats: str) -> Vec<str> {
+    let roles = r#"{"y_axis":"field:Region","x_axis":"measure:Sales","x_axis_2":"field:Orders","label":"measure:Share"}"#
+    let plan = "{\"visuals\":[{\"name\":\"v\",\"data_roles\":$roles,$formats}]}"
+    let bindings = r#"{"binding_id":"v::y_axis_0","aggregation":null},{"binding_id":"v::x_axis_1","aggregation":null},{"binding_id":"v::x_axis_2_2","aggregation":"count"},{"binding_id":"v::label_3","aggregation":null}"#
+    let view = exported_view(document_of("{\"pages\":[{\"visuals\":[{\"visual_id\":\"v\",\"bindings\":[$bindings]}]}]}"), document_of(plan))
+    let visual = first_of(member(first_of(member(view, "pages")), "visuals"))
+    [text_of(binding, "format_string") for binding in items_of(visual, "bindings")]
+}
+
+test "exported values keep the format of the viewer" {
+    assert viewed_formats(r##""format_string":"#,##0""##) == ["", "#,##0", "#,##0", "#,##0"]
+    assert viewed_formats(r#""role_formats":{"measure:Sales":"$0","measure:Share":"0.0%"}"#) == ["", "$$0", "", "0.0%"]
+}
+
+test "fields added in the editor keep their own order and format" {
+    let presentation = document_of(r#"{"pages":[{"visuals":[{"visual_id":"v","bindings":[{"binding_id":"b1","sort_order":"desc","format_string":"0%"}]}]}]}"#)
+    let plan = document_of(r##"{"visuals":[{"name":"v","data_roles":{"value":"measure:Sales"},"query":{},"format_string":"#,##0"}]}"##)
+    assert exported_view(presentation, plan).encode() == presentation.encode()
+}
+
+test "the user is told what the exported report changes" {
+    let presentation = document_of(r#"{"pages":[{"page_id":"p1","display_name":"Overview","visuals":[{"visual_id":"p1::a","title":"Sales","properties":{"query_unavailable_reason":"unsupported filter"}},{"visual_id":"p1::b","title":""}]}]}"#)
+    let plan = document_of(r#"{"visuals":[{"name":"p1::a","forecast":{"horizon":3}},{"name":"p1::b","forecast":null}],"interactions":[{"kind":"set_parameter","source":"p1::a"},{"kind":"set_members","source":"p1::a"},{"kind":"filter","source":"p1::b"}]}"#)
+    let notes: Vec<PbipNote> = []
+    for (category, source) in [
+        ("hidden_sort", "p1::b"), ("color", "p1::b"), ("color", "p1::a"), ("color", "p1::a"), ("filter", "p1::a::filter_0"), ("filter", "p1::a::filter_1"),
+        ("measure_color", "p1::a"), ("cell_text", "p1::a"), ("formula_blank", "Calculation_1"), ("formula_approximate", "sales.Running"),
+        ("interaction_cross_filter", "p1::a"), ("interaction_slicer", "p1::b"), ("interaction_drill", "p1"), ("pbip_entry", "report"), ("binding", "p1::a"),
+        ("missing_field", "p1::b"), ("relationship", "Orders - People"), ("tmdl_relationship", "m"),
+        ("interaction_bookmark", "p1"), ("interaction_slicer_button", "p1"), ("interaction_selection", "p1"), ("interaction_tooltip", "p1"),
+    ] {
+        notes.push(PbipNote { category: category.clone(), source: source.clone() })
+    }
+    let titles = no_titles()
+    titles.titles.insert("Calculation_1", "Per customer")
+    titles.datasources.push("sales.")
+    let told = [text_of(notice, "message") for notice in export_notices(notes, titles, presentation, plan)]
+    assert told == [
+        "Not exported to Power BI: fields without data on 1 visuals (p1::b).",
+        "Not exported to Power BI: colors by a parameter on 2 visuals (Sales, p1::b).",
+        "Not exported to Power BI: colors by a measure on 1 visuals (Sales).",
+        "Not exported to Power BI: the text color of shaded cells on 1 visuals (Sales).",
+        "Not exported to Power BI: data for 1 visuals replaced with explanatory notes (Sales).",
+        "Not exported to Power BI: the order of 1 visuals sorted by a field they do not show (p1::b).",
+        "Not exported to Power BI: forecasts on 1 visuals (Sales).",
+        "Not exported to Power BI: 2 filters (Sales).",
+        "Not exported to Power BI: part of the formula of 1 calculated fields, left blank (Per customer).",
+        "Not exported to Power BI: the exact formula of 1 calculated fields, so totals can differ (Running).",
+        "Not exported to Power BI: all or part of 1 relationships, so totals can differ (Orders - People).",
+        "Not exported to Power BI: filter actions of 1 visuals (Sales).",
+        "Not exported to Power BI: the filter of 1 slicers (p1::b).",
+        "Not exported to Power BI: drill actions on 1 pages (Overview).",
+        "Not exported to Power BI: buttons that apply a bookmark on 1 pages (Overview).",
+        "Not exported to Power BI: buttons that clear or apply slicers on 1 pages (Overview).",
+        "Not exported to Power BI: selection actions on 1 pages (Overview).",
+        "Not exported to Power BI: tooltip actions on 1 pages (Overview).",
+        "Not exported to Power BI: actions that change a parameter or a set on 1 visuals (Sales).",
+    ]
+    assert export_notices([], titles, empty_object(), empty_object()).is_empty()
+}

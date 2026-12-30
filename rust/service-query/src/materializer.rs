@@ -21,6 +21,8 @@ const MAX_CACHED_ROWS: usize = 10_000;
 pub struct VisualSpec {
     pub name: String,
     pub kind: String,
+    pub slicer_style: Option<String>,
+    pub selection_mode: Option<String>,
     #[serde(default)]
     pub data_roles: Map<String, Value>,
     pub shape: Option<Value>,
@@ -118,8 +120,12 @@ impl VisualQueryRunner for MemoryVisualRunner {
             let dataset = datasets
                 .get(&query.from_datasource)
                 .ok_or_else(|| material("Datasource is not materialized"))?;
-            let hidden = query.project_sort_keys();
+            let hidden = query.project_sort_keys(&model);
+            crate::relationships::ignore_one_way_filters(&model, &mut query);
             let plan = crate::relationships::plan(&model, query.clone())?;
+            if plan.along.is_some() {
+                return Err(unsupported());
+            }
             let result = if plan.owners.len() > 1 {
                 crate::relationships::lookup::execute(plan, &model, &datasets, &access, cap, end)
             } else {
@@ -176,6 +182,52 @@ pub fn validate_runtime_rls_identity(
     }
     Ok(())
 }
+fn slicer_query(v: &VisualSpec, model: &SemanticModel, q: &mut QuerySpec) {
+    let [item] = q.select.as_slice() else { return };
+    let field = &item.expression;
+    if v.kind != "slicer" || field.kind != "field_ref" {
+        return;
+    }
+    let reference = format!("field:{}", item.name());
+    if v.data_roles
+        .values()
+        .any(|r| r.as_str() != Some(reference.as_str()))
+    {
+        return;
+    }
+    let owner = if field.entity.is_empty() {
+        &q.from_datasource
+    } else {
+        &field.entity
+    };
+    let implicit = v.slicer_style.is_none()
+        && v.selection_mode.is_none()
+        && model
+            .field(owner, &field.name)
+            .is_some_and(|f| matches!(f.data_type.as_str(), "date" | "datetime" | "timestamp"));
+    if !implicit
+        && v.slicer_style.as_deref() != Some("range")
+        && v.selection_mode.as_deref() != Some("range")
+    {
+        return;
+    }
+    q.select = ["min", "max"]
+        .map(|name| crate::SelectItem {
+            alias: name.into(),
+            expression: crate::Expression {
+                kind: "agg".into(),
+                name: name.into(),
+                children: vec![field.clone()],
+                ..Default::default()
+            },
+        })
+        .into();
+    q.group_by.clear();
+    q.sort_by.clear();
+    q.offset = None;
+    q.limit = Some(1);
+}
+
 fn visual(
     v: &VisualSpec,
     data: Option<&Dataset>,
@@ -203,6 +255,20 @@ fn visual(
                 .ok_or_else(|| material("Parameter is unavailable"))?
         } else {
             let dataset = data.ok_or_else(|| material("Visual has no executable result"))?;
+            if v.kind == "slicer"
+                && v.query.as_ref().is_some_and(|q| q.select.len() == 1)
+                && dataset.columns == ["min", "max"]
+            {
+                let cells = dataset
+                    .rows
+                    .iter()
+                    .flatten()
+                    .map(|cell| cell.value())
+                    .collect::<ServiceResult<Vec<_>>>()?;
+                values.insert("slicer_mode".into(), json!("range"));
+                values.insert(key.into(), Value::Array(cells));
+                continue;
+            }
             let i = dataset
                 .columns
                 .iter()
@@ -368,6 +434,7 @@ pub async fn materialize_runtime_prefix(
         let mut query = v.query.clone();
         let mut key = None;
         if let Some(q) = &mut query {
+            slicer_query(v, model, q);
             let filtered: Vec<_> = q
                 .select
                 .iter()
@@ -430,7 +497,7 @@ pub async fn materialize_runtime_prefix(
         }
         match outcome {
             Ok((state, has_more)) => {
-                if has_more && capped.contains(v.name.as_str()) {
+                if has_more && (v.kind == "slicer" || capped.contains(v.name.as_str())) {
                     row_limited.push(v.name.clone());
                 }
                 visuals.insert(v.name.clone(), state);

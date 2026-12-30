@@ -75,9 +75,35 @@ priv fn read_groups(d: dv.tableau_parser.xml.Document, calc: u64, mut attrs: Att
     }
 }
 
+priv fn is_bin_number(value: str) -> bool {
+    let points: u64 = 0
+    let is_positive = false
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte == 46 { points += 1 } else if byte < 48 || byte > 57 { return false }
+        if byte > 48 { is_positive = true }
+    }
+    is_positive && points < 2
+}
+
+priv fn bin_formula(d: dv.tableau_parser.xml.Document, calc: u64) -> Option<str> {
+    let field = attribute(d, calc, "formula")
+    if attribute(d, calc, "class") != "bin" || !field.starts_with("[") { return .None }
+    for size in [attribute(d, calc, "size"), attribute(d, calc, "size-parameter")] {
+        if !is_bin_number(size) && !size.starts_with("[") { continue }
+        let peg = attribute(d, calc, "peg")
+        let distance = if peg.starts_with("-") { peg[1..].clone() } else { peg.clone() }
+        if !is_bin_number(distance) { return .Some("FLOOR($field / $size) * $size") }
+        return .Some("FLOOR(($field - ($peg)) / $size) * $size + ($peg)")
+    }
+    .None
+}
+
 priv fn read_calculation(d: dv.tableau_parser.xml.Document, mut s: State, calc: u64, mut attrs: Attributes) fails { Rejected } {
     put(mut attrs, "calculation", object(read_attributes(d, mut s, calc)?))
-    let formula = attribute(d, calc, "formula")
+    let formula = bin_formula(d, calc) ?? attribute(d, calc, "formula")
+    let locale = attribute(d, d.root_element(), "locale")
+    if !locale.is_empty() && dv.pycompat.lower(formula).contains("date") { put(mut attrs, "workbook_locale", text_json(locale)) }
     if !formula.is_empty() { put(mut attrs, "formula", text_json(formula)) }
     let calcs = elements(d, calc, "table-calc")
     if !calcs.is_empty() {
@@ -285,6 +311,7 @@ priv fn datasource(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, i
         if kind == "group" { children.append_move(set_values(d, mut s, next, name)?) }
     }
     let attrs = read_attributes(d, mut s, node)?
+    if declared_week_start(d, node) is .Some(start) { put(mut attrs, "week_start", text_json(start)) }
     if !drills.is_empty() { put(mut attrs, "drill_paths", list_json(move drills)) }
     let files = packaged(d, mut s, node)?
     let extract = extract_files(d, mut s, node, files)?
@@ -292,6 +319,10 @@ priv fn datasource(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, i
     if !files.is_empty() { put(mut attrs, "packaged_files", texts_json(files)) }
     let extracts = bindings(d, mut s, node)?
     if extracts.keys.len() > 0 { put(mut attrs, "extract_column_bindings", object(move extracts)) }
+    if child(d, node, "style") is .Some(style_node) {
+        let encodings = color_encodings(d, style_node)
+        if !encodings.is_empty() { put(mut attrs, "color_encodings", list_json(move encodings)) }
+    }
     if federation(d, mut s, node)? is .Some(spec) { put(mut attrs, "federation", spec) }
     new_node(mut s, ["datasource", name.clone()], "datasource", "datasource", name, move attrs, .Null, move children)?
 }

@@ -1,14 +1,17 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::{Map, Value, json};
 
+use dataviz_service_catalog::bookmarks::{BookmarkCreateParams, BookmarkUpdateParams};
 use dataviz_service_catalog::{
-    BookmarkCreateRequest, BookmarkService, BookmarkUpdateRequest, BookmarkVisibility,
-    InMemoryBookmarkRepository, Patch, bookmark_owner_lock_key,
+    BookmarkCreateRequest, BookmarkRecord, BookmarkRepository, BookmarkService,
+    BookmarkUpdateRequest, BookmarkVisibility, InMemoryBookmarkRepository, Patch,
+    bookmark_owner_lock_key,
 };
-use dataviz_service_core::{Principal, Scope};
+use dataviz_service_core::{Principal, Scope, ServiceResult};
 
 fn fixed_now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 11, 11, 12, 0, 0).unwrap()
@@ -445,4 +448,280 @@ async fn concurrent_quota_is_enforced_atomically() {
     }
     assert_eq!(created, 5);
     assert_eq!(limited, 11);
+}
+
+#[tokio::test]
+async fn shared_web_bookmark_state_fixture_preserves_selection_target_entity_and_rejects_bad_entity()
+ {
+    let (_repo, service) = setup();
+    let alice = principal(
+        "alice",
+        "tenant-alpha",
+        &[Scope::Read],
+        fixed_now() + Duration::hours(1),
+    );
+    let state: Map<String, Value> =
+        serde_json::from_str(include_str!("fixtures/bookmark_state.json")).unwrap();
+
+    let created = service
+        .create_bookmark(
+            &alice,
+            "ver-1",
+            BookmarkCreateRequest {
+                name: "Shared Web Contract".to_owned(),
+                state: state.clone(),
+                description: None,
+                visibility: BookmarkVisibility::Private,
+                shared_with: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        created.state["active_selections"]["marks"]["target_entity"],
+        json!("Stores")
+    );
+    assert_eq!(
+        created.state["active_selections"]["marks::field:1"]["target_entity"],
+        json!("Stores")
+    );
+
+    let mut forbidden_entity = state.clone();
+    forbidden_entity.get_mut("active_selections").unwrap()["marks"]["target_entity"] =
+        json!("secret_store");
+    let err = service
+        .create_bookmark(
+            &alice,
+            "ver-1",
+            BookmarkCreateRequest {
+                name: "Forbidden Entity".to_owned(),
+                state: forbidden_entity,
+                description: None,
+                visibility: BookmarkVisibility::Private,
+                shared_with: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.status, err.code.as_str()),
+        (400, "INVALID_BOOKMARK_REQUEST")
+    );
+
+    let mut unknown_key = state;
+    unknown_key.get_mut("active_selections").unwrap()["marks"]
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".to_owned(), json!(1));
+    let err = service
+        .create_bookmark(
+            &alice,
+            "ver-1",
+            BookmarkCreateRequest {
+                name: "Unknown Selection Key".to_owned(),
+                state: unknown_key,
+                description: None,
+                visibility: BookmarkVisibility::Private,
+                shared_with: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.status, err.code.as_str()),
+        (400, "INVALID_BOOKMARK_REQUEST")
+    );
+}
+
+struct UnknownStateKeyRepo {
+    inner: Arc<InMemoryBookmarkRepository>,
+}
+
+impl UnknownStateKeyRepo {
+    fn augment(mut record: BookmarkRecord) -> BookmarkRecord {
+        record.state.insert(
+            "future_unknown_key".to_owned(),
+            json!({"nested": "FutureSecret999"}),
+        );
+        record
+    }
+}
+
+#[async_trait]
+impl BookmarkRepository for UnknownStateKeyRepo {
+    async fn bookmark_list(
+        &self,
+        tenant_id: &str,
+        version_id: &str,
+        principal_id: &str,
+        include_shared: bool,
+        limit: i64,
+    ) -> ServiceResult<Vec<BookmarkRecord>> {
+        let rows = self
+            .inner
+            .bookmark_list(tenant_id, version_id, principal_id, include_shared, limit)
+            .await?;
+        Ok(rows.into_iter().map(Self::augment).collect())
+    }
+
+    async fn bookmark_get(
+        &self,
+        tenant_id: &str,
+        version_id: &str,
+        bookmark_id: &str,
+        principal_id: &str,
+    ) -> ServiceResult<Option<BookmarkRecord>> {
+        let found = self
+            .inner
+            .bookmark_get(tenant_id, version_id, bookmark_id, principal_id)
+            .await?;
+        Ok(found.map(Self::augment))
+    }
+
+    async fn bookmark_create(
+        &self,
+        tenant_id: &str,
+        params: BookmarkCreateParams,
+    ) -> ServiceResult<BookmarkRecord> {
+        self.inner.bookmark_create(tenant_id, params).await
+    }
+
+    async fn bookmark_update(
+        &self,
+        tenant_id: &str,
+        params: BookmarkUpdateParams,
+    ) -> ServiceResult<Option<BookmarkRecord>> {
+        self.inner.bookmark_update(tenant_id, params).await
+    }
+
+    async fn bookmark_delete(
+        &self,
+        tenant_id: &str,
+        version_id: &str,
+        bookmark_id: &str,
+        owner_principal_id: &str,
+    ) -> ServiceResult<bool> {
+        self.inner
+            .bookmark_delete(tenant_id, version_id, bookmark_id, owner_principal_id)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn row_security_withholds_all_data_values_and_unknown_keys_from_non_owners() {
+    let (repo, _base_service) = setup();
+    let wrapped = Arc::new(UnknownStateKeyRepo {
+        inner: Arc::clone(&repo),
+    });
+    let service = BookmarkService::new(wrapped).with_clock(Arc::new(fixed_now));
+    let future = fixed_now() + Duration::hours(1);
+    let alice = principal("alice", "tenant-alpha", &[Scope::Read], future);
+    let bob = principal("bob", "tenant-alpha", &[Scope::Read], future);
+    let state: Map<String, Value> =
+        serde_json::from_str(include_str!("fixtures/bookmark_state.json")).unwrap();
+
+    let created = service
+        .create_bookmark(
+            &alice,
+            "ver-1",
+            BookmarkCreateRequest {
+                name: "Shared Report View".to_owned(),
+                state,
+                description: Some("Quarterly view".to_owned()),
+                visibility: BookmarkVisibility::Shared,
+                shared_with: vec!["bob".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+
+    let bob_open = service
+        .get_bookmark(&bob, "ver-1", &created.id)
+        .await
+        .unwrap();
+    assert!(!bob_open.values_withheld);
+    assert_eq!(bob_open.state["slicer_values"]["region_slicer"], "East");
+    assert_eq!(
+        bob_open.state["future_unknown_key"]["nested"],
+        "FutureSecret999"
+    );
+
+    let forbidden_literals = [
+        "East",
+        "West",
+        "Furniture",
+        "Region",
+        "Stores",
+        "Sub-Category",
+        "EmployeeId",
+        "org_nav",
+        "org_table",
+        "Top sales by state",
+        "Sales",
+        "Orders",
+        "-98.5",
+        "39.5",
+        "sales_map",
+        "top_n",
+        "FutureSecret999",
+        "future_unknown_key",
+        "active_filters",
+        "active_selections",
+        "parameter_states",
+        "active_drills",
+        "slicer_values",
+        "navigator_selections",
+        "navigator_mark_selections",
+        "analysis",
+        "map_views",
+    ];
+
+    for rls_state in [Some(true), None] {
+        repo.set_version_row_security("tenant-alpha", "ver-1", rls_state);
+
+        let bob_get = service
+            .get_bookmark(&bob, "ver-1", &created.id)
+            .await
+            .unwrap();
+        let bob_list = service
+            .list_bookmarks(&bob, "ver-1", true, 100)
+            .await
+            .unwrap();
+        assert_eq!(bob_list.len(), 1);
+        for view in [&bob_get, &bob_list[0]] {
+            assert!(!view.is_owner);
+            assert!(view.values_withheld);
+            assert_eq!(view.state.len(), 2);
+            assert_eq!(view.state["schema_version"], "1.1.0");
+            assert_eq!(view.state["target_page_id"], "Overview");
+            let serialized = serde_json::to_string(view).unwrap();
+            for literal in forbidden_literals {
+                assert!(!serialized.contains(literal), "leaked {literal}");
+            }
+        }
+
+        let alice_get = service
+            .get_bookmark(&alice, "ver-1", &created.id)
+            .await
+            .unwrap();
+        let alice_list = service
+            .list_bookmarks(&alice, "ver-1", true, 100)
+            .await
+            .unwrap();
+        assert_eq!(alice_list.len(), 1);
+        for view in [&alice_get, &alice_list[0]] {
+            assert!(view.is_owner);
+            assert!(!view.values_withheld);
+            assert_eq!(view.state["slicer_values"]["region_slicer"], "East");
+            assert_eq!(
+                view.state["analysis"]["tree_1"]["question"],
+                "Top sales by state"
+            );
+            assert_eq!(
+                view.state["future_unknown_key"]["nested"],
+                "FutureSecret999"
+            );
+        }
+    }
 }

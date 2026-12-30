@@ -1,0 +1,296 @@
+namespace dv.pbip_exporter
+
+priv const UNSEEN: str = "a table calculation needs a visual that shows it"
+priv const TWO_TABLES: str = "a table calculation runs across fields of two tables"
+priv const VALUE_FILTERED: str = "a value filter of the visual changes the rows of a table calculation"
+priv const UNREAD_ORDER: str = "the order of the sheet cannot be read"
+
+priv struct SheetReading {
+    sheet: Vec<Sheet>
+    reason: str
+}
+
+priv struct MeasureForm {
+    written: Written
+    name: str
+}
+
+priv struct ReadBinding {
+    column: str
+    binding: Binding
+}
+
+priv fn letter_order(letter: u8) -> Option<u64> {
+    if letter == ' ' { return .Some(0) }
+    if letter >= '0' && letter <= '9' { return .Some(1 + (letter - '0').to_u64()) }
+    if letter >= 'a' && letter <= 'z' { return .Some(20 + (letter - 'a').to_u64()) }
+    if letter >= 'A' && letter <= 'Z' { return .Some(20 + (letter - 'A').to_u64()) }
+    .None
+}
+
+priv fn is_ordered_pair(first: str, second: str) -> bool {
+    for i in 0..first.len() {
+        if i >= second.len() { return true }
+        if first.byte(i) == second.byte(i) { continue }
+        let .Some(left) = letter_order(first.byte(i)) else { return false }
+        let .Some(right) = letter_order(second.byte(i)) else { return false }
+        return left < right
+    }
+    true
+}
+
+priv fn add_column_texts(name: str, dataset: Dataset, mut out: std.BTreeMap<str, ()>) -> bool needs { TableRows } {
+    let slot = dataset.columns.len()
+    for i in 0..dataset.columns.len() {
+        if dataset.columns[i] == name {
+            slot = i
+            break
+        }
+    }
+    if slot == dataset.columns.len() { return false }
+    let is_text = true
+    dataset.each_row([slot], { row, at =>
+        match dataset.cell(row, slot, at) {
+            .Null => {}
+            .Str(content) => out.insert(content, ()),
+            _ => is_text = false,
+        }
+        is_text
+    }) catch { ExportError { } => return false }
+    is_text
+}
+
+priv fn add_texts(expr: Expression, entity: Entity, dataset: Dataset, depth: u64, mut out: std.BTreeMap<str, ()>) -> bool needs { TableRows } {
+    if depth > 16 { return false }
+    if expr.kind == "literal" {
+        if expr.value.is_null() { return true }
+        let .Some(content) = expr.value.as_str() else { return false }
+        out.insert(content.clone(), ())
+        return true
+    }
+    if expr.kind == "conditional" {
+        for i in 1..expr.children.len() {
+            if !add_texts(expr.children[i], entity, dataset, depth + 1, mut out) { return false }
+        }
+        return true
+    }
+    if expr.kind != "field_ref" { return false }
+    for field in entity.fields {
+        if field.name != expr.name { continue }
+        if field.expression.is_empty() { return add_column_texts(field.name, dataset, mut out) }
+        return add_texts(field.expression[0], entity, dataset, depth + 1, mut out)
+    }
+    false
+}
+
+priv fn Export.keeps_order(x: Export, entity: Entity, field: Field) -> bool needs { TableRows } {
+    if has_text(["integer", "decimal", "boolean", "date", "datetime", "timestamp", "time"], field.data_type) { return true }
+    let .Some(slot) = dataset_slot(x.datasets, entity.name) else { return false }
+    if x.datasets[slot].row_count() == 0 { return false }
+    let texts = std.BTreeMap.new<str, ()>()
+    let is_known = if field.expression.is_empty() {
+        add_column_texts(field.name, x.datasets[slot], mut texts)
+    } else {
+        add_texts(field.expression[0], entity, x.datasets[slot], 0, mut texts)
+    }
+    if !is_known { return false }
+    let ordered = texts.keys_cloned()
+    for i in 1..ordered.len() {
+        if !is_ordered_pair(ordered[i - 1], ordered[i]) { return false }
+    }
+    true
+}
+
+priv fn is_descending(direction: str) -> bool fails { ExportError } {
+    if direction != "asc" && direction != "desc" { fail value_error(UNREAD_ORDER) }
+    direction == "desc"
+}
+
+priv fn sheet_sorts(visual: Visual, read: Vec<ReadBinding>) -> Vec<SheetSort> fails { ExportError } {
+    let out: Vec<SheetSort> = []
+    if any_value(visual.properties, "query_sort").is_array() {
+        for sort in values(visual.properties, "query_sort") {
+            let expression = any_value(sort, "expression")
+            if text(expression, "kind", "").is_empty() { fail value_error(UNREAD_ORDER) }
+            out.push(SheetSort { expression: build_expression(expression), is_desc: is_descending(text(sort, "direction", ""))? })
+        }
+        return out
+    }
+    for item in read {
+        let binding = item.binding.clone()
+        if binding.sort_order.is_empty() { continue }
+        if !(binding.aggregation ?? "").is_empty() { fail value_error(UNREAD_ORDER) }
+        let is_desc = is_descending(binding.sort_order)?
+        let expression = if item.column.is_empty() {
+            Expression { kind: "measure_ref", name: binding.field_name.clone() }
+        } else {
+            Expression { kind: "field_ref", name: item.column.clone() }
+        }
+        out.push(SheetSort { expression, is_desc })
+    }
+    out
+}
+
+priv fn Export.sheet_column(x: Export, table: str, name: str) -> SheetColumn needs { TableRows } fails { ExportError } {
+    for entity in x.model.entities {
+        if entity.name != table { continue }
+        let stored_name = x.surrogates.get_cloned(pair_key(table, name)) ?? name.clone()
+        let shown = [field.clone() for field in entity.fields if field.name == name]
+        let stored = [field.clone() for field in entity.fields if field.name == stored_name]
+        if shown.is_empty() { break }
+        if stored.is_empty() { stored = shown.clone() }
+        let source = numbered_month(entity, shown[0])
+        return SheetColumn {
+            name: stored[0].name.clone(), shown_name: source.name.clone(), expression: source.expression.clone(),
+            keeps_order: x.keeps_order(entity, stored[0]),
+        }
+    }
+    fail value_error("the visual shows ${dv.pycompat.repr(name)}, which is not a column")
+}
+
+pub fn Export.read_sheet(x: Export, visual: Visual) -> Sheet needs { TableRows } fails { ExportError } {
+    let table = ""
+    let columns: Vec<SheetColumn> = []
+    let read: Vec<ReadBinding> = []
+    for binding in visual.bindings {
+        let name = binding.field_name.clone()
+        let function = binding.aggregation ?? ""
+        if !function.is_empty() && aggregate_function(function).is_none() {
+            fail value_error("the visual groups by $function of ${dv.pycompat.repr(name)}")
+        }
+        if !function.is_empty() || x.metric_named(name).is_some() {
+            read.push(ReadBinding { column: "", binding: binding.clone() })
+            continue
+        }
+        let owners = x.owners(name)
+        if x.qualified_field(name) is .Some(found) {
+            owners = [found.0.clone()]
+            name = found.1.clone()
+        }
+        if owners.len() != 1 { fail value_error("the visual shows ${dv.pycompat.repr(name)}, which is not a column") }
+        if !table.is_empty() && table != owners[0] { fail value_error(TWO_TABLES) }
+        table = owners[0].clone()
+        let column = x.sheet_column(table, name)?
+        if !columns.any(|known| known.name == column.name) { columns.push(column) }
+        read.push(ReadBinding { column: name, binding: binding.clone() })
+    }
+    if columns.is_empty() { fail value_error(UNSEEN) }
+    let sorts = sheet_sorts(visual, read)?
+    Sheet { table, columns, sorts }
+}
+
+priv fn Export.is_value_condition(x: Export, condition: Condition, id: str) -> bool {
+    if condition.operator == "top_n" { return false }
+    if !has_text(condition.target_visual_ids, id) && !is_selection_of(condition, id) { return false }
+    let name = condition.target_field.clone()
+    if x.value_target(name) is .Some(target) {
+        if target.kind != "measure" { return true }
+        name = target.property.clone()
+    }
+    let .Some(metric) = x.metric_named(name) else { return false }
+    !reads_along(metric, x.model.metrics)
+}
+
+pub fn Export.has_value_filter(x: Export, page_id: str, id: str, interaction: Vec<Interaction>) -> bool {
+    for source in interaction {
+        for condition in source.global_filters {
+            if x.is_value_condition(condition, id) { return true }
+        }
+        for page in source.pages {
+            if page.page_id != page_id { continue }
+            for condition in page.filters {
+                if x.is_value_condition(condition, id) { return true }
+            }
+        }
+    }
+    x.model.filters.any(|filter| filter.target.kind == "measure_ref")
+}
+
+priv fn Export.sheet_reading(x: Export, page_id: str, visual: Visual, interaction: Vec<Interaction>) -> SheetReading needs { TableRows } {
+    if x.has_value_filter(page_id, visual.visual_id, interaction) { return SheetReading { sheet: [], reason: VALUE_FILTERED.clone() } }
+    let sheet = x.read_sheet(visual) catch { problem => return SheetReading { sheet: [], reason: problem.message.clone() } }
+    SheetReading { sheet: [sheet], reason: "" }
+}
+
+priv fn written_form(metric: Metric, reading: SheetReading, metrics: Vec<Metric>) -> Written {
+    if reading.sheet.is_empty() { return Written { reason: reading.reason.clone() } }
+    let dax = measure_dax(metric, reading.sheet[0], metrics) catch { problem => return Written { reason: problem.message.clone() } }
+    Written { dax }
+}
+
+pub fn unused_name(name: str, mut taken: Names) -> str {
+    let number: u64 = 2
+    while !taken.claim(dv.pycompat.casefold("$name $number")) { number += 1 }
+    "$name $number"
+}
+
+pub fn Export.taken_names(x: Export) -> Names {
+    let taken = Names.new()
+    for metric in x.model.metrics { let _ = taken.claim(dv.pycompat.casefold(metric.name)) }
+    for entity in x.model.entities {
+        for field in entity.fields { let _ = taken.claim(dv.pycompat.casefold(field.name)) }
+    }
+    taken
+}
+
+priv fn form_name(metric: Metric, written: Written, mut forms: Vec<MeasureForm>, mut taken: Names) -> str {
+    for form in forms {
+        if form.written.dax == written.dax && form.written.reason == written.reason { return form.name.clone() }
+    }
+    let name = if forms.is_empty() { metric.name.clone() } else { unused_name(metric.name, mut taken) }
+    forms.push(MeasureForm { written: written.clone(), name: name.clone() })
+    name
+}
+
+pub fn Export.write_table_calculations(mut x: Export, mut view: Vec<Presentation>, interaction: Vec<Interaction>) needs { TableRows } {
+    let metrics = x.model.metrics.clone()
+    let slots = std.BTreeMap.new<str, u64>()
+    let forms: Vec<Vec<MeasureForm>> = []
+    for metric in metrics {
+        if !reads_along(metric, metrics) { continue }
+        slots.insert(metric.name.clone(), forms.len())
+        let none: Vec<MeasureForm> = []
+        forms.push(none)
+    }
+    if forms.is_empty() { return }
+    let taken = x.taken_names()
+    for i in 0..view.len() {
+        for p in 0..view[i].pages.len() {
+            for v in 0..view[i].pages[p].visuals.len() {
+                let visual = view[i].pages[p].visuals[v].clone()
+                if !visual.bindings.any(|binding| slots.contains(binding.field_name)) { continue }
+                if !text(visual.properties, "query_unavailable_reason", "").is_empty() { continue }
+                let reading = x.sheet_reading(view[i].pages[p].page_id, visual, interaction)
+                for b in 0..visual.bindings.len() {
+                    let binding = visual.bindings[b].clone()
+                    let .Some(slot) = slots.get_cloned(binding.field_name) else { continue }
+                    let .Some(metric) = named_metric(metrics, binding.field_name) else { continue }
+                    let name = form_name(metric, written_form(metric, reading, metrics), mut forms[slot], mut taken)
+                    if name == metric.name { continue }
+                    if binding.display_name.is_empty() { binding.display_name = metric.name.clone() }
+                    binding.field_name = name
+                    view[i].pages[p].visuals[v].bindings[b] = binding
+                }
+            }
+        }
+    }
+    let out: Vec<Metric> = []
+    for metric in metrics {
+        let .Some(slot) = slots.get_cloned(metric.name) else {
+            out.push(metric.clone())
+            continue
+        }
+        if forms[slot].is_empty() {
+            let unseen = metric.clone()
+            unseen.written = [Written { reason: UNSEEN.clone() }]
+            out.push(unseen)
+        }
+        for form in forms[slot] {
+            let shown = metric.clone()
+            shown.name = form.name.clone()
+            shown.written = [form.written.clone()]
+            out.push(shown)
+        }
+    }
+    x.model.metrics = out
+}

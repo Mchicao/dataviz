@@ -6,7 +6,7 @@ use dataviz_service_core::{ServiceError, ServiceResult};
 use serde_json::{Map, Value, json};
 
 use crate::blocking::run_blocking;
-use crate::errors::{invalid_migration_input, render_plan_worker_failed};
+use crate::errors::{migration_input_error, render_plan_worker_failed};
 use crate::ir_compiler::{items, text};
 use crate::ports::{
     LocalQueryExecutor, PowerBiCompilation, PowerBiHydration, QueryRunner, RuntimeFailure,
@@ -55,8 +55,7 @@ pub(crate) fn note_row_limits(runtime_results: &mut Value, visuals: Vec<Value>) 
 fn opaque_dax_diagnostic() -> Value {
     warning(
         "OPAQUE_DAX_EXECUTION_UNAVAILABLE",
-        "One or more visuals require opaque DAX execution; the neutral runtime \
-         will not evaluate it without an authorized DAX execution capability.",
+        "Some visuals show no data because they use DAX formulas that could not be converted.",
     )
 }
 
@@ -122,7 +121,8 @@ pub fn layout_only_runtime(plan: &Value) -> ServiceResult<(Value, Value)> {
         })
         .collect();
     if visuals.is_empty() || visuals.len() != declared.len() {
-        return Err(invalid_migration_input(
+        return Err(migration_input_error(
+            "VISUALS",
             "The PBIX report has missing or ambiguous visual identities.",
         ));
     }
@@ -377,7 +377,7 @@ pub async fn hydrated_runtime_at(
     if reasons.contains(QUERY_FAILED) || reasons.contains(QUERY_UNAVAILABLE) {
         diagnostics.push(warning(
             "QUERY_EXECUTION_UNAVAILABLE",
-            "One or more visual queries cannot run on the materialized tables.",
+            "Some visuals show no data because their calculation failed.",
         ));
     }
     let mut results = runtime_document(visuals, forecasts.into(), diagnostics);
@@ -516,7 +516,7 @@ mod tests {
                 layout_only_runtime(&json!({"visuals": visuals}))
                     .unwrap_err()
                     .code,
-                "INVALID_MIGRATION_INPUT"
+                "MIGRATION_INPUT_VISUALS"
             );
         }
     }

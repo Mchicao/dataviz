@@ -370,8 +370,12 @@ fn restore_context(catalog: &Catalog, context: &Value) -> Option<Interpretation>
             grain,
         });
     }
-    let mut filters = Vec::new();
-    for item in context.get("filters")?.as_array()?.iter().take(16) {
+    let raw_filters = context.get("filters")?.as_array()?;
+    if raw_filters.len() > catalog.fields.len() {
+        return None;
+    }
+    let mut filters = Vec::with_capacity(raw_filters.len());
+    for item in raw_filters {
         let field = find_field(item)?;
         let values = item.get("values")?.as_array()?;
         if values.is_empty()
@@ -723,6 +727,30 @@ mod tests {
         assert_eq!(next["query"]["group_by"][0]["name"], "month");
         assert_eq!(next["query"]["filters"][0]["values"][0], "West");
         assert_eq!(next["interpretation"]["measure"]["name"], "Total Sales");
+    }
+
+    #[test]
+    fn a_follow_up_keeps_every_filter() {
+        let ask = |question: &str, context: &Value| {
+            let fields = (0..17)
+                .map(|i| json!({"name": format!("F{i}"), "members": [format!("v{i}"), format!("w{i}")]}))
+                .collect::<Vec<_>>();
+            let input = json!({
+                "operation": "ask", "question": question, "datasource": "orders", "context": context,
+                "measures": [{"name": "Sales"}, {"name": "Profit"}], "fields": fields,
+            });
+            run(input.as_object().unwrap()).unwrap()
+        };
+        let members = (0..17).map(|i| format!("v{i}")).collect::<Vec<_>>();
+        let first = ask(&format!("sales {}", members.join(" ")), &Value::Null);
+        let next = ask("and profit", &first["interpretation"]);
+        assert_eq!(next["follow_up"], true);
+        assert_eq!(next["interpretation"]["measure"]["name"], "Profit");
+        assert_eq!(next["query"]["filters"].as_array().unwrap().len(), 17);
+        assert_eq!(next["query"]["filters"], first["query"]["filters"]);
+        let changed = ask("only w16", &next["interpretation"]);
+        assert_eq!(changed["query"]["filters"].as_array().unwrap().len(), 17);
+        assert_eq!(changed["query"]["filters"][16]["values"], json!(["w16"]));
     }
 
     #[test]

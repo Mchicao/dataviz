@@ -1,5 +1,5 @@
 import type { Change, PresentationIR, SemanticDiff, SemanticModel, TargetKind } from './types';
-import type { InteractionIR } from '../interactions';
+import type { InteractionIR } from '../interactions/types';
 import { jsonEqual } from './jsonEqual';
 import { tr } from '../uiText';
 

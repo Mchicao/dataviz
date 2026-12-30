@@ -2,16 +2,14 @@ mod knowledge;
 mod runtime;
 
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
 
 use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Number, Value, json};
 
 pub const PROTOCOL: &str = "dataviz.service_runtime_bridges.v1";
 pub const MAX_REQUEST: usize = 64 * 1024 * 1024;
-pub const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_NODES: u32 = 1_000_000;
 
@@ -160,6 +158,23 @@ impl<'de> Visitor<'de> for ObjectVisitor {
     }
 }
 
+fn decode_number(input: &str) -> std::result::Result<Value, serde_json::Error> {
+    if let Ok(value) = input.parse::<u64>() {
+        return Ok(value.into());
+    }
+    if input != "-0"
+        && let Ok(value) = input.parse::<i64>()
+    {
+        return Ok(value.into());
+    }
+    input
+        .parse()
+        .ok()
+        .and_then(Number::from_f64)
+        .map(Value::Number)
+        .ok_or_else(|| de::Error::custom("number out of range"))
+}
+
 fn decode_value(raw: &RawValue, depth: usize) -> std::result::Result<Value, serde_json::Error> {
     if depth == 0 {
         return Err(de::Error::custom("nesting budget"));
@@ -174,6 +189,7 @@ fn decode_value(raw: &RawValue, depth: usize) -> std::result::Result<Value, serd
             .map(|item| decode_value(item, depth - 1))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map(Value::Array),
+        Some(b'-' | b'0'..=b'9') => decode_number(input),
         _ => serde_json::from_str(input),
     }
 }
@@ -347,25 +363,40 @@ pub fn execute(input: &[u8]) -> Result<Value> {
     dispatch(&request.op, args)
 }
 
-fn rejected(reason: &str) -> Value {
-    json!({"protocol": PROTOCOL, "status": "rejected", "reason": reason})
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub fn run(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
-    let mut payload = Vec::new();
-    (&mut input)
-        .take(MAX_REQUEST as u64 + 1)
-        .read_to_end(&mut payload)?;
-    let result = match execute(&payload) {
-        Ok(value) => json!({"protocol": PROTOCOL, "status": "ok", "result": value}),
-        Err(Error::Domain(class, message)) => {
-            json!({"protocol": PROTOCOL, "status": "error", "class": class, "message": message})
-        }
-        Err(Error::Rejected(reason)) => rejected(reason),
-    };
-    let mut encoded = serde_json::to_vec(&result)?;
-    if encoded.len() > MAX_RESPONSE {
-        encoded = serde_json::to_vec(&rejected("output_limit"))?;
+    fn call(op: &str, args: &str) -> Result<Value> {
+        execute(format!(r#"{{"protocol":"{PROTOCOL}","op":"{op}","args":{args}}}"#).as_bytes())
     }
-    output.write_all(&encoded)
+
+    #[test]
+    fn numbers_decode_the_same_with_any_serde_json_features() {
+        for number in ["1e999", "-1e999"] {
+            assert_eq!(
+                call("read_timestamp", &format!(r#"{{"aware":{number}}}"#)),
+                Err(Error::Rejected("invalid_request"))
+            );
+        }
+        assert_eq!(
+            call("read_timestamp", r#"{"aware":1}"#),
+            Err(Error::Rejected("invalid_argument"))
+        );
+        let registry = call(
+            "source_registry",
+            r#"{"schema_version":"1","sources":{"a":[18446744073709551616,18446744073709551615,-9223372036854775808,-0,1.50]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            registry["sources"]["a"].to_string(),
+            "[1.8446744073709552e+19,18446744073709551615,-9223372036854775808,-0.0,1.5]"
+        );
+        let delay = call(
+            "retry_delay",
+            r#"{"attempt":0,"seconds":1.9962283038836859}"#,
+        )
+        .unwrap();
+        assert_eq!(delay.as_f64(), Some(1.9962283038836859));
+    }
 }

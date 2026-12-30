@@ -1,0 +1,124 @@
+namespace dv.pbip_exporter
+
+priv const MONTH_NAME: str = "month_name"
+
+priv fn is_month_part(field: Field) -> bool {
+    if field.expression.is_empty() { return false }
+    let formula = field.expression[0].clone()
+    formula.kind == "func" && formula.name == "month" && formula.children.len() == 1
+        && formula.children[0].kind == "field_ref" && field.name == "${formula.children[0].name} (month)"
+}
+
+priv fn named_date(field: Field) -> Option<Expression> {
+    if field.expression.is_empty() { return .None }
+    let formula = field.expression[0].clone()
+    if formula.name != "date_trunc" || formula.children.len() != 2 { return .None }
+    if formula.children[1].value.as_str() != .Some(MONTH_NAME.clone()) { return .None }
+    .Some(formula.children[0].clone())
+}
+
+pub fn numbered_month(entity: Entity, field: Field) -> Field {
+    let .Some(date) = named_date(field) else { return field.clone() }
+    for known in entity.fields {
+        if is_month_part(known) && is_alike(known.expression[0].children[0], date) { return known.clone() }
+    }
+    field.clone()
+}
+
+pub fn Export.field_at(x: Export, table: str, name: str) -> Option<Field> {
+    for entity in x.model.entities {
+        if entity.name != table { continue }
+        for field in entity.fields { if field.name == name { return .Some(field.clone()) } }
+    }
+    .None
+}
+
+priv fn Export.plain_field(x: Export, binding: Binding) -> Option<(str, Field)> {
+    if !(binding.aggregation ?? "").is_empty() { return .None }
+    let owner = x.owned_field(binding.field_name)?
+    let field = x.field_at(owner.0, owner.1)?
+    .Some((owner.0.clone(), field))
+}
+
+pub fn Export.shown_months(x: Export, visual: Visual) -> Vec<(str, Field)> {
+    let out: Vec<(str, Field)> = []
+    for binding in visual.bindings {
+        if role_family(binding.role) == "tooltip" { continue }
+        if x.plain_field(binding) is .Some(found) && is_month_part(found.1) { out.push(found) }
+    }
+    out
+}
+
+pub fn Export.names_axis(x: Export, visual: Visual) -> bool {
+    for binding in visual.bindings {
+        let family = role_family(binding.role)
+        if family != "x_axis" && family != "y_axis" { continue }
+        if x.plain_field(binding) is .Some(found) && named_date(found.1).is_some() { return true }
+    }
+    false
+}
+
+priv fn Export.reads_field(x: Export, expr: Expression, name: str, mut visited: Names) -> bool {
+    if expr.kind == "field_ref" && expr.name == name { return true }
+    if expr.kind == "measure_ref" && visited.claim(expr.name) && x.metric_named(expr.name) is .Some(metric) {
+        if x.reads_field(metric.expression, name, mut visited) { return true }
+    }
+    let read = if is_along(expr) && expr.children.len() > 1 { 1 } else { expr.children.len() }
+    for i in 0..read { if x.reads_field(expr.children[i], name, mut visited) { return true } }
+    false
+}
+
+priv fn Export.can_name_months(x: Export, visual: Visual, months: Vec<(str, Field)>) -> bool {
+    if is_unreadable(visual) || visual.intent == "slicer" || visual.intent == "slicer_filter" { return false }
+    for name in ["series_colors", "category_colors"] { if any_value(visual.properties, name).is_object() { return false } }
+    for (table, field) in months {
+        let .Some(date) = x.field_at(table, field.expression[0].children[0].name) else { return false }
+        if !has_text(["date", "datetime", "timestamp"], date.data_type) || !field.sort_by_column.is_empty() { return false }
+        for binding in visual.bindings {
+            let .Some(metric) = x.metric_named(binding.field_name) else { continue }
+            let visited = Names.new()
+            if x.reads_field(metric.expression, field.name, mut visited) { return false }
+        }
+    }
+    true
+}
+
+priv fn Export.named_month(mut x: Export, table: str, month: Field, mut taken: Names) -> str {
+    let date = month.expression[0].children[0].clone()
+    for e in 0..x.model.entities.len() {
+        if x.model.entities[e].name != table { continue }
+        for known in x.model.entities[e].fields {
+            if named_date(known) is .Some(other) && is_alike(other, date) { return known.name.clone() }
+        }
+        let name = "${date.name} (month name)"
+        if !taken.claim(dv.pycompat.casefold(name)) { name = unused_name(name, mut taken) }
+        let unit = Expression { kind: "literal", data_type: "string", value: string_value(MONTH_NAME) }
+        let formula = Expression { kind: "func", name: "date_trunc", children: [date, unit] }
+        x.model.entities[e].fields.push(Field { name: name.clone(), data_type: "date", expression: [formula] })
+        x.fields.insert(pair_key(table, name), ())
+        return name
+    }
+    ""
+}
+
+pub fn Export.name_months(mut x: Export, mut view: Presentation) {
+    let taken = x.taken_names()
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            let visual = view.pages[p].visuals[v].clone()
+            let months = x.shown_months(visual)
+            if months.is_empty() || !x.can_name_months(visual, months) { continue }
+            for b in 0..visual.bindings.len() {
+                let binding = visual.bindings[b].clone()
+                let .Some(found) = x.plain_field(binding) else { continue }
+                if !is_month_part(found.1) { continue }
+                let name = x.named_month(found.0, found.1, mut taken)
+                if name.is_empty() { continue }
+                if binding.display_name.is_empty() { binding.display_name = found.1.name.clone() }
+                binding.field_name = "${found.0}.$name"
+                binding.format_string = ""
+                view.pages[p].visuals[v].bindings[b] = binding
+            }
+        }
+    }
+}

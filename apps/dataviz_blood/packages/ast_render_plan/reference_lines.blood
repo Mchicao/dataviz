@@ -1,0 +1,251 @@
+namespace dv.ast_render_plan
+
+priv const LOST_BAND: str = "reference bands and distributions are not shown"
+priv const LOST_SHADE: str = "the shading between two reference lines is not shown"
+priv const LOST_LINE: str = "reference lines that cannot be calculated exactly are not shown"
+priv const MAX_LINES: u64 = 16
+
+priv struct LinedSheet {
+    attrs: Py
+    kind: str
+    roles: Vec<Role>
+    pills: Vec<Listed>
+    datasource: Option<str>
+    is_forecast: bool
+}
+
+priv struct LinePlace {
+    axis: str
+    reference: str
+    shelf: str
+}
+
+priv struct LineGoal {
+    compute: str
+    measure: str
+    scope: str
+    value: f64
+}
+
+priv fn draws_lines(kind: str) -> bool {
+    match kind {
+        "area" | "bar" | "circle_view" | "column" | "combo" | "line" | "lollipop" | "scatter" | "stacked_area" | "stacked_bar" | "stacked_column" => true,
+        _ => false,
+    }
+}
+
+priv fn lined_reference(sheet: LinedSheet, pill: str) -> str {
+    for known in sheet.pills {
+        if instance(known.pill) != instance(pill) { continue }
+        for role in sheet.roles { if role.reference == known.reference { return known.reference.clone() } }
+        return ""
+    }
+    ""
+}
+
+priv fn line_axis(sheet: LinedSheet, reference: str) -> str {
+    let has_x = false
+    let has_y = false
+    let has_second = false
+    let has_value = false
+    for role in sheet.roles {
+        if role.reference != reference { continue }
+        let family = role_family(role.name)
+        if family == "x_axis" { has_x = true }
+        if family == "y_axis" { has_y = true }
+        if family == "comparison_metric" { has_second = true }
+        if family == "value" { has_value = true }
+    }
+    match sheet.kind {
+        "scatter" => if has_x && has_y { "" } else if has_x { "x" } else if has_y { "value" } else { "" },
+        "combo" => if has_y { "value" } else if has_second { "second" } else { "" },
+        "circle_view" => if has_value { "value" } else { "" },
+        _ => if has_x || has_y { "value" } else { "" },
+    }
+}
+
+priv fn line_place(sheet: LinedSheet, pill: str) -> Option<LinePlace> {
+    let reference = lined_reference(sheet, pill)
+    if !reference.starts_with("measure:") { return .None }
+    for shelf in ["rows", "columns"] {
+        for shown in styled_texts(sheet.attrs, shelf) {
+            if instance(shown) != instance(pill) { continue }
+            let axis = line_axis(sheet, reference)
+            if axis.is_empty() { return .None }
+            return .Some(LinePlace { axis, reference, shelf: shelf.clone() })
+        }
+    }
+    .None
+}
+
+priv fn is_grain(pill: Shelved) -> bool { !pill.is_measure && pill.name != "Measure Names" }
+
+priv fn encoded_grains(c: Compiler, sheet: LinedSheet, value: Py) -> Vec<str> {
+    let out: Vec<str> = []
+    for channel in pairs_at(value, "encodings") {
+        let .List(items) = channel.value else { continue }
+        for item in items {
+            let .Str(pill) = item else { continue }
+            if is_grain(shelved(c, pill, sheet.datasource, [])) { out.push(pill.clone()) }
+        }
+    }
+    out
+}
+
+priv fn has_every_mark(c: Compiler, sheet: LinedSheet) -> bool {
+    let shown: Vec<str> = []
+    for shelf in ["rows", "columns"] { for pill in styled_texts(sheet.attrs, shelf) { shown.push(pill.clone()) } }
+    let grains: Vec<std.BTreeSet<str>> = []
+    for layer in items_at(attr(sheet.attrs, "panes"), "layers") {
+        let own = std.BTreeSet.new<str>()
+        for pill in encoded_grains(c, sheet, layer) { if !holds_text(shown, pill) { own.insert(pill.clone()) } }
+        if !grains.is_empty() && grains[0] != own { return false }
+        grains.push(own)
+    }
+    for pill in styled_texts(sheet.attrs, "unread_pills") { shown.push(pill.clone()) }
+    for pill in shown {
+        if is_grain(shelved(c, pill, sheet.datasource, [])) && lined_reference(sheet, pill).is_empty() { return false }
+    }
+    for pill in encoded_grains(c, sheet, sheet.attrs) { if lined_reference(sheet, pill).is_empty() { return false } }
+    true
+}
+
+priv fn is_panel(sheet: LinedSheet, pill: str) -> bool {
+    if sheet.kind == "circle_view" || sheet.kind == "lollipop" { return false }
+    let reference = lined_reference(sheet, pill)
+    for role in sheet.roles { if role_family(role.name) == "row" && role.reference == reference { return true } }
+    false
+}
+
+priv fn line_scope(c: Compiler, sheet: LinedSheet, asked: str, place: LinePlace) -> str {
+    if asked == "table" { return "table" }
+    let panes: Vec<str> = []
+    for pill in styled_texts(sheet.attrs, place.shelf) { if is_grain(shelved(c, pill, sheet.datasource, [])) { panes.push(pill.clone()) } }
+    let across: Vec<str> = []
+    let has_open_axis = false
+    for pill in styled_texts(sheet.attrs, if place.shelf == "rows" { "columns" } else { "rows" }) {
+        let known = shelved(c, pill, sheet.datasource, [])
+        if known.is_continuous { has_open_axis = true } else if is_grain(known) { across.push(pill.clone()) }
+    }
+    let has_cell = !has_open_axis && !across.is_empty()
+    if has_cell { let _ = try across.pop() }
+    for pill in across { panes.push(pill.clone()) }
+    if asked == "cell" && has_cell { return if sheet.kind == "circle_view" && panes.is_empty() { "cell" } else { "" } }
+    if panes.is_empty() { return "table" }
+    for pill in panes { if !is_panel(sheet, pill) { return "" } }
+    "pane"
+}
+
+priv fn is_whole_table(formula: str) -> bool {
+    if formula.len() < 2 || !formula.starts_with("{") || !formula.ends_with("}") { return false }
+    let body = dv.pycompat.strip(formula[1..formula.len() - 1])
+    !body.contains("{") && !body.starts_with("fixed") && !body.starts_with("include") && !body.starts_with("exclude")
+}
+
+priv fn total_line(c: Compiler, pill: str) -> str {
+    let name = logical(pill)
+    let formula = ""
+    for calculation in c.request.calculations {
+        if calculation.logical != name { continue }
+        formula = lower(dv.pycompat.strip(styled_text(calculation.attrs, "formula")))
+        break
+    }
+    let prefixes = pill_prefixes(pill)
+    if prefixes.len() != 1 { return "" }
+    if is_whole_table(formula) { return "average" }
+    if (prefixes[0] == "sum" || prefixes[0] == "cnt") && !formula.contains("{") { "sum" } else { "" }
+}
+
+priv fn fixed_line(c: Compiler, line: Py) -> Option<f64> {
+    let formula = styled_text(line, "formula")
+    if formula == "constant" {
+        match attr(line, "constant") {
+            .Int(raw) => return finite_float(raw),
+            .Float(number, _) => return .Some(number),
+            _ => (),
+        }
+    }
+    let parameter = styled_text(line, "parameter")
+    if parameter.is_empty() || formula == "sum" || formula == "total" { return .None }
+    let .Some(value) = c.lookups.parameter_values.get_cloned(logical(parameter)) else { return .None }
+    finite_float(value)
+}
+
+priv fn line_goal(c: Compiler, sheet: LinedSheet, line: Py, place: LinePlace) -> Option<LineGoal> {
+    if fixed_line(c, line) is .Some(value) { return .Some(LineGoal { compute: "constant", measure: "", scope: "table", value }) }
+    let pill = styled_text(line, "value")
+    let compute = match styled_text(line, "formula") {
+        "average" => "average",
+        "max" => "max",
+        "median" => "median",
+        "min" => "min",
+        "sum" => "sum",
+        "total" => total_line(c, pill),
+        _ => "",
+    }
+    if compute.is_empty() || pill.is_empty() || is_measure_values(pill) || sheet.is_forecast || !has_every_mark(c, sheet) { return .None }
+    let measure = lined_reference(sheet, pill)
+    let scope = line_scope(c, sheet, styled_text(line, "scope"), place)
+    if !measure.starts_with("measure:") || scope.is_empty() { return .None }
+    .Some(LineGoal { compute, measure, scope, value: 0.0 })
+}
+
+priv fn reference_line(c: Compiler, sheet: LinedSheet, line: Py) -> Option<std.json.Value> {
+    let .Some(place) = line_place(sheet, styled_text(line, "axis")) else { return .None }
+    let .Some(goal) = line_goal(c, sheet, line, place) else { return .None }
+    let out = members()
+    put_text(mut out, "compute", goal.compute)
+    if goal.measure.is_empty() {
+        let .Some(value) = (try number_json(goal.value)).ok() else { return .None }
+        put(mut out, "value", value)
+    } else {
+        put_text(mut out, "measure", goal.measure)
+    }
+    put_text(mut out, "scope", goal.scope)
+    put_text(mut out, "axis", place.axis)
+    put_text(mut out, "axis_measure", place.reference)
+    let label = styled_text(line, "label")
+    put(mut out, "show_label", bool_json(!label.is_empty()))
+    if !label.is_empty() {
+        let name = after_colon(if goal.measure.is_empty() { place.reference } else { goal.measure }, "")
+        let caption = name.clone()
+        if sheet.datasource is .Some(source) { caption = caption_of(c.lookups, source, name) ?? name.clone() }
+        put_text(mut out, "label", parameter_text(label, c.lookups).replace("<Field Name>", caption))
+    }
+    let color = styled_text(line, "color")
+    if !color.is_empty() { put_text(mut out, "color", color) }
+    let style = if is_set(line, "hidden") { "none" } else { styled_text(line, "style") }
+    if !style.is_empty() { put_text(mut out, "style", style) }
+    .Some(finish(move out))
+}
+
+priv fn style_reference_lines(c: Compiler, own: Py, sheet: LinedSheet, mut out: Styling) {
+    let drawn: Vec<std.json.Value> = []
+    let has_band = false
+    let has_shade = false
+    let has_lost = false
+    for line in items_at(own, "reference_lines") {
+        let is_target = sheet.kind == "bullet" && styled_text(line, "scope") == "cell" && styled_text(line, "axis") != styled_text(line, "value")
+        let is_unseen = is_set(line, "hidden") && styled_text(line, "label").is_empty()
+        if is_set(line, "boxplot") {
+            if sheet.kind != "box_plot" { has_band = true }
+            continue
+        }
+        if is_set(line, "band") {
+            has_band = true
+            continue
+        }
+        if is_target || is_unseen { continue }
+        let found: Option<std.json.Value> = if draws_lines(sheet.kind) && drawn.len() < MAX_LINES { reference_line(c, sheet, line) } else { .None }
+        let .Some(shown) = found else {
+            has_lost = true
+            continue
+        }
+        if is_set(line, "paired") { has_shade = true }
+        drawn.push(shown)
+    }
+    if !drawn.is_empty() { out.properties.insert("reference_lines", list_json(move drawn)) }
+    if has_band { out.lost.push(LOST_BAND.clone()) }
+    if has_lost { out.lost.push(LOST_LINE.clone()) }
+    if has_shade { out.lost.push(LOST_SHADE.clone()) }
+}

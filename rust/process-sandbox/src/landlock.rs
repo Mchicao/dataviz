@@ -20,7 +20,8 @@ const MAKE_SYM: u64 = 1 << 12;
 const REFER: u64 = 1 << 13;
 const TRUNCATE: u64 = 1 << 14;
 const IOCTL_DEVICE: u64 = 1 << 15;
-const FIRST_VERSION: u64 = (1 << 13) - 1;
+const MINIMUM_VERSION: i64 = 3;
+const MINIMUM_RIGHTS: u64 = (1 << 15) - 1;
 
 const BIND_AND_CONNECT_TCP: u64 = 0b11;
 const ABSTRACT_SOCKETS_AND_SIGNALS: u64 = 0b11;
@@ -75,7 +76,7 @@ fn checked(result: libc::c_long, step: &str) -> Result<libc::c_long, String> {
     }
 }
 
-pub fn version() -> Result<i64, String> {
+fn version() -> Result<i64, String> {
     let found = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
@@ -84,18 +85,25 @@ pub fn version() -> Result<i64, String> {
             CREATE_RULESET_VERSION,
         )
     };
-    checked(found, "Landlock is not available")
+    supported(checked(found, "Landlock is not available")?)
+}
+
+fn supported(version: i64) -> Result<i64, String> {
+    if version < MINIMUM_VERSION {
+        return Err(format!(
+            "Landlock ABI version {MINIMUM_VERSION} or later (Linux 6.2) is required, but this kernel offers version {version}"
+        ));
+    }
+    Ok(version)
 }
 
 fn handled(version: i64) -> RulesetAttributes {
-    let mut files = FIRST_VERSION;
-    for (since, right) in [(2, REFER), (3, TRUNCATE), (5, IOCTL_DEVICE)] {
-        if version >= since {
-            files |= right;
-        }
-    }
     RulesetAttributes {
-        files,
+        files: if version >= 5 {
+            MINIMUM_RIGHTS | IOCTL_DEVICE
+        } else {
+            MINIMUM_RIGHTS
+        },
         network: if version >= 4 {
             BIND_AND_CONNECT_TCP
         } else {
@@ -219,8 +227,8 @@ mod tests {
 
     #[test]
     fn newer_kernels_only_add_restrictions() {
-        let mut before = 0;
-        for version in 1..=8 {
+        let mut before = WORK | EXECUTE;
+        for version in MINIMUM_VERSION..=8 {
             let found = handled(version);
             assert_eq!(found.files & before, before);
             assert_eq!(found.network != 0, attributes_size(version) >= 16);
@@ -229,5 +237,19 @@ mod tests {
         }
         assert_eq!(before, (1 << 16) - 1);
         assert_eq!(size_of::<PathRule>(), 12);
+    }
+
+    #[test]
+    fn older_kernels_are_refused() {
+        for version in 0..MINIMUM_VERSION {
+            let reason = supported(version).unwrap_err();
+            assert!(reason.contains("version 3 or later"), "{reason}");
+            assert!(
+                reason.ends_with(&format!("offers version {version}")),
+                "{reason}"
+            );
+        }
+        assert_eq!(supported(3), Ok(3));
+        assert_eq!(supported(8), Ok(8));
     }
 }

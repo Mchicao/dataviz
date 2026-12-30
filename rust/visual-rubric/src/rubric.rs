@@ -408,24 +408,21 @@ fn iou(a: Rect, b: Rect) -> f64 {
     if union > 0.0 { inter / union } else { 0.0 }
 }
 
-fn marks_count(results_visuals: &[(String, JVal)], name: &str) -> usize {
-    let Some((_, columns_val)) = results_visuals.iter().find(|(k, _)| k == name) else {
-        return 0;
-    };
-    let Some(columns) = columns_val.as_object() else {
-        return 0;
-    };
-    let mut best = 0usize;
-    let mut found = false;
-    for (_, values_val) in columns {
-        if let Some(items) = values_val.as_array()
-            && (!found || items.len() > best)
-        {
-            best = items.len();
-            found = true;
+fn marks_by_name<'a>(
+    results_visuals: &'a [(String, JVal)],
+    work: &mut Work,
+) -> Res<HashMap<&'a str, usize>> {
+    let mut marks = HashMap::new();
+    for (name, columns) in results_visuals {
+        work.tick()?;
+        let mut best = 0;
+        for (_, values) in columns.as_object().unwrap_or_default() {
+            work.tick()?;
+            best = best.max(values.as_array().map_or(0, <[JVal]>::len));
         }
+        marks.entry(name.as_str()).or_insert(best);
     }
-    if found { best } else { 0 }
+    Ok(marks)
 }
 
 fn get_visual_obj<'a>(val: &'a JVal, err: &'static str) -> Res<&'a [(String, JVal)]> {
@@ -550,21 +547,23 @@ pub fn score_density(
             observations: Vec::new(),
         });
     }
+    let marks = marks_by_name(res_vis, work)?;
     let mut marks_by_visual: BTreeMap<String, usize> = BTreeMap::new();
+    let mut empty_names = Vec::new();
     for obj in &bearing {
         work.tick()?;
         let name = visual_name_direct(obj)?;
-        let count = marks_count(res_vis, &name);
+        let count = marks.get(name.as_str()).copied().unwrap_or(0);
+        if count == 0 {
+            empty_names.push(name.clone());
+        }
         marks_by_visual.insert(name, count);
     }
-    let mut empty_names = Vec::new();
+    empty_names.sort();
     let mut dense_pairs = Vec::new();
     let mut marks_pairs = Vec::new();
     let mut max_marks = 0usize;
     for (name, count) in &marks_by_visual {
-        if *count == 0 {
-            empty_names.push(JVal::Str(name.clone()));
-        }
         if *count > HIGH_MARK_COUNT {
             dense_pairs.push((name.clone(), JVal::Int(count.to_string())));
         }
@@ -589,7 +588,10 @@ pub fn score_density(
                 "empty_mark_visuals".to_owned(),
                 JVal::Int(empty_count.to_string()),
             ),
-            ("empty_visual_names".to_owned(), JVal::Array(empty_names)),
+            (
+                "empty_visual_names".to_owned(),
+                JVal::Array(empty_names.into_iter().map(JVal::Str).collect()),
+            ),
             ("marks_por_visual".to_owned(), JVal::Object(marks_pairs)),
             ("max_marks".to_owned(), JVal::Int(max_marks.to_string())),
             ("high_density_visuals".to_owned(), JVal::Object(dense_pairs)),
@@ -849,6 +851,13 @@ fn extract_results_visuals_nonempty(payload: &[(String, JVal)]) -> Res<Option<&[
     }
 }
 
+struct Pair<'a> {
+    name: String,
+    reference: &'a [(String, JVal)],
+    reference_rect: Option<Rect>,
+    actual: &'a [(String, JVal)],
+}
+
 pub fn score_fidelity(
     reference_payload: Option<&[(String, JVal)]>,
     actual_payload: Option<&[(String, JVal)]>,
@@ -880,67 +889,67 @@ pub fn score_fidelity(
         });
     }
 
-    let mut actual_by_name: HashMap<String, &[(String, JVal)]> = HashMap::new();
+    let mut actual_by_name: HashMap<String, Vec<&[(String, JVal)]>> = HashMap::new();
     for visual in actual_visuals {
         work.tick()?;
         let obj = get_visual_obj(visual, "invalid_visual")?;
         let name = py_text(obj_get(obj, "name"))?;
-        actual_by_name.insert(name, obj);
+        actual_by_name.entry(name).or_default().push(obj);
     }
 
-    let mut reference_by_name: HashMap<String, &[(String, JVal)]> = HashMap::new();
-    let mut reference_rects: HashMap<String, Rect> = HashMap::new();
+    let mut reference_by_name: BTreeMap<String, Vec<_>> = BTreeMap::new();
     for visual in reference_visuals {
         work.tick()?;
         let obj = get_visual_obj(visual, "invalid_visual")?;
         let name = py_text(obj_get(obj, "name"))?;
-        if let Some(rect) = rect_of(obj)? {
-            reference_rects.insert(name.clone(), rect);
-        }
-        reference_by_name.insert(name, obj);
+        let rect = rect_of(obj)?;
+        reference_by_name.entry(name).or_default().push((obj, rect));
     }
 
-    let reference_names: BTreeSet<&String> = reference_by_name.keys().collect();
-    let mut matched: Vec<String> = Vec::new();
+    let mut matched: Vec<Pair<'_>> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
-    for name in &reference_names {
-        if actual_by_name.contains_key(name.as_str()) {
-            matched.push((*name).clone());
-        } else {
-            missing.push((*name).clone());
+    for (name, references) in reference_by_name {
+        let mut candidates = actual_by_name.remove(&name).unwrap_or_default().into_iter();
+        for (reference, reference_rect) in references {
+            match candidates.next() {
+                Some(actual) => matched.push(Pair {
+                    name: name.clone(),
+                    reference,
+                    reference_rect,
+                    actual,
+                }),
+                None => missing.push(name.clone()),
+            }
         }
     }
-    let extra_visuals = actual_by_name
-        .keys()
-        .filter(|name| !reference_by_name.contains_key(name.as_str()))
-        .count();
+    let extra_visuals = actual_visuals.len() - matched.len();
 
-    let coverage = (matched.len() as f64) / (reference_names.len() as f64);
+    let coverage = (matched.len() as f64) / (reference_visuals.len() as f64);
 
-    let mut kind_paired: Vec<&str> = Vec::new();
+    let mut kind_paired = 0usize;
     let mut kind_matches = 0usize;
-    for name in &matched {
+    for pair in &matched {
         work.tick()?;
-        let ref_kind = py_text(obj_get(reference_by_name[name], "kind"))?;
+        let ref_kind = py_text(obj_get(pair.reference, "kind"))?;
         if !ref_kind.is_empty() {
-            kind_paired.push(name);
-            let act_kind = py_text(obj_get(actual_by_name[name], "kind"))?;
+            kind_paired += 1;
+            let act_kind = py_text(obj_get(pair.actual, "kind"))?;
             if act_kind == ref_kind {
                 kind_matches += 1;
             }
         }
     }
-    let kind_ratio = if kind_paired.is_empty() {
+    let kind_ratio = if kind_paired == 0 {
         None
     } else {
-        Some((kind_matches as f64) / (kind_paired.len() as f64))
+        Some((kind_matches as f64) / (kind_paired as f64))
     };
 
     let mut ious: Vec<f64> = Vec::new();
-    for name in &matched {
+    for pair in &matched {
         work.tick()?;
-        if let Some(&ref_rect) = reference_rects.get(name)
-            && let Some(act_rect) = rect_of(actual_by_name[name])?
+        if let Some(ref_rect) = pair.reference_rect
+            && let Some(act_rect) = rect_of(pair.actual)?
         {
             ious.push(iou(ref_rect, act_rect));
         }
@@ -963,16 +972,19 @@ pub fn score_fidelity(
     let mut mark_ratios: Vec<f64> = Vec::new();
 
     if let (Some(ref_res), Some(act_res)) = (reference_results, actual_results) {
-        for name in &matched {
+        let reference_counts = marks_by_name(ref_res, work)?;
+        let actual_counts = marks_by_name(act_res, work)?;
+        for pair in &matched {
             work.tick()?;
-            let reference_marks = marks_count(ref_res, name);
-            let actual_marks = marks_count(act_res, name);
+            let name = pair.name.as_str();
+            let reference_marks = reference_counts.get(name).copied().unwrap_or(0);
+            let actual_marks = actual_counts.get(name).copied().unwrap_or(0);
             if reference_marks > 0 {
                 let ratio = ((actual_marks as f64) / (reference_marks as f64)).min(1.0);
                 let rounded_ratio = py_round(ratio, 4)?;
                 let reduced = actual_marks < reference_marks;
                 let item = JVal::Object(vec![
-                    ("visual".to_owned(), JVal::Str(name.clone())),
+                    ("visual".to_owned(), JVal::Str(pair.name.clone())),
                     (
                         "source_mark_count".to_owned(),
                         JVal::Int(reference_marks.to_string()),
@@ -1019,20 +1031,20 @@ pub fn score_fidelity(
     let mut title_pairs = 0usize;
     let mut title_matches = 0usize;
     let mut title_mismatches: Vec<(String, String, String)> = Vec::new();
-    for name in &matched {
+    for pair in &matched {
         work.tick()?;
-        let ref_title_raw = py_text(obj_get(reference_by_name[name], "title"))?;
+        let ref_title_raw = py_text(obj_get(pair.reference, "title"))?;
         if ref_title_raw.is_empty() {
             continue;
         }
         title_pairs += 1;
-        let act_title_raw = py_text(obj_get(actual_by_name[name], "title"))?;
+        let act_title_raw = py_text(obj_get(pair.actual, "title"))?;
         let ref_title = py_render_text(&ref_title_raw);
         let act_title = py_render_text(&act_title_raw);
         if casefold_str(&act_title) == casefold_str(&ref_title) {
             title_matches += 1;
         } else {
-            title_mismatches.push((name.clone(), ref_title_raw, act_title_raw));
+            title_mismatches.push((pair.name.clone(), ref_title_raw, act_title_raw));
         }
     }
     let title_ratio = if title_pairs > 0 {
@@ -1044,18 +1056,18 @@ pub fn score_fidelity(
     let mut color_pairs = 0usize;
     let mut color_matches = 0usize;
     let mut color_mismatches: Vec<JVal> = Vec::new();
-    for name in &matched {
+    for pair in &matched {
         work.tick()?;
-        let Some(ref_role) = color_role(reference_by_name[name])? else {
+        let Some(ref_role) = color_role(pair.reference)? else {
             continue;
         };
         color_pairs += 1;
-        let act_role = color_role(actual_by_name[name])?;
+        let act_role = color_role(pair.actual)?;
         if act_role.as_deref() == Some(ref_role.as_str()) {
             color_matches += 1;
         } else {
             color_mismatches.push(JVal::Object(vec![
-                ("visual".to_owned(), JVal::Str(name.clone())),
+                ("visual".to_owned(), JVal::Str(pair.name.clone())),
                 ("reference".to_owned(), JVal::Str(ref_role)),
                 ("actual".to_owned(), JVal::Str(act_role.unwrap_or_default())),
             ]));
@@ -1074,22 +1086,22 @@ pub fn score_fidelity(
             ("visual".to_owned(), JVal::Str(name.clone())),
         ]));
     }
-    for name in &matched {
+    for pair in &matched {
         work.tick()?;
-        let ref_kind = py_text(obj_get(reference_by_name[name], "kind"))?;
-        let act_kind = py_text(obj_get(actual_by_name[name], "kind"))?;
+        let ref_kind = py_text(obj_get(pair.reference, "kind"))?;
+        let act_kind = py_text(obj_get(pair.actual, "kind"))?;
         if !ref_kind.is_empty() && ref_kind != act_kind {
             p0_breaches.push(JVal::Object(vec![
                 ("type".to_owned(), JVal::Str("kind_mismatch".to_owned())),
-                ("visual".to_owned(), JVal::Str(name.clone())),
+                ("visual".to_owned(), JVal::Str(pair.name.clone())),
                 ("reference".to_owned(), JVal::Str(ref_kind)),
                 ("actual".to_owned(), JVal::Str(act_kind)),
             ]));
         }
-        let Some(&ref_rect) = reference_rects.get(name) else {
+        let Some(ref_rect) = pair.reference_rect else {
             continue;
         };
-        let act_rect = rect_of(actual_by_name[name])?;
+        let act_rect = rect_of(pair.actual)?;
         let visual_iou = match act_rect {
             Some(r) => iou(ref_rect, r),
             None => 0.0,
@@ -1100,7 +1112,7 @@ pub fn score_fidelity(
                     "type".to_owned(),
                     JVal::Str("geometry_iou_below_threshold".to_owned()),
                 ),
-                ("visual".to_owned(), JVal::Str(name.clone())),
+                ("visual".to_owned(), JVal::Str(pair.name.clone())),
                 ("iou".to_owned(), JVal::Float(py_round(visual_iou, 4)?)),
                 (
                     "threshold".to_owned(),
@@ -1146,11 +1158,11 @@ pub fn score_fidelity(
     let mut observations = vec![
         (
             "reference_visuals".to_owned(),
-            JVal::Int(reference_names.len().to_string()),
+            JVal::Int(reference_visuals.len().to_string()),
         ),
         (
             "actual_visuals".to_owned(),
-            JVal::Int(actual_by_name.len().to_string()),
+            JVal::Int(actual_visuals.len().to_string()),
         ),
         (
             "matched_visuals".to_owned(),
@@ -1178,7 +1190,7 @@ pub fn score_fidelity(
         ),
         (
             "kind_paired_visuals".to_owned(),
-            JVal::Int(kind_paired.len().to_string()),
+            JVal::Int(kind_paired.to_string()),
         ),
         (
             "geometry_iou_mean".to_owned(),

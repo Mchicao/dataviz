@@ -1,6 +1,7 @@
 namespace dv.service_migration
 
 priv const REPLACED_SECURITY_NOTE: str = "source security role "
+priv const NO_PAGES: str = "The Power BI file has no report pages that can be read. Only its data model was imported."
 
 @derive(Copy, Eq)
 pub struct PowerBiLimits {
@@ -83,24 +84,65 @@ priv fn report_runtime(compilation: PowerBiCompilation, hydration: PowerBiHydrat
     }
 }
 
-priv fn left_out_notes(metadata: std.json.Value) -> Vec<str> {
+priv fn holds_a_page(node: SourceNode) -> bool {
+    if node.kind == "page" { return true }
+    for child in node.children {
+        if holds_a_page(child) { return true }
+    }
+    false
+}
+
+priv fn left_out_notes(document: SourceAst) -> Vec<str> {
     let kinds: Vec<(str, str, str)> = [
-        ("calculation_groups", "calculation groups", "Measures that use them are unavailable, and slicers or filters on them do not change the other visuals."),
+        ("calculation_groups", "calculation groups", "Measures that apply one of their items are converted when the item can be written into them; the others are unavailable. Slicers or filters on them do not change the other visuals."),
         ("visual_calculations", "visual calculations", "Their visuals show the other fields."),
     ]
     let out: Vec<str> = []
+    if !holds_a_page(document.root) { out.push(NO_PAGES.clone()) }
     for (key, what, effect) in kinds {
-        let names = [name.as_str() ?? "" for name in items_of(metadata, key)]
+        let names = [name.as_str() ?? "" for name in items_of(document.metadata, key)]
         if !names.is_empty() { out.push("Not migrated from Power BI: $what (${listed_names(names)}${and_more(names)}). $effect") }
     }
     out
 }
 
-priv fn import_diagnostics(notes: Vec<str>, left_out: Vec<str>, results: std.json.Value) -> Vec<std.json.Value> {
+priv fn short_title(title: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for letter in title.split("\n")[0].chars() {
+        if count == 60 { break }
+        out.push_char(letter)
+        count += 1
+    }
+    if out.len() < title.len() { "$out…" } else { out }
+}
+
+priv fn visual_places(presentation: std.json.Value) -> std.BTreeMap<str, str> {
+    let places = std.BTreeMap.new<str, str>()
+    for page in items_of(presentation, "pages") {
+        let shown = text_of(page, "display_name")
+        let page_name = if shown.is_empty() { text_of(page, "name") } else { shown }
+        for visual in items_of(page, "visuals") {
+            let named = text_of(visual, "title")
+            let title = if named.is_empty() { text_of(member(visual, "properties"), "pbir_visual_type") } else { named }
+            places.insert(text_of(visual, "visual_id"), "$page_name · ${short_title(title)}")
+        }
+    }
+    places
+}
+
+priv fn located(note: str, places: std.BTreeMap<str, str>) -> str {
+    let id = note.split(": ")[0].clone()
+    if id.len() == note.len() { return note.clone() }
+    let .Some(place) = places.get_cloned(id) else { return note.clone() }
+    "$place${note[id.len()..note.len()]}"
+}
+
+priv fn import_diagnostics(notes: Vec<str>, left_out: Vec<str>, places: std.BTreeMap<str, str>, results: std.json.Value) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
     for note in left_out { out.push(warning("POWER_BI_IMPORT_NOTE", note)) }
     for note in notes {
-        if !note.starts_with(REPLACED_SECURITY_NOTE) { out.push(warning("POWER_BI_IMPORT_NOTE", note)) }
+        if !note.starts_with(REPLACED_SECURITY_NOTE) { out.push(warning("POWER_BI_IMPORT_NOTE", located(note, places))) }
     }
     for found in items_of(results, "diagnostics") { out.push(found.clone()) }
     out
@@ -158,19 +200,19 @@ pub fn handle_powerbi(run: JobRun, limits: PowerBiLimits) -> JobCompletion
     let sources = powerbi_sources(document, secured.model)
     let render_plan = if extension == ".pbix" { with_page_titles(runtime.render_plan, compilation.presentation_ir)? } else { runtime.render_plan.clone() }
     CheckpointWriter.checkpoint(run, step("runtime_results"))?
-    let diagnostics = import_diagnostics(compilation.notes, left_out_notes(document.metadata), results)
+    let diagnostics = import_diagnostics(compilation.notes, left_out_notes(document), visual_places(compilation.presentation_ir), results)
     let diagnostic_count = diagnostics.len()
     let warnings = lasting(diagnostics)
     let credential_scan = imported.import.credential_report.to_value()
     let files: Vec<StagedFile> = [
-        StagedFile { path: "neutral/source_ast.json", content: document.to_json()? },
-        StagedFile { path: "neutral/semantic_model.json", content: sorted_json(secured.model, CONTRACT_JSON)? },
-        StagedFile { path: "neutral/presentation_ir.json", content: sorted_json(compilation.presentation_ir, CONTRACT_JSON)? },
-        StagedFile { path: "neutral/interaction_ir.json", content: sorted_json(compilation.interaction_ir, CONTRACT_JSON)? },
-        StagedFile { path: "neutral/render_plan.json", content: sorted_json(render_plan, ASCII_JSON)? },
-        StagedFile { path: "neutral/runtime_results.json", content: sorted_json(results, ASCII_JSON)? },
-        StagedFile { path: "neutral/migration_diagnostics.json", content: sorted_json(json_list(move diagnostics), ASCII_JSON)? },
-        StagedFile { path: "neutral/security_scan.json", content: sorted_json(credential_scan, ASCII_JSON)? },
+        staged_text("neutral/source_ast.json", document.to_json()?),
+        staged_text("neutral/semantic_model.json", sorted_json(secured.model, CONTRACT_JSON)?),
+        staged_text("neutral/presentation_ir.json", sorted_json(compilation.presentation_ir, CONTRACT_JSON)?),
+        staged_text("neutral/interaction_ir.json", sorted_json(compilation.interaction_ir, CONTRACT_JSON)?),
+        staged_text("neutral/render_plan.json", sorted_json(render_plan, ASCII_JSON)?),
+        staged_text("neutral/runtime_results.json", sorted_json(results, ASCII_JSON)?),
+        staged_text("neutral/migration_diagnostics.json", sorted_json(json_list(move diagnostics), ASCII_JSON)?),
+        staged_text("neutral/security_scan.json", sorted_json(credential_scan, ASCII_JSON)?),
     ]
     let keys = stage_artifacts(job, files)?
     CheckpointWriter.checkpoint(run, staged_step(keys.len()))?
@@ -202,12 +244,26 @@ pub fn handle_powerbi(run: JobRun, limits: PowerBiLimits) -> JobCompletion
 }
 
 test "calculations that were left out are named" {
-    assert left_out_notes(empty_object()).is_empty()
-    let found = left_out_notes(parse_json(r#"{"calculation_groups":["Time"],"visual_calculations":["Moving average"]}"#)?)
-    assert found == [
-        "Not migrated from Power BI: calculation groups (Time). Measures that use them are unavailable, and slicers or filters on them do not change the other visuals.",
+    let document = SourceAst { origin_kind: POWER_BI, root: SourceNode.power_bi("n", "document", "pbix", "r"), provenance: .None, metadata: empty_object() }
+    assert left_out_notes(document) == [NO_PAGES]
+    document.root.children.push(SourceNode.power_bi("p", "page", "page", "p"))
+    assert left_out_notes(document).is_empty()
+    document.metadata = parse_json(r#"{"calculation_groups":["Time"],"visual_calculations":["Moving average"]}"#)?
+    assert left_out_notes(document) == [
+        "Not migrated from Power BI: calculation groups (Time). Measures that apply one of their items are converted when the item can be written into them; the others are unavailable. Slicers or filters on them do not change the other visuals.",
         "Not migrated from Power BI: visual calculations (Moving average). Their visuals show the other fields.",
     ]
+}
+
+test "notes name the page and the visual" {
+    let presentation = parse_json(r#"{"pages":[{"page_id":"p1","name":"p1","display_name":"Overview","visuals":[{"visual_id":"p1::a","title":"Sales"},{"visual_id":"p1::b","title":"","properties":{"pbir_visual_type":"pivotTable"}}]}]}"#)?
+    let places = visual_places(presentation)
+    for (note, shown) in [
+        ("p1::a: lost: here", "Overview · Sales: lost: here"),
+        ("p1::b: lost", "Overview · pivotTable: lost"),
+        ("measure 'X': lost", "measure 'X': lost"),
+        ("p1::a", "p1::a"),
+    ] { assert located(note, places) == shown }
 }
 
 test "page titles extend the plan metadata" {

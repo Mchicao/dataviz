@@ -25,6 +25,17 @@ fn fail<T>(status: u16, code: &str, message: &str) -> ServiceResult<T> {
     Err(ServiceError::new(message, status, code))
 }
 
+fn concerning(entity: &str, problem: ServiceError) -> ServiceError {
+    if !problem.code.starts_with("EXTERNAL_SOURCE_") {
+        return problem;
+    }
+    ServiceError {
+        message: entity.to_owned(),
+        correlation_id: String::new(),
+        ..problem
+    }
+}
+
 pub struct SourceNetwork {
     private: BTreeSet<String>,
     plaintext: BTreeSet<String>,
@@ -97,7 +108,7 @@ struct LoadedMarker {
     tenant: String,
     project: String,
     principal: String,
-    rows: BTreeMap<String, usize>,
+    entities: BTreeSet<String>,
 }
 
 #[async_trait]
@@ -111,12 +122,11 @@ impl ImportFinalizer for LoadedMarker {
         if source_rows.is_none() {
             return Ok(());
         }
-        for (entity, rows) in &self.rows {
-            let rows = i64::try_from(*rows).map_err(ServiceError::internal)?;
+        for entity in &self.entities {
             tx.execute(
-                "UPDATE external_sources SET loaded_at=now(),loaded_rows=$4,loaded_by=$5
+                "UPDATE external_sources SET loaded_at=now(),loaded_by=$4
                    WHERE tenant_id=$1 AND project_id=$2 AND entity=$3",
-                &[&self.tenant, &self.project, entity, &rows, &self.principal],
+                &[&self.tenant, &self.project, entity, &self.principal],
             )
             .await?;
         }
@@ -284,6 +294,12 @@ impl ExternalSourceService for ExternalSourcesAdapter {
             .await
     }
 
+    async fn review_count(&self, p: &Principal, project: &str) -> ServiceResult<i64> {
+        self.store
+            .migration_review_count(&p.tenant_id, &p.id, project)
+            .await
+    }
+
     async fn advice(&self, p: &Principal, project: &str) -> ServiceResult<Vec<Value>> {
         let head = self
             .store
@@ -367,8 +383,15 @@ impl ExternalSourceService for ExternalSourcesAdapter {
         let mut skipped = BTreeMap::new();
         for entity in &entities {
             let source = sources.remove(entity).ok_or_else(|| unknown(entity))?;
-            let credentials = self.credentials(p, project, &source.server).await?;
-            let endpoint = self.network.endpoint(&source.server).await?;
+            let credentials = self
+                .credentials(p, project, &source.server)
+                .await
+                .map_err(|problem| concerning(entity, problem))?;
+            let endpoint = self
+                .network
+                .endpoint(&source.server)
+                .await
+                .map_err(|problem| concerning(entity, problem))?;
             limits.max_time = self.limits.max_time.saturating_sub(started.elapsed());
             if limits.max_time.is_zero() {
                 return fail(
@@ -388,7 +411,8 @@ impl ExternalSourceService for ExternalSourcesAdapter {
                 &limits,
                 guard.as_ref(),
             )
-            .await?;
+            .await
+            .map_err(|problem| concerning(entity, problem))?;
             let bytes: usize = loaded
                 .table
                 .batches
@@ -422,8 +446,9 @@ impl ExternalSourceService for ExternalSourcesAdapter {
                         tenant: p.tenant_id.clone(),
                         project: project.to_owned(),
                         principal: p.id.clone(),
-                        rows: rows.clone(),
+                        entities,
                     })),
+                    scheduled: false,
                 },
                 tables,
             )
@@ -462,6 +487,21 @@ mod tests {
             database: "shop".into(),
             username: String::new(),
         }
+    }
+
+    #[test]
+    fn a_failed_load_names_its_table_and_nothing_else() {
+        let refused = ServiceError::new("db.internal said no", 422, "EXTERNAL_SOURCE_CHANGED");
+        let named = concerning("Sales", refused);
+        assert_eq!(
+            (named.status, named.code.as_str()),
+            (422, "EXTERNAL_SOURCE_CHANGED")
+        );
+        assert_eq!(named.message, "Sales");
+        assert!(named.correlation_id.is_empty());
+        let denied = concerning("Sales", ServiceError::access_denied());
+        assert!(!denied.message.contains("Sales"));
+        assert!(!denied.correlation_id.is_empty());
     }
 
     #[tokio::test]

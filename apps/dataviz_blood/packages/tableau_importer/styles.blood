@@ -1,0 +1,586 @@
+namespace dv.tableau_importer
+
+priv const MAX_STYLED_RUNS: u64 = 512
+priv const MAX_PALETTE_COLORS: u64 = 64
+priv const MAX_COLORED_MEMBERS: u64 = 512
+priv const MAX_FONT_BYTES: u64 = 128
+priv const MAX_POINTS: f64 = 400.0
+
+priv const STYLE_SECTIONS: [str; 7] = ["all", "worksheet", "dashboard", "dash_title", "dash_text", "title", "cell"]
+
+priv fn is_hex_text(text: str, size: u64) -> bool {
+    if text.len() != size || !text.starts_with("#") { return false }
+    for i in 1..size {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn hex_color(raw: str) -> Option<str> {
+    let color = std.text.ascii_upper_str(dv.tableau_parser.trim(raw))
+    if is_hex_text(color, 7) { return .Some(color) }
+    if !is_hex_text(color, 9) || color.ends_with("00") { return .None }
+    .Some(color[0..7].clone())
+}
+
+priv fn surface_color(raw: str) -> Option<str> {
+    let color = std.text.ascii_upper_str(dv.tableau_parser.trim(raw))
+    if color == "TRANSPARENT" { return .Some("transparent") }
+    if is_hex_text(color, 7) { return .Some(color) }
+    if !is_hex_text(color, 9) { return .None }
+    if color.ends_with("00") { return .Some("transparent") }
+    if color.ends_with("FF") { return .Some(color[0..7].clone()) }
+    .Some(color)
+}
+
+priv fn bounded_number(raw: str, least: f64) -> Option<f64> {
+    let .Some(value) = rust_float(dv.tableau_parser.trim(raw)) else { return .None }
+    if value >= least && value <= MAX_POINTS { .Some(value) } else { .None }
+}
+
+priv fn style_word(raw: str) -> str { std.text.ascii_lower_str(dv.tableau_parser.trim(raw)) }
+
+priv fn switch_json(raw: str, on: str, off: str) -> Option<std.json.Value> {
+    let word = style_word(raw)
+    if word == on { return .Some(bool_json(true)) }
+    if word == off { return .Some(bool_json(false)) }
+    .None
+}
+
+priv fn color_json(color: Option<str>) -> Option<std.json.Value> {
+    let .Some(value) = color else { return .None }
+    .Some(text_json(value))
+}
+
+priv fn points_json(raw: str) -> Option<std.json.Value> {
+    let .Some(size) = bounded_number(raw, 1.0) else { return .None }
+    .Some(dv.tableau_parser.float_json(size))
+}
+
+priv fn font_json(raw: str) -> Option<std.json.Value> {
+    let name = dv.tableau_parser.trim(raw)
+    if name.is_empty() || name.len() > MAX_FONT_BYTES { return .None }
+    .Some(text_json(name))
+}
+
+priv fn align_json(raw: str) -> Option<std.json.Value> {
+    match style_word(raw) {
+        "0" | "left" => .Some(text_json("left")),
+        "1" | "center" => .Some(text_json("center")),
+        "2" | "right" => .Some(text_json("right")),
+        _ => .None,
+    }
+}
+
+priv fn put_known(mut out: Attributes, key: str, value: Option<std.json.Value>) {
+    if value is .Some(found) { put(mut out, key, found.clone()) }
+}
+
+priv fn read_spacing(d: dv.tableau_parser.xml.Document, style: u64, name: str) -> Option<std.json.Value> {
+    let sides: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    let names: Vec<str> = ["${name}-top", "${name}-right", "${name}-bottom", "${name}-left"]
+    for format in elements(d, style, "format") {
+        let key = attribute(d, format, "attr")
+        let .Some(value) = bounded_number(attribute(d, format, "value"), 0.0) else { continue }
+        for i in 0..names.len() {
+            if key == name || key == names[i] { sides[i] = value }
+        }
+    }
+    if sides[0] + sides[1] + sides[2] + sides[3] == 0.0 { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..sides.len() { out.push(dv.tableau_parser.float_json(sides[i])) }
+    .Some(list_json(move out))
+}
+
+priv fn zone_style(d: dv.tableau_parser.xml.Document, zone: u64) -> Option<std.json.Value> {
+    let .Some(node) = child(d, zone, "zone-style") else { return .None }
+    let out = attributes()
+    let is_bordered = false
+    let border_width: Option<f64> = .None
+    let border_color: Option<str> = .None
+    for format in elements(d, node, "format") {
+        let key = attribute(d, format, "attr")
+        let raw = attribute(d, format, "value")
+        if key == "background-color" {
+            put_known(mut out, "background_color", color_json(surface_color(raw)))
+        } else if key == "border-style" {
+            let kind = dv.tableau_parser.trim(raw)
+            is_bordered = !kind.is_empty() && kind != "none"
+        } else if key == "border-width" {
+            border_width = bounded_number(raw, 0.0)
+        } else if key == "border-color" {
+            border_color = hex_color(raw)
+        }
+    }
+    if is_bordered && border_width is .Some(width) && width > 0.0 {
+        put(mut out, "border_width_px", dv.tableau_parser.float_json(width))
+        put_known(mut out, "border_color", color_json(border_color))
+    }
+    put_known(mut out, "padding", read_spacing(d, node, "padding"))
+    put_known(mut out, "margin", read_spacing(d, node, "margin"))
+    if out.keys.len() > 0 { .Some(object(move out)) } else { .None }
+}
+
+priv struct StyledRun {
+    text: str
+    style: Attributes
+    signature: str
+}
+
+priv fn run_style(d: dv.tableau_parser.xml.Document, run: u64) -> Attributes {
+    let out = attributes()
+    put_known(mut out, "font_family", font_json(attribute(d, run, "fontname")))
+    put_known(mut out, "font_size_pt", points_json(attribute(d, run, "fontsize")))
+    put_known(mut out, "bold", switch_json(attribute(d, run, "bold"), "true", "false"))
+    put_known(mut out, "italic", switch_json(attribute(d, run, "italic"), "true", "false"))
+    put_known(mut out, "underline", switch_json(attribute(d, run, "underline"), "true", "false"))
+    put_known(mut out, "color", color_json(hex_color(attribute(d, run, "fontcolor"))))
+    put_known(mut out, "align", align_json(attribute(d, run, "fontalignment")))
+    out
+}
+
+priv fn style_signature(style: Attributes) -> str {
+    let out = ""
+    for i in 0..style.keys.len() {
+        out.push(style.keys[i])
+        out.push(style.values[i].encode())
+    }
+    out
+}
+
+priv fn formatted_runs(d: dv.tableau_parser.xml.Document, formatted: u64) -> Vec<std.json.Value> {
+    let runs: Vec<StyledRun> = []
+    let total: u64 = 0
+    for i in formatted..d.subtree_end(formatted) {
+        if !d.is_element(i) || !d.has_local_name(i, "run") { continue }
+        if runs.len() >= MAX_STYLED_RUNS { break }
+        let raw = d.leading_text(i)
+        let body = raw[marker_length(raw)..].clone().replace("\r\n", "\n").replace("\r", "\n").replace("\u{fffc}", "")
+        total += body.len()
+        if total > MAX_SCALAR_BYTES { break }
+        let style = run_style(d, i)
+        let signature = style_signature(style)
+        if body.is_empty() && signature.is_empty() { continue }
+        if !runs.is_empty() && runs[runs.len() - 1].signature == signature {
+            let last = runs.len() - 1
+            runs[last].text.push(body)
+        } else {
+            runs.push(StyledRun { text: body, style: move style, signature })
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for run in move runs {
+        let styled = run.style
+        put(mut styled, "text", text_json(run.text))
+        out.push(object(move styled))
+    }
+    out
+}
+
+priv fn expand_mark(body: str, mark: str, name: str, mut left: u64) -> str {
+    let parts = body.split(mark)
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 && left > 0 {
+            out.push(name)
+            left -= 1
+        } else if i > 0 {
+            out.push(mark)
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn expanded_runs(runs: Vec<std.json.Value>, sheet: str, page: str) -> Vec<std.json.Value> {
+    let sheets_left = MAX_LAYERS
+    let pages_left = MAX_LAYERS
+    let out: Vec<std.json.Value> = []
+    for run in runs {
+        let expanded = attributes()
+        if run is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys.get(i) == "text" {
+                    let body = expand_mark(values.get(i).as_str() ?? "", "<Sheet Name>", sheet, mut sheets_left)
+                    put(mut expanded, "text", text_json(expand_mark(body, "<Page Name>", page, mut pages_left)))
+                } else {
+                    put(mut expanded, keys.get(i), values.get(i).clone())
+                }
+            }
+        }
+        out.push(object(move expanded))
+    }
+    out
+}
+
+priv fn is_blank_run(run: std.json.Value) -> bool {
+    let .Some(body) = run.get_view("text") else { return true }
+    dv.tableau_parser.trim(body.as_str() ?? "").is_empty()
+}
+
+priv fn sheet_title_runs(d: dv.tableau_parser.xml.Document, sheet: u64, name: str) -> Vec<std.json.Value> {
+    for i in sheet..d.subtree_end(sheet) {
+        if !d.is_element(i) || !d.has_local_name(i, "title") { continue }
+        let .Some(formatted) = child(d, i, "formatted-text") else { continue }
+        let runs = formatted_runs(d, formatted)
+        for run in runs {
+            if !is_blank_run(run) { return expanded_runs(runs, name, page_pill(d, sheet)) }
+        }
+    }
+    []
+}
+
+priv fn dashboard_title_runs(d: dv.tableau_parser.xml.Document, dashboard: u64, name: str) -> Vec<std.json.Value> {
+    let .Some(options) = child(d, dashboard, "layout-options") else { return [] }
+    let .Some(title) = child(d, options, "title") else { return [] }
+    let .Some(formatted) = child(d, title, "formatted-text") else { return [] }
+    expanded_runs(formatted_runs(d, formatted), name, "")
+}
+
+priv fn is_scoped(d: dv.tableau_parser.xml.Document, format: u64) -> bool {
+    for i in 0..d.attribute_count(format) {
+        let name = d.attribute_name(format, i).to_owned()
+        if name != "attr" && name != "value" { return true }
+    }
+    false
+}
+
+priv fn add_formats(d: dv.tableau_parser.xml.Document, rule: u64, mut out: Attributes) {
+    for format in elements(d, rule, "format") {
+        if is_scoped(d, format) { continue }
+        let raw = attribute(d, format, "value")
+        match attribute(d, format, "attr") {
+            "background-color" => put_known(mut out, "background_color", color_json(surface_color(raw))),
+            "color" => put_known(mut out, "text_color", color_json(hex_color(raw))),
+            "font-family" => put_known(mut out, "font_family", font_json(raw)),
+            "font-size" => put_known(mut out, "font_size_pt", points_json(raw)),
+            "font-weight" => put_known(mut out, "bold", switch_json(raw, "bold", "normal")),
+            "font-style" => put_known(mut out, "italic", switch_json(raw, "italic", "normal")),
+            "text-decoration" => put_known(mut out, "underline", switch_json(raw, "underline", "none")),
+            "text-align" => put_known(mut out, "text_align", align_json(raw)),
+            _ => {}
+        }
+    }
+}
+
+priv fn palette_colors(d: dv.tableau_parser.xml.Document, palette: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for color in elements(d, palette, "color") {
+        if out.len() >= MAX_PALETTE_COLORS { break }
+        if hex_color(d.leading_text(color)) is .Some(found) { out.push(found.clone()) }
+    }
+    out
+}
+
+priv fn colored_member(raw: str) -> str {
+    let member = dv.tableau_parser.trim(raw)
+    if member == "%null%" { return "" }
+    if member.len() < 2 || !member.starts_with("\"") || !member.ends_with("\"") { return member }
+    member[1..member.len() - 1].clone().replace("\\\"", "\"").replace("\"\"", "\"")
+}
+
+priv fn colored_members(d: dv.tableau_parser.xml.Document, encoding: u64) -> Attributes {
+    let out = attributes()
+    for map in elements(d, encoding, "map") {
+        let .Some(color) = hex_color(attribute(d, map, "to")) else { continue }
+        for bucket in elements(d, map, "bucket") {
+            if out.keys.len() >= MAX_COLORED_MEMBERS { break }
+            let member = colored_member(d.leading_text(bucket))
+            if !member.is_empty() && position(out, member).is_none() { put(mut out, member, text_json(color)) }
+        }
+    }
+    out
+}
+
+priv fn color_encodings(d: dv.tableau_parser.xml.Document, style: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for rule in elements(d, style, "style-rule") {
+        if attribute(d, rule, "element") != "mark" { continue }
+        for encoding in elements(d, rule, "encoding") {
+            let field = dv.tableau_parser.trim(attribute(d, encoding, "field"))
+            if attribute(d, encoding, "attr") != "color" || field.is_empty() { continue }
+            let palette = dv.tableau_parser.trim(attribute(d, encoding, "palette"))
+            let members = colored_members(d, encoding)
+            let colors: Vec<str> = []
+            if child(d, encoding, "color-palette") is .Some(listed) { colors = palette_colors(d, listed) }
+            if members.keys.len() == 0 && colors.is_empty() && palette.is_empty() { continue }
+            let item = attributes()
+            put(mut item, "field", text_json(field))
+            put(mut item, "type", text_json(dv.tableau_parser.trim(attribute(d, encoding, "type"))))
+            if !palette.is_empty() { put(mut item, "palette", text_json(palette)) }
+            if members.keys.len() > 0 { put(mut item, "map", object(move members)) }
+            if !colors.is_empty() { put(mut item, "colors", texts_json(colors)) }
+            out.push(object(move item))
+        }
+    }
+    out
+}
+
+priv fn axis_ranges(d: dv.tableau_parser.xml.Document, style: u64, field: str, mut axis: Attributes) {
+    for rule in elements(d, style, "style-rule") {
+        if attribute(d, rule, "element") != "axis" { continue }
+        for encoding in elements(d, rule, "encoding") {
+            let side = attribute(d, encoding, "class")
+            if attribute(d, encoding, "attr") != "space" || (!side.is_empty() && side != "0") || dv.tableau_parser.trim(attribute(d, encoding, "field")) != field { continue }
+            if style_word(attribute(d, encoding, "include-zero")) == "false" { put(mut axis, "include_zero", bool_json(false)) }
+            if attribute(d, encoding, "range-type") == "independent" { put(mut axis, "independent", bool_json(true)) }
+            if attribute(d, encoding, "range-type") != "fixed" { continue }
+            for (key, name) in [("start", "min"), ("end", "max")] {
+                let limit = (try finite_number(dv.tableau_parser.trim(attribute(d, encoding, name)))).ok()
+                if limit is .Some(number) { put(mut axis, key, dv.tableau_parser.float_json(number)) }
+            }
+        }
+    }
+}
+
+priv fn special_switch(d: dv.tableau_parser.xml.Document, rule: u64, field: str, name: str) -> str {
+    for format in elements(d, rule, "format") {
+        if attribute(d, format, "attr") != name || dv.tableau_parser.trim(attribute(d, format, "field")) != field { continue }
+        let word = style_word(attribute(d, format, "value"))
+        if word == "true" || word == "false" { return word }
+    }
+    ""
+}
+
+priv fn missing_values(d: dv.tableau_parser.xml.Document, style: u64, field: str) -> str {
+    let missing = ""
+    for rule in elements(d, style, "style-rule") {
+        if attribute(d, rule, "element") != "table" { continue }
+        let omitted = special_switch(d, rule, field, "omit-on-special")
+        if omitted.is_empty() { continue }
+        missing = if omitted == "false" { "zero" }
+            else if special_switch(d, rule, field, "break-on-special") == "false" { "connect" }
+            else if special_switch(d, rule, field, "show-null-value-warning") == "false" { "break" }
+            else { "count" }
+    }
+    missing
+}
+
+priv fn axis_number_formats(d: dv.tableau_parser.xml.Document, style: u64) -> Attributes {
+    let out = attributes()
+    for rule in elements(d, style, "style-rule") {
+        if attribute(d, rule, "element") != "label" { continue }
+        for format in elements(d, rule, "format") {
+            let field = dv.tableau_parser.trim(attribute(d, format, "field"))
+            let side = attribute(d, format, "class")
+            if attribute(d, format, "attr") != "text-format" || field.is_empty() || (!side.is_empty() && side != "0") { continue }
+            put(mut out, field, text_json(attribute(d, format, "value")))
+        }
+    }
+    out
+}
+
+priv fn axis_style(d: dv.tableau_parser.xml.Document, style: u64) -> Attributes {
+    let displays = attributes()
+    let titles = attributes()
+    let directions = attributes()
+    let seconds = attributes()
+    let fields: Vec<str> = []
+    for rule in elements(d, style, "style-rule") {
+        if attribute(d, rule, "element") != "axis" { continue }
+        for encoding in elements(d, rule, "encoding") {
+            let field = dv.tableau_parser.trim(attribute(d, encoding, "field"))
+            if attribute(d, encoding, "attr") != "space" || field.is_empty() { continue }
+            if !fields.contains(field) { fields.push(field.clone()) }
+            if style_word(attribute(d, encoding, "reverse")) != "true" { continue }
+            let side = attribute(d, encoding, "class")
+            let scope = attribute(d, encoding, "scope")
+            if !side.is_empty() && side != "0" {
+                put(mut seconds, field, bool_json(true))
+            } else if position(directions, field) is .Some(at) && directions.values[at].as_str() != .Some(scope.clone()) {
+                put(mut directions, field, text_json(""))
+            } else {
+                put(mut directions, field, text_json(scope))
+            }
+        }
+        for format in elements(d, rule, "format") {
+            let field = dv.tableau_parser.trim(attribute(d, format, "field"))
+            let side = attribute(d, format, "class")
+            if field.is_empty() || (!side.is_empty() && side != "0") { continue }
+            let kind = attribute(d, format, "attr")
+            let raw = attribute(d, format, "value")
+            if kind == "display" { put_known(mut displays, field, switch_json(raw, "true", "false")) }
+            if kind == "title" { put(mut titles, field, text_json(raw)) }
+            let is_read = position(displays, field).is_some() || position(titles, field).is_some()
+            if is_read && !fields.contains(field) { fields.push(field) }
+        }
+    }
+    for rule in elements(d, style, "style-rule") {
+        if attribute(d, rule, "element") != "table" { continue }
+        for format in elements(d, rule, "format") {
+            let field = dv.tableau_parser.trim(attribute(d, format, "field"))
+            if attribute(d, format, "attr") == "omit-on-special" && !field.is_empty() && !fields.contains(field) { fields.push(field) }
+        }
+    }
+    let numbers = axis_number_formats(d, style)
+    for i in 0..numbers.keys.len() { if !fields.contains(numbers.keys[i]) { fields.push(numbers.keys[i].clone()) } }
+    let out = attributes()
+    for field in fields {
+        let axis = attributes()
+        if position(displays, field) is .Some(at) { put(mut axis, "show", displays.values[at].clone()) }
+        if position(titles, field) is .Some(at) { put(mut axis, "title", titles.values[at].clone()) }
+        if position(directions, field) is .Some(at) { put(mut axis, "reversed", directions.values[at].clone()) }
+        if position(seconds, field).is_some() { put(mut axis, "reversed_second", bool_json(true)) }
+        axis_ranges(d, style, field, mut axis)
+        let missing = missing_values(d, style, field)
+        if !missing.is_empty() { put(mut axis, "missing", text_json(missing)) }
+        if position(numbers, field) is .Some(at) { put(mut axis, "format", numbers.values[at].clone()) }
+        if axis.keys.len() > 0 { put(mut out, field, object(move axis)) }
+    }
+    out
+}
+
+priv fn mark_formats(d: dv.tableau_parser.xml.Document, style: u64, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for rule in elements(d, style, "style-rule") {
+        if attribute(d, rule, "element") != "mark" { continue }
+        for format in elements(d, rule, "format") {
+            if attribute(d, format, "attr") == name { out.push(attribute(d, format, "value")) }
+        }
+    }
+    out
+}
+
+priv fn mark_color(d: dv.tableau_parser.xml.Document, style: u64) -> Option<str> {
+    for raw in mark_formats(d, style, "mark-color") {
+        if hex_color(raw) is .Some(color) { return .Some(color.clone()) }
+    }
+    .None
+}
+
+priv fn line_interpolation(d: dv.tableau_parser.xml.Document, style: u64) -> str {
+    for raw in mark_formats(d, style, "line-interpolation") {
+        let shape = style_word(raw)
+        if !shape.is_empty() { return shape }
+    }
+    ""
+}
+
+priv fn style_section(element: str) -> str {
+    match element {
+        "table" => "worksheet",
+        "dash-title" => "dash_title",
+        "dash-text" => "dash_text",
+        _ => element.clone(),
+    }
+}
+
+priv fn style_rules(d: dv.tableau_parser.xml.Document, style: u64) -> Attributes {
+    let out = attributes()
+    for name in STYLE_SECTIONS {
+        let section = attributes()
+        for rule in elements(d, style, "style-rule") {
+            if style_section(attribute(d, rule, "element")) == name { add_formats(d, rule, mut section) }
+        }
+        if section.keys.len() > 0 { put(mut out, name, object(move section)) }
+    }
+    let axis = axis_style(d, style)
+    if axis.keys.len() > 0 { put(mut out, "axis", object(move axis)) }
+    put_known(mut out, "mark_color", color_json(mark_color(d, style)))
+    let encodings = color_encodings(d, style)
+    if !encodings.is_empty() { put(mut out, "color_encodings", list_json(move encodings)) }
+    out
+}
+
+priv fn styles_under(d: dv.tableau_parser.xml.Document, node: u64) -> Attributes {
+    let .Some(style) = child(d, node, "style") else { return attributes() }
+    style_rules(d, style)
+}
+
+priv fn pane_axis(d: dv.tableau_parser.xml.Document, pane: u64) -> str {
+    let axis = dv.tableau_parser.trim(attribute(d, pane, "y-axis-name"))
+    if axis.is_empty() { dv.tableau_parser.trim(attribute(d, pane, "x-axis-name")) } else { axis }
+}
+
+priv fn drawn_panes(d: dv.tableau_parser.xml.Document, panes: u64) -> Vec<u64> {
+    let has_axes = false
+    for pane in elements(d, panes, "pane") { if !pane_axis(d, pane).is_empty() { has_axes = true } }
+    let out: Vec<u64> = []
+    for pane in elements(d, panes, "pane") { if pane_axis(d, pane).is_empty() != has_axes { out.push(pane) } }
+    out
+}
+
+priv fn mark_labels(d: dv.tableau_parser.xml.Document, panes: u64) -> str {
+    let labelled: u64 = 0
+    let drawn = drawn_panes(d, panes)
+    for pane in drawn {
+        let .Some(style) = child(d, pane, "style") else { continue }
+        for raw in mark_formats(d, style, "mark-labels-show") {
+            if style_word(raw) == "true" {
+                labelled += 1
+                break
+            }
+        }
+    }
+    if labelled == 0 { "" } else if labelled == drawn.len() { "all" } else { "some" }
+}
+
+priv fn line_type(d: dv.tableau_parser.xml.Document, panes: u64, shared: str) -> str {
+    let shapes: Vec<str> = []
+    for pane in drawn_panes(d, panes) {
+        let mark = if child(d, pane, "mark") is .Some(node) { std.text.ascii_lower_str(attribute(d, node, "class")) } else { "" }
+        let is_automatic = mark.is_empty() || mark == "automatic"
+        if !is_automatic && mark != "line" && mark != "area" { continue }
+        let shape = if child(d, pane, "style") is .Some(style) { line_interpolation(d, style) } else { "" }
+        if shape.is_empty() { shape = shared.clone() }
+        if shape.is_empty() && !is_automatic { shape = "linear" }
+        if !shape.is_empty() && !shapes.contains(shape) { shapes.push(shape) }
+    }
+    if shapes.len() > 1 { return "mixed" }
+    if shapes.is_empty() || shapes[0] == "linear" { "" } else { shapes[0].clone() }
+}
+
+priv fn sheet_style(d: dv.tableau_parser.xml.Document, table: u64) -> Attributes {
+    let out = styles_under(d, table)
+    let shared = if child(d, table, "style") is .Some(style) { line_interpolation(d, style) } else { "" }
+    let .Some(panes) = child(d, table, "panes") else { return out }
+    let shape = line_type(d, panes, shared)
+    if !shape.is_empty() { put(mut out, "line_interpolation", text_json(shape)) }
+    let labels = mark_labels(d, panes)
+    if !labels.is_empty() { put(mut out, "mark_labels", text_json(labels)) }
+    let colors = attributes()
+    for pane in elements(d, panes, "pane") {
+        let .Some(style) = child(d, pane, "style") else { continue }
+        let .Some(color) = mark_color(d, style) else { continue }
+        let axis = pane_axis(d, pane)
+        if axis.is_empty() { put(mut out, "mark_color", text_json(color)) } else { put(mut colors, axis, text_json(color)) }
+    }
+    if colors.keys.len() > 0 { put(mut out, "pane_colors", object(move colors)) }
+    out
+}
+
+priv fn root_background(d: dv.tableau_parser.xml.Document, dashboard: u64) -> Option<std.json.Value> {
+    let .Some(zones) = child(d, dashboard, "zones") else { return .None }
+    let roots = elements(d, zones, "zone")
+    if roots.is_empty() { return .None }
+    let .Some(style) = zone_style(d, roots[0]) else { return .None }
+    let .Some(color) = style.get_view("background_color") else { return .None }
+    .Some(text_json(color.as_str() ?? ""))
+}
+
+priv fn dashboard_style(d: dv.tableau_parser.xml.Document, dashboard: u64) -> Attributes {
+    let out = styles_under(d, dashboard)
+    let section = attributes()
+    put_known(mut section, "background_color", root_background(d, dashboard))
+    if child(d, dashboard, "style") is .Some(style) {
+        for rule in elements(d, style, "style-rule") {
+            if attribute(d, rule, "element") == "dashboard" { add_formats(d, rule, mut section) }
+        }
+    }
+    if section.keys.len() > 0 { put(mut out, "dashboard", object(move section)) }
+    out
+}
+
+priv fn named_palettes(d: dv.tableau_parser.xml.Document, preferences: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for palette in elements(d, preferences, "color-palette") {
+        let name = dv.tableau_parser.trim(attribute(d, palette, "name"))
+        let colors = palette_colors(d, palette)
+        if name.is_empty() || colors.is_empty() { continue }
+        let entry = attributes()
+        put(mut entry, "name", text_json(name))
+        put(mut entry, "colors", texts_json(colors))
+        out.push(object(move entry))
+    }
+    out
+}

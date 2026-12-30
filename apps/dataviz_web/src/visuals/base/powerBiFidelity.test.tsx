@@ -128,8 +128,58 @@ describe('small multiples and combined charts', () => {
   });
 
   it('names both fields of a waterfall step', () => {
-    const container = draw('waterfall', { series: ['field:Segment', ['Government', 'Enterprise']], x_axis: ['field:Year', [2026, 2025]], y_axis: ['measure:Profit', [8, 1]] });
+    const container = draw('waterfall', { series: ['field:Segment', ['Government', 'Enterprise']], x_axis: ['field:Year', [2026, 2026]], y_axis: ['measure:Profit', [8, 1]] });
     expect(titles(container, '[data-waterfall-sign]')[0]).toContain('Government · 2026: 8');
+  });
+
+  describe('waterfall with a breakdown', () => {
+    const roles = {
+      series: ['field:Segment', ['A', 'B', 'C', 'A', 'B', 'C']], x_axis: ['field:Year', [2025, 2025, 2025, 2026, 2026, 2026]],
+      y_axis: ['measure:Profit', [10, 20, 5, 13, 12, 5]],
+    } satisfies Record<string, [string, Scalar[]]>;
+    const steps = (container: HTMLElement) => titles(container, '[data-waterfall-step]').map(String);
+
+    it('shows what each part adds between two consecutive categories, increases first', () => {
+      const container = draw('waterfall', roles);
+      expect(steps(container)).toEqual(['2025: 35', 'A · 2025 → 2026: 3 (running total 38)', 'B · 2025 → 2026: -8 (running total 30)', '2026: 30']);
+      const bars = [...container.querySelectorAll('[data-waterfall-step]')].map((bar) => ['y', 'height'].map((name) => Number(bar.getAttribute(name))));
+      expect(bars[0][0] + bars[0][1]).toBeCloseTo(bars[3][0] + bars[3][1]);
+      expect(bars[1][0] + bars[1][1]).toBeCloseTo(bars[0][0]);
+      expect(bars[2][0]).toBeCloseTo(bars[1][0]);
+      expect(bars[2][0] + bars[2][1]).toBeCloseTo(bars[3][0]);
+      expect([...container.querySelectorAll('[data-axis-label]')].map((label) => label.textContent)).toEqual(['2025', 'A', 'B', '2026']);
+      expect(container.querySelector('[data-waterfall-total]')).toBeNull();
+    });
+
+    it('counts a part that is missing on one side and joins the smallest changes', () => {
+      const names = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
+      const container = draw('waterfall', {
+        series: ['field:Segment', ['A', ...names]], x_axis: ['field:Year', [2025, ...names.map(() => 2026)]], y_axis: ['measure:Profit', [70, 0, 60, 50, 40, 30, 20, 10]],
+      });
+      expect(steps(container).map((text) => text.split(' (')[0])).toEqual([
+        '2025: 70', 'B · 2025 → 2026: 60', 'C · 2025 → 2026: 50', 'D · 2025 → 2026: 40', 'E · 2025 → 2026: 30', 'A · 2025 → 2026: -70', 'Other · 2025 → 2026: 30', '2026: 210',
+      ]);
+    });
+
+    it('orders the categories by their total when the chart is sorted by its value', () => {
+      const value = { kind: 'measure_ref', name: 'Profit' };
+      const query = { select: [{ alias: 'Profit', expression: value }], sort_by: [{ direction: 'asc', expression: value }] };
+      expect(steps(draw('waterfall', roles, { query } as Partial<VisualSpec>)).filter((text) => !text.includes('→'))).toEqual(['2026: 30', '2025: 35']);
+    });
+
+    it('selects a category from its total and a part from its change', () => {
+      const select = vi.fn();
+      const container = draw('waterfall', roles, {}, select);
+      const marks = [...container.querySelectorAll('[role="button"]')];
+      expect(marks).toHaveLength(4);
+      fireEvent.click(marks[3]);
+      fireEvent.click(marks[1]);
+      expect(select.mock.calls.map(([, ref, value]) => [ref, value])).toEqual([['field:Year', 2026], ['field:Segment', 'A']]);
+    });
+
+    it('does not add up a value that cannot be added', () => {
+      expect(draw('waterfall', roles, { query: { select: [{ alias: 'Profit', expression: { kind: 'agg', name: 'avg' } }] } } as Partial<VisualSpec>).querySelector('.dv-not-addable')).not.toBeNull();
+    });
   });
 });
 

@@ -48,7 +48,63 @@ priv fn is_unrelated(
     !dv.render_plan.filters_sources(reach, origin, destination)
 }
 
+priv fn note_caption(mut captions: std.BTreeMap<str, str>, name: str, item: std.json.Value) {
+    let label = dv.semantic_authoring.readable_label(item)
+    if label != dv.semantic_authoring.text(item, "name") { captions.insert(name.clone(), label) }
+}
+
+priv fn model_captions(ir: CanonicalIr) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    for entity in ir.semantic.section(.Entity) {
+        for field in dv.semantic_authoring.entries(entity, "fields", []) {
+            let name = dv.semantic_authoring.text(field, "name").to_owned()
+            note_caption(mut out, "${dv.semantic_authoring.text(entity, "name")}.$name", field)
+            note_caption(mut out, name, field)
+        }
+    }
+    for metric in ir.semantic.section(.Metric) { note_caption(mut out, dv.semantic_authoring.text(metric, "name").to_owned(), metric) }
+    out
+}
+
+priv fn reference_caption(captions: std.BTreeMap<str, str>, reference: str) -> Option<str> {
+    let colon: Option<u64> = try std.text.find(reference, ":")
+    let .Some(start) = colon else { return .None }
+    let name = reference[start + 1..].clone()
+    if captions.get_cloned(name) is .Some(label) { return .Some(label) }
+    let suffix: Option<u64> = try std.text.rfind(name, "__")
+    let .Some(end) = suffix else { return .None }
+    captions.get_cloned(name[0..end].clone())
+}
+
+priv fn with_role_labels(plan: std.json.Value, ir: CanonicalIr, before: std.BTreeMap<str, str>) -> std.json.Value {
+    if !dv.semantic_authoring.member(plan, "visuals").is_array() { return plan.clone() }
+    let shown = model_captions(ir)
+    let visuals: Vec<std.json.Value> = []
+    for visual in dv.semantic_authoring.entries(plan, "visuals", []) {
+        let labels = fields_of(dv.semantic_authoring.member(visual, "role_labels"))
+        for role in fields_of(dv.semantic_authoring.member(visual, "data_roles")).values {
+            let reference = role.as_str() ?? ""
+            let .Some(label) = reference_caption(shown, reference) else { continue }
+            if field_position(labels, reference) is .Some(position) {
+                let .Some(old) = reference_caption(before, reference) else { continue }
+                if (labels.values[position].as_str() ?? "") != old { continue }
+            }
+            set_field(mut labels, reference, dv.semantic_authoring.string(label))
+        }
+        if labels.keys.is_empty() {
+            visuals.push(visual.clone())
+        } else {
+            visuals.push(dv.semantic_authoring.with_member(visual, "role_labels", fields_value(labels)))
+        }
+    }
+    dv.semantic_authoring.with_member(plan, "visuals", dv.semantic_authoring.list_value(visuals))
+}
+
 pub fn compile_render_plan(ir: CanonicalIr) -> std.json.Value fails { dv.service_core.ServiceError } {
+    with_role_labels(compile_unlabelled(ir)?, ir, std.BTreeMap.new<str, str>())
+}
+
+priv fn compile_unlabelled(ir: CanonicalIr) -> std.json.Value fails { dv.service_core.ServiceError } {
     let body = dv.render_plan.compile(render_plan_request(ir)) catch {
         dv.render_plan.Failure { message } => fail dv.service_core.ServiceError.bad_request(message),
     }

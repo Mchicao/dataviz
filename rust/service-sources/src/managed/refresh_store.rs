@@ -508,7 +508,8 @@ impl PgTabularRefreshRepository {
             .map_err(ServiceError::internal)?;
         tx.execute(
             "UPDATE tabular_refresh_schedules SET last_success_at=$1, last_success_run_id=$2::text, \
-             last_success_version_id=$3::text, last_success_rows=$4::bigint \
+             last_success_version_id=$3::text, last_success_rows=$4::bigint, \
+             last_failure_at=NULL, last_failure_code=NULL, last_failure_message=NULL \
              WHERE tenant_id=$5::text AND id=$6::text",
             &[
                 &finished_at,
@@ -1005,7 +1006,8 @@ impl TabularRefreshRepository for PgTabularRefreshRepository {
         let schedule_id: String = row.try_get("schedule_id").map_err(ServiceError::internal)?;
         tx.execute(
             "UPDATE tabular_refresh_schedules SET last_success_at=$1, last_success_run_id=$2::text, \
-             last_success_version_id=$3::text, last_success_rows=$4::bigint \
+             last_success_version_id=$3::text, last_success_rows=$4::bigint, \
+             last_failure_at=NULL, last_failure_code=NULL, last_failure_message=NULL \
              WHERE tenant_id=$5::text AND id=$6::text",
             &[
                 &now,

@@ -27,9 +27,18 @@ describe('maps of the United States', () => {
     const { container } = render(<MapVisualAdvanced initialAtlas={atlas} onDataSelect={select} visual={map(['California', 'Florida', 'Alaska', 'Hawaii'])} />);
     expect(mainWidth(container)).toBeLessThan(60);
     expect([...container.querySelectorAll<SVGElement>('[data-map-inset]')].map((node) => node.dataset.mapInset)).toEqual(['US-AK', 'US-HI']);
+    const california = container.querySelector<SVGElement>('[data-region-id="US-CA"]');
     const alaska = container.querySelector<SVGElement>('[data-map-inset="US-AK"] [data-region-id="US-AK"]');
+    expect(california?.getAttribute('tabindex')).toBe('0');
     expect(alaska?.getAttribute('aria-label')).toBe('Alaska: 3');
-    expect(alaska?.getAttribute('tabindex')).toBe('0');
+    expect(alaska?.getAttribute('tabindex')).toBe('-1');
+    if (california) {
+      california.focus();
+      fireEvent.focusIn(california);
+      fireEvent.keyDown(california, { key: 'ArrowRight' });
+      fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' });
+    }
+    expect(document.activeElement).toBe(alaska);
     if (alaska) {fireEvent.keyDown(alaska, { key: 'Enter' });}
     expect(select.mock.calls[0].slice(1, 3)).toEqual(['field:State', 'Alaska']);
     expect(container.querySelectorAll('[data-region-id="US-AK"]')).toHaveLength(1);

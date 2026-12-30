@@ -108,7 +108,7 @@ const EXPRESSION_KINDS: &[&str] = &[
 ];
 const UNARY_OPS: &[&str] = &["neg", "not"];
 const BINARY_OPS: &[&str] = &[
-    "add", "sub", "mul", "div", "concat", "eq", "ne", "lt", "le", "gt", "ge", "and", "or",
+    "add", "sub", "mul", "div", "mod", "concat", "eq", "ne", "lt", "le", "gt", "ge", "and", "or",
 ];
 const SCALAR_FUNCS: &[&str] = &[
     "abs",
@@ -131,6 +131,8 @@ const SCALAR_FUNCS: &[&str] = &[
     "second",
     "date_add",
     "date_diff",
+    "parse_date",
+    "parse_datetime",
     "date_trunc",
     "today",
     "now",
@@ -172,7 +174,7 @@ const FILTER_OPS: &[&str] = &[
 ];
 const CARDINALITIES: &[&str] = &["one_to_one", "one_to_many", "many_to_one", "many_to_many"];
 const CROSS_FILTERS: &[&str] = &["single", "both"];
-const JOIN_KEY_MODES: &[&str] = &["exact", "date_part"];
+pub const JOIN_KEY_MODES: &[&str] = &["exact", "date_part"];
 const TEMPORAL_KEY_TYPES: &[&str] = &["date", "datetime"];
 const OPAQUE_FORBIDDEN_LEADS: &[&str] = &[
     "select", "insert", "update", "delete", "create", "alter", "drop", "truncate", "merge",
@@ -180,7 +182,7 @@ const OPAQUE_FORBIDDEN_LEADS: &[&str] = &[
     "def", "class", "lambda", "print", "eval",
 ];
 
-const EXPRESSION_KEYS: &[&str] = &[
+pub const EXPRESSION_KEYS: &[&str] = &[
     "kind",
     "value",
     "data_type",
@@ -190,7 +192,7 @@ const EXPRESSION_KEYS: &[&str] = &[
     "distinct",
     "children",
 ];
-const FIELD_KEYS: &[&str] = &[
+pub const FIELD_KEYS: &[&str] = &[
     "name",
     "data_type",
     "is_key",
@@ -200,9 +202,9 @@ const FIELD_KEYS: &[&str] = &[
     "source_column",
     "expression",
 ];
-const GRAIN_KEYS: &[&str] = &["fields", "description"];
-const ENTITY_KEYS: &[&str] = &["name", "fields", "grain", "description", "hidden"];
-const RELATIONSHIP_KEYS: &[&str] = &[
+pub const GRAIN_KEYS: &[&str] = &["fields", "description"];
+pub const ENTITY_KEYS: &[&str] = &["name", "fields", "grain", "description", "hidden"];
+pub const RELATIONSHIP_KEYS: &[&str] = &[
     "name",
     "from_entity",
     "from_fields",
@@ -214,7 +216,7 @@ const RELATIONSHIP_KEYS: &[&str] = &[
     "description",
     "join_key_mode",
 ];
-const METRIC_KEYS: &[&str] = &[
+pub const METRIC_KEYS: &[&str] = &[
     "name",
     "expression",
     "entity",
@@ -223,7 +225,7 @@ const METRIC_KEYS: &[&str] = &[
     "description",
     "hidden",
 ];
-const PARAMETER_KEYS: &[&str] = &[
+pub const PARAMETER_KEYS: &[&str] = &[
     "name",
     "data_type",
     "is_set",
@@ -232,7 +234,7 @@ const PARAMETER_KEYS: &[&str] = &[
     "expression",
     "description",
 ];
-const FILTER_KEYS: &[&str] = &[
+pub const FILTER_KEYS: &[&str] = &[
     "name",
     "target",
     "operator",
@@ -243,8 +245,8 @@ const FILTER_KEYS: &[&str] = &[
     "viewer_locked",
     "context",
 ];
-const RLS_KEYS: &[&str] = &["name", "entity", "expression", "roles", "description"];
-const MODEL_KEYS: &[&str] = &[
+pub const RLS_KEYS: &[&str] = &["name", "entity", "expression", "roles", "description"];
+pub const MODEL_KEYS: &[&str] = &[
     "schema_version",
     "name",
     "description",
@@ -278,6 +280,13 @@ fn data_type(object: &Object, key: &str, required: Option<&str>) -> Result<Value
             "data_type must be str or DataType, not {}",
             python_type_name(other)
         )),
+    }
+}
+
+fn expression_data_type(object: &Object) -> Result<Value, String> {
+    match object.get("data_type") {
+        Some(Value::String(name)) if name == "timestamp" => Ok(string(name.clone())),
+        _ => data_type(object, "data_type", None),
     }
 }
 
@@ -315,7 +324,7 @@ pub fn parse_expression(raw: &Value) -> Result<Value, String> {
     }
     let kind = required_str(object, "kind", "expression")?;
     let value = object.get("value").cloned().unwrap_or(Value::Null);
-    let data_type = data_type(object, "data_type", None)?;
+    let data_type = expression_data_type(object)?;
     let name = optional_str(object, "name", "expression")?;
     let entity = optional_str(object, "entity", "expression")?;
     let op = optional_str(object, "op", "expression")?;
@@ -633,6 +642,7 @@ fn parse_relationship(raw: &Value) -> Result<Value, String> {
         Some(_) => required_str(object, "cardinality", "relationship")?,
     };
     let cross_filter = match object.get("cross_filter") {
+        None if cardinality == "many_to_many" => "both".to_owned(),
         None => "single".to_owned(),
         Some(_) => required_str(object, "cross_filter", "relationship")?,
     };

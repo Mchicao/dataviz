@@ -1,5 +1,7 @@
 namespace dv.query_runtime
 
+priv const MAX_FLOAT_EXPONENT: i64 = 308
+priv const WHOLE_FLOATS: f64 = 4503599627370496.0
 
 priv fn ascii_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
 
@@ -43,16 +45,16 @@ priv fn rounded(x: Scalar, digits_places: i64) -> Scalar fails { Error } {
         return .Int(signed(q.mul(scale), n.is_neg()))
     }
     let .Float(f) = x else { fail .Evaluation("type does not define __round__") }
-    if digits_places > 323 || f == 0.0 { return .Float(f) }
-    let zero = if f < 0.0 { -0.0f64 } else { 0.0f64 }
-    if digits_places < -308 { return .Float(zero) }
-    let .Some(q) = rational.Rational.from_f64(f) else { fail .Invalid("non-finite float") }
-    let scale = decimal_rational(Decimal { sign: false, coeff: std.bigint.BigInt.one(), exp: digits_places })
-    let n = q.mul(scale).round_even_bigint()
-    if n.is_zero() { return .Float(zero) }
-    let out = rational.Rational.from_bigint(n).div(scale) catch { std.DivByZero { .. } => fail .Evaluation("rounded value too large to represent") }
-    let value = out.to_f64()
-    if !value.is_finite() { fail .Evaluation("rounded value too large to represent") }
+    if !std.f64.is_finite(f) { fail .Invalid("non-finite float") }
+    if digits_places < -MAX_FLOAT_EXPONENT { return .Float(f * 0.0) }
+    if digits_places > MAX_FLOAT_EXPONENT { return .Float(f) }
+    let places = if digits_places < 0 { -digits_places } else { digits_places }
+    let unit = std.num.parse_f64("1e$places") catch { _ => fail .Evaluation("rounding unit out of range") }
+    let scaled = if digits_places < 0 { f / unit } else { f * unit }
+    if std.f64.abs(scaled) >= WHOLE_FLOATS { return .Float(f) }
+    let whole = std.f64.round_ties_even(scaled)
+    let value = if digits_places < 0 { whole * unit } else { whole / unit }
+    if !std.f64.is_finite(value) { fail .Evaluation("rounded value too large to represent") }
     .Float(value)
 }
 
@@ -119,6 +121,30 @@ priv fn date_diff(a: Scalar, b: Scalar, strings: bool) -> Option<i64> {
 }
 
 priv fn date_function(name: str, x: Scalar, args: Vec<Scalar>) -> Scalar fails { Error } {
+    if name is "parse_date" | "parse_datetime" {
+        if args.len() != 2 { fail .Invalid("date format required") }
+        let .String(mode) = args[1] else { fail .Invalid("date format required") }
+        let patterns = dv.relative_date.patterns(mode)
+        if patterns.is_empty() { fail .Invalid("unsupported date format") }
+        let found: Option<Moment> = .None
+        if x is .String(raw) {
+            let text = if mode.starts_with("auto") { raw.trim_matches(" ").clone() } else { raw.clone() }
+            for p in patterns {
+                found = written_value(text, p)
+                if found is .Some(parsed) && parsed.days < (day_number(1900, 3, 1) ?? 0) { found = .None }
+                if mode == "auto" && p.separator == "/" && found is .Some(moment) {
+                    let date = std.time.civil_from_days(moment.days)
+                    if date.day.to_i64() <= 12 && date.day.to_i64() != date.month.to_i64() { found = .None }
+                }
+                if found.is_some() { break }
+            }
+        } else if mode.starts_with("auto") {
+            if x is .Date(d) { found = .Some(Moment { days: d }) }
+            if x is .DateTime(t) { found = .Some(Moment { offset: .None, ..t }) }
+        }
+        let .Some(t) = found else { return .Null }
+        return if name == "parse_date" { .Date(t.days) } else { .DateTime(t) }
+    }
     if name == "date_add" {
         if args.len() < 3 { fail .Invalid("date_add requires 3 arguments") }
         let unit = python_text(args[1])?
@@ -169,10 +195,10 @@ priv fn function(name: str, op: str, args: Vec<Scalar>, maximum: u64) -> Scalar 
     if name == "to_integer" {
         if args.len() != 1 { fail .Invalid("to_integer requires one argument") }
         let n: Option<i64> = if x is .String(s) {
-            let .Some(f) = finite_float(s.trim()) else { return .Null }
-            let .Some(q) = rational.Rational.from_f64(f) else { return .Null }
+            let d: Decimal = parse_decimal(s.trim()) catch { _ => return .Null }
+            let q = decimal_rational(d)
             if op == "exact" && q.floor_bigint() != q.ceil_bigint() { fail .Unsupported("text has a fractional part") }
-            try q.round_even_bigint().to_i64_checked()
+            try round_half_away(d).to_i64_checked()
         } else { try int_argument(x) }
         if n is .Some(v) { return integer(v) }
         return .Null
@@ -184,7 +210,7 @@ priv fn function(name: str, op: str, args: Vec<Scalar>, maximum: u64) -> Scalar 
         let .Some(days) = date_diff(x, args[1], args.len() == 2) else { fail .Evaluation("date_diff requires matching date or datetime types") }
         return integer(days)
     }
-    if x is .Null { return .Null }
+    if x is .Null && name != "parse_date" && name != "parse_datetime" { return .Null }
     match name {
         "abs" => unary_number(x, false)?,
         "round" => rounded(x, if args.len() > 1 { int_argument(args[1])? } else { 0 })?,
@@ -238,6 +264,19 @@ priv fn filter_operand(x: Scalar, raw: Scalar) -> Option<Scalar> {
     .Some(raw.clone())
 }
 
+priv fn zoned_operand(op: str, raw: Scalar) -> Scalar fails { Error } {
+    match raw {
+        .Null => return .Null,
+        .DateTime(t) if t.offset.is_some() => return raw.clone(),
+        .String(s) => {
+            if datetime_iso(s, false) is .Some(moment) && moment.offset.is_some() { return .DateTime(moment) }
+            if op is "gte" | "lt" && date_iso(s, true) is .Some(days) { return .DateTime(Moment { days, offset: .Some(0) }) }
+        }
+        _ => {}
+    }
+    fail .Unsupported("filter value does not fit a timestamp with a time zone")
+}
+
 priv fn text_filter(op: str) -> bool {
     op is "contains" | "not_contains" | "starts_with" | "not_starts_with" | "ends_with" | "not_ends_with"
 }
@@ -258,19 +297,28 @@ priv fn predicate_ok(pred: Predicate, x: Scalar) -> bool fails { Error } {
         }
         return matched != op.starts_with("not_")
     }
+    if x is .DateTime(t) && t.offset.is_some() {
+        let values: Vec<Scalar> = []
+        for raw in pred.values { values.push(zoned_operand(op, raw)?) }
+        return values_match(op, x, values)
+    }
+    values_match(op, x, pred.values)
+}
+
+priv fn values_match(op: str, x: Scalar, values: Vec<Scalar>) -> bool {
     if op == "in" || op == "not_in" {
-        for raw in pred.values {
+        for raw in values {
             if filter_operand(x, raw) is .Some(v) && equal(x, v) { return op == "in" }
         }
         return op == "not_in"
     }
-    if pred.values.is_empty() { return false }
-    let .Some(v) = filter_operand(x, pred.values[0]) else { return op == "ne" }
+    if values.is_empty() { return false }
+    let .Some(v) = filter_operand(x, values[0]) else { return op == "ne" }
     if op == "eq" || op == "ne" { return equal(x, v) == (op == "eq") }
     let .Some(ord) = compare(x, v) else { return false }
     if op == "between" {
-        if pred.values.len() < 2 || ord is .Less { return false }
-        let .Some(hi) = filter_operand(x, pred.values[1]) else { return false }
+        if values.len() < 2 || ord is .Less { return false }
+        let .Some(hi) = filter_operand(x, values[1]) else { return false }
         return compare(x, hi) is .Some(.Less) | .Some(.Equal)
     }
     compare_op(op, ord)

@@ -84,6 +84,26 @@ impl PostgresStore {
         project_from_row(&row.ok_or_else(|| ServiceError::not_found("Project", project_id))?)
     }
 
+    pub async fn published_version_id(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+    ) -> ServiceResult<Option<String>> {
+        let row = self
+            .database
+            .tenant_row(
+                tenant_id,
+                "SELECT v.id FROM projects p JOIN versions v
+                   ON v.tenant_id = p.tenant_id AND v.project_id = p.id
+                  AND v.version_number = p.published_version
+                 WHERE p.tenant_id = $1 AND p.id = $2",
+                &[&tenant_id, &project_id],
+            )
+            .await?;
+        row.map(|row| row.try_get("id").map_err(ServiceError::from))
+            .transpose()
+    }
+
     pub async fn create_project(&self, project: Project) -> ServiceResult<Project> {
         let transaction = self.transaction(&project.tenant_id).await?;
         transaction

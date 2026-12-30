@@ -1,12 +1,14 @@
 import { DEMO_TEXTS, useDemoLang } from '../demos/demoLang';
+import { keepFocusInside } from '../keepFocus';
 import { usePanelFocus } from '../usePanelFocus';
 import React, { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { name } from '@gdp-ts/core';
 import type { Named } from '@gdp-ts/core';
 import { loadDeferredAssistant } from './assistantBoundary';
 import type { DeferredAssistantProps } from './DeferredAssistant';
-import { AuthoringCanvas, MIN_VISUAL_HEIGHT, MIN_VISUAL_WIDTH } from './AuthoringCanvas';
+import { AuthoringCanvas, MIN_VISUAL_HEIGHT, MIN_VISUAL_WIDTH, MoreIcon } from './AuthoringCanvas';
 import type { CanvasRuntime } from './AuthoringCanvas';
+import type { InteractionIR } from '../interactions/types';
 import { missingTable } from '../connections/missingData';
 import type { DataConnectionsPanelProps } from '../connections/DataConnectionsPanel';
 import type { PublicationActionsPanelProps } from '../publication/PublicationActionsPanel';
@@ -14,7 +16,9 @@ import type { PublicationPrincipal, PublicationRecord } from '../publication/act
 import { decodeCandidate } from '../publication/candidate';
 import { runtimeEndpointFor } from '../runtime/endpoints';
 import { errorDetailOf } from '../errorDetail';
-import { fetchRuntime, loadRuntimeClient, requestAnalysis, RuntimeLoadError } from '../runtime/deferred';
+import { describeServiceRefusal, serviceCodeOf } from './serviceRefusal';
+import { completeTotals, fetchRuntime, loadQueryClient, loadRuntimeClient, requestAnalysis, RuntimeLoadError } from '../runtime/deferred';
+import type { LoadTotals } from '../visuals/base/types';
 import type { RequestAnalysis } from '../visuals/advanced/analysisClient';
 import { validateLegacyAuthTarget } from '../security/apiOrigin';
 import type { RuntimeFetch, RuntimePayload } from '../runtime/client';
@@ -26,15 +30,16 @@ import type { AgentModel, ThinkingLevel } from './agentSettings';
 import { ALL_AUTHORING_PERMISSIONS, hasAuthoringPermission } from './permissions';
 import type { AuthoringPermission } from './permissions';
 import { DEFAULT_CSV_LIMITS, datasetFingerprint } from './dataset';
-import type { LocalDataset } from './csv';
+import type { LocalDataset } from './dataset';
 import { saveLocalDataset } from './datasetStorage';
 import { diff, diffCanonicalAuthoring } from './diff';
 import { jsonEqual } from './jsonEqual';
 import { documentLabel, modelLabel } from './modelLabel';
 import { addFilter, addMetric, removeFilter, removeMetric, updateFilter } from './operations';
+import { duplicatePage, duplicateVisual, interactionOperations, newVisualIds, pageOperations, pruneInteractions, removeScopes } from './pageEdits';
 import { createVisual } from './seed';
 import { saveDraft } from './storage';
-import { presentationFromIR, visualFromIR } from './presentationBridge';
+import { presentationFromIR, updatePresentationIRFromSnapshot, visualFromIR } from './presentationBridge';
 import { isAnalysisKind, normalizeAnalysisRoles, rolesForKindChange } from './analysisRoles';
 import type { RemoteHistory } from './remoteHistory';
 import { fetchProject, useRemoteContext } from './remoteSession';
@@ -49,10 +54,14 @@ import type {
   PresentationIR,
   RemoteDraftRequest,
   RemoteDurableVersion,
+  RemoteEdits,
+  RemotePresentationOperation,
   RemoteRollbackRequest,
   RemoteSaveState,
   RemoteVersionMetadata,
+  PresentationSnapshot,
   SemanticDiff,
+  Version,
   VisualLayoutSpec,
   VisualOperation,
 } from './types';
@@ -69,6 +78,7 @@ import {
   createPresentation,
   getHeadVersion,
   getPublishedVersion,
+  joinRemoteEdits,
   newRemoteIdempotencyKey,
   presentationOpsFromVisualOps,
   remoteBaseFromVersion,
@@ -105,7 +115,6 @@ export interface VisualAuthoringEditorProps {
   initialHistory?: RemoteHistory;
   initialVisuals?: VisualLayoutSpec[];
   initialDataset?: LocalDataset | null;
-  initiallyCollapsedPanes?: boolean;
   onDocumentChange?: (doc: Document) => void;
   storageKey?: string;
   permissions?: readonly AuthoringPermission[];
@@ -132,6 +141,7 @@ const EMPTY_HISTORY: ReturnType<RemoteHistory['snapshot']> = { details: new Map(
 const subscribeEmptyHistory = () => () => {};
 const HistoryView = lazy(() => import('./HistoryViews').then((module) => ({ default: module.HistoryView })));
 const HistoryPreviewHeader = lazy(() => import('./HistoryViews').then((module) => ({ default: module.HistoryPreviewHeader })));
+const InteractionRules = lazy(() => import('./InteractionRules'));
 const ChangesView = lazy(() => import('./HistoryViews').then((module) => ({ default: module.ChangesView })));
 
 const fieldTypeLabels = (): Record<string, string> => ({
@@ -151,7 +161,6 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
   initialHistory,
   initialVisuals = [],
   initialDataset = null,
-  initiallyCollapsedPanes = false,
   onDocumentChange,
   storageKey,
   permissions = ALL_AUTHORING_PERMISSIONS,
@@ -182,12 +191,14 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
   const [validationError, setValidationError] = useState('');
   const [storageError, setStorageError] = useState('');
   const [datasetStorageError, setDatasetStorageError] = useState('');
+  const [saveAttempt, setSaveAttempt] = useState(0);
+  const localUnsaved = !remoteMode && Boolean(storageError || datasetStorageError);
   const [importingCsv, setImportingCsv] = useState(false);
-  const [dataPaneCollapsed, setDataPaneCollapsed] = useState(initiallyCollapsedPanes || defaultCollapsedPanes.includes('data'));
+  const [dataPaneCollapsed, setDataPaneCollapsed] = useState(defaultCollapsedPanes.includes('data'));
   const [dataSearch, setDataSearch] = useState('');
   const dataSearchRef = useRef<HTMLInputElement | null>(null);
-  const [inspectorCollapsed, setInspectorCollapsed] = useState(initiallyCollapsedPanes || defaultCollapsedPanes.includes('visual'));
-  const [desktopFiltersCollapsed, setFiltersCollapsed] = useState(initiallyCollapsedPanes || defaultCollapsedPanes.includes('filters'));
+  const [inspectorCollapsed, setInspectorCollapsed] = useState(defaultCollapsedPanes.includes('visual'));
+  const [desktopFiltersCollapsed, setFiltersCollapsed] = useState(defaultCollapsedPanes.includes('filters'));
   const [desktopAgentCollapsed, setAgentCollapsed] = useState(defaultCollapsedPanes.includes('agent'));
   const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && (window.matchMedia?.(narrowQuery).matches ?? window.innerWidth <= 900));
   const [drawer, setDrawer] = useState<AuthoringPaneKey | null>(null);
@@ -278,10 +289,11 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     });
     return () => {cancelled = true;};
   }, [agentCollapsed, AssistantPanel, assistantLoadAttempt]);
-  const [pageMenu, setPageMenu] = useState<{ pageId: string; x: number; y: number } | null>(null);
+  const [pageMenu, setPageMenu] = useState<{ openerId?: string; pageId: string; x: number; y: number } | null>(null);
   const pageMenuRef = useRef<HTMLDivElement | null>(null);
   const visualMenuRef = useRef<HTMLDivElement | null>(null);
-  const [visualMenu, setVisualMenu] = useState<{ visualId: string; x: number; y: number } | null>(null);
+  const [copiedVisual, setCopiedVisual] = useState<{ id: string; project: string } | null>(null);
+  const [visualMenu, setVisualMenu] = useState<{ openerId?: string; visualId: string; x: number; y: number } | null>(null);
   const [referencedVisualId, setReferencedVisualId] = useState<string | null>(null);
   const [agentPrefill, setAgentPrefill] = useState('');
   const [zoom, setZoom] = useState(80);
@@ -302,6 +314,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
       renameReturnFocus.current = null;
     }
   }, [renamingPage]);
+  const movedPage = useRef<string | null>(null);
   const pageTabsRef = useRef<HTMLDivElement | null>(null);
   const [pageScroll, setPageScroll] = useState({ previous: false, next: false });
   const canConsume = hasAuthoringPermission(permissions, 'consume');
@@ -310,10 +323,11 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
   const canRevert = hasAuthoringPermission(permissions, 'revert');
   const canManageConnections = hasAuthoringPermission(permissions, 'manage_connections');
   const importBusyRef = React.useRef(false);
+  const canEditPages = canAuthor && !importingCsv && !proposal;
 
   const [remoteHead, setRemoteHead] = useState<{ version_number: number; checksum: string } | null>(null);
   const [remoteVersionId, setRemoteVersionId] = useState<string | null>(null);
-  const [docVersion, setDocVersion] = useState<{ context: symbol; id: string } | null>(null);
+  const [docVersion, setDocVersion] = useState<{ context: symbol; id: string; saved: Version } | null>(null);
   const [runtimeState, setRuntimeState] = useState<(
     | { status: 'loading' }
     | { status: 'unavailable'; message: string; empty: boolean }
@@ -323,6 +337,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
   const [connectionsFor, setConnectionsFor] = useState<symbol | null>(null);
   const [remoteState, setRemoteState] = useState<RemoteSaveState>(remoteMode ? 'loading' : 'ready');
   const [remoteError, setRemoteError] = useState('');
+  const [finalRefusal, setFinalRefusal] = useState(false);
   const [remoteNotice, setRemoteNotice] = useState('');
   const [historySelection, setHistorySelection] = useState<RemoteVersionMetadata | null>(null);
   const historyReturnFocus = useRef<number | null>(null);
@@ -350,6 +365,18 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     baseVersion: number;
     intent: HistoryIntent;
   } | null>(null);
+  const waitingEdits = useRef<RemoteEdits[]>([]);
+  const savedHead = useRef<DurableHead | null>(null);
+  const [undoAfterSave, setUndoAfterSave] = useState(false);
+  const unsavedNames = (batch = pendingRemote.current): string => (
+    [...new Set([...(batch ? [batch.request] : []), ...waitingEdits.current].map(({ message }) => message))].join(' · ')
+  );
+  useEffect(() => {
+    if (!remoteMode && !localUnsaved) {return;}
+    const warn = (event: BeforeUnloadEvent) => { if (localUnsaved || unsavedNames() || undoAfterSave) {event.preventDefault();} };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [remoteMode, undoAfterSave, localUnsaved]);
 
   const recordTransition = (base: number, nextHead: number | DurableHead, intent: HistoryIntent) => {
     const version = typeof nextHead === 'number' ? nextHead : nextHead.version_number;
@@ -405,7 +432,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     return () => { cancelled = true; };
   }, [publicationOpen, PublicationPanel, publicationLoadAttempt]);
 
-  const loadRemoteProject = async (conflict: boolean, quiet = false, signal?: AbortSignal, expectedPublished?: number, confirmedHead?: DurableHead): Promise<Document | null> => {
+  const loadRemoteProject = async (conflict: string | false, quiet = false, signal?: AbortSignal, expectedPublished?: number, confirmedHead?: DurableHead): Promise<Document | null> => {
     if (!remoteMode || !remote) {return null;}
     const session = remoteSession.current;
     if (!isCurrentRemoteSession(session) || signal?.aborted) {return null;}
@@ -414,6 +441,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
       setRemoteState('loading');
       setRemoteError('');
     }
+    const lost = conflict ? tr(`No se guardó: ${conflict}.`, `Not saved: ${conflict}.`) : '';
     try {
       void loadRuntimeClient().catch(() => null);
       const { RemoteHistory } = await import('./remoteHistory');
@@ -426,31 +454,33 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
       const page = client.snapshot().page!;
       if (expectedPublished !== undefined && page.published_version !== expectedPublished) {throw new Error(tr('La publicación canónica no coincide con la activación.', 'The published version does not match the activation.'));}
       const nextHead = remoteBaseFromVersion(canonicalHead);
-      const expected = confirmedHead ?? expectedHistoryHead.current;
-      if (expected !== null && !jsonEqual(expected, nextHead)) {clearSessionHistory();}
       reading = false;
       historyClient.current = client;
       setHistorySession({ client, context: remoteContext });
       const loaded = remoteHeadDocument({ head: canonicalHead, history: [], project_id: remote.projectId, published_version: page.published_version });
+      if (quiet && pendingRemote.current) {return loaded;}
+      const expected = confirmedHead ?? expectedHistoryHead.current;
+      if (expected !== null && !jsonEqual(expected, nextHead)) {clearSessionHistory();}
       setDoc(loaded);
       setRemoteHead(nextHead);
       setRemoteVersionId(canonicalHead.id);
-      setDocVersion({ context: remoteContext, id: canonicalHead.id });
+      setDocVersion({ context: remoteContext, id: canonicalHead.id, saved: getHeadVersion(loaded) });
       setHistorySelection(null);
       if (!quiet) {
         setSelectedId(null);
         setProposal(null);
+        if (unsavedNames()) {setUndoAfterSave(false);}
         pendingRemote.current = null;
+        waitingEdits.current = [];
       }
       setRemoteState(conflict ? 'stale-conflict' : 'ready');
       setRemoteNotice(conflict
-        ? tr('El proyecto cambió en el servicio; se cargó la versión vigente y tus cambios pendientes se descartaron.', 'The project changed on the service; the current version was loaded and your pending changes were discarded.')
+        ? `${tr('El proyecto cambió en el servicio; se cargó la versión vigente y tus cambios pendientes se descartaron.', 'The project changed on the service; the current version was loaded and your pending changes were discarded.')} ${lost}`
         : '');
-      setValidationError('');
       return loaded;
     } catch (error: unknown) {
-      if (!isCurrentRemoteSession(session) || load !== remoteLoad.current || signal?.aborted) {return null;}
-      setRemoteError(error instanceof Error ? error.message : tr('No se pudo cargar el proyecto remoto.', 'The project could not be loaded.'));
+      if (!isCurrentRemoteSession(session) || load !== remoteLoad.current || signal?.aborted || (quiet && pendingRemote.current)) {return null;}
+      setRemoteError(`${lost} ${error instanceof Error ? error.message : tr('No se pudo cargar el proyecto remoto.', 'The project could not be loaded.')}`.trim());
       setRemoteState('server-error');
       return null;
     }
@@ -477,49 +507,63 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
         method: 'POST',
       });
       if (!isCurrentRemoteSession(session)) {return;}
-      if (response.ok) {pendingRemote.current = null;}
       const body: unknown = await response.json().catch(() => null);
       if (!isCurrentRemoteSession(session)) {return;}
       if (response.ok) {
+        pendingRemote.current = null;
+        setFinalRefusal(false);
         const version = body as RemoteDurableVersion;
         const confirmedHead = remoteBaseFromVersion(version);
+        savedHead.current = batch.kind === 'draft' ? confirmedHead : null;
         setRemoteHead(confirmedHead);
         setRemoteVersionId(version.id);
-        setValidationError('');
         setRemoteError('');
         setRemoteNotice('');
         setRemoteState('saving');
-        const canonical = await loadRemoteProject(false, true, undefined, undefined, confirmedHead);
-        if (canonical && isCurrentRemoteSession(session)) {
-          if (getHeadVersion(canonical).number === version.version_number) {
-            const canonicalVersion = historyClient.current?.snapshot().details.get(version.id);
-            if (canonicalVersion?.checksum === confirmedHead.checksum) {
-              recordTransition(batch.baseVersion, confirmedHead, batch.intent);
-            }
-          }
-          onDocumentChange?.(canonical);
+        recordTransition(batch.baseVersion, confirmedHead, batch.intent);
+        const waiting = waitingEdits.current;
+        if (waiting.length > 0) {
+          sendDraft(waiting, confirmedHead);
+          waitingEdits.current = [];
+          return;
         }
+        const canonical = await loadRemoteProject(false, true, undefined, undefined, confirmedHead);
+        if (canonical && isCurrentRemoteSession(session)) {onDocumentChange?.(canonical);}
         return;
       }
-      const errorCode = body && typeof body === 'object' && 'error' in body
-        ? String((body as { error: unknown }).error)
-        : '';
       if (response.status === 409) {
+        const lost = unsavedNames(batch);
         pendingRemote.current = null;
+        waitingEdits.current = [];
+        setUndoAfterSave(false);
         clearSessionHistory();
-        await loadRemoteProject(true);
+        await loadRemoteProject(lost);
         return;
       }
-      const detail = errorDetailOf(body);
-      setRemoteError(errorCode
-        ? `${tr(`El servicio rechazó el cambio (${errorCode}).`, `The service rejected the change (${errorCode}).`)}${detail ? ` ${detail}` : ''}`
-        : tr(`El servicio rechazó el cambio (HTTP ${response.status}).`, `The service rejected the change (HTTP ${response.status}).`));
+      const refusal = describeServiceRefusal('save', response.status, serviceCodeOf(body));
+      setFinalRefusal(!refusal.retry);
+      setRemoteError(`${refusal.reason}${refusal.showsDetail && errorDetailOf(body) ? ` ${errorDetailOf(body)}` : ''}`);
       setRemoteState('server-error');
     } catch (error: unknown) {
       if (!isCurrentRemoteSession(session)) {return;}
-      setRemoteError(error instanceof Error ? error.message : tr('No se pudo contactar el servicio remoto.', 'The service could not be reached.'));
+      setRemoteError(error instanceof Error && !(error instanceof TypeError) ? error.message : tr('No se pudo contactar con el servicio. Comprueba tu conexión y reintenta.', 'The service could not be reached. Check your connection and retry.'));
       setRemoteState('server-error');
     }
+  };
+
+  const sendDraft = (edits: readonly RemoteEdits[], base: DurableHead): void => {
+    const batch = {
+      baseVersion: base.version_number,
+      idempotencyKey: newRemoteIdempotencyKey(),
+      intent: 'edit' as const,
+      kind: 'draft' as const,
+      request: buildRemoteDraftRequest({ ...joinRemoteEdits(edits), ...base }),
+    };
+    pendingRemote.current = batch;
+    setFinalRefusal(false);
+    setRemoteError('');
+    setRemoteState('saving');
+    void persistRemoteMutation(batch);
   };
 
   const retryPendingMutation = () => {
@@ -532,7 +576,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
 
   const reloadRemoteProject = async () => {
     const session = remoteSession.current;
-    pendingRemote.current = null;
+    setValidationError('');
     const canonical = await loadRemoteProject(false);
     if (canonical && isCurrentRemoteSession(session)) {onDocumentChange?.(canonical);}
   };
@@ -542,7 +586,10 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     remoteSession.current = session;
     historyClient.current = null;
     setHistorySession(null);
+    const interrupted = unsavedNames() !== '';
     pendingRemote.current = null;
+    waitingEdits.current = [];
+    setUndoAfterSave(false);
     setDoc(remoteMode ? initialDocument : withInitialVisuals(initialDocument, initialVisuals));
     setRemoteHead(null);
     setRemoteVersionId(null);
@@ -561,7 +608,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     setAgentHistory([]);
     setReferencedVisualId(null);
     setAgentPrefill('');
-    setValidationError('');
+    setValidationError(interrupted ? tr('La sesión o el proyecto cambió antes de confirmar los últimos cambios. Revisa si se guardaron.', 'The session or project changed before the last changes were confirmed. Check whether they were saved.') : '');
     clearSessionHistory();
     const initialPage = initialHistory?.snapshot().page;
     const initialHead = initialPage?.anchor && initialHistory?.snapshot().details.get(initialPage.anchor.id);
@@ -570,7 +617,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
       setHistorySession({ client: initialHistory, context: remoteContext });
       setRemoteHead(remoteBaseFromVersion(initialHead));
       setRemoteVersionId(initialHead.id);
-      setDocVersion({ context: remoteContext, id: initialHead.id });
+      setDocVersion({ context: remoteContext, id: initialHead.id, saved: getHeadVersion(initialDocument) });
       setRemoteState('ready');
     } else if (remoteMode) {void loadRemoteProject(false);}
     else {setRemoteState('ready');}
@@ -606,14 +653,29 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
   const [activePageId, setActivePageId] = useState<string | null>(null);
   const [historicalPageId, setHistoricalPageId] = useState<string | null>(null);
   const selectedPageId = previewingHistory ? historicalPageId : activePageId;
-  const selectPage = previewingHistory ? setHistoricalPageId : setActivePageId;
+  const selectPage = (pageId: string) => {
+    if (previewingHistory) {setHistoricalPageId(pageId); return;}
+    if (pageId !== effectivePageId && proposal) {
+      setProposal(null);
+      setAgentResponse(tr('Se descartó la propuesta al cambiar de página.', 'Changing pages dismissed the proposal.'));
+    }
+    setActivePageId(pageId);
+  };
   const effectivePageId = (selectedPageId && currentPages.some((p) => p.page_id === selectedPageId))
     ? selectedPageId
     : (currentPages[0]?.page_id ?? 'canvas');
-  const activePresentation = useMemo(
-    () => presentationFromIR(head.presentation_ir, effectivePageId),
-    [head.presentation_ir, effectivePageId],
-  );
+  const menuPage = currentPages.find((page) => page.page_id === pageMenu?.pageId);
+  const shownPresentation = useRef<PresentationSnapshot | null>(null);
+  const activePresentation = useMemo(() => {
+    const next = presentationFromIR(head.presentation_ir, effectivePageId);
+    if (!shownPresentation.current || !jsonEqual(shownPresentation.current, next)) {shownPresentation.current = next;}
+    return shownPresentation.current;
+  }, [head.presentation_ir, effectivePageId]);
+
+  useLayoutEffect(() => {
+    if (movedPage.current) {document.getElementById(`dv-page-tab-${movedPage.current}`)?.focus();}
+    movedPage.current = null;
+  }, [currentPages]);
 
   const updatePageScroll = () => {
     const node = pageTabsRef.current;
@@ -737,32 +799,48 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
   }, [remoteContext, runtimeTarget, runtimeNonce]);
   const runtimeForTarget = runtimeState && runtimeTarget && runtimeState.context === remoteContext
     && runtimeState.versionId === runtimeTarget ? runtimeState : null;
-  const canvasBaseline = view === 'history' ? historicalPresentation?.visuals : activePresentation.visuals;
-  const proposalChangesModel = view === 'canvas' && Boolean(proposal?.semantic_ops.length);
+  const isPowerBi = head.presentation_ir.metadata?.origin === 'power_bi';
+  const canvasBaseline = useMemo(() => view === 'history' ? historicalPresentation?.visuals
+    : docVersion && presentationFromIR(docVersion.saved.presentation_ir, effectivePageId).visuals,
+  [view, historicalPresentation, docVersion, effectivePageId]);
+  const modelChanged = useMemo(() => view === 'canvas' && Boolean(proposal?.semantic_ops.length
+    || (docVersion && !jsonEqual(docVersion.saved.model, head.model))), [view, proposal, docVersion, head.model]);
+  const canvasTarget = useMemo(() => remote && runtimeTarget && runtimeForTarget?.status === 'ready' ? {
+    authToken: remote.authToken,
+    baseUrl: remote.trustedApiBaseUrl ?? remote.endpoint,
+    fetchImpl: remote.fetchImpl as RuntimeFetch | undefined,
+    materializationToken: runtimeForTarget.payload.materialization_token,
+    runtimeEndpoint: runtimeEndpointFor(runtimeTarget, remote.endpoint),
+  } : undefined, [remoteContext, runtimeTarget, runtimeForTarget]);
+  const loadTotals = useMemo((): LoadTotals | undefined => {
+    if (!canvasTarget || !canConsume) {return undefined;}
+    const { baseUrl: trustedApiBaseUrl, ...target } = canvasTarget;
+    return async (visuals, signal) => {
+      const { refreshVisuals } = await loadQueryClient();
+      signal.throwIfAborted();
+      const windows = new WeakMap<object, boolean>();
+      return completeTotals(await refreshVisuals({
+        ...target, signal, trustedApiBaseUrl, visuals,
+        onWindow: (data, more) => windows.set(data, more),
+        predicatesFor: () => [],
+      }), windows);
+    };
+  }, [canConsume, canvasTarget]);
   const canvasRuntime = useMemo((): CanvasRuntime | undefined => {
     if (!remoteMode) {return undefined;}
     if (!runtimeForTarget || runtimeForTarget.status === 'loading' || !canvasBaseline) {return { status: 'loading' };}
     if (runtimeForTarget.status === 'unavailable') {return { message: runtimeForTarget.message, status: 'unavailable' };}
-    return { baseline: canvasBaseline, modelChanged: proposalChangesModel, payload: runtimeForTarget.payload, status: 'ready' };
-  }, [remoteMode, runtimeForTarget, canvasBaseline, proposalChangesModel]);
+    return { baseline: canvasBaseline, loadTotals, modelChanged, payload: runtimeForTarget.payload, status: 'ready' };
+  }, [remoteMode, runtimeForTarget, canvasBaseline, loadTotals, modelChanged]);
   const canvasImages = useMemo(() => (remote && runtimeTarget ? {
     authToken: remote.authToken,
     baseUrl: remote.trustedApiBaseUrl ?? remote.endpoint,
     endpoint: runtimeEndpointFor(runtimeTarget, remote.endpoint),
     fetchImpl: remote.fetchImpl as RuntimeFetch | undefined,
   } : {}), [remote?.authToken, remote?.endpoint, remote?.trustedApiBaseUrl, remote?.fetchImpl, runtimeTarget]);
-  const canvasAnalyze = useMemo((): RequestAnalysis | undefined => {
-    if (!remote || !runtimeTarget || runtimeForTarget?.status !== 'ready') {return undefined;}
-    const target = {
-      authToken: remote.authToken,
-      baseUrl: remote.trustedApiBaseUrl ?? remote.endpoint,
-      fetchImpl: remote.fetchImpl as RuntimeFetch | undefined,
-      authorDetails: true,
-      materializationToken: runtimeForTarget.payload.materialization_token,
-      runtimeEndpoint: runtimeEndpointFor(runtimeTarget, remote.endpoint),
-    };
-    return (request, signal) => requestAnalysis(target, request, signal);
-  }, [remote?.authToken, remote?.endpoint, remote?.trustedApiBaseUrl, remote?.fetchImpl, runtimeTarget, runtimeForTarget]);
+  const canvasAnalyze = useMemo<RequestAnalysis | undefined>(() => canvasTarget
+    ? (request, signal) => requestAnalysis({ ...canvasTarget, authorDetails: true }, request, signal)
+    : undefined, [canvasTarget]);
 
   const [filterDraft, setFilterDraft] = useState<FilterDraftState>({ fieldKey: 'sales.Region', operator: 'eq', values: [''] });
   const [FiltersView, setFiltersView] = useState<React.ComponentType<FiltersPanelProps> | null>(
@@ -817,9 +895,12 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     if (!remote || !session || !isCurrentRemoteSession(session) || version.project_id !== remote.projectId) {
       throw new Error(tr('El proyecto remoto cambió durante la importación.', 'The project changed during the import.'));
     }
+    const lost = unsavedNames();
     pendingRemote.current = null;
+    waitingEdits.current = [];
+    setUndoAfterSave(false);
     setProposal(null);
-    const canonical = await loadRemoteProject(false, true);
+    const canonical = await loadRemoteProject(lost || false, true);
     if (!isCurrentRemoteSession(session)) {throw new Error(tr('El proyecto remoto cambió durante la importación.', 'The project changed during the import.'));}
     if (!canonical || getHeadVersion(canonical).number < version.version_number) {
       setRemoteError(tr(`La versión v${version.version_number} se guardó, pero no se pudo leer su estado canónico. Recarga desde el servicio.`, `Version v${version.version_number} was saved, but its state could not be read. Reload from the service.`));
@@ -856,7 +937,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
       const detail = error instanceof Error ? ` ${error.message}` : '';
       setStorageError(tr(`El cambio sigue abierto, pero no se pudo guardar localmente.${detail}`, `The change is still open, but it could not be saved locally.${detail}`));
     }
-  }, [doc, storageKey, remoteMode]);
+  }, [doc, storageKey, remoteMode, saveAttempt]);
 
   useEffect(() => {
     if (remoteMode || !storageKey || !dataset || typeof window === 'undefined') {return;}
@@ -867,103 +948,81 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
       const detail = error instanceof Error ? ` ${error.message}` : '';
       setDatasetStorageError(tr(`Los datos siguen abiertos, pero no se pudieron guardar localmente.${detail}`, `The data is still open, but it could not be saved locally.${detail}`));
     }
-  }, [dataset, storageKey, remoteMode]);
+  }, [dataset, storageKey, remoteMode, saveAttempt]);
 
-  const commit = (
-    semanticOps: Operation[],
-    visualOps: VisualOperation[],
+  const savingEdit = remoteState === 'saving' && !undoAfterSave
+    && (pendingRemote.current ? pendingRemote.current.kind === 'draft' : savedHead.current !== null);
+  const editBlock = (applyingProposal = false): string => {
+    if (!canAuthor) {return tr('No tienes permiso para crear o modificar este proyecto.', 'You do not have permission to create or change this project.');}
+    if (proposal && !applyingProposal) {return tr('Aplica o rechaza la propuesta del agente antes de editar manualmente.', 'Apply or reject the agent proposal before editing manually.');}
+    if (importBusyRef.current) {return tr('Espera a que termine la importación de datos antes de editar.', 'Wait for the data import to finish before editing.');}
+    if (!remoteMode) {return '';}
+    if (savingEdit) {return '';}
+    if (remoteState === 'saving') {return tr('Espera a que el servicio confirme el guardado actual.', 'Wait for the service to confirm the current save.');}
+    if (remoteState === 'loading') {return tr('El proyecto remoto todavía se está cargando.', 'The project is still loading.');}
+    if (remoteState === 'stale-conflict') {return tr('El proyecto cambió en el servicio; usa la versión vigente antes de editar.', 'The project changed on the service; use the current version before editing.');}
+    if (remoteState !== 'ready' || !isCurrentRemoteSession(remoteSession.current)) {return tr('Resuelve el error del servicio antes de seguir editando.', 'Resolve the service error before you continue editing.');}
+    return remoteHead ? '' : tr('El proyecto remoto no tiene un head durable cargado.', 'The project has no saved version loaded.');
+  };
+
+  const saveEdit = (
+    edit: { presentation: PresentationIR; interaction?: InteractionIR; semanticOps?: Operation[] },
     message: string,
-    applyingProposal = false,
-  ): boolean => {
-    if (!canAuthor) {
-      setValidationError(tr('No tienes permiso para crear o modificar este proyecto.', 'You do not have permission to create or change this project.'));
-      return false;
-    }
-    if (proposal && !applyingProposal) {
-      setValidationError(tr('Aplica o rechaza la propuesta del agente antes de editar manualmente.', 'Apply or reject the agent proposal before editing manually.'));
-      return false;
-    }
-    if (importBusyRef.current) {
-      setValidationError(tr('Espera a que termine la importación de datos antes de editar.', 'Wait for the data import to finish before editing.'));
-      return false;
-    }
-
-    if (remoteMode) {
-      if (remoteState !== 'ready' || !isCurrentRemoteSession(remoteSession.current)) {
-        setValidationError(
-          remoteState === 'saving'
-            ? tr('Espera a que el servicio confirme el guardado actual.', 'Wait for the service to confirm the current save.')
-            : remoteState === 'loading'
-              ? tr('El proyecto remoto todavía se está cargando.', 'The project is still loading.')
-              : remoteState === 'stale-conflict'
-                ? tr('El proyecto cambió en el servicio; usa la versión vigente antes de editar.', 'The project changed on the service; use the current version before editing.')
-                : tr('Resuelve el error del servicio antes de seguir editando.', 'Resolve the service error before you continue editing.'),
-        );
-        return false;
-      }
-      if (!remoteHead) {
-        setValidationError(tr('El proyecto remoto no tiene un head durable cargado.', 'The project has no saved version loaded.'));
-        return false;
-      }
-      try {
-        const presentation = materializeVisuals(activePresentation, visualOps);
-        const next = applyOps(doc, semanticOps, {
-          activePageId: effectivePageId,
-          message,
-          presentation,
-        });
-        const nextHead = getHeadVersion(next);
-        const presentationOps = presentationOpsFromVisualOps(
-          nextHead.presentation_ir,
-          visualOps,
-          effectivePageId,
-        );
-        const request = buildRemoteDraftRequest({
-          checksum: remoteHead.checksum,
-          interaction_ops: [],
-          message,
-          presentation_ops: presentationOps,
-          semantic_ops: semanticOps,
-          version_number: remoteHead.version_number,
-        });
-        pendingRemote.current = {
-          baseVersion: remoteHead.version_number,
-          idempotencyKey: newRemoteIdempotencyKey(),
-          intent: 'edit',
-          kind: 'draft',
-          request,
-        };
-        setDoc(next);
-        setProposal(null);
-        setValidationError('');
-        setRemoteError('');
-        setRemoteState('saving');
-        void persistRemoteMutation(pendingRemote.current);
-        return true;
-      } catch (error: unknown) {
-        setValidationError(error instanceof Error ? error.message : String(error));
-        return false;
-      }
-    }
-
-    try {
-      const presentation = materializeVisuals(activePresentation, visualOps);
-      const next = applyOps(doc, semanticOps, {
-        activePageId: effectivePageId,
+    presentationOpsFor: (saved: PresentationIR) => RemotePresentationOperation[],
+  ): void => {
+    const { presentation, interaction = head.interaction_ir, semanticOps = [] } = edit;
+    const shown = remoteMode ? { ...doc, versions: [{ ...head, number: head.number - (waitingEdits.current.length > 0 ? 1 : 0) }] } : doc;
+    const next = applyOps(shown, semanticOps, { activePageId: effectivePageId, interaction_ir: interaction, message, presentation_ir: presentation });
+    const nextHead = getHeadVersion(next);
+    if (remoteMode && remoteHead) {
+      const edits: RemoteEdits = {
+        interaction_ops: interactionOperations(head.interaction_ir, interaction),
         message,
-        presentation,
-      });
-      setDoc(next);
-      recordTransition(head.number, getHeadVersion(next).number, 'edit');
-      setProposal(null);
-      setValidationError('');
+        presentation_ops: presentationOpsFor(nextHead.presentation_ir),
+        semantic_ops: semanticOps,
+      };
+      if (pendingRemote.current) {waitingEdits.current.push(edits);}
+      else {sendDraft([edits], (remoteState === 'saving' && savedHead.current) || remoteHead);}
+    } else {
+      recordTransition(head.number, nextHead.number, 'edit');
       onDocumentChange?.(next);
+    }
+    setDoc(next);
+    setProposal(null);
+    setValidationError('');
+  };
+
+  const attemptEdit = (save: () => void, applyingProposal = false): boolean => {
+    const blocked = editBlock(applyingProposal);
+    if (blocked) {
+      setValidationError(blocked);
+      return false;
+    }
+    try {
+      save();
       return true;
     } catch (error: unknown) {
       setValidationError(error instanceof Error ? error.message : String(error));
       return false;
     }
   };
+
+  const commit = (
+    semanticOps: Operation[],
+    visualOps: VisualOperation[],
+    message: string,
+    applyingProposal = false,
+  ): boolean => attemptEdit(() => {
+    const presentation = updatePresentationIRFromSnapshot(
+      head.presentation_ir, materializeVisuals(activePresentation, visualOps), doc.doc_id, effectivePageId,
+    );
+    const interaction = visualOps.some((op) => op.kind === 'remove')
+      ? pruneInteractions(head.interaction_ir, presentation, head.presentation_ir) : undefined;
+    const deleted = visualOps.filter((op) => op.kind === 'remove' && !presentation.pages.some((page) => page.visuals.some((item) => item.visual_id === op.visual_id)));
+    const cleanup = deleted.length ? removeScopes(head.model, deleted.map((op) => `visual:${op.visual_id}`)) : [];
+    saveEdit({ interaction, presentation, semanticOps: [...semanticOps, ...cleanup] }, message,
+      (saved) => presentationOpsFromVisualOps(saved, visualOps, effectivePageId));
+  }, applyingProposal);
 
   const addedVisual = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -977,7 +1036,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     const binding = defaultBindingForModel(kind, head.model);
     const visual = createVisual(kind, activePresentation.visuals.length, {
       data_roles: binding.dataRoles,
-      id: uniqueVisualId(activePresentation.visuals),
+      id: newVisualIds(head.presentation_ir, activePresentation.visuals.length + 1, 1)[0],
       title: activeDataset && kind !== 'shape' ? binding.title : undefined,
     });
     const { geometry } = visual;
@@ -1066,36 +1125,9 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     commit([], [updateVisual(visual)], message);
   };
 
-  const commitPresentationIR = (presentationIR: PresentationIR, message: string): boolean => {
-    if (importBusyRef.current) {
-      setValidationError(tr('Espera a que termine la importación de datos antes de editar.', 'Wait for the data import to finish before editing.'));
-      return false;
-    }
-    if (!canAuthor) {
-      setValidationError(tr('No tienes permiso para crear o modificar este proyecto.', 'You do not have permission to create or change this project.'));
-      return false;
-    }
-    if (remoteMode) {
-      setValidationError(tr('La gestión de páginas aún no se sincroniza con el servicio remoto.', 'Page management is not yet synchronized with the service.'));
-      return false;
-    }
-    if (proposal) {
-      setValidationError(tr('Aplica o rechaza la propuesta del agente antes de editar manualmente.', 'Apply or reject the agent proposal before editing manually.'));
-      return false;
-    }
-    try {
-      const next = applyOps(doc, [], { activePageId: effectivePageId, message, presentation_ir: presentationIR });
-      setDoc(next);
-      recordTransition(head.number, getHeadVersion(next).number, 'edit');
-      setProposal(null);
-      setValidationError('');
-      onDocumentChange?.(next);
-      return true;
-    } catch (error: unknown) {
-      setValidationError(error instanceof Error ? error.message : String(error));
-      return false;
-    }
-  };
+  const commitPages = (edit: Parameters<typeof saveEdit>[0], message: string): boolean => attemptEdit(
+    () => saveEdit(edit, message, (saved) => pageOperations(head.presentation_ir, saved)),
+  );
 
   useEffect(() => () => paneResizeCleanup.current?.(), []);
 
@@ -1173,7 +1205,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     };
     position();
     window.addEventListener('resize', position);
-    const opener = document.getElementById('pageId' in menu ? `dv-page-tab-${menu.pageId}` : `dv-visual-${menu.visualId}`);
+    const opener = document.getElementById(menu.openerId ?? ('pageId' in menu ? `dv-page-tab-${menu.pageId}` : `dv-visual-${menu.visualId}`));
     const items = [...(node?.querySelectorAll<HTMLButtonElement>('button:enabled') ?? [])];
     items[0]?.focus();
     const close = () => {
@@ -1199,17 +1231,26 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     };
   }, [pageMenu, visualMenu]);
 
+  const toggleMenu = (event: React.MouseEvent<HTMLButtonElement>, target: { pageId: string } | { visualId: string }) => {
+    event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const menu = { openerId: event.currentTarget.id, x: rect.left, y: rect.bottom };
+    const isOpen = Boolean(pageMenu ?? visualMenu);
+    setPageMenu(!isOpen && 'pageId' in target ? { ...menu, ...target } : null);
+    setVisualMenu(!isOpen && 'visualId' in target ? { ...menu, ...target } : null);
+  };
+
   const handleAddPage = () => {
     const ir = head.presentation_ir;
-    const base = ir.pages[ir.pages.length - 1];
+    const base = ir.pages.find((page) => page.page_id === effectivePageId) ?? ir.pages[0];
     if (!base) {return;}
     const pageId = `page-${crypto.randomUUID()}`;
     const displayName = tr(`Página ${ir.pages.length + 1}`, `Page ${ir.pages.length + 1}`);
     const nextIR: PresentationIR = {
       ...ir,
-      pages: [...ir.pages, { ...base, display_name: displayName, name: pageId, page_id: pageId, properties: {}, visuals: [] }],
+      pages: [...ir.pages, { ...base, display_name: displayName, is_hidden: false, name: pageId, page_id: pageId, properties: {}, visuals: [] }],
     };
-    if (commitPresentationIR(nextIR, tr(`Agregar página ${displayName}`, `Add page ${displayName}`))) {
+    if (commitPages({ presentation: nextIR }, tr(`Agregar página ${displayName}`, `Add page ${displayName}`))) {
       setActivePageId(pageId);
       setSelectedId(null);
     }
@@ -1220,11 +1261,8 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     const source = ir.pages.find((page) => page.page_id === pageId);
     if (!source) {return;}
     const newId = `page-${crypto.randomUUID()}`;
-    const nextIR: PresentationIR = {
-      ...ir,
-      pages: [...ir.pages, { ...source, display_name: tr(`${source.display_name} (copia)`, `${source.display_name} (copy)`), name: newId, page_id: newId, properties: { ...source.properties } }],
-    };
-    if (commitPresentationIR(nextIR, tr(`Duplicar página ${source.display_name}`, `Duplicate page ${source.display_name}`))) {
+    const copy = duplicatePage(head, source, newId, tr(`${source.display_name} (copia)`, `${source.display_name} (copy)`));
+    if (commitPages(copy, tr(`Duplicar página ${source.display_name}`, `Duplicate page ${source.display_name}`))) {
       setActivePageId(newId);
       setSelectedId(null);
     }
@@ -1238,7 +1276,8 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     }
     const page = ir.pages.find((item) => item.page_id === pageId);
     const nextIR: PresentationIR = { ...ir, pages: ir.pages.filter((item) => item.page_id !== pageId) };
-    if (commitPresentationIR(nextIR, tr(`Eliminar página ${page?.display_name ?? pageId}`, `Delete page ${page?.display_name ?? pageId}`))) {
+    const semanticOps = removeScopes(head.model, [`page:${pageId}`, ...(page?.visuals ?? []).map((item) => `visual:${item.visual_id}`)]);
+    if (commitPages({ interaction: pruneInteractions(head.interaction_ir, nextIR, head.presentation_ir), presentation: nextIR, semanticOps }, tr(`Eliminar página ${page?.display_name ?? pageId}`, `Delete page ${page?.display_name ?? pageId}`))) {
       if (activePageId === pageId) {setActivePageId(null);}
       setSelectedId(null);
     }
@@ -1250,27 +1289,68 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
       ...ir,
       pages: ir.pages.map((page) => (page.page_id === pageId ? { ...page, display_name: displayName } : page)),
     };
-    commitPresentationIR(nextIR, tr(`Renombrar página a ${displayName}`, `Rename page to ${displayName}`));
+    commitPages({ presentation: nextIR }, tr(`Renombrar página a ${displayName}`, `Rename page to ${displayName}`));
   };
 
-  const handleDuplicateVisual = (visual: VisualLayoutSpec) => {
-    const names = new Set(activePresentation.visuals.map(item => item.name));
-    const base = tr(`${visual.name} copia`, `${visual.name} copy`);
-    let suffix = '';
-    for (let index = 2; names.has(base + suffix); index += 1) {suffix = ` ${index}`;}
-    const copy: VisualLayoutSpec = {
-      ...visual,
-      geometry: {
-        ...visual.geometry,
-        x: Math.max(0, Math.min(visual.geometry.x + 28, activePresentation.canvas.width - visual.geometry.width)),
-        y: Math.max(0, Math.min(visual.geometry.y + 28, activePresentation.canvas.height - visual.geometry.height)),
-      },
-      id: uniqueVisualId(activePresentation.visuals),
-      name: base + suffix,
-      title: tr(`${visual.title} copia`, `${visual.title} copy`) + suffix,
-    };
-    if (commit([], [addVisual(copy)], tr(`Duplicar ${visual.title}`, `Duplicate ${visual.title}`))) {setSelectedId(copy.id);}
+  const handleTogglePage = (page: PresentationIR['pages'][number]) => {
+    const ir = head.presentation_ir;
+    const pages = ir.pages.map((item) => (item === page ? { ...item, is_hidden: !item.is_hidden } : item));
+    commitPages({ presentation: { ...ir, pages } }, page.is_hidden
+      ? tr(`Mostrar página ${page.display_name}`, `Show page ${page.display_name}`)
+      : tr(`Ocultar página ${page.display_name}`, `Hide page ${page.display_name}`));
   };
+
+  const handleMovePage = (pageId: string, step: -1 | 1) => {
+    const ir = head.presentation_ir;
+    const index = ir.pages.findIndex((page) => page.page_id === pageId);
+    if (!ir.pages[index + step]) {return;}
+    const pages = [...ir.pages];
+    const [page] = pages.splice(index, 1);
+    pages.splice(index + step, 0, page);
+    if (commitPages({ presentation: { ...ir, pages } }, tr(`Mover página ${page.display_name}`, `Move page ${page.display_name}`))) {
+      setActivePageId(effectivePageId);
+      movedPage.current = pageId;
+    }
+  };
+
+  const copyVisualTo = (id: string, pageId: string) => {
+    const { pages } = head.presentation_ir;
+    const source = pages.find((page) => page.visuals.some((item) => item.visual_id === id));
+    const original = source?.visuals.find((item) => item.visual_id === id);
+    const target = pages.find((page) => page.page_id === pageId);
+    if (!source || !original || !target) {
+      setValidationError(tr('El visual copiado ya no existe. Cópialo de nuevo.', 'The copied visual no longer exists. Copy it again.'));
+      return;
+    }
+    const { geometry, name, title } = visualFromIR(original);
+    const shown = target.visuals.map((item) => visualFromIR(item));
+    const copyOf = (value: string) => source === target ? tr(`${value} copia`, `${value} copy`) : value;
+    let suffix = '';
+    for (let index = 2; shown.some((item) => item.name === copyOf(name) + suffix); index += 1) {suffix = ` ${index}`;}
+    let offset = 0;
+    while (shown.some((item) => item.geometry.x === geometry.x + offset && item.geometry.y === geometry.y + offset)) {offset += 28;}
+    const width = Math.min(geometry.width, target.width);
+    const height = Math.min(geometry.height, target.height);
+    const { visualId, ...copy } = duplicateVisual(head, source, original, {
+      geometry: { height, width, x: Math.max(0, Math.min(geometry.x + offset, target.width - width)), y: Math.max(0, Math.min(geometry.y + offset, target.height - height)) },
+      name: copyOf(name) + suffix,
+      title: copyOf(title) + suffix,
+    }, target);
+    const message = source === target ? tr(`Duplicar ${title}`, `Duplicate ${title}`) : tr(`Pegar ${title}`, `Paste ${title}`);
+    const saved = attemptEdit(() => saveEdit(copy, message,
+      (next) => presentationOpsFromVisualOps(next, [{ kind: 'add', visual_id: visualId }], pageId)));
+    if (saved) {
+      setActivePageId(pageId);
+      setSelectedId(visualId);
+    }
+  };
+
+  const clipboardProject = remote?.projectId ?? doc.doc_id;
+  const handleCopyVisual = (id: string) => {
+    setCopiedVisual({ id, project: clipboardProject });
+    setHistoryNotice(tr('Visual copiado', 'Visual copied'));
+  };
+  const pasteId = copiedVisual?.project === clipboardProject ? copiedVisual.id : null;
 
   const handleRemove = () => {
     if (!selected) {return;}
@@ -1386,7 +1466,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
         });
     }
     try {
-      return accept(localPlanner(doc, prompt));
+      return accept(localPlanner(doc, prompt, activePresentation));
     } catch (error: unknown) {
       setValidationError(error instanceof Error ? error.message : tr('No se pudo construir la propuesta.', 'The proposal could not be built.'));
       return false;
@@ -1454,12 +1534,8 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
           if (!isCurrentRemoteSession(session)) {return;}
           const body = outcome.body;
           if (!outcome.ok) {
-            const errorCode = body && typeof body === 'object' && 'error' in body
-              ? String((body as { error: unknown }).error)
-              : '';
-            setRemoteError(errorCode
-              ? tr(`No se pudo solicitar la publicación (${errorCode}).`, `Publication could not be requested (${errorCode}).`)
-              : tr(`No se pudo solicitar la publicación (HTTP ${outcome.status}).`, `Publication could not be requested (HTTP ${outcome.status}).`));
+            const refusal = describeServiceRefusal('publish', outcome.status, serviceCodeOf(body));
+            setRemoteError(`${refusal.reason}${refusal.retry ? ` ${tr('Tu borrador sigue guardado.', 'Your draft is still saved.')}` : ''}`);
             return;
           }
           const candidate = decodeCandidate(body, remote.projectId, targetVersion.value);
@@ -1471,7 +1547,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
         });
       } catch (error: unknown) {
         if (!isCurrentRemoteSession(session)) {return;}
-        setRemoteError(error instanceof Error ? error.message : tr('No se pudo contactar el servicio remoto.', 'The service could not be reached.'));
+        setRemoteError(error instanceof Error && !(error instanceof TypeError) ? error.message : tr('No se pudo contactar con el servicio. Comprueba tu conexión y reintenta.', 'The service could not be reached. Check your connection and retry.'));
       } finally {
         if (isCurrentRemoteSession(session)) {setRequestingPublication(false);}
       }
@@ -1541,7 +1617,8 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
         };
         setProposal(null);
         setSelectedId(null);
-        setValidationError('');
+        if (!undoAfterSave) {setValidationError('');}
+        setFinalRefusal(false);
         setRemoteError('');
         setRemoteState('saving');
         void persistRemoteMutation(pendingRemote.current);
@@ -1566,7 +1643,8 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     && (!remoteMode || remoteState === 'ready');
   const undoTarget = historyActionsReady && !proposal ? sessionTransitionFor(undoStack) : null;
   const redoTarget = historyActionsReady && !proposal ? sessionTransitionFor(redoStack) : null;
-  const canUndo = Boolean(proposal) || undoTarget !== null;
+  const canUndoAfterSave = savingEdit && canRevert && view === 'canvas';
+  const canUndo = Boolean(proposal) || undoTarget !== null || canUndoAfterSave;
   const canRedo = redoTarget !== null;
 
   const handleUndo = () => {
@@ -1576,14 +1654,32 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
       return;
     }
     if (undoTarget) {handleRollback(undoTarget.before, 'undo');}
+    else if (canUndoAfterSave) {
+      setUndoAfterSave(true);
+      setHistoryNotice(tr('Se deshará al terminar de guardar', 'Will undo when the save finishes'));
+    }
   };
+  useEffect(() => {
+    if (!undoAfterSave || remoteState !== 'ready') {return;}
+    setUndoAfterSave(false);
+    const target = proposal ? null : sessionTransitionFor(undoStack);
+    if (target) {handleRollback(target.before, 'undo');}
+    else {setValidationError(tr('No se deshizo el último cambio. Revisa la versión vigente antes de deshacer.', 'The last change was not undone. Check the current version before undoing.'));}
+  }, [undoAfterSave, remoteState]);
 
   const handleRedo = () => {
     if (redoTarget) {handleRollback(redoTarget.after, 'redo');}
   };
 
-  const historyShortcuts = useRef({ redo: handleRedo, undo: handleUndo });
-  historyShortcuts.current = { redo: handleRedo, undo: handleUndo };
+  const canEditVisuals = view === 'canvas' && canAuthor && !proposal;
+  const shortcuts = {
+    copy: canEditVisuals && selected ? () => handleCopyVisual(selected.id) : null,
+    paste: canEditVisuals && pasteId ? () => copyVisualTo(pasteId, effectivePageId) : null,
+    redo: handleRedo,
+    undo: handleUndo,
+  };
+  const historyShortcuts = useRef(shortcuts);
+  historyShortcuts.current = shortcuts;
   useEffect(() => {
     const onWindowKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || !(event.ctrlKey || event.metaKey) || event.altKey) {return;}
@@ -1599,6 +1695,12 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
       } else if (key === 'y') {
         event.preventDefault();
         historyShortcuts.current.redo();
+      } else if ((key === 'c' || key === 'v') && !event.shiftKey && !event.repeat) {
+        const onCanvas = target instanceof Element && (target.querySelector('.dv-authoring-canvas') ?? target.closest('.dv-authoring-canvas, .dv-page-tab'));
+        const run = historyShortcuts.current[key === 'c' ? 'copy' : 'paste'];
+        if (!onCanvas || !run || window.getSelection()?.isCollapsed === false) {return;}
+        event.preventDefault();
+        run();
       }
     };
     window.addEventListener('keydown', onWindowKeyDown);
@@ -1610,9 +1712,14 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
     historyReturnFocus.current = historical.version_number;
     setHistorySelection(null);
   };
+  const csvImportNote = remoteMode
+    ? tr('No disponible: los datos de este proyecto se administran en el servicio.', 'Not available: the data of this project is managed in the service.')
+    : activeDataset
+      ? tr(`${activeDataset.source_filename} · ${activeDataset.rows.length} filas`, `${activeDataset.source_filename} · ${activeDataset.rows.length} rows`)
+      : tr('Máximo 2 MiB, 5.000 filas y 100 columnas. No se sube a un servidor.', 'Maximum 2 MiB, 5,000 rows and 100 columns. It is not uploaded to a server.');
 
   return (
-    <main className="dv-authoring-shell" data-testid="authoring-editor-root" id="authoring-editor-root" onKeyDown={handleKeyDown}>
+    <main className="dv-authoring-shell" data-testid="authoring-editor-root" id="authoring-editor-root" onKeyDown={handleKeyDown} ref={keepFocusInside}>
       <h1 className="dv-sr-only">{documentTitle} · DataVIZ Studio</h1>
       <span className="dv-sr-only" role="status">{historyNotice}</span>
       <span className="dv-sr-only" aria-live="polite">{currentPages.find((page) => page.page_id === effectivePageId)?.display_name}</span>
@@ -1661,8 +1768,8 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
         </div>
         <div className="dv-document-title">
           <span className="dv-breadcrumb">{t.projects}</span>
-          <strong>{documentTitle}</strong>
-          {(!narrow || remoteMode) && <span className="dv-save-state" data-testid={remoteMode ? 'remote-save-state' : undefined}><i /> {remoteMode ? remoteSaveLabel[remoteState] : t.saved_locally}</span>}
+          <strong title={documentTitle}>{documentTitle}</strong>
+          {(!narrow || remoteMode) && <span className="dv-save-state" role="status" data-testid={remoteMode ? 'remote-save-state' : undefined}><i /> {remoteMode ? remoteSaveLabel[remoteState] : localUnsaved ? tr('Sin guardar', 'Unsaved') : t.saved_locally}</span>}
         </div>
         {narrow && <button aria-expanded={optionsOpen} aria-haspopup="dialog" aria-label={optionsLabel} className="dv-header-icon-btn" popoverTarget="dv-project-options" type="button">
           <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><circle cx="4" cy="10" r="1.6" /><circle cx="10" cy="10" r="1.6" /><circle cx="16" cy="10" r="1.6" /></svg>
@@ -1701,15 +1808,19 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
       </header>
 
       {validationError && <div className="dv-validation-error" role="alert"><strong>{tr('No se aplicó el cambio.', 'The change was not applied.')}</strong> {validationError}<button aria-label={tr('Cerrar error', 'Dismiss error')} onClick={() => setValidationError('')} type="button">×</button></div>}
-      {storageError && <div className="dv-validation-error" role="alert"><strong>{tr('Borrador sin guardar.', 'Draft not saved.')}</strong> {storageError}<button aria-label={tr('Cerrar error de guardado', 'Dismiss save error')} onClick={() => setStorageError('')} type="button">×</button></div>}
-      {datasetStorageError && <div className="dv-validation-error" role="alert"><strong>{tr('Datos sin guardar.', 'Data not saved.')}</strong> {datasetStorageError}<button aria-label={tr('Cerrar error de datos', 'Dismiss data error')} onClick={() => setDatasetStorageError('')} type="button">×</button></div>}
+      {localUnsaved && <div className="dv-validation-error" role="alert">
+        {storageError && <span><strong>{tr('Borrador sin guardar.', 'Draft not saved.')}</strong> {storageError}</span>}
+        {datasetStorageError && <span><strong>{tr('Datos sin guardar.', 'Data not saved.')}</strong> {datasetStorageError}</span>}
+        <button onClick={() => setSaveAttempt((n) => n + 1)} type="button">{tr('Reintentar guardado', 'Retry save')}</button>
+      </div>}
       {datasetMissing && <div className="dv-validation-error" role="alert" data-testid="dataset-missing-banner"><strong>{tr('Datos importados no disponibles.', 'Imported data not available.')}</strong> {tr('Esta versión se creó desde un CSV que no coincide con los datos cargados; las vistas usan datos de muestra. Reimporta el CSV antes de solicitar publicación.', 'This version was created from a CSV that does not match the loaded data; the views use sample data. Import the CSV again before requesting publication.')}</div>}
       {remoteMode && remoteError && (
         <div className="dv-validation-error" role="alert" data-testid="remote-error-banner">
           <strong>{tr('Aviso del servicio.', 'Service notice.')}</strong> {remoteError}
+          {remoteState === 'server-error' && unsavedNames() && ` ${tr(`Sin guardar: ${unsavedNames()}. Al recargar se descarta.`, `Not saved: ${unsavedNames()}. Reloading discards it.`)}`}
           {remoteState === 'server-error' && (
             <>
-              {pendingRemote.current && <>{' '}<button onClick={retryPendingMutation} type="button">{tr('Reintentar sincronización', 'Retry synchronization')}</button></>}
+              {pendingRemote.current && !finalRefusal && <>{' '}<button onClick={retryPendingMutation} type="button">{tr('Reintentar sincronización', 'Retry synchronization')}</button></>}
               {' '}<button onClick={() => { void reloadRemoteProject(); }} type="button">{tr('Recargar desde el servicio', 'Reload from the service')}</button>
             </>
           )}
@@ -1788,6 +1899,8 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
               onMove={handleUpdateVisual}
               onDeselect={() => setSelectedId(null)}
               onVisualContextMenu={(x, y, visualId) => { if (view === 'canvas') { setVisualMenu({ visualId, x, y }); } }}
+              onToggleVisualMenu={(event, visualId) => toggleMenu(event, { visualId })}
+              openMenuId={visualMenu?.visualId}
               onZoomChange={changeZoom}
               viewportRef={canvasViewportRef}
               zoom={zoom}
@@ -1848,8 +1961,19 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
               onRemoveFilter={(name) => commit([removeFilter(name)], [], tr(`Eliminar filtro ${name}`, `Delete filter ${name}`))}
               onRemoveMetric={(name) => commit([removeMetric(name)], [], tr(`Eliminar métrica ${name}`, `Delete metric ${name}`))}
               onUpdateVisual={handleUpdateVisual}
+              isPowerBi={isPowerBi}
+              planned={runtimeForTarget?.status === 'ready' ? runtimeForTarget.payload.plan.visuals.find((spec) => spec.name === selected?.id) : undefined}
               selected={selected}
-            />
+            >
+              {remoteMode && selected && <InteractionRules
+                interaction={head.interaction_ir}
+                isPowerBi={isPowerBi}
+                onChange={(interaction, message) => commitPages({ interaction, presentation: head.presentation_ir }, message)}
+                pageId={effectivePageId}
+                source={selected}
+                visuals={activePresentation.visuals}
+              />}
+            </InspectorPanel>
           )}
 
           {!narrow && !filtersCollapsed && <div aria-hidden="true" className="dv-pane-resizer" onPointerDown={(event) => beginPaneResize(event, 'filters')} title={tr('Arrastra para ajustar el ancho', 'Drag to adjust the width')} />}
@@ -1907,11 +2031,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
                       }}
                       type="file"
                     />
-                    <small>{remoteMode
-                      ? tr('No disponible: los datos de este proyecto se administran en el servicio.', 'Not available: the data of this project is managed in the service.')
-                      : activeDataset
-                        ? tr(`${activeDataset.source_filename} · ${activeDataset.rows.length} filas`, `${activeDataset.source_filename} · ${activeDataset.rows.length} rows`)
-                        : tr('Máximo 2 MiB, 5.000 filas y 100 columnas. No se sube a un servidor.', 'Maximum 2 MiB, 5,000 rows and 100 columns. It is not uploaded to a server.')}</small>
+                    <small title={csvImportNote}>{csvImportNote}</small>
                   </label>
                   <div className="dv-data-search">
                     <input
@@ -2064,7 +2184,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
               <button
                 aria-selected={page.page_id === effectivePageId}
                 aria-haspopup={view === 'canvas' ? 'menu' : undefined}
-                aria-keyshortcuts={view === 'canvas' ? 'F2 Shift+F10' : undefined}
+                aria-keyshortcuts={view === 'canvas' ? 'F2 Shift+F10 Control+Shift+ArrowLeft Control+Shift+ArrowRight' : undefined}
                 className="dv-page-tab"
                 id={`dv-page-tab-${page.page_id}`}
                 key={page.page_id}
@@ -2085,6 +2205,10 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
                   }
                   if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {return;}
                   event.preventDefault();
+                  if (event.ctrlKey && event.shiftKey && event.key.startsWith('Arrow')) {
+                    if (view === 'canvas' && canEditPages) {handleMovePage(page.page_id, event.key === 'ArrowRight' ? 1 : -1);}
+                    return;
+                  }
                   const index = currentPages.findIndex((item) => item.page_id === page.page_id);
                   const next = currentPages[event.key === 'Home' ? 0 : event.key === 'End' ? currentPages.length - 1 : index + (event.key === 'ArrowRight' ? 1 : -1)];
                   if (!next) {return;}
@@ -2094,15 +2218,16 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
                 }}
                 role="tab"
                 tabIndex={page.page_id === effectivePageId ? 0 : -1}
-                title={tr('Doble clic o F2 para renombrar', 'Double-click or press F2 to rename')}
+                title={`${page.is_hidden ? tr('Oculta para los lectores. ', 'Hidden from readers. ') : ''}${tr('Doble clic o F2 para renombrar', 'Double-click or press F2 to rename')}`}
                 type="button"
-              >{pageLabel(page.display_name || page.name || page.page_id)}</button>
+              >{page.is_hidden && <svg aria-hidden="true" fill="none" height="12" stroke="currentColor" strokeWidth="1.4" viewBox="0 0 16 16" width="12"><path d="M1.5 8s2.5-4 6.5-4 6.5 4 6.5 4-2.5 4-6.5 4-6.5-4-6.5-4ZM2.5 13.5l11-11" /></svg>}{pageLabel(page.display_name || page.name || page.page_id)}</button>
             )
           ))}
           </div>
           {(pageScroll.previous || pageScroll.next) && <button aria-controls="dv-page-tabs" aria-label={tr('Mostrar páginas siguientes', 'Show next pages')} className="dv-page-scroll" disabled={!pageScroll.next} onClick={() => scrollPages(1)} type="button"><svg aria-hidden="true" fill="none" height="12" stroke="currentColor" strokeWidth="1.8" viewBox="0 0 16 16" width="12"><path d="m6 3 5 5-5 5" /></svg></button>}
         </div>
-          <button aria-label={tr('Agregar página', 'Add page')} className="dv-page-add" disabled={remoteMode || !canAuthor || importingCsv || Boolean(proposal)} onClick={handleAddPage} title={tr('Agregar página', 'Add page')} type="button">＋</button>
+          {canAuthor && view === 'canvas' && <button aria-expanded={Boolean(pageMenu)} aria-haspopup="menu" aria-label={tr('Acciones de la página activa', 'Active page actions')} className="dv-page-add" disabled={!canEditPages || Boolean(renamingPage)} id="dv-page-actions" onClick={(event) => toggleMenu(event, { pageId: effectivePageId })} title={tr('Acciones de la página activa', 'Active page actions')} type="button"><MoreIcon /></button>}
+          <button aria-label={tr('Agregar página', 'Add page')} className="dv-page-add" disabled={!canEditPages} onClick={handleAddPage} title={tr('Agregar página', 'Add page')} type="button">＋</button>
           <span aria-hidden="true" className="dv-pages-bar-spacer" />
           <div className="dv-zoom-hud">
             <button aria-label={t.fit_zoom} className="dv-zoom-fit" onClick={fitToCanvas} title={t.fit_zoom} type="button">⤢</button>
@@ -2115,8 +2240,16 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
 
         {pageMenu && (
           <div aria-label={tr('Acciones de página', 'Page actions')} className="dv-context-menu" role="menu" ref={pageMenuRef} style={{ left: pageMenu.x, top: pageMenu.y }}>
-            <button role="menuitem" disabled={importingCsv} onClick={() => { handleDuplicatePage(pageMenu.pageId); setPageMenu(null); }} type="button">{tr('Duplicar página', 'Duplicate page')}</button>
-            <button role="menuitem" disabled={importingCsv || head.presentation_ir.pages.length <= 1} onClick={() => { handleDeletePage(pageMenu.pageId); setPageMenu(null); }} type="button">{tr('Eliminar página', 'Delete page')}</button>
+            <button role="menuitem" disabled={!canEditPages} onClick={() => {
+              if (menuPage) {setRenamingPage({ id: menuPage.page_id, value: menuPage.display_name || menuPage.name });}
+              setPageMenu(null);
+            }} type="button">{tr('Renombrar página', 'Rename page')}</button>
+            <button role="menuitem" disabled={!canEditPages || !pasteId} onClick={() => { if (pasteId) {copyVisualTo(pasteId, pageMenu.pageId);} setPageMenu(null); }} type="button">{tr('Pegar visual', 'Paste visual')}</button>
+            <button role="menuitem" disabled={!canEditPages} onClick={() => { handleDuplicatePage(pageMenu.pageId); setPageMenu(null); }} type="button">{tr('Duplicar página', 'Duplicate page')}</button>
+            <button role="menuitem" disabled={!canEditPages || !menuPage || (!menuPage.is_hidden && currentPages.filter((page) => !page.is_hidden).length <= 1)} onClick={() => { if (menuPage) {handleTogglePage(menuPage);} setPageMenu(null); }} type="button">{menuPage?.is_hidden ? tr('Mostrar página', 'Show page') : tr('Ocultar página', 'Hide page')}</button>
+            <button aria-keyshortcuts="Control+Shift+ArrowLeft" role="menuitem" disabled={!canEditPages || menuPage === currentPages[0]} onClick={() => { handleMovePage(pageMenu.pageId, -1); setPageMenu(null); }} type="button">{tr('Mover a la izquierda', 'Move left')}</button>
+            <button aria-keyshortcuts="Control+Shift+ArrowRight" role="menuitem" disabled={!canEditPages || menuPage === currentPages.at(-1)} onClick={() => { handleMovePage(pageMenu.pageId, 1); setPageMenu(null); }} type="button">{tr('Mover a la derecha', 'Move right')}</button>
+            <button role="menuitem" disabled={!canEditPages || head.presentation_ir.pages.length <= 1} onClick={() => { handleDeletePage(pageMenu.pageId); setPageMenu(null); }} type="button">{tr('Eliminar página', 'Delete page')}</button>
           </div>
         )}
 
@@ -2133,7 +2266,9 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
               }
               setVisualMenu(null);
             }}>{tr('Referenciar al chatbot', 'Reference in the assistant')}</button>
-            <button role="menuitem" disabled={!canAuthor || Boolean(proposal)} onClick={() => { const visual = activePresentation.visuals.find((item) => item.id === visualMenu.visualId); if (visual) {handleDuplicateVisual(visual);} setVisualMenu(null); }} type="button">{tr('Duplicar visual', 'Duplicate visual')}</button>
+            <button role="menuitem" disabled={!canAuthor || Boolean(proposal)} onClick={() => { handleCopyVisual(visualMenu.visualId); setVisualMenu(null); }} type="button">{tr('Copiar visual', 'Copy visual')}</button>
+            <button role="menuitem" disabled={!canAuthor || Boolean(proposal) || !pasteId} onClick={() => { if (pasteId) {copyVisualTo(pasteId, effectivePageId);} setVisualMenu(null); }} type="button">{tr('Pegar visual', 'Paste visual')}</button>
+            <button role="menuitem" disabled={!canAuthor || Boolean(proposal)} onClick={() => { copyVisualTo(visualMenu.visualId, effectivePageId); setVisualMenu(null); }} type="button">{tr('Duplicar visual', 'Duplicate visual')}</button>
             <button role="menuitem" disabled={!canAuthor || Boolean(proposal)} onClick={() => { const visual = activePresentation.visuals.find((item) => item.id === visualMenu.visualId); if (visual) {handleRemoveForId(visual.id);} setVisualMenu(null); }} type="button">{tr('Eliminar visual', 'Delete visual')}</button>
           </div>
         )}
@@ -2159,12 +2294,6 @@ function withInitialVisuals(document: Document, visuals: VisualLayoutSpec[]): Do
     message: tr('Cargar visuales iniciales', 'Load initial visuals'),
     presentation: createPresentation(visuals),
   });
-}
-
-function uniqueVisualId(visuals: VisualLayoutSpec[]): string {
-  let index = visuals.length + 1;
-  while (visuals.some((visual) => visual.id === `visual-${index}`)) {index += 1;}
-  return `visual-${index}`;
 }
 
 function defaultBindingForModel(kind: string, model: Document['versions'][number]['model']): {
@@ -2303,7 +2432,7 @@ function viewerHref(
       query.set('publishedVersion', String(remoteDurable.publishedVersion));
     }
     if (remote.endpoint) {
-      query.set('endpoint', remote.endpoint);
+      query.set('endpoint', `${remote.endpoint.replace(/\/+$/, '')}/api/versions/${encodeURIComponent(durableVersion)}/runtime`);
     }
     query.delete('localVersion');
     query.delete('localDraft');

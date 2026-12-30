@@ -62,7 +62,7 @@ struct Failure {
     code: String,
 }
 
-type Staged = Vec<(String, String)>;
+type Staged = Vec<(String, Vec<u8>)>;
 
 fn write_json(path: &Path, value: &impl Serialize) -> ServiceResult<()> {
     let file = File::create_new(path).map_err(ServiceError::internal)?;
@@ -298,8 +298,7 @@ fn parse_completion(
         if !is_staged_path(&path) {
             return Err("an artifact path is not valid");
         }
-        let raw = read_file(work, &format!("{OUTPUT}/{STAGED}/{index}"), &mut budget)?;
-        let content = String::from_utf8(raw).map_err(|_| "an artifact is not text")?;
+        let content = read_file(work, &format!("{OUTPUT}/{STAGED}/{index}"), &mut budget)?;
         staged.push((path, content));
     }
     let completion = VersionJobCompletion {
@@ -331,7 +330,7 @@ mod tests {
         let folder = TempDir::new().unwrap();
         let output = folder.path().join(OUTPUT);
         fs::create_dir_all(output.join(STAGED)).unwrap();
-        fs::write(output.join(STAGED).join("0"), "{}").unwrap();
+        fs::write(output.join(STAGED).join("0"), b"\x89{}").unwrap();
         fs::write(folder.path().join("rows.parquet"), "PAR1").unwrap();
         let object = json!({"kept": 1.50});
         let digest = st::sha256_hex(b"image");
@@ -391,7 +390,7 @@ mod tests {
         assert_eq!(completion.images.len(), 1);
         assert_eq!(
             staged,
-            [("neutral/source_ast.json".to_owned(), "{}".to_owned())]
+            [("neutral/source_ast.json".to_owned(), b"\x89{}".to_vec())]
         );
     }
 

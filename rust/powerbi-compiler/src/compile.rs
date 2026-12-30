@@ -8,12 +8,22 @@ use crate::py::{
 };
 use crate::query::{Binding, Cond, Interaction, Lookup, VisualView, snapshot};
 use crate::request::{Node, Request};
+use dataviz_render_plan::{Layer, stacking};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+mod background;
+mod cell_formats;
+mod formatting;
+mod reference_lines;
+mod totals;
 mod visibility;
 mod visuals;
-use visibility::{Toggles, Trigger, actions, authored_hidden, page_id, toggles};
-use visuals::{deneb, readable_title, shape, source_role};
+
+use background::{ReportTheme, page_background, page_picture, report_theme, visual_background};
+use formatting::native_formatting;
+use visibility::{Toggles, Trigger, actions, authored_hidden, is_hidden_page, page_id, toggles};
+pub use visuals::readable_title;
+use visuals::{deneb, shape, source_role};
 
 pub struct Output {
     pub presentation: Value,
@@ -186,7 +196,31 @@ const LIMITS: [&str; 4] = [
 ];
 
 const AI_VISUAL_TYPES: [&str; 3] = ["keyDriversVisual", "decompositionTreeVisual", "qnaVisual"];
-const AI_VISUAL_REASON: &str = "Power BI AI visual has no reproducible query translation";
+const AI_VISUAL_REASON: &str =
+    "Its data is not shown because the results of Power BI AI visuals cannot be calculated here.";
+const CALCULATED_TEXT: &str = "part of its text is calculated from the data and shows “…” instead; add cards to the page to show those values";
+const SORT_REASON: &str =
+    "Its data is not shown because its original order could not be reproduced.";
+const FIELDS_REASON: &str =
+    "Its data is not shown because it uses fields or calculations that could not be converted.";
+const GROUPING_REASON: &str = "Its data is not shown because its grouping could not be converted.";
+const DRAWN_ELSEWHERE: [&str; 4] = [
+    "actionButton",
+    "bookmarkNavigator",
+    "pageNavigator",
+    "visualGroup",
+];
+
+fn missing_data(message: &str) -> &'static str {
+    if message.contains("opaque expression") {
+        "Its data is not shown because it uses a formula that could not be converted."
+    } else if message.contains("unambiguous entity") || message.contains("active many-to-one path")
+    {
+        "Its data is not shown because its tables have no single clear relationship."
+    } else {
+        "Its data is not shown because its query could not be converted."
+    }
+}
 
 fn lookup_pair(table: &[(&'static str, &'static str)], key: &str) -> Option<&'static str> {
     table
@@ -276,6 +310,38 @@ struct Tokens {
     tokens: HashMap<String, Vec<(String, String)>>,
     shadows: HashSet<String>,
     levels: HierarchyColumns,
+}
+
+fn matches_filter_level(raw: &Map<String, Value>, levels: &HierarchyColumns) -> bool {
+    let Some(name) = raw.get("pbix_hierarchy") else {
+        return true;
+    };
+    let Some(column) = raw.get("field").and_then(|f| f.get("Column")) else {
+        return false;
+    };
+    let (Some(entity), Some(hierarchy), Some(property)) = (
+        source_entity(column.get("Expression")),
+        name.as_str(),
+        column["Property"].as_str(),
+    ) else {
+        return false;
+    };
+    matches!(levels.get(&vec![entity.to_owned(),hierarchy.to_owned(),property.to_owned()]), Some(Some((table,field))) if table == entity && field == property)
+}
+
+#[test]
+fn hierarchy_filter_requires_the_declared_physical_column() {
+    let raw = json!({"pbix_hierarchy":"Calendar","field":{"Column":{"Expression":{"SourceRef":{"Entity":"Date"}},"Property":"Year"}}});
+    let card = raw.as_object().unwrap();
+    let key = vec!["Date".to_owned(), "Calendar".to_owned(), "Year".to_owned()];
+    let mut levels = HierarchyColumns::new();
+    assert!(!matches_filter_level(card, &levels));
+    for name in ["Fiscal Year", "Year"] {
+        levels.insert(key.clone(), Some(("Date".into(), name.into())));
+        assert_eq!(matches_filter_level(card, &levels), name == "Year");
+    }
+    levels.insert(key, None);
+    assert!(!matches_filter_level(card, &levels));
 }
 
 fn hierarchy_columns(request: &Request) -> HierarchyColumns {
@@ -407,6 +473,7 @@ fn is_not_shown(field: &Value, shown: &[Option<&Value>]) -> bool {
     })
 }
 
+const MAX_LABEL_BYTES: usize = 1024;
 const PBIR_AGGREGATES: [&str; 6] = ["sum", "avg", "count_distinct", "min", "max", "count"];
 
 fn pbir_aggregate(field: &Value) -> Res<Option<&'static str>> {
@@ -495,7 +562,19 @@ fn pbir_reference(field: &Value, tokens: &Tokens) -> Res<String> {
     ))
 }
 
-type PbirBinding = (String, String, Option<&'static str>);
+struct PbirBinding {
+    role: String,
+    reference: String,
+    aggregate: Option<&'static str>,
+    label: Option<String>,
+    hides_total: bool,
+}
+
+fn shown_name(name: &Value) -> Option<String> {
+    name.as_str()
+        .filter(|name| !strip(name).is_empty() && name.len() <= MAX_LABEL_BYTES)
+        .map(str::to_owned)
+}
 
 fn pbir_bindings(raw: Option<&Value>, tokens: &Tokens) -> Res<Option<Vec<PbirBinding>>> {
     let Some(state) = visual_query(raw).and_then(|query| query.get("queryState")) else {
@@ -510,11 +589,13 @@ fn pbir_bindings(raw: Option<&Value>, tokens: &Tokens) -> Res<Option<Vec<PbirBin
             let Some(field) = item.as_object().and_then(|map| map.get("field")) else {
                 return reject("unexpected_pbir_shape");
             };
-            pairs.push((
-                role.clone(),
-                pbir_reference(field, tokens)?,
-                pbir_aggregate(field)?,
-            ));
+            pairs.push(PbirBinding {
+                role: role.clone(),
+                reference: pbir_reference(field, tokens)?,
+                aggregate: pbir_aggregate(field)?,
+                label: shown_name(&item["displayName"]),
+                hides_total: totals::hides_level(raw, &item["queryRef"]),
+            });
         }
     }
     Ok(Some(pairs))
@@ -590,11 +671,13 @@ fn projection_role(role: &str, kind: &str) -> Option<&'static str> {
         {
             Some("filter_target")
         }
+        "label" if kind == "slicer" => Some("label"),
         "y" | "measure" | "measures" | "fields" if matches!(kind, "card" | "multi_row_card") => {
             Some("value")
         }
         "category" if kind == "scatter" => Some("detail"),
         "gradient" if kind == "scatter" => Some("tooltip"),
+        "gradient" if kind == "column" => Some("color"),
         "minimum" | "minvalue" | "min" => Some("min"),
         "maximum" | "maxvalue" | "max" => Some("max"),
         "targetvalue" | "targetvalues" | "goals" | "goal" => Some("target_metric"),
@@ -634,6 +717,7 @@ fn combo_line_values_and_native_kinds_keep_their_fidelity() {
     assert_eq!(projection_role("target", "key_influencers"), Some("value"));
     assert_eq!(projection_role("gradient", "scatter"), Some("tooltip"));
     assert_eq!(projection_role("gradient", "bar"), None);
+    assert_eq!(projection_role("gradient", "column"), Some("color"));
     assert!(FIELD_ROLES.contains(&"comparison_metric"));
     for (visual_type, kind) in [
         ("funnel", "funnel"),
@@ -644,6 +728,14 @@ fn combo_line_values_and_native_kinds_keep_their_fidelity() {
     ] {
         assert_eq!(visual_kind(visual_type), kind);
         assert_eq!(lookup_pair(&KIND_TO_INTENT, kind), Some(kind));
+    }
+}
+
+fn inline_measures(style: &Value) -> &[Value] {
+    match (style.get("inline_measure"), style.get("inline_measures")) {
+        (Some(single), None) => std::slice::from_ref(single),
+        (None, Some(Value::Array(items))) if (2..=8).contains(&items.len()) => items,
+        _ => &[],
     }
 }
 
@@ -695,34 +787,102 @@ impl Geometry {
     }
 }
 
-fn geometry(raw: Option<&Value>, hidden: bool) -> Res<Geometry> {
-    let empty = Map::new();
-    let mut source = &empty;
-    if let Some(Value::Object(raw)) = raw {
-        let payload = raw
-            .get("visual_container")
-            .and_then(Value::as_object)
-            .unwrap_or(raw);
-        source = payload
+fn position(raw: Option<&Value>) -> Option<&Map<String, Value>> {
+    let raw = raw?.as_object()?;
+    let payload = raw
+        .get("visual_container")
+        .and_then(Value::as_object)
+        .unwrap_or(raw);
+    Some(
+        payload
             .get("position")
             .and_then(Value::as_object)
-            .unwrap_or(payload);
+            .unwrap_or(payload),
+    )
+}
+
+fn position_number(raw: Option<&Value>, keys: &[&str]) -> Res<f64> {
+    match position(raw).and_then(|source| keys.iter().find_map(|key| source.get(*key))) {
+        Some(value) => Ok(as_float(value)?.unwrap_or(0.0)),
+        None => Ok(0.0),
     }
-    let number = |key: &str| -> Res<f64> {
-        match source.get(key) {
-            Some(value) => Ok(as_float(value)?.unwrap_or(0.0)),
-            None => Ok(0.0),
+}
+
+fn depth(raw: Option<&Value>) -> Res<f64> {
+    if position(raw).is_some_and(|p| p.contains_key("z") || p.contains_key("zIndex")) {
+        position_number(raw, &["z", "zIndex"])
+    } else {
+        Ok(tab_order(raw).unwrap_or_default())
+    }
+}
+
+fn tab_order(raw: Option<&Value>) -> Option<f64> {
+    position(raw)?
+        .get("tabOrder")?
+        .as_f64()
+        .filter(|n| n.is_finite())
+}
+
+fn page_tab_order(mut layers: Vec<Layer<'_>>, groups: &HashMap<&str, &Value>) -> Vec<i64> {
+    let mut order = vec![0; layers.len()];
+    if !groups.values().any(|raw| tab_order(Some(raw)).is_some()) {
+        return order;
+    }
+    let mut keys = Vec::with_capacity(layers.len());
+    let mut skipped = HashSet::new();
+    for (place, layer) in layers.iter().enumerate() {
+        let raw = groups.get(layer.id).copied();
+        let coordinate = |key: &str| {
+            position(raw)
+                .and_then(|p| p.get(key)?.as_f64())
+                .unwrap_or_default()
+        };
+        let mut tab = tab_order(raw).unwrap_or(f64::NEG_INFINITY);
+        if tab.is_finite() && tab < 0.0 {
+            skipped.insert(layer.id);
+            tab = f64::NEG_INFINITY;
         }
-    };
-    let z_value = source
-        .get("z")
-        .or_else(|| source.get("zIndex"))
-        .or_else(|| source.get("tabOrder"));
-    let z_float = match z_value {
-        Some(value) => as_float(value)?.unwrap_or(0.0),
-        None => 0.0,
-    };
-    let truncated = z_float.trunc();
+        keys.push((-tab, coordinate("y"), coordinate("x"), place));
+    }
+    keys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    for (rank, &(_, _, _, place)) in keys.iter().enumerate() {
+        layers[place].z = rank as f64;
+        order[place] = rank as i64 + 1;
+    }
+    if let Some(ranks) = stacking(&layers) {
+        for (value, rank) in order.iter_mut().zip(ranks) {
+            *value = rank as i64 + 1;
+        }
+    }
+    if !skipped.is_empty() {
+        for (value, layer) in order.iter_mut().zip(layers) {
+            let raw = groups.get(layer.id).copied().unwrap_or(&NULL);
+            if visibility::chain(layer.id, raw, groups).any(|(id, _)| skipped.contains(id)) {
+                *value = -1;
+            }
+        }
+    }
+    order
+}
+
+fn page_layers<'a>(visuals: impl Iterator<Item = &'a Node>) -> Res<Vec<Layer<'a>>> {
+    visuals
+        .map(|node| {
+            let raw = node.raw.as_ref();
+            Ok(Layer {
+                id: &node.visual_id,
+                parent: raw
+                    .and_then(|raw| raw["parentGroupName"].as_str())
+                    .unwrap_or_default(),
+                z: depth(raw)?,
+            })
+        })
+        .collect()
+}
+
+fn geometry(raw: Option<&Value>, hidden: bool) -> Res<Geometry> {
+    let number = |key: &str| position_number(raw, &[key]);
+    let truncated = depth(raw)?.trunc();
     let z_index = if truncated <= 0.0 {
         "0".to_owned()
     } else {
@@ -738,13 +898,13 @@ fn geometry(raw: Option<&Value>, hidden: bool) -> Res<Geometry> {
     })
 }
 
-fn theme() -> Value {
+fn theme_with_background(background: &str) -> Value {
     json!({
         "font_family": "Segoe UI, sans-serif",
         "font_size_pt": float_value(10.0),
         "primary_color": "#111827",
-        "background_color": "#FFFFFF",
-        "card_background_color": "#FFFFFF",
+        "background_color": background,
+        "card_background_color": background,
         "text_color": "#1F2937",
         "color_palette": ["#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6"],
         "border_color": "#E5E7EB",
@@ -754,11 +914,15 @@ fn theme() -> Value {
     })
 }
 
-fn accessibility() -> Value {
+fn theme() -> Value {
+    theme_with_background("#FFFFFF")
+}
+
+fn accessibility(tab_index: i64) -> Value {
     json!({
         "alt_text": "",
         "aria_label": "",
-        "tab_index": 0,
+        "tab_index": tab_index,
         "screen_reader_summary": "",
         "high_contrast_aware": true
     })
@@ -779,6 +943,7 @@ struct PresBinding {
     format_string: Option<String>,
     sort_order: Option<&'static str>,
     aggregation: Option<&'static str>,
+    label: Option<String>,
 }
 
 fn named_format(format: &str) -> String {
@@ -800,8 +965,13 @@ fn visual_format(
             .find(|b| b.role == "value")
             .and_then(|b| b.format_string.clone());
     }
-    if matches!(kind, "card" | "kpi" | "decomposition_tree") {
-        return ["value", "y_axis", "label"].iter().find_map(|role| {
+    let shown: &[&str] = match kind {
+        "card" | "kpi" | "decomposition_tree" | "text_box" => &["value", "y_axis", "label"],
+        "slicer" => &["label"],
+        _ => &[],
+    };
+    if !shown.is_empty() {
+        return shown.iter().find_map(|role| {
             bindings
                 .iter()
                 .find(|binding| binding.role == *role && binding.format_string.is_some())
@@ -839,6 +1009,7 @@ fn visual_format(
 #[derive(Clone)]
 struct PresVisual {
     visual_id: String,
+    tab_index: i64,
     intent: &'static str,
     title: String,
     geometry: Value,
@@ -852,6 +1023,16 @@ struct PresVisual {
 struct VisualBindings {
     roles: Vec<(String, String)>,
     aggregates: Vec<Option<&'static str>>,
+    labels: Vec<Option<String>>,
+    levels_without_total: BTreeSet<String>,
+}
+
+impl VisualBindings {
+    fn note_level(&mut self, hides_total: bool) {
+        if hides_total && let Some((role, _)) = self.roles.last() {
+            self.levels_without_total.insert(role.clone());
+        }
+    }
 }
 
 fn role_base(role: &str) -> &str {
@@ -904,9 +1085,99 @@ fn style_literal<'a>(raw: &'a Value, object: &str, property: &str) -> Option<&'a
     raw["pbix_style"][format!("{object}.{property}")]
         .as_str()
         .or_else(|| {
-            raw["visual"]["objects"][object][0]["properties"][property]["expr"]["Literal"]["Value"]
-                .as_str()
+            let entries = raw["visual"]["objects"][object].as_array()?;
+            let literal = |entry: &'a Value| {
+                entry["properties"][property]["expr"]["Literal"]["Value"].as_str()
+            };
+            entries
+                .iter()
+                .filter(|entry| entry["selector"].is_null())
+                .find_map(literal)
+                .or_else(|| literal(entries.first()?))
         })
+}
+
+const REVERSIBLE_KINDS: [&str; 14] = [
+    "area",
+    "bar",
+    "column",
+    "combo",
+    "line",
+    "percent_stacked_area",
+    "percent_stacked_bar",
+    "percent_stacked_column",
+    "ribbon",
+    "scatter",
+    "stacked_area",
+    "stacked_bar",
+    "stacked_column",
+    "waterfall",
+];
+const STEPPED_KINDS: [&str; 5] = [
+    "area",
+    "combo",
+    "line",
+    "percent_stacked_area",
+    "stacked_area",
+];
+
+fn axis_looks(kind: &str, raw: &Value, roles: &[(String, String)]) -> Option<Value> {
+    let is_inverted = |object: &str| {
+        REVERSIBLE_KINDS.contains(&kind) && style_literal(raw, object, "invertAxis") == Some("true")
+    };
+    let mut axes = Map::new();
+    if kind != "waterfall" && is_inverted("categoryAxis") {
+        axes.insert("category".into(), json!({"reversed": true}));
+    }
+    if is_inverted("valueAxis") {
+        axes.insert("value".into(), json!({"reversed": true}));
+        let is_apart = kind == "combo"
+            && roles.iter().any(|(role, _)| role == "comparison_metric")
+            && style_literal(raw, "valueAxis", "secShow") != Some("false");
+        if is_apart {
+            axes.insert("second".into(), json!({"reversed": false}));
+        }
+    }
+    (!axes.is_empty()).then_some(Value::Object(axes))
+}
+
+fn entry_shape(entry: &Value) -> Option<&'static str> {
+    let literal =
+        |property: &str| entry["properties"][property]["expr"]["Literal"]["Value"].as_str();
+    match (literal("lineChartType"), literal("stepped")) {
+        (Some("'step'"), _) | (None, Some("true")) => Some(match literal("interpolationStep") {
+            Some("'before'") => "step_before",
+            Some("'after'") => "step_after",
+            _ => "step_center",
+        }),
+        (Some("'linear'"), _) | (None, Some("false")) => Some("linear"),
+        (Some(_), _) => Some("other"),
+        _ => None,
+    }
+}
+
+fn line_type(kind: &str, raw: &Value) -> (Option<&'static str>, bool) {
+    if !STEPPED_KINDS.contains(&kind) {
+        return (None, false);
+    }
+    let entries = raw["pbix_style"]["lineStyles"]
+        .as_array()
+        .or_else(|| raw["visual"]["objects"]["lineStyles"].as_array())
+        .map_or(&[][..], Vec::as_slice);
+    let shared = entries
+        .iter()
+        .filter(|entry| entry["selector"].is_null())
+        .find_map(entry_shape)
+        .unwrap_or("linear");
+    let has_own = entries
+        .iter()
+        .filter(|entry| !entry["selector"].is_null())
+        .filter_map(entry_shape)
+        .any(|shape| shape != shared);
+    (
+        Some(shared).filter(|shape| shape.starts_with("step")),
+        shared == "other" || has_own,
+    )
 }
 
 fn slicer_style(native: &str, raw: &Value) -> Option<&'static str> {
@@ -920,15 +1191,20 @@ fn slicer_style(native: &str, raw: &Value) -> Option<&'static str> {
         return None;
     }
     match style_literal(raw, "data", "mode")? {
-        "'Dropdown'" => Some("dropdown"),
-        "'Between'" | "'Before'" | "'After'" => Some("range"),
-        "'Basic'" if style_literal(raw, "general", "orientation") == Some("1D") => Some("buttons"),
-        "'Basic'" => Some("list"),
+        crate::pbir_format::SLICER_MODE_DROPDOWN => Some("dropdown"),
+        crate::pbir_format::SLICER_MODE_BETWEEN | "'Before'" | "'After'" => Some("range"),
+        crate::pbir_format::SLICER_MODE_BASIC
+            if style_literal(raw, "general", "orientation")
+                == Some(crate::pbir_format::SLICER_ORIENTATION_HORIZONTAL) =>
+        {
+            Some("buttons")
+        }
+        crate::pbir_format::SLICER_MODE_BASIC => Some("list"),
         _ => None,
     }
 }
 
-fn display_style(native: &str, raw: &Value) -> Map<String, Value> {
+fn display_style(native: &str, raw: &Value, theme: &ReportTheme) -> Map<String, Value> {
     let mut out = Map::new();
     let flag = |object: &str, property: &str| match style_literal(raw, object, property) {
         Some("true") => Some(true),
@@ -946,6 +1222,11 @@ fn display_style(native: &str, raw: &Value) -> Map<String, Value> {
         };
         out.insert("slicer_style".into(), json!(style));
         out.insert("selection_mode".into(), json!(mode));
+    }
+    if (native == "slicer" || native.starts_with("ChicletSlicer"))
+        && flag("header", "show") == Some(false)
+    {
+        out.insert("show_title".into(), json!(false));
     }
     if native == "scatterChart"
         && let Some(shown) = flag("categoryLabels", "show")
@@ -972,6 +1253,10 @@ fn display_style(native: &str, raw: &Value) -> Map<String, Value> {
             out.insert("second_axis".into(), Value::Object(axis));
         }
     }
+    if let Some(background) = visual_background(native, raw, theme) {
+        out.insert("background_color".into(), json!(background));
+    }
+    background::apply_text(native, raw, theme, &mut out);
     out
 }
 
@@ -1027,6 +1312,7 @@ fn pbix_sort_keys(order: &Value, bound: &VisualBindings) -> Option<Vec<SortKey>>
 }
 
 struct Spec {
+    inline_calculation: bool,
     name: String,
     kind: String,
     page: String,
@@ -1062,9 +1348,9 @@ struct InteractionSpec {
     data_role: String,
 }
 
-enum Action {
+enum Action<'a> {
     Navigation {
-        kind: &'static str,
+        kind: &'a str,
         target: Option<String>,
         parameters: Value,
     },
@@ -1082,13 +1368,17 @@ struct InteractionPage {
     drills: Vec<Value>,
 }
 
+const APPLIES_SLICERS: &str = "this button applies all slicers; slicers already apply at once, so it only works in a Power BI export";
 const DRILLTHROUGH_FIELD_UNAVAILABLE: &str = "drillthrough field is unavailable";
 
 struct PageParts {
     page_id: String,
     name: String,
+    is_hidden: bool,
     width: f64,
     height: f64,
+    background_color: String,
+    picture: Option<Value>,
     visuals: Vec<PresVisual>,
 }
 
@@ -1137,6 +1427,51 @@ impl<'a> Compiler<'a> {
             pending.extend(arena[index].kids.iter().copied());
         }
         Ok(true)
+    }
+
+    fn inline_bindings(&mut self, style: &Value) -> Res<VisualBindings> {
+        let mut bound = VisualBindings::default();
+        let items = inline_measures(style);
+        if items.is_empty() {
+            return Ok(bound);
+        }
+        let mut runs = style["paragraphs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["runs"].as_array())
+            .flatten()
+            .filter(|run| run.get("measure_ref").is_some());
+        for item in items {
+            let (Some(entity), Some(name), Some(run)) = (
+                item["entity"].as_str(),
+                item["property"].as_str(),
+                runs.next(),
+            ) else {
+                return Ok(VisualBindings::default());
+            };
+            let reference = format!("measure:{name}");
+            let mut metrics = self.request.model.metrics.iter().filter(|m| m.name == name);
+            if entity.is_empty()
+                || name.is_empty()
+                || run["measure_ref"] != reference
+                || run["text"] != "…"
+                || bound.roles.iter().any(|(_, known)| *known == reference)
+                || self.measures.get(name) != Some(&entity)
+                || metrics.next().is_none_or(|m| m.entity != entity)
+                || metrics.next().is_some()
+                || !self.sortable_measure(name)?
+            {
+                return Ok(VisualBindings::default());
+            }
+            add_role(&mut bound.roles, "value", &reference);
+            bound.aggregates.push(None);
+            bound.labels.push(None);
+        }
+        if runs.next().is_some() {
+            return Ok(VisualBindings::default());
+        }
+        Ok(bound)
     }
 
     fn sortable_measure(&mut self, name: &str) -> Res<bool> {
@@ -1189,9 +1524,69 @@ impl<'a> Compiler<'a> {
                 if index < bound.aggregates.len() {
                     bound.aggregates.remove(index);
                 }
+                if index < bound.labels.len() {
+                    bound.labels.remove(index);
+                }
                 continue;
             }
             index += 1;
+        }
+        Ok(())
+    }
+
+    fn drop_unconverted_labels(
+        &mut self,
+        bound: &mut VisualBindings,
+        sort_keys: &mut Vec<SortKey>,
+        payload: (&str, &Value),
+        visual: &str,
+    ) -> Res<()> {
+        let (native, raw) = payload;
+        let mut index = 0;
+        while index < bound.roles.len() {
+            let (role, reference) = &bound.roles[index];
+            let kept = role_base(role) != "label"
+                || match reference.strip_prefix("measure:") {
+                    Some(measure) => self.sortable_measure(measure)?,
+                    None => bound.aggregates.get(index).copied().flatten().is_some(),
+                };
+            if kept {
+                index += 1;
+                continue;
+            }
+            let name = reference
+                .split_once(':')
+                .map_or(reference.as_str(), |(_, name)| name);
+            self.notes.push(format!(
+                "{visual}: the value {name} on each button cannot be calculated, so the buttons only show their names"
+            ));
+            bound.roles.remove(index);
+            if index < bound.aggregates.len() {
+                bound.aggregates.remove(index);
+            }
+            if index < bound.labels.len() {
+                bound.labels.remove(index);
+            }
+        }
+        let sorted = sort_keys.len();
+        sort_keys.retain(|key| {
+            let mut roles = bound.roles.iter();
+            roles.any(|(_, reference)| *reference == key.reference)
+        });
+        if sort_keys.len() < sorted {
+            self.notes.push(format!(
+                "{visual}: the values are not in the order of the original report"
+            ));
+        }
+        let pictures = raw["visual"]["objects"]["image"].as_array();
+        if native == "advancedSlicerVisual"
+            && pictures.is_some_and(|items| {
+                let mut items = items.iter();
+                items.any(|item| item["properties"]["image"].is_object())
+            })
+        {
+            self.notes
+                .push(format!("{visual}: the picture on each button is not shown"));
         }
         Ok(())
     }
@@ -1275,7 +1670,13 @@ impl<'a> Compiler<'a> {
                             .into_iter()
                             .find(|op| value == *op)
                     });
-                    pairs.push((role.clone(), text.clone(), declared));
+                    pairs.push(PbirBinding {
+                        role: role.clone(),
+                        reference: text.clone(),
+                        aggregate: declared,
+                        label: None,
+                        hides_total: false,
+                    });
                 }
             }
         }
@@ -1349,6 +1750,8 @@ impl<'a> Compiler<'a> {
             };
             add_role(&mut output.roles, role, &reference);
             output.aggregates.push(aggregate);
+            output.labels.push(shown_name(&item["display_name"]));
+            output.note_level(item["hides_total"] == true);
         }
         Some(output)
     }
@@ -1366,12 +1769,19 @@ impl<'a> Compiler<'a> {
             Some(pairs) => pairs,
             None => self.legacy_projections(node),
         };
-        for (role, reference, aggregate) in pairs {
+        for PbirBinding {
+            role,
+            reference,
+            aggregate,
+            label: shown,
+            hides_total,
+        } in pairs
+        {
             let role_name = self.tables.lower(&role)?;
             let Some(neutral) = source_role(&role_name, kind, node.raw.as_ref().unwrap_or(&NULL))
             else {
                 self.notes.push(format!(
-                    "{label}: projection role {} has no neutral mapping; skipped",
+                    "{label}: the fields in {} are not supported there and are left out",
                     self.tables.repr(&role)
                 ));
                 continue;
@@ -1386,9 +1796,9 @@ impl<'a> Compiler<'a> {
             };
             let Some((resolved, aggregate)) = resolved else {
                 self.notes.push(format!(
-                    "{label}: projection {} -> {} not resolvable against model; skipped",
-                    self.tables.repr(&role),
-                    self.tables.repr(&reference)
+                    "{label}: the field {} in {} is not in the data model and is left out",
+                    self.tables.repr(&reference),
+                    self.tables.repr(&role)
                 ));
                 continue;
             };
@@ -1405,6 +1815,8 @@ impl<'a> Compiler<'a> {
             {
                 add_role(&mut bound.roles, neutral, &resolved);
                 bound.aggregates.push(aggregate);
+                bound.labels.push(shown);
+                bound.note_level(hides_total);
             }
         }
         Ok(bound)
@@ -1423,7 +1835,7 @@ impl<'a> Compiler<'a> {
         else {
             if is_bar(kind) {
                 self.notes.push(format!(
-                    "{label}: Power BI implicit sort is unavailable; input order preserved"
+                    "{label}: the report does not save its order, so its items may be in another order than in Power BI"
                 ));
             }
             return Ok(Some(Vec::new()));
@@ -1458,9 +1870,6 @@ impl<'a> Compiler<'a> {
                 }
                 _ => false,
             };
-            let unsupported = format!(
-                "{label}: unsupported PBIR sort preserved in SourceAST; no partial order applied"
-            );
             if direction.is_some_and(|name| matches!(name, "Ascending" | "Descending"))
                 && field.is_some_and(|field| is_not_shown(field, &fields))
             {
@@ -1488,7 +1897,6 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             if !valid {
-                self.notes.push(unsupported);
                 return Ok(None);
             }
             let (Some(field), Some(direction)) = (field, direction) else {
@@ -1504,7 +1912,6 @@ impl<'a> Compiler<'a> {
                 .map(|(_, op)| *op)
                 .peekable();
             if matched.peek().is_none() || !matched.all(|op| op == aggregate) {
-                self.notes.push(unsupported);
                 return Ok(None);
             }
             if keys
@@ -1529,9 +1936,6 @@ impl<'a> Compiler<'a> {
             identities.insert((kind == "measure", name));
         }
         if identities.len() != keys.len() {
-            self.notes.push(format!(
-                "{label}: repeated PBIR sort key preserved in SourceAST; no partial order applied"
-            ));
             return Ok(None);
         }
         Ok(Some(keys))
@@ -1544,6 +1948,7 @@ impl<'a> Compiler<'a> {
         sort_keys: &[SortKey],
         has_query: bool,
         aggregates: &[Option<&'static str>],
+        labels: &[Option<String>],
     ) -> Res<PresVisual> {
         let intent = lookup_pair(&KIND_TO_INTENT, &spec.kind).unwrap_or("custom_visual");
         let mut sort_by_ref: HashMap<&str, (usize, &SortKey)> = if has_query {
@@ -1556,8 +1961,8 @@ impl<'a> Compiler<'a> {
             HashMap::new()
         };
         let default_priority = if has_query { sort_keys.len() } else { 0 };
-        let mut bindings: Vec<(usize, PresBinding)> = Vec::new();
-        let mut hidden_sorts = Map::new();
+        let mut ranked_bindings: Vec<(usize, Option<String>, PresBinding)> = Vec::new();
+        let mut role_names: HashMap<&str, VecDeque<&str>> = HashMap::new();
         let arranged = has_query && !AI_VISUAL_TYPES.contains(&pbir_type);
         let groups = |index: usize, reference: &str| {
             reference.starts_with("field:") && aggregates.get(index).copied().flatten().is_none()
@@ -1600,7 +2005,7 @@ impl<'a> Compiler<'a> {
                 .map_or((default_priority, None, None), |(position, key)| {
                     (position, Some(key.direction), key.measure.as_ref())
                 });
-            let binding_id = format!("{}::{role}_{index}", spec.name);
+            role_names.entry(field_role).or_default().push_back(role);
             let aggregation = aggregates.get(index).copied().flatten();
             let on_axis = matches!(field_role, "x_axis" | "y_axis" | "row");
             let documented = has_query
@@ -1616,19 +2021,18 @@ impl<'a> Compiler<'a> {
                 sort_order = Some("asc");
                 priority += usize::from(!on_axis);
             }
-            if let Some(measure) = measure {
-                hidden_sorts.insert(binding_id.clone(), Value::String(measure.clone()));
-            } else if sort_order.is_some()
-                && aggregation.is_none()
-                && let Some(target) = self.sort_columns.get(reference)
-            {
-                hidden_sorts.insert(binding_id.clone(), Value::String(target.clone()));
-            }
-            bindings.push((
+            let hidden_sort = measure.cloned().or_else(|| {
+                self.sort_columns
+                    .get(reference)
+                    .filter(|_| sort_order.is_some() && aggregation.is_none())
+                    .cloned()
+            });
+            ranked_bindings.push((
                 priority,
+                hidden_sort,
                 PresBinding {
                     slot: index,
-                    binding_id,
+                    binding_id: String::new(),
                     field_name: field_name.to_owned(),
                     role: field_role,
                     format_string: self
@@ -1638,10 +2042,34 @@ impl<'a> Compiler<'a> {
                         .cloned(),
                     sort_order,
                     aggregation,
+                    label: labels.get(index).cloned().flatten(),
                 },
             ));
         }
-        bindings.sort_by_key(|(priority, _)| *priority);
+        let places: Vec<usize> = (0..ranked_bindings.len())
+            .filter(|index| ranked_bindings[*index].2.sort_order.is_some())
+            .collect();
+        let mut sorted: Vec<(usize, Option<String>, PresBinding)> = places
+            .iter()
+            .map(|index| ranked_bindings[*index].clone())
+            .collect();
+        sorted.sort_by_key(|(priority, _, _)| *priority);
+        for (place, binding) in places.into_iter().zip(sorted) {
+            ranked_bindings[place] = binding;
+        }
+        let mut hidden_sorts = Map::new();
+        let mut bindings = Vec::with_capacity(ranked_bindings.len());
+        for (_, hidden_sort, mut binding) in ranked_bindings {
+            let role = role_names
+                .get_mut(binding.role)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(binding.role);
+            binding.binding_id = format!("{}::{role}_{}", spec.name, binding.slot);
+            if let Some(target) = hidden_sort {
+                hidden_sorts.insert(binding.binding_id.clone(), Value::String(target));
+            }
+            bindings.push(binding);
+        }
         let mut properties = Map::new();
         if !pbir_type.is_empty() {
             properties.insert(
@@ -1654,23 +2082,25 @@ impl<'a> Compiler<'a> {
         }
         Ok(PresVisual {
             visual_id: spec.name.clone(),
+            tab_index: 0,
             intent,
             title: spec.title.clone(),
             geometry: spec.geometry.to_presentation_json(),
             hidden: spec.geometry.hidden,
             revealed: spec.revealed,
-            bindings: bindings.into_iter().map(|(_, binding)| binding).collect(),
+            bindings,
             properties,
         })
     }
 
-    fn lower_action(
+    fn lower_action<'b>(
         &self,
-        action: &Value,
+        action: &'b Value,
         page_ids: &HashSet<String>,
+        page_id: &str,
         trigger: Trigger,
         toggles: &Toggles,
-    ) -> Result<Action, String> {
+    ) -> Result<Action<'b>, String> {
         if let Some(reason) = action.get("reason").and_then(Value::as_str) {
             return Err(reason.to_owned());
         }
@@ -1680,8 +2110,8 @@ impl<'a> Compiler<'a> {
             .map(str::to_owned);
         let known = target.as_ref().is_some_and(|page| page_ids.contains(page));
         match action.get("kind").and_then(Value::as_str) {
-            Some("back") => Ok(Action::Navigation {
-                kind: "back",
+            Some(kind @ ("back" | "clear_filters" | "apply_filters")) => Ok(Action::Navigation {
+                kind,
                 target: None,
                 parameters: json!({}),
             }),
@@ -1690,10 +2120,21 @@ impl<'a> Compiler<'a> {
                 target,
                 parameters: json!({}),
             }),
-            Some("bookmark") if target.is_none() || known => {
+            Some("bookmark") => {
                 let mut parameters = toggles.parameters(trigger)?;
                 if let Some(label) = action.get("label").filter(|label| label.is_string()) {
                     parameters["label"] = label.clone();
+                }
+                if action["resets_data"] == true {
+                    parameters["resets_data"] = json!(true);
+                    if let Some(names) = action["reset_visuals"].as_array() {
+                        let page = target.as_deref().unwrap_or(page_id);
+                        parameters["reset_visuals"] = names
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(|name| format!("{page}::{name}"))
+                            .collect();
+                    }
                 }
                 Ok(Action::Navigation {
                     kind: "bookmark",
@@ -1731,9 +2172,7 @@ impl<'a> Compiler<'a> {
                     levels,
                 })
             }
-            Some("page" | "bookmark" | "drillthrough") => {
-                Err("target page is unavailable".to_owned())
-            }
+            Some("page" | "drillthrough") => Err("target page is unavailable".to_owned()),
             _ => Err("action kind is unsupported".to_owned()),
         }
     }
@@ -1759,11 +2198,11 @@ impl<'a> Compiler<'a> {
         let Some(items) = ci_get(raw, "visualInteractions", self.tables)?.as_array() else {
             return Ok(rules);
         };
-        let prefix = format!("page {}", self.tables.repr(page_id));
+        let prefix = format!("page {}", self.tables.repr(&page.name));
         for (index, item) in items.iter().enumerate() {
             let Some(item) = item.as_object() else {
                 self.notes.push(format!(
-                    "{prefix}: visualInteraction[{index}] is not an object; preserved raw"
+                    "{prefix}: an interaction between visuals could not be read and is left out"
                 ));
                 continue;
             };
@@ -1775,7 +2214,7 @@ impl<'a> Compiler<'a> {
                 strip(&self.truthy_text(ci_get(item, "type", self.tables)?)?).to_owned();
             if source_native.is_empty() || target_native.is_empty() {
                 self.notes.push(format!(
-                    "{prefix}: visualInteraction[{index}] lacks source/target; preserved raw"
+                    "{prefix}: an interaction between visuals could not be read and is left out"
                 ));
                 continue;
             }
@@ -1784,15 +2223,12 @@ impl<'a> Compiler<'a> {
                 native_to_neutral.get(&target_native),
             ) else {
                 self.notes.push(format!(
-                    "{prefix}: visualInteraction[{index}] references unknown visual; preserved raw"
+                    "{prefix}: an interaction points to a visual that is not in the report and is left out"
                 ));
                 continue;
             };
             let folded = self.tables.casefold(&type_token)?;
             if folded == "default" {
-                self.notes.push(format!(
-                    "{prefix}: visualInteraction[{index}] uses PBIR Default semantics; preserved raw"
-                ));
                 continue;
             }
             let behavior = match folded.as_str() {
@@ -1801,7 +2237,7 @@ impl<'a> Compiler<'a> {
                 "nofilter" => "none",
                 _ => {
                     self.notes.push(format!(
-                        "{prefix}: visualInteraction[{index}] type {} unsupported; preserved raw",
+                        "{prefix}: an interaction of type {} is not supported and is left out",
                         self.tables.repr(&type_token)
                     ));
                     continue;
@@ -1854,10 +2290,14 @@ impl<'a> Compiler<'a> {
         if unapplied_filter_card(raw, self.tables)? {
             return Ok(Some(Vec::new()));
         }
-        let semantics_list = native_filter_semantics(raw, self.tables, self.work)?;
+        let semantics_list = if matches_filter_level(raw, &self.tokens.levels) {
+            native_filter_semantics(raw, self.tables, self.work)?
+        } else {
+            None
+        };
         let Some(semantics_list) = semantics_list else {
             self.notes.push(format!(
-                "filter {name_repr}: raw predicate preserved; no exact InteractionIR operator"
+                "filter {name_repr}: its condition could not be converted"
             ));
             return Ok(None);
         };
@@ -1959,7 +2399,7 @@ fn presentation_visual_json(visual: &PresVisual, reason: Option<&str>) -> Value 
                 "role": binding.role,
                 "aggregation": binding.aggregation,
                 "format_string": binding.format_string,
-                "display_name": null,
+                "display_name": binding.label,
                 "sort_order": binding.sort_order
             })
         })
@@ -1974,6 +2414,17 @@ fn presentation_visual_json(visual: &PresVisual, reason: Option<&str>) -> Value 
             Value::String(reason.to_owned()),
         );
     }
+    let style_bg = properties
+        .get("display_style")
+        .and_then(|s| s.get("background_color"))
+        .and_then(Value::as_str)
+        .unwrap_or("#FFFFFF");
+    let mut style = theme_with_background(style_bg);
+    for key in ["text_color", "font_size_pt"] {
+        if let Some(value) = properties.get("display_style").and_then(|s| s.get(key)) {
+            style[key] = value.clone();
+        }
+    }
     json!({
         "visual_id": visual.visual_id,
         "intent": visual.intent,
@@ -1981,8 +2432,8 @@ fn presentation_visual_json(visual: &PresVisual, reason: Option<&str>) -> Value 
         "subtitle": "",
         "geometry": visual.geometry,
         "bindings": bindings,
-        "style": theme(),
-        "accessibility": accessibility(),
+        "style": style,
+        "accessibility": accessibility(visual.tab_index),
         "is_visible": !visual.hidden,
         "properties": properties
     })
@@ -2019,6 +2470,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
         .collect();
     let mut shadows: HashSet<String> = model.metrics.iter().map(|m| m.name.clone()).collect();
     shadows.extend(model.parameters.iter().cloned());
+    let theme_ctx = report_theme(&request.nodes);
     let mut compiler = Compiler {
         request,
         tables,
@@ -2149,7 +2601,10 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             .map(|index| compiler.node(*index))
             .filter_map(|node| Some((node.visual_id.as_str(), node.raw.as_ref()?)))
             .collect();
-        for visual_index in siblings {
+        let positions = page_layers(siblings.iter().map(|index| compiler.node(*index)))?;
+        let layers = stacking(&positions);
+        let tabs = page_tab_order(positions, &groups);
+        for (place, visual_index) in siblings.into_iter().enumerate() {
             let node = compiler.node(visual_index);
             compiler.work.tick()?;
             let pbir_type = node.visual_type.clone();
@@ -2168,29 +2623,25 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             {
                 kind = "custom_visual".into();
             }
-            if !pbir_type.is_empty() && unknown {
+            if !pbir_type.is_empty() && unknown && !DRAWN_ELSEWHERE.contains(&pbir_type.as_str()) {
                 compiler.notes.push(format!(
-                    "{visual_name}: PBIR visualType {} has no direct neutral kind; preserved as an unsupported intent",
+                    "{visual_name}: visuals of type {} are not supported",
                     tables.repr(&pbir_type)
                 ));
             }
             let pbix = raw
                 .and_then(|r| r.get("pbix_bindings"))
                 .and_then(Value::as_array);
-            let mut bound = if matches!(kind.as_str(), "shape" | "text_box") {
+            let mut bound = if matches!(pbir_type.as_str(), "textbox" | "text") {
+                compiler.inline_bindings(&payload["pbix_style"])?
+            } else if matches!(kind.as_str(), "shape" | "text_box") {
                 VisualBindings::default()
             } else if let Some(items) = pbix {
                 let bound = compiler
                     .pbix_bindings(items, &kind, payload)
                     .unwrap_or_default();
                 if bound.roles.is_empty() {
-                    compiler.blocked.insert(
-                        visual_name.clone(),
-                        "PBIX projections unavailable for this model",
-                    );
-                    compiler.notes.push(format!(
-                        "{visual_name}: PBIX projections unavailable for this model"
-                    ));
+                    compiler.blocked.insert(visual_name.clone(), FIELDS_REASON);
                 }
                 bound
             } else {
@@ -2214,11 +2665,12 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 }
             }
             if broken {
-                compiler.notes.push(format!(
-                    "{visual_name}: PBIR GroupRef target has no executable grouping expression; visual bindings unavailable"
-                ));
+                compiler
+                    .notes
+                    .push(format!("{visual_name}: its groups could not be converted"));
                 bound.roles.clear();
                 bound.aggregates.clear();
+                bound.labels.clear();
             }
             if pbir_type == "cardVisual"
                 && bound
@@ -2256,25 +2708,19 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             if kind == "shape" {
                 title.clear();
             }
-            let sort_keys = if pbix.is_some() {
+            let mut sort_keys = if pbix.is_some() {
                 let order = raw.and_then(|r| r.get("pbix_order_by"));
                 match order {
                     Some(order) if !bound.roles.is_empty() => {
                         let order = compiler.trend_sorts(order, &visual_name)?;
                         pbix_sort_keys(&order, &bound).unwrap_or_else(|| {
-                            compiler.notes.push(format!(
-                                "{visual_name}: unsupported PBIX sort preserved in SourceAST; no partial order applied"
-                            ));
-                            compiler.blocked.insert(
-                                visual_name.clone(),
-                                "source sort has no exact query translation",
-                            );
+                            compiler.blocked.insert(visual_name.clone(), SORT_REASON);
                             Vec::new()
                         })
                     }
                     None if is_bar(&kind) => {
                         compiler.notes.push(format!(
-                            "{visual_name}: Power BI implicit sort is unavailable; input order preserved"
+                            "{visual_name}: the report does not save its order, so its items may be in another order than in Power BI"
                         ));
                         Vec::new()
                     }
@@ -2284,26 +2730,49 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 compiler
                     .sort_keys(raw, &bound, &kind, &visual_name)?
                     .unwrap_or_else(|| {
-                        compiler.blocked.insert(
-                            visual_name.clone(),
-                            "source sort has no exact query translation",
-                        );
+                        compiler.blocked.insert(visual_name.clone(), SORT_REASON);
                         Vec::new()
                     })
             };
+            if kind == "slicer" {
+                let native = (pbir_type.as_str(), payload);
+                compiler.drop_unconverted_labels(
+                    &mut bound,
+                    &mut sort_keys,
+                    native,
+                    &visual_name,
+                )?;
+            }
             compiler.drop_unconverted_tooltips(&mut bound, &sort_keys, &visual_name)?;
-            let VisualBindings { roles, aggregates } = bound;
+            let VisualBindings {
+                roles,
+                aggregates,
+                labels,
+                levels_without_total,
+            } = bound;
             let has_query = !roles.is_empty();
             if has_query && model.name.is_empty() {
                 return Err(value_error("from_datasource es obligatorio"));
             }
+            let mut placed = geometry(raw, authored_hidden(payload, &groups))?;
+            if payload["position"].is_object() {
+                for (_, group) in visibility::chain("", payload, &groups).skip(1) {
+                    placed.x += position_number(Some(group), &["x"])?;
+                    placed.y += position_number(Some(group), &["y"])?;
+                }
+            }
+            if let Some(layers) = &layers {
+                placed.z_index = layers[place].to_string();
+            }
+            let calculated = payload["pbix_style"]["calculated_text"] == true;
             let mut spec = Spec {
+                inline_calculation: calculated && kind == "text_box" && has_query,
                 name: visual_name.clone(),
                 kind: kind.clone(),
                 page: page_id.clone(),
                 title,
                 roles,
-                geometry: geometry(raw, authored_hidden(payload, &groups))?,
+                geometry: placed,
                 revealed: toggles.reveals(&visual_name),
                 format_string: None,
             };
@@ -2313,7 +2782,21 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 &sort_keys,
                 has_query,
                 &aggregates,
+                &labels,
             )?;
+            presentation.tab_index = tabs[place];
+            if spec.inline_calculation {
+                let items = inline_measures(&payload["pbix_style"]);
+                for binding in &mut presentation.bindings {
+                    if let Some(format) = items
+                        .get(binding.slot)
+                        .and_then(|item| item["format_string"].as_str())
+                        .filter(|format| !format.is_empty() && format.len() <= 256)
+                    {
+                        binding.format_string = Some(format.to_owned());
+                    }
+                }
+            }
             if kind == "shape" {
                 presentation
                     .properties
@@ -2331,11 +2814,80 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                     .properties
                     .insert("image".into(), image.clone());
             }
-            let style = raw.map_or_else(Map::new, |raw| display_style(&pbir_type, raw));
+            let mut style = display_style(&pbir_type, payload, &theme_ctx);
+            let formatting = native_formatting(payload, &compiler.tokens.levels, &theme_ctx);
+            if matches!(pbir_type.as_str(), "tableEx" | "pivotTable")
+                && !formatting.ambiguous_fields
+                && let Some(cells) = cell_formats::cell_formats(
+                    &formatting.entries,
+                    &compiler.tokens,
+                    &compiler.measures,
+                    &spec.roles,
+                    &aggregates,
+                )
+            {
+                style.insert("cell_formats".into(), cells);
+            }
+            if let Some(totals) =
+                totals::totals(&pbir_type, payload, &spec.roles, &levels_without_total)
+            {
+                style.insert("totals".into(), totals);
+            }
             if !style.is_empty() {
                 presentation
                     .properties
                     .insert("display_style".into(), Value::Object(style));
+            }
+            if let Some(axes) = axis_looks(&kind, payload, &spec.roles) {
+                presentation.properties.insert("axes".into(), axes);
+            }
+            let (shape, has_other_shapes) = line_type(&kind, payload);
+            if let Some(shape) = shape {
+                presentation
+                    .properties
+                    .insert("line_type".into(), json!(shape));
+            }
+            if has_other_shapes {
+                compiler
+                    .notes
+                    .push(format!("{visual_name}: part of its line types is not kept"));
+            }
+            if calculated && !spec.inline_calculation {
+                compiler
+                    .notes
+                    .push(format!("{visual_name}: {CALCULATED_TEXT}"));
+            }
+            if let Some(paragraphs) = background::text_paragraphs(payload, &theme_ctx) {
+                presentation
+                    .properties
+                    .insert("paragraphs".into(), paragraphs);
+            }
+            let shown = reference_lines::Shown {
+                kind: &kind,
+                roles: &spec.roles,
+                aggregates: &aggregates,
+            };
+            let (lines, has_lost_line) =
+                reference_lines::reference_lines(&formatting.entries, &shown);
+            if !lines.is_empty() {
+                presentation
+                    .properties
+                    .insert("reference_lines".into(), lines.into());
+            }
+            if has_lost_line {
+                compiler.notes.push(format!(
+                    "{visual_name}: part of its analytics lines is not shown"
+                ));
+            }
+            if !formatting.entries.is_empty() {
+                presentation
+                    .properties
+                    .insert("native_formatting".into(), formatting.entries.into());
+            }
+            if formatting.is_partial {
+                compiler.notes.push(format!(
+                    "{visual_name}: part of its conditional formatting or analytics lines is not kept"
+                ));
             }
             if raw.is_some_and(keeps_blank_rows) {
                 presentation
@@ -2381,10 +2933,9 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                     ));
             }
             if raw.and_then(|raw| raw["pbix_query_shape_unsupported"].as_bool()) == Some(true) {
-                compiler.blocked.insert(
-                    visual_name.clone(),
-                    "PBIX query requires hidden projections or unsupported grouping semantics",
-                );
+                compiler
+                    .blocked
+                    .insert(visual_name.clone(), GROUPING_REASON);
             }
             for (key, note) in [
                 (
@@ -2505,11 +3056,6 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 targets,
                 behavior: "filter",
             });
-            compiler.notes.push(format!(
-                "page {}: default slicer->visual cross-filtering applied for {}; no explicit PBIR source rule exists",
-                tables.repr(&page_id),
-                tables.repr(visual_name)
-            ));
         }
         for (_, _, visual_name, spec_index, _) in &page_nodes {
             let chart = &specs[*spec_index];
@@ -2557,10 +3103,16 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
         for (visual_index, _, visual_name, _, _) in &page_nodes {
             let raw = compiler.node(*visual_index).raw.as_ref();
             for (slot, action) in raw.into_iter().flat_map(actions) {
-                match compiler.lower_action(action, &page_ids, (*visual_index, slot), &toggles) {
-                    Err(reason) => compiler
-                        .notes
-                        .push(format!("{visual_name}: PBIX action not lowered: {reason}")),
+                match compiler.lower_action(
+                    action,
+                    &page_ids,
+                    &page_id,
+                    (*visual_index, slot),
+                    &toggles,
+                ) {
+                    Err(reason) => compiler.notes.push(format!(
+                        "{visual_name}: its action could not be converted ({reason})"
+                    )),
                     Ok(Action::Drillthrough { target, levels }) => drills.push(json!({
                         "drill_id": format!("{visual_name}::drillthrough"),
                         "target_visual_id": visual_name,
@@ -2580,6 +3132,11 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                         } else {
                             format!("{visual_name}::bookmark_{slot}")
                         };
+                        if kind == "apply_filters" {
+                            compiler
+                                .notes
+                                .push(format!("{visual_name}: {APPLIES_SLICERS}"));
+                        }
                         if kind == "page_nav"
                             && let Some(target) = &target
                         {
@@ -2613,7 +3170,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                     for name in &page_visual_names {
                         compiler
                             .blocked
-                            .insert(name.clone(), "page filter has no exact query translation");
+                            .insert(name.clone(), "Its data is not shown because a filter on its page could not be converted.");
                     }
                 }
             }
@@ -2672,7 +3229,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                         conditions.extend(lowered);
                     }
                     None => {
-                        let reason = "visual filter has no exact query translation";
+                        let reason = "Its data is not shown because one of its filters could not be converted.";
                         if selection {
                             for target in &filter_targets {
                                 compiler.blocked.insert(target.clone(), reason);
@@ -2688,11 +3245,24 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
         if page_id.is_empty() {
             return Err(value_error("page_id must be a non-empty string"));
         }
+        let picture = page_picture(page.raw.as_ref(), &theme_ctx).filter(|picture| {
+            let is_stored = picture["sha256"].is_string();
+            if !is_stored {
+                compiler.notes.push(format!(
+                    "page {}: its background picture is missing, too large or of an unsupported type; the page keeps its plain background",
+                    tables.repr(&page.name)
+                ));
+            }
+            is_stored
+        });
         pages.push(PageParts {
             page_id: page_id.clone(),
             name: page.name.clone(),
+            is_hidden: is_hidden_page(page),
             width: page.width,
             height: page.height,
+            background_color: page_background(page.raw.as_ref(), &theme_ctx),
+            picture,
             visuals: page_visuals,
         });
         interaction_pages.push(InteractionPage {
@@ -2716,7 +3286,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 for name in names {
                     compiler
                         .blocked
-                        .insert(name, "report filter has no exact query translation");
+                        .insert(name, "Its data is not shown because a filter on the whole report could not be converted.");
                 }
             }
         }
@@ -2741,17 +3311,21 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                     )
                 })
                 .collect();
+            let mut properties = json!({"page_id": page.page_id});
+            if let Some(picture) = &page.picture {
+                properties["image"] = picture.clone();
+            }
             json!({
                 "page_id": page.page_id,
                 "name": if page.name.is_empty() { page.page_id.clone() } else { page.name.clone() },
                 "display_name": page.name,
-                "is_hidden": false,
+                "is_hidden": page.is_hidden,
                 "width": float_value(page.width),
                 "height": float_value(page.height),
-                "theme": theme(),
-                "accessibility": accessibility(),
+                "theme": theme_with_background(&page.background_color),
+                "accessibility": accessibility(0),
                 "visuals": visuals,
-                "properties": {"page_id": page.page_id}
+                "properties": properties
             })
         })
         .collect();
@@ -2777,7 +3351,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
         "title": request.doc_name,
         "theme": theme(),
         "pages": page_values,
-        "metadata": {"origin": request.origin, "source": source_json}
+        "metadata": {"origin": request.origin, "source": source_json, "pbi_backgrounds": true}
     });
     if let Some(duplicate) = first_duplicate(global_filters.iter().map(|c| c.filter_id.as_str())) {
         return Err(value_error(format!(
@@ -2878,14 +3452,18 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 class: "ValueError",
                 message,
             }) => {
-                compiler.notes.push(format!(
-                    "{}: executable PBIR query unavailable: {message}",
-                    spec.name
-                ));
+                let reason = compiler.blocked.get(&source.visual_id).copied();
+                let reason = reason.unwrap_or_else(|| missing_data(&message));
+                compiler.notes.push(format!("{}: {reason}", spec.name));
                 Value::Null
             }
             Err(other) => return Err(other),
         };
+        if spec.inline_calculation && query.is_null() {
+            compiler
+                .notes
+                .push(format!("{}: {CALCULATED_TEXT}", spec.name));
+        }
         let mut entry = json!({
             "name": spec.name,
             "kind": spec.kind,
@@ -2896,12 +3474,31 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             "query": query,
             "forecast": null
         });
-        if let Some(format) = &spec.format_string
+        if spec.kind == "text_box" && source.bindings.len() > 1 {
+            let mut formats = Map::new();
+            for binding in &source.bindings {
+                if let Some(format) = &binding.format_string {
+                    formats.insert(format!("measure:{}", binding.field_name), json!(format));
+                }
+            }
+            if !formats.is_empty() {
+                entry["role_formats"] = formats.into();
+            }
+        } else if let Some(format) = &spec.format_string
             && let Some(map) = entry.as_object_mut()
         {
             map.insert("format_string".to_owned(), Value::String(format.clone()));
         }
         dataviz_render_plan::apply_display(&mut entry, &Value::Object(source.properties.clone()));
+        if dataviz_render_plan::loses_totals(&entry) {
+            compiler.notes.push(format!(
+                "{}: its totals are not shown because the visual filters by a calculated value and they could not be calculated exactly",
+                spec.name
+            ));
+        }
+        if source.tab_index != 0 {
+            entry["tab_order"] = source.tab_index.into();
+        }
         if spec.kind == "shape" {
             entry["liveness_policy"] = json!("decorative");
             entry["shape"] = source.properties["shape"].clone();

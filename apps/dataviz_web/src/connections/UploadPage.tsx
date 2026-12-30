@@ -34,7 +34,9 @@ export default function UploadPage({ locale }: { locale: ConnectionsLocale }) {
   const [attempt, setAttempt] = useState(0);
   const [link, setLink] = useState<UploadLink | null>(null);
   const [file, setFile] = useState<File | null>(null);
-  const [problem, setProblem] = useState('');
+  const [failure, setFailure] = useState({ code: '', message: '' });
+  const problem = failure.code;
+  const setProblem = (code: string, message = '') => setFailure({ code, message });
   const [cancelled, setCancelled] = useState(false);
   const busy = stage === 'uploading';
   const extension = link ? uploadExtension(link.source_name) : '';
@@ -56,8 +58,8 @@ export default function UploadPage({ locale }: { locale: ConnectionsLocale }) {
       if (!controller.signal.aborted) { setLink(value); setProblem(''); setStage('ready'); }
     }).catch((error: unknown) => {
       if (controller.signal.aborted) { return; }
-      const { code } = uploadError(error);
-      if (code === 'UPLOAD_LINK_INVALID') { api.current = null; setStage('closed'); } else { setProblem(code); }
+      const { code, message } = uploadError(error);
+      if (code === 'UPLOAD_LINK_INVALID') { api.current = null; setStage('closed'); } else { setProblem(code, message); }
     });
     return () => controller.abort();
   }, [attempt]);
@@ -92,14 +94,14 @@ export default function UploadPage({ locale }: { locale: ConnectionsLocale }) {
       api.current = null;
       setStage('done');
     } catch (error) {
-      const { code } = uploadError(error);
+      const { code, message } = uploadError(error);
       const stopped = controller.signal.aborted;
       const closed = !stopped && code === 'UPLOAD_LINK_INVALID';
       const rejected = !stopped && rejectsFile(code);
       if (closed) { api.current = null; }
       if (rejected) { setFile(null); if (input.current) { input.current.value = ''; } }
       setCancelled(stopped);
-      setProblem(stopped || closed ? '' : code);
+      setProblem(stopped || closed ? '' : code, message);
       setStage(closed ? 'closed' : 'ready');
       if (!closed) { returnFocus(rejected ? 'input[type="file"]' : 'button[type="submit"]'); }
     }
@@ -109,7 +111,7 @@ export default function UploadPage({ locale }: { locale: ConnectionsLocale }) {
   const errorText = problem && (problem === 'WRONG_TYPE' ? copy.wrongType(extension)
     : problem === 'UPLOAD_LINK_BUSY' ? copy.busy
     : problem === 'REQUEST_BODY_TOO_LARGE' && limit ? copy.tooLarge(limit)
-    : shared.errors[problem] ?? copy.unknown(problem));
+    : Object.hasOwn(shared.errors, problem) ? shared.errors[problem] : <>{copy.unknown}{failure.message && <span lang="en"> {failure.message}</span>}</>);
   return <main className="dv-connections dv-import dv-upload" aria-labelledby={`${id}-title`}
     onDragOver={(event) => { event.preventDefault(); }}
     onDrop={(event) => {

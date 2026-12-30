@@ -1,7 +1,7 @@
 use super::filters::{
-    calculate, captured, captures, carried, child, closed, counted, counted_through, enclosed,
-    filtered, grouped, is_rows, iterated, kept, last_with_value, looked_up, rebased, row_columns,
-    rows_of, with_row_values,
+    among, calculate, captured, captures, carried, child, closed, counted, counted_through,
+    enclosed, filtered, grouped, is_rows, iterated, kept, last_with_value, looked_up, rebased,
+    row_columns, rows_of, with_row_values,
 };
 use super::functions::{
     coalesced, extreme, func, joined, period, piece, scalar as scalar_function, separated, settle,
@@ -14,9 +14,20 @@ pub(super) const PROTOCOL: &str = "dataviz.dax_context.v1";
 const MAX_VARIABLES: usize = 32;
 const MAX_LISTED: usize = 512;
 const FIELDS: usize = 65_536;
-const TYPE_ROUNDS: usize = 4;
+const SEPARATED: [(char, &str); 3] = [
+    (
+        '.',
+        "ca ca-es da da-dk de de-be de-de de-it de-lu el el-cy el-gr es es-ar es-bo es-cl es-co es-ec es-es es-py es-uy es-ve eu eu-es gl gl-es hr hr-hr id id-id it it-it nl nl-be nl-nl pt pt-br ro ro-ro sl sl-si tr tr-tr vi vi-vn",
+    ),
+    (
+        '\u{a0}',
+        "bg bg-bg cs cs-cz de-at es-cr et et-ee fi fi-fi fr-ca hu hu-hu lt lt-lt lv lv-lv nb nb-no nn nn-no pl pl-pl pt-pt ru ru-ru sk sk-sk sv sv-se uk uk-ua",
+    ),
+    ('\u{202f}', "fr fr-fr"),
+];
 pub(super) const OUTER: &str = "outer_value";
 pub(super) const OVER_VALUES: &str = "FILTER VALUES";
+pub(super) const AMONG: &str = "among_values";
 const MAX_ROWS: usize = 64;
 const MAX_ADDED: usize = 8;
 const DATE_TABLES: &str = "localdatetable_";
@@ -264,7 +275,7 @@ pub(super) fn scalar_type(value: &Value) -> Option<ScalarType> {
             _ => return None,
         },
         "modify" => match value["name"].as_str()? {
-            "in_scope" | "is_filtered" | "is_cross_filtered" => Boolean,
+            "in_scope" | "is_filtered" | "is_cross_filtered" | AMONG => Boolean,
             "multiple_round" | "average_rows" | "avg_values" => Number,
             "total" | "largest" | "smallest" => summed_type(args),
             "mean" => Number,
@@ -323,6 +334,7 @@ pub(super) fn supported_scope(value: &Value, row_entity: Option<&str>) -> bool {
         "agg" => true,
         "modify" if value["name"] == OUTER => row_entity.is_some(),
         "modify" if value["name"] == "selected_value" => true,
+        "modify" if value["name"] == AMONG => supported_scope(&children(value)[0], row_entity),
         "modify" | "measure_ref" | "captured" => row_entity.is_none(),
         _ => children(value)
             .iter()
@@ -349,6 +361,9 @@ pub(super) fn unwrap_outer(value: &Value) -> Value {
 }
 
 pub(super) fn outer_free_fields<'a>(value: &'a Value, found: &mut Vec<&'a Value>) {
+    if kind(value) == "modify" && value["name"] == AMONG {
+        return outer_free_fields(&children(value)[0], found);
+    }
     if matches!(kind(value), "agg" | "modify" | "measure_ref") {
         return;
     }
@@ -1207,6 +1222,15 @@ impl Parser<'_> {
                 grouped(&table.value, columns, names, bodies)
             }
             ("LASTNONBLANK", [column, body]) if active == 0 => last_with_value(column, body),
+            ("CONTAINS", [table, searched, field])
+                if active == 0
+                    && row_columns(&table.value) == std::slice::from_ref(&searched.value) =>
+            {
+                among(field.clone(), &table.value)
+            }
+            ("TREATAS", [table, column]) if active == 0 => {
+                named("replacing", "", vec![among(column.clone(), &table.value)?])
+            }
             ("TOPN", [count, table, order @ ..])
                 if is_rows(&table.value)
                     && !order.is_empty()
@@ -1525,7 +1549,7 @@ impl Parser<'_> {
                 "exact",
                 args,
             ),
-            _ => scalar_function(name, args, self.context.english),
+            _ => scalar_function(name, args, self.context),
         }
     }
 }
@@ -1775,8 +1799,11 @@ fn learn(context: &Context, key: &str, found: Option<ScalarType>) {
         .or_insert(name);
 }
 
-fn learn_given(context: &Context, given: &[(String, &str, &Value)]) {
-    for _ in 0..TYPE_ROUNDS {
+fn learn_given(context: &Context, given: &[(String, &str, &Value)]) -> bool {
+    loop {
+        if context.expired() {
+            return false;
+        }
         let known = context.types.borrow().len();
         for (key, entity, expression) in given {
             if context.measures.contains_key(key) && !context.types.borrow().contains_key(key) {
@@ -1785,7 +1812,7 @@ fn learn_given(context: &Context, given: &[(String, &str, &Value)]) {
             }
         }
         if context.types.borrow().len() == known {
-            return;
+            return true;
         }
     }
 }
@@ -1821,7 +1848,19 @@ fn is_english(culture: &str) -> bool {
     language.eq_ignore_ascii_case("en")
 }
 
+fn separators(culture: &str) -> (char, char) {
+    let culture = culture.to_ascii_lowercase();
+    SEPARATED
+        .iter()
+        .find(|(_, names)| names.split(' ').any(|name| name == culture))
+        .map_or(('.', ','), |(group, _)| (',', *group))
+}
+
 pub(super) fn compile(request: &Value) -> Result<Value, ()> {
+    compile_after(request, 0)
+}
+
+fn compile_after(request: &Value, spent: usize) -> Result<Value, ()> {
     let culture = match request.get("culture") {
         Some(culture) => Some(culture.as_str().ok_or(())?),
         None => None,
@@ -1851,9 +1890,10 @@ pub(super) fn compile(request: &Value) -> Result<Value, ()> {
         digits: HashMap::new(),
         types: RefCell::new(HashMap::new()),
         english: culture.is_some_and(is_english),
+        separators: separators(culture.unwrap_or_default()),
         calendars: HashMap::new(),
         started: Instant::now(),
-        work: Cell::new(0),
+        work: Cell::new(spent),
         output: Cell::new(128),
     };
     for calendar in calendars.into_iter().flatten() {
@@ -1970,19 +2010,28 @@ pub(super) fn compile(request: &Value) -> Result<Value, ()> {
     }
     let mut learned: Option<HashSet<String>> = None;
     learn_given(&context, &given);
-    for round in 0..TYPE_ROUNDS {
-        for (index, (entity, _, text)) in items.iter().enumerate() {
+    loop {
+        let mut unsure = Vec::new();
+        let mut stopped = false;
+        for (index, (entity, key, text)) in items.iter().enumerate() {
             let affected = learned
                 .as_ref()
                 .is_none_or(|names| !names.is_disjoint(&mentions[index]));
             if !affected {
                 continue;
             }
-            match formula(text, entity, &regex, &tables, &context) {
-                Err(Fail::Exhausted) if round == 0 => return Err(()),
-                Err(Fail::Exhausted) => return settled(lowered),
-                result => lowered[index] = result,
+            if !stopped {
+                match formula(text, entity, &regex, &tables, &context) {
+                    Err(Fail::Exhausted) if learned.is_none() => return Err(()),
+                    Err(Fail::Exhausted) => stopped = true,
+                    result => {
+                        lowered[index] = result;
+                        continue;
+                    }
+                }
             }
+            lowered[index] = Err(Fail::Unsupported);
+            unsure.push(key.clone());
         }
         let before: HashSet<String> = context.types.borrow().keys().cloned().collect();
         for ((_, key, _), result) in items.iter().zip(&lowered) {
@@ -1992,19 +2041,75 @@ pub(super) fn compile(request: &Value) -> Result<Value, ()> {
                 learn(&context, key, scalar_type(&result.value));
             }
         }
-        learn_given(&context, &given);
-        let types = context.types.borrow();
-        let new: HashSet<String> = types
+        let finished = learn_given(&context, &given);
+        let new: HashSet<String> = context
+            .types
+            .borrow()
             .keys()
             .filter(|name| !before.contains(*name))
             .cloned()
             .collect();
-        if new.is_empty() {
+        if !stopped && finished && new.is_empty() {
+            break;
+        }
+        if stopped || !finished || context.expired() {
+            if !finished {
+                unsure.extend(given.iter().map(|(key, _, _)| key.clone()));
+            }
+            unsure.retain(|key| !context.types.borrow().contains_key(key));
+            unsure.extend(new);
+            forget(&context, &items, &given, &mentions, unsure, &mut lowered);
             break;
         }
         learned = Some(new);
     }
     settled(lowered)
+}
+
+fn read_measures(expression: &Value, context: &Context, found: &mut HashSet<String>) {
+    if kind(expression) == "measure_ref" {
+        found.insert(context.fold(expression["name"].as_str().unwrap_or_default()));
+    }
+    for child in children(expression) {
+        read_measures(child, context, found);
+    }
+}
+
+fn forget(
+    context: &Context,
+    items: &[(&str, String, &str)],
+    given: &[(String, &str, &Value)],
+    mentions: &[HashSet<String>],
+    mut unsure: Vec<String>,
+    lowered: &mut [Lowered<Node>],
+) {
+    let mut uses = Vec::with_capacity(given.len());
+    for (_, _, expression) in given {
+        let mut names = HashSet::new();
+        read_measures(expression, context, &mut names);
+        uses.push(names);
+    }
+    let mut readers: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, names) in mentions.iter().chain(&uses).enumerate() {
+        for name in names {
+            readers.entry(name).or_default().push(index);
+        }
+    }
+    let types = context.types.borrow();
+    let mut seen = HashSet::new();
+    while let Some(name) = unsure.pop() {
+        for &index in readers.get(name.as_str()).into_iter().flatten() {
+            let key = if let Some((_, key, _)) = items.get(index) {
+                lowered[index] = Err(Fail::Unsupported);
+                key
+            } else {
+                &given[index - items.len()].0
+            };
+            if !types.contains_key(key) && seen.insert(key) {
+                unsure.push(key.clone());
+            }
+        }
+    }
 }
 
 fn settled(lowered: Vec<Lowered<Node>>) -> Result<Value, ()> {
@@ -2405,6 +2510,7 @@ mod tests {
             "CALCULATE([Total], DATEADD(Calendar[Day], [Total], MONTH))",
             "CALCULATE([Total], DATESYTD(Calendar[Day], \"06-30\"))",
             "CALCULATE([Total], DATESYTD(Calendar[Day]), ALL())",
+            "CALCULATE([Total], REMOVEFILTERS(), ALLSELECTED(Calendar), Product[Size] = MAX(Sales[Units]))",
             "DATEVALUE(\"02/01/2024\")",
             "DATEVALUE(\"2024-02-30\")",
         ]);
@@ -2926,6 +3032,113 @@ mod tests {
     }
 
     #[test]
+    fn formatted_numbers_use_the_separators_of_the_model() {
+        let shown_in = |culture: Option<&str>, text: &str| {
+            let mut request = json!({"protocol":PROTOCOL,
+                "expressions":[{"entity":"Sales","name":"Result","text":text}],
+                "measures":["Result"],
+                "fields":[["Sales","Amount","decimal"],["Sales","Units","integer"]]});
+            if let Some(culture) = culture {
+                request["culture"] = json!(culture);
+            }
+            shown(&compile(&request).unwrap()["results"][0])
+        };
+        let split = |given: &str, group: char| {
+            (0..6).fold(given.to_owned(), |text, _| {
+                format!(r#"regexp_replace({text}, "^(-?\\d+)(\\d{{3}})", "\\1{group}\\2")"#)
+            })
+        };
+        let amount = |scale: usize, factor: usize| {
+            format!("fixed_text(sum(Sales[Amount]), {scale}, {factor})")
+        };
+        let swapped = |text: &str| format!(r#"regexp_replace({text}, "\\.", ",")"#);
+        let units = "to_string(to_integer(sum(Sales[Units])))";
+        let grouped = r##"FORMAT(SUM(Sales[Amount]), "#,0.00")"##;
+        for (cultures, group) in [
+            (["es-ES", "ES-cl", "de", "pt-BR"], '.'),
+            (["pl-PL", "de-AT", "pt-PT", "es-CR"], '\u{a0}'),
+            (["fr", "fr-FR", "FR-fr", "Fr"], '\u{202f}'),
+        ] {
+            for culture in cultures {
+                assert_eq!(
+                    shown_in(Some(culture), grouped),
+                    format!(r#"coalesce({}, "")"#, split(&swapped(&amount(2, 1)), group)),
+                    "{culture}"
+                );
+            }
+        }
+        let spanish = Some("es-ES");
+        assert_eq!(
+            shown_in(spanish, r##"FORMAT(SUM(Sales[Units]), "#,0.00")"##),
+            format!(r#"coalesce(concat({}, ",00"), "")"#, split(units, '.'))
+        );
+        assert_eq!(
+            shown_in(spanish, r#"FORMAT(SUM(Sales[Amount]), "0.0%")"#),
+            format!(r#"coalesce(concat({}, "%"), "")"#, swapped(&amount(1, 100)))
+        );
+        assert_eq!(
+            shown_in(spanish, r#"FORMAT(SUM(Sales[Amount]), "0")"#),
+            format!(r#"coalesce({}, "")"#, amount(0, 1))
+        );
+        for culture in [
+            None,
+            Some(""),
+            Some("en-US"),
+            Some("es-MX"),
+            Some("de-CH"),
+            Some("fr-BE"),
+            Some("es-ZZ"),
+        ] {
+            assert_eq!(
+                shown_in(culture, grouped),
+                format!(r#"coalesce({}, "")"#, split(&amount(2, 1), ',')),
+                "{culture:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn types_are_learned_through_long_chains_and_never_left_stale() {
+        let request = json!({"protocol":PROTOCOL,
+            "expressions":[
+                {"entity":"Sales","name":"Direct","text":"IF([L2] = BLANK(), 1, 2)"},
+                {"entity":"Sales","name":"Through","text":"IF([Alias] = BLANK(), 1, 2)"},
+                {"entity":"Sales","name":"L2","text":"[L3]"},
+                {"entity":"Sales","name":"L3","text":"[L4]"},
+                {"entity":"Sales","name":"L4","text":"[L5]"},
+                {"entity":"Sales","name":"L5","text":"SELECTEDVALUE(Sales[Kind])"}],
+            "measures":["Direct","Through","L2","L3","L4","L5",
+                ["Alias","Sales",{"kind":"measure_ref","name":"L2"}]],
+            "fields":[["Sales","Kind","string"]]});
+        let expected = [
+            r#"if(eq(coalesce([L2], ""), ""), 1, 2)"#,
+            r#"if(eq(coalesce([Alias], ""), ""), 1, 2)"#,
+        ];
+        let complete = compile(&request).unwrap();
+        for (index, text) in expected.iter().enumerate() {
+            assert_eq!(shown(&complete["results"][index]), *text);
+        }
+        let mut cleared = 0;
+        for room in 0..REQUEST_WORK {
+            let Ok(answer) = compile_after(&request, REQUEST_WORK - room) else {
+                continue;
+            };
+            for (index, text) in expected.iter().enumerate() {
+                let result = &answer["results"][index];
+                if result.is_null() {
+                    cleared += 1;
+                } else {
+                    assert_eq!(shown(result), *text, "{room}");
+                }
+            }
+            if answer == complete {
+                break;
+            }
+        }
+        assert!(cleared > 0);
+    }
+
+    #[test]
     fn grouped_rows_with_added_columns_are_ranked_and_searched() {
         let outer = |value: &str| format!("outer_context(selected_value({value}, blank))");
         let (color, kind) = (outer("Product[Color]"), outer("Sales[Kind]"));
@@ -3066,6 +3279,28 @@ mod tests {
     }
 
     #[test]
+    fn a_column_is_filtered_by_the_values_of_another_one() {
+        check(&[
+            (
+                "CALCULATE([Total], FILTER(ALL(Calendar), CONTAINS(VALUES(Calendar[Day]), Calendar[Day], Calendar[Day])))",
+                "reset_filter@Calendar([Total], among_values(Calendar[Day], Calendar[Day]))",
+            ),
+            (
+                "CALCULATE([Total], TREATAS(VALUES(Product[Size]), Sales[Units]), ALL(Product))",
+                "replace_filter(remove_filter@Product/aside([Total]), among_values(Sales[Units], Product[Size]))",
+            ),
+        ]);
+        opaque(&[
+            "CALCULATE([Total], TREATAS(VALUES(Product[Color]), Sales[Kind]))",
+            "CALCULATE([Total], TREATAS(VALUES(Product[Size]), Calendar[Day]))",
+            "CALCULATE([Total], FILTER(ALL(Product), CONTAINS(VALUES(Product[Size]), Sales[Units], Product[Size])))",
+            "SUMX(VALUES(Product[Size]), CALCULATE([Total], TREATAS(VALUES(Product[Size]), Sales[Units])))",
+            "COUNTROWS(TREATAS(VALUES(Product[Size]), Sales[Units]))",
+            "CONTAINS(VALUES(Product[Size]), Product[Size], Product[Size])",
+        ]);
+    }
+
+    #[test]
     fn filters_on_a_table_are_recognized_through_a_column_of_the_formula() {
         check(&[
             (
@@ -3078,5 +3313,19 @@ mod tests {
             ),
         ]);
         opaque(&["ISCROSSFILTERED(Product)"]);
+    }
+
+    #[test]
+    fn a_period_is_compared_with_the_one_before_it() {
+        check(&[(
+            "CALCULATE([Total], REMOVEFILTERS(), Product[Size] = MAX(Sales[Units]))",
+            "reset_filter([Total], eq(coalesce(Product[Size], 0), coalesce(max(Sales[Units]), 0)))",
+        )]);
+        for text in [
+            "VAR top = MAX(Product[Size]) VAR units = MAXX(FILTER(Sales, Sales[Units] <= 9), Sales[Units]) VAR before = IF(units = 1, top - 1, top) VAR found = CALCULATE([Total], REMOVEFILTERS(), Product[Size] = before) VAR now = CALCULATE([Total], REMOVEFILTERS(Product), Product[Size] = top) + 0 VAR last = CALCULATE([Total], REMOVEFILTERS(Product), Product[Size] = before) + 0 RETURN IF(ISBLANK(found), BLANK(), DIVIDE(now - last, last))",
+            "VAR shown = [Total] VAR places = SUMMARIZE(Product, Product[Color], Product[Size]) VAR result = SUMX(places, VAR color = Product[Color] VAR size = Product[Size] VAR now = CALCULATE([Total], REMOVEFILTERS(Product), Product[Color] = color, Product[Size] = size) VAR last = CALCULATE([Total], REMOVEFILTERS(Product), Product[Color] = color, Product[Size] = size - 1) RETURN IF(NOT ISBLANK(now) && NOT ISBLANK(last), now - last, BLANK())) RETURN IF(ISBLANK(shown), BLANK(), result)",
+        ] {
+            assert!(typed(text).is_object(), "{text}");
+        }
     }
 }

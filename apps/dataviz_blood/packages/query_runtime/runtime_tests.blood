@@ -45,6 +45,24 @@ priv fn time_parts(cell: str) -> str {
     std.text.from_utf8_lossy(run(request).view_of())
 }
 
+test "parsed dates respect the selected calendar order" {
+    for mode in ["auto", "auto_dmy", "auto_mdy"] {
+        let parsed = date_function("parse_date", .String(" 09-Dec, 2020 "), [.Null, .String(mode.clone())])?
+        assert parsed is .Date(d) && date_iso("2020-12-09", true) == .Some(d)
+    }
+    assert date_function("parse_date", .String("1900-03-01"), [.Null, .String("auto")])? is .Date(_)
+    assert date_function("parse_date", .String("1900-02-28"), [.Null, .String("auto")])? is .Null
+    assert date_function("parse_date", .String(" 09-Dec, 2020 "), [.Null, .String("dd-MMM, yyyy")])? is .Null
+    assert (try function("parse_date", "", [.Null, .String("auto"), .Null], 1024)).is_err()
+    for (raw, mode, expected) in [("2020-12-09", "auto", "2020-12-09"), ("9-Dec, 2020", "auto", "2020-12-09"), ("03/04/2020", "auto_mdy", "2020-03-04"), ("03/04/2020", "auto_dmy", "2020-04-03")] {
+        let parsed = date_function("parse_date", .String(raw.clone()), [.Null, .String(mode.clone())])?
+        assert parsed is .Date(d) && date_iso(expected, true) == .Some(d)
+    }
+    for raw in ["2021-02-29", "", "03/04/2020", "not a date"] {
+        assert date_function("parse_date", .String(raw.clone()), [.Null, .String("auto")])? is .Null
+    }
+}
+
 test "time parts of a timestamp are integers" {
     for offset in ["", "+02:00"] {
         assert time_parts("{\"type\":\"timestamp\",\"value\":\"2017-11-08T23:07:59.5$offset\"}").contains(r#"[{"type":"int","value":"23"},{"type":"int","value":"7"},{"type":"int","value":"59"}]"#)
@@ -60,12 +78,53 @@ priv fn whole_number(op: str, cell: str) -> str {
 test "text becomes an integer by rounding or only when it is whole" {
     assert whole_number("", r#"{"type":"string","value":"2.7"}"#).contains(r#"{"type":"int","value":"3"}"#)
     assert whole_number("", r#"{"type":"float","value":"2.7"}"#).contains(r#"{"type":"int","value":"2"}"#)
+    for (text, whole) in [("2.5", "3"), ("-2.5", "-3"), ("0.5", "1"), ("1e2", "100"), ("9007199254740993", "9007199254740993")] {
+        assert whole_number("", "{\"type\":\"string\",\"value\":\"$text\"}").contains("{\"type\":\"int\",\"value\":\"$whole\"}")
+    }
+    assert whole_number("", r#"{"type":"string","value":"9223372036854775808"}"#).contains(r#""type":"null""#)
     for text in ["42", " 42.0 "] {
         assert whole_number("exact", "{\"type\":\"string\",\"value\":\"$text\"}").contains(r#"{"type":"int","value":"42"}"#)
     }
-    for text in ["2.7", "-0.5"] {
+    for text in ["2.7", "-0.5", "9007199254740993.5"] {
         assert whole_number("exact", "{\"type\":\"string\",\"value\":\"$text\"}").contains("text has a fractional part")
     }
+}
+
+priv fn kept_by(op: str, texts: Vec<str>) -> str {
+    let values = ""
+    for text in texts {
+        if !values.is_empty() { values.push(",") }
+        values.push("{\"type\":\"string\",\"value\":\"$text\"}")
+    }
+    let rows = ""
+    for (moment, n) in [("2024-04-29T23:30:00+00:00", "1"), ("2024-04-30T00:00:00+00:00", "2"), ("2024-04-30T23:30:00+00:00", "3"), ("2024-05-01T02:00:00+02:00", "4")] {
+        rows.push("[{\"type\":\"timestamp\",\"value\":\"$moment\"},$n],")
+    }
+    let request = "{\"protocol\":1,\"op\":\"execute_query\",\"dataset_name\":\"log\",\"columns\":[\"at\",\"n\"],\"row_format\":\"compact\",\"rows\":[${rows}[null,5]],\"query\":{\"from_datasource\":\"log\",\"select\":[{\"expression\":{\"kind\":\"field_ref\",\"name\":\"n\"},\"alias\":\"n\"}],\"filters\":[{\"op\":\"$op\",\"expression\":{\"kind\":\"field_ref\",\"name\":\"at\"},\"values\":[$values]}],\"group_by\":[],\"sort_by\":[],\"limit\":null},\"calculated_fields\":{},\"metrics\":{},\"parameters\":{}}"
+    let reply = std.text.from_utf8_lossy(run(request).view_of())
+    if reply.contains("filter value does not fit a timestamp with a time zone") { return "refused" }
+    let kept = ""
+    for n in ["1", "2", "3", "4", "5"] {
+        if reply.contains("[{\"type\":\"int\",\"value\":\"$n\"}]") { kept.push(n) }
+    }
+    kept
+}
+
+test "filters on a zoned timestamp compare instants or refuse" {
+    let moment = "2024-04-30T02:00:00+02:00"
+    assert kept_by("gte", ["2024-04-30"]) == "234"
+    assert kept_by("lt", ["2024-05-01"]) == "123"
+    let answers: Vec<(str, str)> = [("eq", "2"), ("ne", "1345"), ("in", "2"), ("not_in", "1345"), ("gt", "34"), ("gte", "234"), ("lt", "1"), ("lte", "12")]
+    for (op, rows) in answers {
+        assert kept_by(op, [moment.clone()]) == rows
+        for text in ["2024-04-30T00:00:00", "soon"] { assert kept_by(op, [text.clone()]) == "refused" }
+    }
+    for op in ["eq", "ne", "in", "not_in", "gt", "lte"] { assert kept_by(op, ["2024-04-30"]) == "refused" }
+    assert kept_by("between", [moment.clone(), "2024-04-30T23:30:00Z"]) == "23"
+    assert kept_by("in", [moment.clone(), "2024-04-30"]) == "refused"
+    assert kept_by("between", ["2024-04-29", "2024-04-30"]) == "refused"
+    assert kept_by("between", ["2024-06-01T00:00:00Z", "2024-06-02"]) == "refused"
+    assert kept_by("is_null", []) == "5"
 }
 
 test "typed rows and encoded rows give the same answer" {

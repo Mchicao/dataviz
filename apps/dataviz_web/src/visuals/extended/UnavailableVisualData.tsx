@@ -6,6 +6,11 @@ import { displayTitle, visualTypeName } from '../base/title';
 import type { VisualProps } from '../base/types';
 
 const CAUSES: readonly (readonly [RegExp, string, string])[] = [
+  [/measure_influencer_target/, 'El análisis de influencias requiere una columna como objetivo. Este visual usa una medida.', 'Key influencers requires a column as its target. This visual uses a measure.'],
+  [/unsupported_visual_filter/, 'No se pudo reproducir un filtro de este visual.', 'A filter on this visual could not be reproduced.'],
+  [/unsupported_sort/, 'No se pudo reproducir su orden original.', 'Its original order could not be reproduced.'],
+  [/unsupported_fields/, 'Usa campos o cálculos que no se pudieron convertir.', 'It uses fields or calculations that could not be converted.'],
+  [/missing_relationship/, 'No se pudo determinar cómo combinar las tablas para esta agrupación.', 'The table relationships do not provide a supported join for this grouping.'],
   [/quick table calculation/, 'Usa un cálculo rápido de tabla que no se convirtió.', 'It uses a quick table calculation that was not converted.'],
   [/calculation that cannot be read/, 'Usa un cálculo que no se pudo convertir con exactitud.', 'It uses a calculation that could not be converted exactly.'],
   [/filters cannot be applied to their blended/, 'Sus filtros no se pueden aplicar a las fuentes combinadas.', 'Its filters cannot be applied to the blended sources.'],

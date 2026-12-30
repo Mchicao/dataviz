@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
-use crate::canonical::{canonical_json, canonical_sha256, is_sha256, sha256_hex};
+use crate::canonical::{canonical_sha256, is_sha256, sha256_hex};
 use crate::store::PostgresStore;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,16 +204,6 @@ pub trait DatasetSnapshotStorage: Send + Sync {
         datasource: &str,
         dataset: &Value,
     ) -> ServiceResult<PreparedSnapshot>;
-
-    async fn load(
-        &self,
-        tenant_id: &str,
-        manifest: &DatasetManifest,
-        dataset_name: &str,
-        manifest_sha256: &str,
-    ) -> ServiceResult<Value>;
-
-    async fn normalize_dataset(&self, datasource: &str, dataset: &Value) -> ServiceResult<Value>;
 
     async fn assert_publication_unfenced(&self, tenant_id: &str) -> ServiceResult<()>;
 
@@ -424,10 +414,6 @@ impl PostgresStore {
             )
             .await?;
         Ok(())
-    }
-
-    pub(crate) async fn same_dataset_wire(left: Value, right: Value) -> ServiceResult<bool> {
-        crate::ir::blocking(move || Ok(canonical_json(&left)? == canonical_json(&right)?)).await
     }
 }
 

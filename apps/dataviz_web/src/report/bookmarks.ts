@@ -61,7 +61,7 @@ function isValidFilterCondition(value: unknown): value is FilterCondition {
   );
 }
 
-function isValidActiveSelection(value: unknown): value is ActiveSelection {
+export function isValidActiveSelection(value: unknown): value is ActiveSelection {
   if (!value || typeof value !== 'object') {return false;}
   const record = value as Record<string, unknown>;
   return (
@@ -171,7 +171,7 @@ function sanitizeBookmarkSnapshot(
   const safeSelections: Record<string, unknown> = {};
   for (const [key, sel] of Object.entries(snapshot.activeSelections ?? {})) {
     if (!isSafeKey(key)) {continue;}
-    if (isValidActiveSelection(sel) || isSafeScalar(sel)) {
+    if ((isValidActiveSelection(sel) && sel.selected_values.length > 0) || isSafeScalar(sel)) {
       safeSelections[key] = structuredClone(sel);
     }
   }
@@ -237,6 +237,7 @@ function sanitizeBookmarkSnapshot(
   if (resolvedScopeKey) {result.scopeKey = resolvedScopeKey;}
   if (snapshot.sharedWith) {result.sharedWith = [...snapshot.sharedWith];}
   if (snapshot.updatedAt) {result.updatedAt = snapshot.updatedAt;}
+  if (snapshot.valuesWithheld) {result.valuesWithheld = true;}
   if (snapshot.visibility) {result.visibility = snapshot.visibility;}
   return result;
 }
@@ -305,6 +306,7 @@ export function bookmarkFromRemote(
     slicerValues: (state.slicer_values ?? {}) as Record<string, string>,
     targetPageId: typeof state.target_page_id === 'string' && state.target_page_id ? state.target_page_id : 'Overview',
     updatedAt: remote.updated_at,
+    ...(remote.values_withheld ? { valuesWithheld: true } : {}),
     visibility: remote.visibility,
   }, scopeKey);
 }

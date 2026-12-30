@@ -14,7 +14,7 @@ const FOCUSABLE = 'button:not(:disabled), a[href], input:not(:disabled), select:
 
 export function focusToggled(page: HTMLElement, { steps }: ToggledVisuals): void {
   const last = steps.at(-1);
-  if (!last || !page.isConnected || document.activeElement !== document.body) {return;}
+  if (!last || !page.isConnected || !document.activeElement?.contains(page)) {return;}
   const articles = new Map([...page.querySelectorAll<HTMLElement>('[data-visual]')].map((article) => [article.dataset.visual, article]));
   const opener = [...steps].reverse().find(({ show }) => show.includes(last.source));
   const target = [last.source, opener?.source, ...last.show]

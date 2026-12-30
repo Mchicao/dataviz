@@ -4,6 +4,7 @@ mod dax;
 mod hydration;
 pub mod isolated;
 pub(crate) mod page_selection;
+mod parquet_rows;
 mod powerbi;
 mod tableau;
 
@@ -35,6 +36,10 @@ const RUNS_PER_POLL: usize = 2;
 const SCHEDULES_PER_POLL: usize = 50;
 
 struct Native;
+
+pub(crate) fn pbip_projects() -> impl migration::ports::PbipProjectBuilder {
+    Native
+}
 
 struct WorkerMaintenance {
     runtime: Arc<Runtime>,
@@ -95,6 +100,12 @@ impl MaintenanceStore for WorkerMaintenance {
         self.runtime
             .store
             .collect_abandoned_uploads(tenant_id, as_of)
+            .await
+    }
+
+    async fn project_missing_knowledge(&self, tenant_id: &str) -> ServiceResult<u64> {
+        PostgresKnowledgeRegistry::new(self.runtime.store.database().clone())
+            .project_missing_versions(tenant_id)
             .await
     }
 

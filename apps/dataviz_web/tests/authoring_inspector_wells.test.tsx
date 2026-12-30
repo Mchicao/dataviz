@@ -1,11 +1,9 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  VisualAuthoringEditor,
-  createAuthoringDocument,
-  getHeadVersion,
-  loadDraft,
-} from '../src/authoring';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { createAuthoringDocument } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
+import { loadDraft } from '../src/authoring/storage';
 import { createSeedModel } from '../src/authoring/seed';
 import { initDocument } from '../src/authoring/versioning';
 
@@ -68,7 +66,7 @@ describe('Galería de visuales y pozos de campos en el inspector', () => {
 
   it('agrupa los campos del pozo por tabla y permite asignar la serie', async () => {
     const frame = setupSelectedBar('wells-draft');
-    const categoryWell = await within(inspector()).findByLabelText('Eje X · categoría');
+    const categoryWell = await within(inspector()).findByLabelText('Eje Y · categoría');
     const groups = [...categoryWell.querySelectorAll('optgroup')].map((group) => group.getAttribute('label'));
     expect(groups).toContain('sales');
 
@@ -83,7 +81,7 @@ describe('Galería de visuales y pozos de campos en el inspector', () => {
 
   it('el pozo de valores ofrece métricas y campos numéricos', async () => {
     setupSelectedBar('wells-values');
-    const valueWell = await within(inspector()).findByLabelText('Eje Y · valores');
+    const valueWell = await within(inspector()).findByLabelText('Eje X · valores');
     const groups = [...valueWell.querySelectorAll('optgroup')].map((group) => group.getAttribute('label'));
     expect(groups).toEqual(['Métricas', 'Campos numéricos']);
   });
@@ -94,7 +92,7 @@ describe('Galería de visuales y pozos de campos en el inspector', () => {
     const storageKey = 'qualified-well';
     render(<VisualAuthoringEditor initialDocument={initDocument(model, { doc_id: storageKey })} storageKey={storageKey} />);
     fireEvent.click(within(inspector()).getByRole('button', { name: 'Barras' }));
-    const well = await within(inspector()).findByLabelText('Eje Y · valores');
+    const well = await within(inspector()).findByLabelText('Eje X · valores');
     const options = [...well.querySelectorAll<HTMLOptionElement>('optgroup[label="Campos numéricos"] option')];
     expect(options.filter((option) => option.value.endsWith('.Sales')).map((option) => option.value))
       .toEqual(['field:sales.Sales', 'field:actuals.Sales']);

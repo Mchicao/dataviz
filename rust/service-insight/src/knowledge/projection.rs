@@ -3,12 +3,13 @@ use dataviz_knowledge_projection::{DEFAULT_BUDGET, handle_request, protocol::PRO
 use dataviz_service_core::{ServiceError, ServiceResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 use crate::common::{is_sha256_hex, stable_uuid};
 use crate::knowledge::models::{
     AssetKind, AssetState, KNOWLEDGE_SCHEMA_VERSION, KnowledgeAsset, MetricCertification,
-    MetricRegistryEntry, SemanticEntity, SemanticEntityType, node_checksum,
-    publication_version_checksum,
+    MetricRegistryEntry, SemanticEntity, SemanticEntityType, check_display_name,
+    is_valid_node_path, node_checksum, publication_version_checksum,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,6 +21,7 @@ pub struct PlannedKnowledgeProjection {
     pub metric_assets: Vec<KnowledgeAsset>,
     pub semantic_entities: Vec<SemanticEntity>,
     pub metric_entries: Vec<MetricRegistryEntry>,
+    pub omitted: Vec<String>,
 }
 
 pub struct ProjectionInput<'a> {
@@ -141,8 +143,13 @@ pub fn resolve_postgres_projection_plan(
             .unwrap_or(Value::Null),
     )
     .map_err(|_| ServiceError::internal("Invalid projected metric_entries."))?;
+    let omitted: Vec<String> = match response.get("omitted") {
+        Some(positions) => serde_json::from_value(positions.clone())
+            .map_err(|_| ServiceError::internal("Invalid projected omissions."))?,
+        None => Vec::new(),
+    };
 
-    let plan = PlannedKnowledgeProjection {
+    let mut plan = PlannedKnowledgeProjection {
         ir_checksum: ir_checksum.to_owned(),
         semantic_asset,
         tables,
@@ -150,8 +157,9 @@ pub fn resolve_postgres_projection_plan(
         metric_assets,
         semantic_entities,
         metric_entries,
+        omitted,
     };
-    verify_plan_coherence(input, &plan)?;
+    verify_plan_coherence(input, &mut plan)?;
     Ok(plan)
 }
 
@@ -185,9 +193,42 @@ fn optional_non_empty(value: Option<&Value>) -> Option<&str> {
         .filter(|text| !text.is_empty())
 }
 
+fn node_name(node: &Value) -> &str {
+    node.get("name").and_then(Value::as_str).unwrap_or("")
+}
+
+fn unaddressable_nodes(entities: &[Value], metrics: &[Value]) -> Vec<String> {
+    let mut positions = Vec::new();
+    for (entity_idx, entity) in entities.iter().enumerate() {
+        let name = node_name(entity);
+        let fields = entity.get("fields").and_then(Value::as_array);
+        for (field_idx, field) in fields.into_iter().flatten().enumerate() {
+            if !is_valid_node_path(&format!("entities/{name}/fields/{}", node_name(field))) {
+                positions.push(format!("entities/{entity_idx}/fields/{field_idx}"));
+            }
+        }
+    }
+    for (metric_idx, metric) in metrics.iter().enumerate() {
+        if !is_valid_node_path(&format!("metrics/{}", node_name(metric))) {
+            positions.push(format!("metrics/{metric_idx}"));
+        }
+    }
+    positions
+}
+
+fn has_refused_grain(entity: &Value) -> bool {
+    entity
+        .pointer("/grain/fields")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|name| check_display_name(name).is_err())
+}
+
 fn verify_plan_coherence(
     input: &ProjectionInput<'_>,
-    plan: &PlannedKnowledgeProjection,
+    plan: &mut PlannedKnowledgeProjection,
 ) -> ServiceResult<()> {
     let expected_semantic_id = match input.semantic_asset_id_override {
         Some(id) => id.to_owned(),
@@ -244,17 +285,28 @@ fn verify_plan_coherence(
                 .map_or(0, Vec::len)
         })
         .sum();
-    if plan.tables.len() != entities.len()
-        || plan.columns.len() != total_fields
-        || plan.metric_assets.len() != metrics.len()
-        || plan.metric_entries.len() != metrics.len()
-        || plan.semantic_entities.len() != entities.len() + total_fields + relationships.len()
+    let unaddressable = unaddressable_nodes(entities, metrics);
+    let omitted_metrics = unaddressable
+        .iter()
+        .filter(|position| position.starts_with("metrics/"))
+        .count();
+    let planned_fields = total_fields - (unaddressable.len() - omitted_metrics);
+    let planned_metrics = metrics.len() - omitted_metrics;
+    if plan.omitted != unaddressable
+        || plan.tables.len() != entities.len()
+        || plan.columns.len() != planned_fields
+        || plan.metric_assets.len() != planned_metrics
+        || plan.metric_entries.len() != planned_metrics
+        || plan.semantic_entities.len() != entities.len() + planned_fields + relationships.len()
     {
         return Err(ServiceError::internal(
             "Knowledge projection cardinality mismatch.",
         ));
     }
 
+    let mut refused_ids: HashSet<String> = HashSet::new();
+    let mut refused_grains: Vec<usize> = Vec::new();
+    let mut refused_positions: Vec<String> = Vec::new();
     let mut col_idx = 0usize;
     let mut ent_idx = 0usize;
     for (table_idx, entity_val) in entities.iter().enumerate() {
@@ -275,6 +327,10 @@ fn verify_plan_coherence(
             ));
         }
         let table_entity = &plan.semantic_entities[ent_idx];
+        if table_entity.grain.is_some() && has_refused_grain(entity_val) {
+            refused_grains.push(ent_idx);
+            refused_positions.push(format!("entities/{table_idx}/grain"));
+        }
         ent_idx += 1;
         table_entity.validate()?;
         if table_entity.entity_id
@@ -292,12 +348,14 @@ fn verify_plan_coherence(
             ));
         }
         if let Some(fields) = entity_val.get("fields").and_then(Value::as_array) {
-            for field_val in fields {
+            for (field_idx, field_val) in fields.iter().enumerate() {
                 let field_name = field_val.get("name").and_then(Value::as_str).unwrap_or("");
                 let field_path = format!("entities/{name}/fields/{field_name}");
+                if !is_valid_node_path(&field_path) {
+                    continue;
+                }
                 let column_asset = &plan.columns[col_idx];
                 col_idx += 1;
-                column_asset.validate()?;
                 if column_asset.asset_id
                     != stable_uuid(&[input.tenant_id, "column", &column_asset.natural_key])
                     || column_asset.content_fingerprint != node_checksum(field_val)?
@@ -310,7 +368,6 @@ fn verify_plan_coherence(
                 }
                 let column_entity = &plan.semantic_entities[ent_idx];
                 ent_idx += 1;
-                column_entity.validate()?;
                 if column_entity.entity_id
                     != stable_uuid(&[
                         input.tenant_id,
@@ -325,6 +382,14 @@ fn verify_plan_coherence(
                         "Knowledge projection column entity coherence check failed.",
                     ));
                 }
+                if column_asset.check_text().is_err() {
+                    refused_ids.insert(column_asset.asset_id.clone());
+                    refused_ids.insert(column_entity.entity_id.clone());
+                    refused_positions.push(format!("entities/{table_idx}/fields/{field_idx}"));
+                    continue;
+                }
+                column_asset.validate()?;
+                column_entity.validate()?;
             }
         }
     }
@@ -351,13 +416,15 @@ fn verify_plan_coherence(
         }
     }
 
+    let mut planned_idx = 0usize;
     for (metric_idx, metric_val) in metrics.iter().enumerate() {
-        let metric_name = metric_val.get("name").and_then(Value::as_str).unwrap_or("");
-        let metric_path = format!("metrics/{metric_name}");
-        let metric_asset = &plan.metric_assets[metric_idx];
-        let metric_entry = &plan.metric_entries[metric_idx];
-        metric_asset.validate()?;
-        metric_entry.validate()?;
+        let metric_path = format!("metrics/{}", node_name(metric_val));
+        if !is_valid_node_path(&metric_path) {
+            continue;
+        }
+        let metric_asset = &plan.metric_assets[planned_idx];
+        let metric_entry = &plan.metric_entries[planned_idx];
+        planned_idx += 1;
         if metric_asset.asset_id
             != stable_uuid(&[input.tenant_id, "metric", &metric_asset.natural_key])
             || metric_asset.content_fingerprint != node_checksum(metric_val)?
@@ -383,6 +450,26 @@ fn verify_plan_coherence(
                 "Knowledge projection metric entry coherence check failed.",
             ));
         }
+        if metric_asset.check_text().is_err() {
+            refused_ids.insert(metric_asset.asset_id.clone());
+            refused_ids.insert(metric_entry.metric_id.clone());
+            refused_positions.push(format!("metrics/{metric_idx}"));
+            continue;
+        }
+        metric_asset.validate()?;
+        metric_entry.validate()?;
     }
+    for entity_idx in refused_grains {
+        plan.semantic_entities[entity_idx].grain = None;
+    }
+    plan.columns
+        .retain(|asset| !refused_ids.contains(&asset.asset_id));
+    plan.semantic_entities
+        .retain(|entity| !refused_ids.contains(&entity.entity_id));
+    plan.metric_assets
+        .retain(|asset| !refused_ids.contains(&asset.asset_id));
+    plan.metric_entries
+        .retain(|entry| !refused_ids.contains(&entry.metric_id));
+    plan.omitted.extend(refused_positions);
     Ok(())
 }

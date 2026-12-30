@@ -212,6 +212,80 @@ test "month names need a model in English" {
     assert shown_in("en-US", "FORMAT(MAX(Calendar[Day]), \"dddd\")")? == "refused"
 }
 
+priv fn number_in(culture: str, text: str) -> str fails { std.json.Bad, std.NotFound } {
+    let source = quoted(text)
+    let extra = if culture == "missing" { "" } else { ",\"culture\":\"$culture\"" }
+    shown(compiled("{\"protocol\":\"dataviz.dax_context.v1\",\"expressions\":[{\"entity\":\"Sales\",\"name\":\"Result\",\"text\":$source}],\"measures\":[\"Result\"],\"fields\":[[\"Sales\",\"Amount\",\"decimal\"],[\"Sales\",\"Units\",\"integer\"]]$extra}")?.at(0)?)?
+}
+
+priv fn split_text(given: str, group: str) -> str {
+    let text = given.clone()
+    let pattern = quoted("^(-?\\d+)(\\d{3})")
+    let parts = quoted("\\1$group\\2")
+    for i in 0..6 { text = "regexp_replace($text, $pattern, $parts)" }
+    text
+}
+
+priv fn swapped_text(given: str) -> str {
+    let point = quoted("\\.")
+    "regexp_replace($given, $point, \",\")"
+}
+
+test "formatted numbers use the separators of the model" {
+    let grouped = "FORMAT(SUM(Sales[Amount]), \"#,0.00\")"
+    let amount = "fixed_text(sum(Sales[Amount]), 2, 1)"
+    let cases: Vec<(str, str)> = [
+        ("es-ES", "."), ("ES-cl", "."), ("de", "."), ("pt-BR", "."),
+        ("pl-PL", "\u{a0}"), ("de-AT", "\u{a0}"), ("pt-PT", "\u{a0}"), ("es-CR", "\u{a0}"),
+        ("fr", "\u{202f}"), ("FR-fr", "\u{202f}"),
+    ]
+    for (culture, group) in cases {
+        let text = split_text(swapped_text(amount), group)
+        assert number_in(culture, grouped)? == "coalesce($text, \"\")"
+    }
+    let units = split_text("to_string(to_integer(sum(Sales[Units])))", ".")
+    assert number_in("es-ES", "FORMAT(SUM(Sales[Units]), \"#,0.00\")")? == "coalesce(concat($units, \",00\"), \"\")"
+    let share = swapped_text("fixed_text(sum(Sales[Amount]), 1, 100)")
+    assert number_in("es-ES", "FORMAT(SUM(Sales[Amount]), \"0.0%\")")? == "coalesce(concat($share, \"%\"), \"\")"
+    assert number_in("es-ES", "FORMAT(SUM(Sales[Amount]), \"0\")")? == "coalesce(fixed_text(sum(Sales[Amount]), 0, 1), \"\")"
+    let english = split_text(amount, ",")
+    for culture in ["missing", "", "en-US", "es-MX", "de-CH", "fr-BE", "es-ZZ"] {
+        assert number_in(culture, grouped)? == "coalesce($english, \"\")"
+    }
+}
+
+test "types are learned through long chains and never left stale" {
+    let chain: Vec<str> = [
+        asked("Direct", "IF([L2] = BLANK(), 1, 2)"),
+        asked("Through", "IF([Alias] = BLANK(), 1, 2)"),
+        asked("L2", "[L3]"),
+        asked("L3", "[L4]"),
+        asked("L4", "[L5]"),
+        asked("L5", "SELECTEDVALUE(Sales[Kind])"),
+    ]
+    let expressions = std.text.join(chain, ",")
+    let request = std.json.Value.parse("{\"protocol\":\"dataviz.dax_context.v1\",\"expressions\":[$expressions],\"measures\":[\"Direct\",\"Through\",\"L2\",\"L3\",\"L4\",\"L5\",[\"Alias\",\"Sales\",{\"kind\":\"measure_ref\",\"name\":\"L2\"}]],\"fields\":[[\"Sales\",\"Kind\",\"string\"]]}")?
+    let expected: Vec<str> = ["if(eq(coalesce([L2], \"\"), \"\"), 1, 2)", "if(eq(coalesce([Alias], \"\"), \"\"), 1, 2)"]
+    let whole = try compile_context(request)
+    let .Ok(complete) = whole else {
+        assert false
+        return
+    }
+    for i in 0..expected.len() { assert shown(complete.get("results")?.at(i)?)? == expected[i] }
+    let wanted = complete.encode()
+    let cleared: u64 = 0
+    for room in 0..REQUEST_WORK {
+        let partial = try compile_after(request, REQUEST_WORK - room)
+        let .Ok(answer) = partial else { continue }
+        for i in 0..expected.len() {
+            let result = answer.get("results")?.at(i)?
+            if result.is_null() { cleared += 1 } else { assert shown(result)? == expected[i] }
+        }
+        if answer.encode() == wanted { break }
+    }
+    assert cleared > 0
+}
+
 test "grouped rows with added columns are ranked and searched" {
     let color = outer_selected("Product[Color]")
     let kind = outer_selected("Sales[Kind]")

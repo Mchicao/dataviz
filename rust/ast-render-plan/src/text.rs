@@ -12,11 +12,20 @@ fn is_bracket(item: char) -> bool {
 }
 
 fn name_start(parts: &[&str], level: usize) -> usize {
-    let mut start = level - 1;
-    while start > 1 && parts[start].starts_with(' ') {
-        start -= 1;
+    let mut start = 1.min(level - 1);
+    while start + 1 < level
+        && matches!(
+            lower(parts[start - 1]).as_str(),
+            "pcto" | "cum" | "rank" | "diff" | "pcdf" | "win" | "fval"
+        )
+    {
+        start += 1;
     }
     start
+}
+
+pub fn lists_measures(name: &str) -> bool {
+    matches!(name, "Multiple Values" | "Measure Values")
 }
 
 pub fn logical(name: &str) -> String {
@@ -63,42 +72,46 @@ fn last_meaningful_segment(value: &str) -> &str {
         .unwrap_or(value)
 }
 
-fn escaped_name_end(chars: &[char], start: usize) -> Option<usize> {
-    let mut index = start + 1;
-    let mut escaped = false;
-    while index < chars.len() {
-        if chars[index] != ']' {
-            index += 1;
-        } else if chars.get(index + 1) == Some(&']') {
-            escaped = true;
-            index += 2;
-        } else {
-            return escaped.then_some(index);
+fn name_ends(chars: &[char]) -> Vec<usize> {
+    let mut ends = vec![0; chars.len()];
+    let (mut plain, mut first, mut last) = (0, 0, 0);
+    let mut index = chars.len();
+    while index > 0 {
+        index -= 1;
+        if chars[index] == '[' {
+            ends[index] = if first < last {
+                last
+            } else if plain > index + 1 {
+                plain
+            } else {
+                0
+            };
+            plain = 0;
+        } else if chars[index] == ']' {
+            let end = index;
+            while index > 0 && chars[index - 1] == ']' {
+                index -= 1;
+            }
+            if (end - index) & 1 == 0 {
+                last = end;
+            }
+            first = index;
+            plain = index;
         }
     }
-    None
+    ends
 }
 
-fn bracket_end(chars: &[char], start: usize) -> Option<usize> {
-    if chars.get(start) != Some(&'[') {
-        return None;
-    }
-    if let Some(end) = escaped_name_end(chars, start) {
-        return Some(end);
-    }
-    let mut index = start + 1;
-    while index < chars.len() && !is_bracket(chars[index]) {
-        index += 1;
-    }
-    (index < chars.len() && chars[index] == ']' && index > start + 1).then_some(index)
+fn bracket_end(ends: &[usize], start: usize) -> Option<usize> {
+    ends.get(start).copied().filter(|end| *end > 0)
 }
 
-fn qualified_at(chars: &[char], start: usize) -> Option<Qualified> {
-    let first = bracket_end(chars, start)?;
+fn qualified_at(chars: &[char], ends: &[usize], start: usize) -> Option<Qualified> {
+    let first = bracket_end(ends, start)?;
     if chars.get(first + 1) != Some(&'.') {
         return None;
     }
-    let second = bracket_end(chars, first + 2)?;
+    let second = bracket_end(ends, first + 2)?;
     Some(Qualified {
         source: chars[start + 1..first].iter().collect(),
         field: chars[first + 3..second].iter().collect(),
@@ -108,10 +121,11 @@ fn qualified_at(chars: &[char], start: usize) -> Option<Qualified> {
 
 pub fn qualified_matches(text: &str) -> Vec<Qualified> {
     let chars: Vec<char> = text.chars().collect();
+    let ends = name_ends(&chars);
     let mut matches = Vec::new();
     let mut index = 0;
     while index < chars.len() {
-        if let Some(found) = qualified_at(&chars, index) {
+        if let Some(found) = qualified_at(&chars, &ends, index) {
             index = found.end;
             matches.push(found);
         } else {
@@ -123,18 +137,19 @@ pub fn qualified_matches(text: &str) -> Vec<Qualified> {
 
 pub fn qualified_full(text: &str) -> Option<Qualified> {
     let chars: Vec<char> = text.chars().collect();
-    qualified_at(&chars, 0).filter(|found| found.end == chars.len())
+    qualified_at(&chars, &name_ends(&chars), 0).filter(|found| found.end == chars.len())
 }
 
 fn substitute<F: Fn(&Qualified) -> String>(text: &str, qualified: bool, replace: F) -> String {
     let chars: Vec<char> = text.chars().collect();
+    let ends = name_ends(&chars);
     let mut result = String::with_capacity(text.len());
     let mut index = 0;
     while index < chars.len() {
         let found = if qualified {
-            qualified_at(&chars, index)
+            qualified_at(&chars, &ends, index)
         } else {
-            bracket_end(&chars, index).map(|end| Qualified {
+            bracket_end(&ends, index).map(|end| Qualified {
                 source: chars[index + 1..end].iter().collect(),
                 field: String::new(),
                 end: end + 1,
@@ -209,9 +224,9 @@ fn word_at(chars: &[char], start: usize, word: &str) -> bool {
 }
 
 pub fn bare_field(text: &str) -> Option<String> {
-    const PREFIXES: [&str; 14] = [
+    const PREFIXES: [&str; 17] = [
         "none", "yr", "mn", "wk", "dy", "sum", "avg", "min", "max", "attr", "cnt", "count", "cntd",
-        "ctd",
+        "ctd", "usr", "med", "median",
     ];
     let chars: Vec<char> = text.chars().collect();
     let prefix = PREFIXES
@@ -248,54 +263,118 @@ pub fn pill_prefixes(pill: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub fn is_quantitative(pill: &str) -> bool {
+    let clean = pill.rsplit("].[").next().unwrap_or(pill);
+    let parts: Vec<String> = clean
+        .trim_matches(['[', ']'])
+        .split(':')
+        .map(lower)
+        .collect();
+    let adds = |part: &String| matches!(part.as_str(), "sum" | "avg" | "min" | "max");
+    let level = (2..parts.len())
+        .rev()
+        .find(|index| matches!(parts[*index].as_str(), "nk" | "ok" | "qk"));
+    match level {
+        Some(index) => parts[index] == "qk" || pill_prefixes(pill).iter().any(adds),
+        None => parts.len() > 1 && adds(&parts[0]),
+    }
+}
+
 pub fn lod_keys(formula: &str) -> Option<(String, Vec<String>)> {
-    let body = strip(formula).strip_prefix('{')?;
-    let mut is_name = false;
-    let end = body.char_indices().find_map(|(index, item)| {
-        match item {
-            '[' => is_name = true,
-            ']' => is_name = false,
-            ':' if !is_name => return Some(index),
-            _ => {}
+    let body: Vec<char> = strip(formula).strip_prefix('{')?.chars().collect();
+    let ends = name_ends(&body);
+    let mut end = 0;
+    while end < body.len() && body[end] != ':' {
+        if body[end] == '[' {
+            end = bracket_end(&ends, end)?;
         }
-        None
-    });
-    let Some(end) = end else {
+        end += 1;
+    }
+    if end == body.len() {
         return Some(("fixed".to_owned(), Vec::new()));
-    };
-    let head = &body[..end];
+    }
+    let head: String = body[..end].iter().collect();
     if head.contains("//") || head.contains("/*") {
         return None;
     }
     let kind = head
         .split(|item: char| is_space(item) || item == '[')
         .find(|word| !word.is_empty())?;
-    Some((lower(kind), bracketed(head)))
+    Some((lower(kind), bracketed(&head)))
+}
+
+fn quoted_end(chars: &[char], ends: &[usize], start: usize) -> usize {
+    match chars[start] {
+        '[' => bracket_end(ends, start).unwrap_or(start) + 1,
+        quote @ ('\'' | '"') => {
+            let mut index = start + 1;
+            while index < chars.len() && chars[index] != quote {
+                index += 1 + usize::from(chars[index] == '\\');
+            }
+            index + 1
+        }
+        _ => start + 1,
+    }
+}
+
+fn comment_end(chars: &[char], start: usize) -> Option<usize> {
+    let rest = &chars[start..];
+    match rest {
+        ['/', '/', ..] => Some(
+            rest.iter()
+                .position(|item| matches!(item, '\r' | '\n'))
+                .map_or(chars.len(), |length| start + length),
+        ),
+        ['/', '*', ..] => Some(
+            rest[2..]
+                .windows(2)
+                .position(|pair| pair == ['*', '/'])
+                .map_or(chars.len(), |length| start + length + 4),
+        ),
+        _ => None,
+    }
 }
 
 pub fn called_functions(formula: &str) -> Vec<String> {
     let chars: Vec<char> = formula.chars().collect();
+    let ends = name_ends(&chars);
     let mut found = Vec::new();
     let mut name = String::new();
-    for (index, item) in chars.iter().enumerate() {
-        if item.is_ascii_alphanumeric() || *item == '_' {
+    let mut is_ended = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let item = chars[index];
+        if item.is_ascii_alphanumeric() || item == '_' {
+            if is_ended {
+                name.clear();
+                is_ended = false;
+            }
             name.push(item.to_ascii_uppercase());
-            continue;
+            index += 1;
+        } else if is_space(item) {
+            is_ended = true;
+            index += 1;
+        } else if let Some(end) = comment_end(&chars, index) {
+            is_ended = true;
+            index = end;
+        } else {
+            if item == '(' && !name.is_empty() {
+                found.push(std::mem::take(&mut name));
+            }
+            name.clear();
+            index = quoted_end(&chars, &ends, index);
         }
-        if chars.get(skip_space(&chars, index)) == Some(&'(') && !name.is_empty() {
-            found.push(std::mem::take(&mut name));
-        }
-        name.clear();
     }
     found
 }
 
 pub fn bracketed(formula: &str) -> Vec<String> {
     let chars: Vec<char> = formula.chars().collect();
+    let ends = name_ends(&chars);
     let mut found = Vec::new();
     let mut index = 0;
     while index < chars.len() {
-        if let Some(end) = bracket_end(&chars, index) {
+        if let Some(end) = bracket_end(&ends, index) {
             found.push(chars[index + 1..end].iter().collect());
             index = end;
         }

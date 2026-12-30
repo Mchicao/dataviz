@@ -30,6 +30,12 @@ pub enum Storage {
     Blank,
 }
 
+pub struct BitPacked {
+    pub bit_width: u32,
+    pub count: u64,
+    pub words: Vec<u64>,
+}
+
 pub struct ModelColumn {
     pub name: &'static str,
     pub data_type: i64,
@@ -74,24 +80,37 @@ pub fn text_dictionary(pages: &[(&[&str], u64)]) -> Vec<u8> {
     out
 }
 
-fn segment_data(runs: &[(u32, u32)]) -> Vec<u8> {
+fn segment_data(runs: &[(u32, u32)], packed: Option<&BitPacked>) -> Vec<u8> {
     let mut out = (runs.len() as u64).to_le_bytes().to_vec();
     for (id, repeat) in runs {
         out.extend(id.to_le_bytes());
         out.extend(repeat.to_le_bytes());
     }
-    out.extend(0_u64.to_le_bytes());
+    let words = packed.map_or(&[][..], |bp| bp.words.as_slice());
+    out.extend((words.len() as u64).to_le_bytes());
+    for word in words {
+        out.extend(word.to_le_bytes());
+    }
     out
 }
 
-fn segment_metadata(runs: &[(u32, u32)]) -> Vec<u8> {
+fn segment_metadata(runs: &[(u32, u32)], packed: Option<&BitPacked>) -> Vec<u8> {
     let records: u64 = runs.iter().map(|(_, repeat)| u64::from(*repeat)).sum();
     let ids = || runs.iter().map(|(id, _)| *id);
+    let class_id = packed.map_or(0_u32, |bp| {
+        if bp.bit_width > 0 {
+            703_030 + bp.bit_width
+        } else {
+            0
+        }
+    });
     let mut out = b"<1:CP\0".to_vec();
     out.extend(1_u64.to_le_bytes());
     out.extend(b"<1:CS\0");
     out.extend(records.to_le_bytes());
-    out.extend([0_u8; 8 + 4 + 4 + 4]);
+    out.extend(0_u64.to_le_bytes());
+    out.extend(class_id.to_le_bytes());
+    out.extend([0_u8; 4 + 4]);
     out.extend(b"<1:SS\0");
     out.extend([0_u8; 8]);
     out.extend(ids().min().unwrap_or(0).to_le_bytes());
@@ -100,7 +119,16 @@ fn segment_metadata(runs: &[(u32, u32)]) -> Vec<u8> {
     out.push(u8::from(ids().any(|id| id == NULL_ID)));
     out.extend([0_u8; 8 + 8]);
     out.extend(b"SS:1>\0");
-    out.push(0);
+    if let Some(bp) = packed {
+        out.push(1);
+        out.extend(b"<1:CS\0");
+        out.extend(bp.count.to_le_bytes());
+        out.extend(0_u64.to_le_bytes());
+        out.push(0);
+        out.extend(b"CS:1>\0");
+    } else {
+        out.push(0);
+    }
     out.extend(b"CS:1>\0");
     out.extend(b"CP:1>\0");
     out
@@ -147,6 +175,15 @@ fn container(files: &[(String, Vec<u8>)]) -> Vec<u8> {
 }
 
 pub fn raw_model(conn: &Connection, columns: &[ModelColumn]) -> Vec<u8> {
+    let entries: Vec<(&ModelColumn, Option<&BitPacked>)> =
+        columns.iter().map(|c| (c, None)).collect();
+    raw_model_with_packed(conn, &entries)
+}
+
+pub fn raw_model_with_packed(
+    conn: &Connection,
+    columns: &[(&ModelColumn, Option<&BitPacked>)],
+) -> Vec<u8> {
     conn.execute_batch(
         "DELETE FROM [Column];
          ALTER TABLE [Column] ADD COLUMN ColumnStorageID INTEGER;
@@ -171,7 +208,7 @@ pub fn raw_model(conn: &Connection, columns: &[ModelColumn]) -> Vec<u8> {
         files.extend(content.map(|content| (name, content)));
         conn.last_insert_rowid()
     };
-    for (id, column) in (1_i64..).zip(columns) {
+    for (id, (column, packed)) in (1_i64..).zip(columns) {
         let (kind, base_id, magnitude) = match column.storage {
             Storage::Encoded {
                 base_id, magnitude, ..
@@ -192,10 +229,13 @@ pub fn raw_model(conn: &Connection, columns: &[ModelColumn]) -> Vec<u8> {
             }
         )
         .then(|| add_file(format!("{id}.hidx"), None));
-        let data = add_file(format!("{id}.idf"), Some(segment_data(&column.runs)));
+        let data = add_file(
+            format!("{id}.idf"),
+            Some(segment_data(&column.runs, *packed)),
+        );
         add_file(
             format!("{id}.idfmeta"),
-            Some(segment_metadata(&column.runs)),
+            Some(segment_metadata(&column.runs, *packed)),
         );
         for (sql, values) in [
             (

@@ -1,13 +1,23 @@
 namespace dv.pbip_exporter
 
 priv const SCHEMAS: str = "https://developer.microsoft.com/json-schemas/fabric"
+pub const CUSTOM_THEME_NAME: str = "dataviz_theme.json"
+priv const FLOATING_Z_BASE: i64 = 10000
+priv const MAX_REFERENCE_LINES: u64 = 16
+priv const DEFAULT_PALETTE: [str; 5] = ["#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6"]
 
 pub struct ResolvedBinding {
     pub role: str
     pub kind: str
     pub table: str
     pub name: str
+    pub display_name: str = ""
     pub aggregation: Option<str> = .None
+    pub sort_order: str = ""
+    pub format_string: str = ""
+    pub is_numeric: bool = false
+    pub is_flag: bool = false
+    pub position: i64 = 0
 }
 
 @derive(Eq)
@@ -96,8 +106,98 @@ priv fn is_kpi_visual(bindings: Vec<ResolvedBinding>) -> bool {
         || (has_role(bindings, "x_axis") && (has_role(bindings, "value") || has_role(bindings, "y_axis")))
 }
 
-priv fn visual_type(intent: str, bindings: Vec<ResolvedBinding>) -> Option<VisualType> {
-    let mapped = match intent {
+priv fn custom_layers(visual: Visual) -> Vec<std.json.Value> {
+    values(any_value(visual.properties, "custom_visual_spec"), "layers")
+}
+
+priv fn native_kind(visual: Visual) -> str { text(visual.properties, "pbir_visual_type", "") }
+
+pub fn shown_title(visual: Visual) -> str {
+    let native = native_kind(visual)
+    if !native.is_empty() && (visual.title == native || visual.title == dv.powerbi_compiler.readable_title(native)) { return "" }
+    visual.title.clone()
+}
+
+priv fn has_hidden_title(visual: Visual) -> bool {
+    any_value(display_style_of(visual), "show_title").as_bool() == .Some(false) || (shown_title(visual).is_empty() && !visual.title.is_empty())
+}
+
+priv fn is_button(visual: Visual) -> bool {
+    visual.intent == "custom_visual" && visual.bindings.is_empty() && native_kind(visual) == "actionButton"
+}
+
+priv fn is_page_navigator(visual: Visual) -> bool {
+    visual.intent == "custom_visual" && visual.bindings.is_empty() && native_kind(visual) == "pageNavigator"
+}
+
+priv fn is_native_slicer(kind: str) -> bool { kind == "textSlicer" || kind == "listSlicer" || kind == "advancedSlicerVisual" }
+
+pub fn is_unreadable(visual: Visual) -> bool { !text(visual.properties, "query_unavailable_reason", "").is_empty() }
+
+pub fn has_nothing_to_show(visual: Visual) -> bool {
+    visual.intent == "custom_visual" && visual.bindings.is_empty() && custom_layers(visual).is_empty()
+        && shown_title(visual).is_empty() && !is_button(visual) && !is_page_navigator(visual) && !is_unreadable(visual)
+}
+
+priv fn is_decomposition_tree(visual: Visual, bindings: Vec<ResolvedBinding>) -> bool {
+    let native = native_kind(visual)
+    if native != "decompositionTreeVisual" { return false }
+    let ignored: Vec<str> = []
+    let state = query_state(bindings, native, visual.intent, mut ignored)
+    state_has(state, "Analyze") && state_has(state, "ExplainBy")
+}
+
+priv fn custom_visual_type(visual: Visual, bindings: Vec<ResolvedBinding>) -> Option<VisualType> {
+    if is_decomposition_tree(visual, bindings) { return .Some(VisualType { name: "decompositionTreeVisual", native: true }) }
+    let layers = custom_layers(visual)
+    if layers.is_empty() {
+        return if has_valid_bindings(bindings) { .Some(VisualType { name: "tableEx", native: false }) } else { .None }
+    }
+    let marks: Vec<str> = []
+    let has_hole = false
+    let has_right = false
+    for layer in layers {
+        let mark = text(layer, "mark", "")
+        if !mark.is_empty() { marks.push(mark) }
+        if any_value(layer, "inner_radius").as_f64() is .Some(radius) && radius > 0.0 { has_hole = true }
+        if text(layer, "axis", "") == "right" { has_right = true }
+    }
+    if marks.is_empty() {
+        return if has_valid_bindings(bindings) { .Some(VisualType { name: "tableEx", native: false }) } else { .None }
+    }
+    if has_text(marks, "arc") {
+        return .Some(VisualType { name: if has_hole { "donutChart" } else { "pieChart" }, native: false })
+    }
+    let has_bar = has_text(marks, "bar")
+    let has_line_like = false
+    let all_point = true
+    let all_area = true
+    for mark in marks {
+        if mark == "line" || mark == "area" || mark == "point" || mark == "rule" { has_line_like = true }
+        if mark != "point" { all_point = false }
+        if mark != "area" { all_area = false }
+    }
+    if has_bar && has_line_like {
+        let combo = if has_column_role(bindings, "series") || has_column_role(bindings, "color") {
+            "lineStackedColumnComboChart"
+        } else {
+            "lineClusteredColumnComboChart"
+        }
+        return .Some(VisualType { name: combo.clone(), native: false })
+    }
+    if has_bar { return .Some(VisualType { name: "clusteredColumnChart", native: false }) }
+    if all_point && can_be_scatter(bindings) { return .Some(VisualType { name: "scatterChart", native: false }) }
+    let has_secondary = has_role(bindings, "comparison_metric") || has_role(bindings, "target_metric") || has_right
+    if all_area && !has_secondary { return .Some(VisualType { name: "areaChart", native: false }) }
+    if has_line_like && has_valid_bindings(bindings) { return .Some(VisualType { name: "lineChart", native: false }) }
+    if has_valid_bindings(bindings) { .Some(VisualType { name: "tableEx", native: false }) } else { .None }
+}
+
+priv fn visual_type(visual: Visual, bindings: Vec<ResolvedBinding>) -> Option<VisualType> {
+    if visual.intent == "custom_visual" { return custom_visual_type(visual, bindings) }
+    let native = native_kind(visual)
+    if has_text(["slicer", "slicer_filter"], visual.intent) && is_native_slicer(native) { return .Some(VisualType { name: native, native: true }) }
+    let mapped = match visual.intent {
         "bar" => ("clusteredBarChart", true),
         "stacked_bar" => ("barChart", true),
         "percent_stacked_bar" => ("hundredPercentStackedBarChart", true),
@@ -129,7 +229,7 @@ priv fn visual_type(intent: str, bindings: Vec<ResolvedBinding>) -> Option<Visua
         "table" => ("tableEx", true),
         "pivot_matrix" | "matrix" => ("pivotTable", true),
         "slicer_filter" | "slicer" => ("slicer", true),
-        "text_box" => ("textbox", true),
+        "text_box" => if has_valid_bindings(bindings) && !inline_measures(visual, bindings) { ("tableEx", false) } else { ("textbox", true) },
         "image" => ("image", true),
         "shape" => ("shape", true),
         "decomposition_tree" => ("decompositionTreeVisual", true),
@@ -140,8 +240,6 @@ priv fn visual_type(intent: str, bindings: Vec<ResolvedBinding>) -> Option<Visua
         "lollipop" => ("clusteredBarChart", false),
         "packed_bubbles" | "circle_view" => if can_be_scatter(bindings) { ("scatterChart", false) } else { ("tableEx", false) },
         "heatmap" | "radar" | "sankey" | "word_cloud" | "sunburst" | "polygon" | "density" | "box_plot" | "bullet" | "gantt" => ("tableEx", false),
-        "container" => ("group", false),
-        "custom_visual" => if has_valid_bindings(bindings) { ("tableEx", false) } else { ("textbox", false) },
         _ => if has_valid_bindings(bindings) { ("tableEx", false) } else { return .None },
     }
     .Some(VisualType { name: mapped.0.clone(), native: mapped.1 })
@@ -162,49 +260,190 @@ pub fn version_document() -> std.json.Value {
 
 priv fn filter_config(filters: Vec<std.json.Value>) -> std.json.Value { object_value([("filters", list_value(filters.clone()))]) }
 
-pub fn report_document(filters: Vec<std.json.Value>) -> std.json.Value {
+priv const PICTURE_PACKAGE: str = "RegisteredResources"
+
+priv fn is_picture_digest(digest: str) -> bool {
+    if digest.len() != 64 { return false }
+    for i in 0..digest.len() {
+        let c = digest.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn picture_name(visual: Visual) -> Option<str> {
+    if visual.intent != "image" { .None } else { picture_resource(any_value(visual.properties, "image")) }
+}
+
+pub fn picture_resource(picture: std.json.Value) -> Option<str> {
+    let digest = text(picture, "sha256", "")
+    let extension = match text(picture, "content_type", "") {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        _ => return .None,
+    }
+    if is_picture_digest(digest) { .Some("$digest.$extension") } else { .None }
+}
+
+pub fn custom_theme_document(theme: std.json.Value) -> Option<std.json.Value> {
+    if !theme.is_object() { return .None }
+    let members: Vec<(str, std.json.Value)> = []
+    let palette = values(theme, "color_palette")
+    if !palette.is_empty() {
+        let colors: Vec<str> = []
+        for i in 0..palette.len() {
+            if i >= 64 { break }
+            if palette[i].as_str() is .Some(raw) {
+                if dv.powerbi_compiler.pbir_clean_hex(raw) is .Some(hex) { colors.push(hex) }
+            }
+        }
+        let is_default = colors.len() == 5
+        if is_default {
+            for i in 0..5 {
+                if colors[i] != DEFAULT_PALETTE[i] { is_default = false }
+            }
+        }
+        if !colors.is_empty() && !is_default {
+            members.push(("dataColors", list_value([string_value(color) for color in colors])))
+        }
+    }
+    let raw_bg = text(theme, "background_color", "")
+    if dv.powerbi_compiler.pbir_clean_hex(raw_bg) is .Some(bg) && bg != "#FFFFFF" {
+        members.push(("background", string_value(bg)))
+    }
+    let raw_fg = text(theme, "text_color", "")
+    if dv.powerbi_compiler.pbir_clean_hex(raw_fg) is .Some(fg) && fg != "#1F2937" {
+        members.push(("foreground", string_value(fg)))
+    }
+    if members.is_empty() { return .None }
+    members.push(("name", string_value("DataVIZ")))
+    .Some(object_value(members))
+}
+
+pub fn report_document(filters: Vec<std.json.Value>, pictures: Vec<str>) -> std.json.Value {
+    report_document_with_theme(filters, pictures, false)
+}
+
+pub fn report_document_with_theme(
+    filters: Vec<std.json.Value>, pictures: Vec<str>, has_custom_theme: bool,
+) -> std.json.Value {
     let versions = object_value([
         ("visual", string_value("1.8.97")), ("report", string_value("2.0.97")), ("page", string_value("1.3.97")),
     ])
-    let theme = object_value([
-        ("name", string_value("CY24SU10")), ("reportVersionAtImport", versions), ("type", string_value("SharedResources")),
-    ])
+    let theme_members: Vec<(str, std.json.Value)> = [(
+        "baseTheme",
+        object_value([
+            ("name", string_value("CY24SU10")), ("reportVersionAtImport", versions.clone()), ("type", string_value("SharedResources")),
+        ]),
+    )]
+    if has_custom_theme {
+        theme_members.push((
+            "customTheme",
+            object_value([
+                ("name", string_value(CUSTOM_THEME_NAME)), ("reportVersionAtImport", versions), ("type", string_value(PICTURE_PACKAGE)),
+            ]),
+        ))
+    }
     let members: Vec<(str, std.json.Value)> = [
         ("$$schema", schema_url("item/report/definition/report/3.1.0")),
-        ("themeCollection", object_value([("baseTheme", theme)])),
+        ("themeCollection", object_value(theme_members)),
         ("settings", object_value([
             ("useStylableVisualContainerHeader", bool_value(true)), ("useEnhancedTooltips", bool_value(true)),
             ("useDefaultAggregateDisplayName", bool_value(true)),
         ])),
     ]
     if !filters.is_empty() { members.push(("filterConfig", filter_config(filters))) }
+    let items: Vec<std.json.Value> = [
+        object_value([("name", string_value(name)), ("path", string_value(name)), ("type", string_value("Image"))]) for name in pictures
+    ]
+    if has_custom_theme {
+        items.push(object_value([
+            ("name", string_value(CUSTOM_THEME_NAME)), ("path", string_value(CUSTOM_THEME_NAME)), ("type", string_value("CustomTheme")),
+        ]))
+    }
+    if !items.is_empty() {
+        let package = object_value([
+            ("name", string_value(PICTURE_PACKAGE)), ("type", string_value(PICTURE_PACKAGE)), ("items", list_value(items)),
+        ])
+        members.push(("resourcePackages", list_value([package])))
+    }
     object_value(members)
 }
 
-pub fn pages_document(page_ids: Vec<str>) -> std.json.Value {
+pub fn pages_document(pages: Vec<Page>) -> std.json.Value {
+    let shown = [page.name.clone() for page in pages if !page.is_hidden]
+    let active = if !shown.is_empty() { page_hash(shown[0]) } else if pages.is_empty() { "" } else { page_hash(pages[0].name) }
     object_value([
         ("$$schema", schema_url("item/report/definition/pagesMetadata/1.0.0")),
-        ("pageOrder", list_value([string_value(id) for id in page_ids])),
-        ("activePageName", string_value(if page_ids.is_empty() { "" } else { page_ids[0] })),
+        ("pageOrder", list_value([string_value(page_hash(page.name)) for page in pages])),
+        ("activePageName", string_value(active)),
     ])
 }
 
-priv fn finite_whole(value: f64, label: str) -> std.json.Value fails { ExportError } {
+priv fn finite_i64_value(value: f64, label: str) -> i64 fails { ExportError } {
     if !std.f64.is_finite(value) || value < -9223372036854775808.0 || value >= 9223372036854775808.0 {
         fail value_error("$label must be a finite number")
     }
-    int_value(std.f64.trunc(value).to_i64())
+    std.f64.trunc(value).to_i64()
+}
+
+priv fn finite_whole(value: f64, label: str) -> std.json.Value fails { ExportError } {
+    int_value(finite_i64_value(value, label)?)
+}
+
+priv fn page_dimensions(page: Page) -> (i64, i64) fails { ExportError } {
+    let width = finite_i64_value(page.width, "page.width")?
+    let height = finite_i64_value(page.height, "page.height")?
+    for visual in page.visuals {
+        if !visual.is_visible { continue }
+        let geom = visual.geometry
+        if std.f64.is_finite(geom.x) && std.f64.is_finite(geom.y)
+            && std.f64.is_finite(geom.width) && std.f64.is_finite(geom.height)
+            && geom.x >= 0.0 && geom.y >= 0.0 && geom.width > 0.0 && geom.height > 0.0
+        {
+            let right = finite_i64_value(std.f64.round_ties_even(geom.x + geom.width), "page.width")?
+            let bottom = finite_i64_value(std.f64.round_ties_even(geom.y + geom.height), "page.height")?
+            if right > width { width = right }
+            if bottom > height { height = bottom }
+        }
+    }
+    (width, height)
+}
+
+priv fn page_objects(page: Page) -> Option<std.json.Value> {
+    let members: Vec<(str, std.json.Value)> = []
+    let bg_color = text(page.properties, "background_color", "")
+    if bg_color.is_empty() {
+        let theme_bg = text(page.theme, "background_color", "")
+        if dv.powerbi_compiler.pbir_clean_hex(theme_bg) is .Some(hex) && hex != "#FFFFFF" {
+            bg_color = theme_bg
+        }
+    }
+    if !bg_color.is_empty() && dv.powerbi_compiler.pbir_background_object(bg_color, false) is .Some(bg) {
+        members.push((dv.powerbi_compiler.PAGE_BACKGROUND.clone(), bg))
+    }
+    let outspace_color = text(page.properties, "outspace_color", "")
+    if !outspace_color.is_empty() && dv.powerbi_compiler.pbir_background_object(outspace_color, false) is .Some(outspace) {
+        members.push((dv.powerbi_compiler.PAGE_OUTSPACE.clone(), outspace))
+    }
+    if members.is_empty() { .None } else { .Some(object_value(members)) }
 }
 
 pub fn page_document(page: Page, id: str, filters: Vec<std.json.Value>, edges: Vec<Edge>) -> std.json.Value fails { ExportError } {
+    let dims = page_dimensions(page)?
     let members: Vec<(str, std.json.Value)> = [
         ("$$schema", schema_url("item/report/definition/page/2.0.0")),
         ("name", string_value(id)),
         ("displayName", string_value(if page.display_name.is_empty() { page.name } else { page.display_name })),
-        ("width", finite_whole(page.width, "page.width")?),
-        ("height", finite_whole(page.height, "page.height")?),
+        ("width", int_value(dims.0)),
+        ("height", int_value(dims.1)),
         ("displayOption", string_value("FitToPage")),
     ]
+    if page.is_hidden { members.push(("visibility", string_value("HiddenInViewMode"))) }
+    if page_objects(page) is .Some(objects) { members.push(("objects", objects)) }
     if !filters.is_empty() { members.push(("filterConfig", filter_config(filters))) }
     if !edges.is_empty() {
         let entries = [
@@ -218,23 +457,30 @@ pub fn page_document(page: Page, id: str, filters: Vec<std.json.Value>, edges: V
 }
 
 priv fn position(geometry: Geometry) -> std.json.Value fails { ExportError } {
+    let z = if geometry.is_floating && geometry.z_index < FLOATING_Z_BASE {
+        FLOATING_Z_BASE + geometry.z_index
+    } else {
+        geometry.z_index
+    }
     object_value([
         ("x", finite_whole(std.f64.round_ties_even(geometry.x), "visual.geometry.x")?),
         ("y", finite_whole(std.f64.round_ties_even(geometry.y), "visual.geometry.y")?),
-        ("z", int_value(geometry.z_index)),
+        ("z", int_value(z)),
         ("width", finite_whole(std.f64.round_ties_even(geometry.width), "visual.geometry.width")?),
         ("height", finite_whole(std.f64.round_ties_even(geometry.height), "visual.geometry.height")?),
         ("tabOrder", int_value(0)),
     ])
 }
 
-priv fn aggregation_code(name: Option<str>) -> (i64, str) {
-    match name ?? "" {
-        "avg" => (1, "Average"),
-        "count" => (2, "Count"),
-        "min" => (3, "Min"),
-        "max" => (4, "Max"),
-        _ => (0, "Sum"),
+priv fn aggregate_function(name: str) -> Option<(i64, str)> {
+    match name {
+        "sum" => .Some((0, "Sum")),
+        "avg" => .Some((1, "Avg")),
+        "count_distinct" => .Some((2, "Count")),
+        "min" => .Some((3, "Min")),
+        "max" => .Some((4, "Max")),
+        "count" => .Some((5, "CountNonNull")),
+        _ => .None,
     }
 }
 
@@ -243,17 +489,35 @@ priv fn projection(binding: ResolvedBinding) -> std.json.Value {
     let reference = object_value([("Expression", source), ("Property", string_value(binding.name))])
     let query_ref = "${binding.table}.${binding.name}"
     let field = object_value([(if binding.kind == "measure" { "Measure" } else { "Column" }, reference)])
-    if binding.kind == "aggregation" {
-        let code = aggregation_code(binding.aggregation)
+    if binding.kind == "aggregation" && aggregate_function(binding.aggregation ?? "") is .Some(code) {
         field = object_value([("Aggregation", object_value([("Expression", field.clone()), ("Function", int_value(code.0))]))])
         query_ref = "${code.1}($query_ref)"
     }
-    object_value([
+    let is_renamed = !binding.display_name.is_empty() && binding.display_name != binding.name
+    let members: Vec<(str, std.json.Value)> = [
         ("field", field),
         ("queryRef", string_value(query_ref)),
-        ("nativeQueryRef", string_value(binding.name)),
+        ("nativeQueryRef", string_value(if is_renamed { binding.display_name } else { binding.name })),
         ("active", bool_value(true)),
-    ])
+    ]
+    if is_renamed { members.push(("displayName", string_value(binding.display_name))) }
+    if !binding.format_string.is_empty() { members.push(("format", string_value(power_bi_format(binding.format_string)))) }
+    object_value(members)
+}
+
+priv fn sort_definition(
+    bindings: Vec<ResolvedBinding>, kind: str, state: Vec<(str, std.json.Value)>, has_rows: bool,
+) -> Option<std.json.Value> {
+    let has_nested_axis = state.any(|bucket| bucket.0 == "Category" && values(bucket.1, "projections").len() > 1)
+    let keeps_every_sort = has_nested_axis || has_rows || kind == "tableEx" || kind == "pivotTable"
+    let sorts: Vec<std.json.Value> = []
+    for binding in bindings {
+        if !is_valid_binding(binding) || binding.sort_order.is_empty() || (has_rows && !is_column_binding(binding)) { continue }
+        if !sorts.is_empty() && !keeps_every_sort { break }
+        let direction = if binding.sort_order == "desc" { "Descending" } else { "Ascending" }
+        sorts.push(object_value([("field", any_value(projection(binding), "field")), ("direction", string_value(direction))]))
+    }
+    if sorts.is_empty() { .None } else { .Some(object_value([("sort", list_value(sorts))])) }
 }
 
 priv fn projections(items: Vec<std.json.Value>) -> std.json.Value { object_value([("projections", list_value(items.clone()))]) }
@@ -266,7 +530,8 @@ priv struct Bucket {
 priv fn add_bucket(mut buckets: Vec<Bucket>, name: str, item: std.json.Value) {
     for i in 0..buckets.len() {
         if buckets[i].name == name {
-            buckets[i].items.push(item.clone())
+            let written = compact_json(item)
+            if !buckets[i].items.any(|known| compact_json(known) == written) { buckets[i].items.push(item.clone()) }
             return
         }
     }
@@ -278,6 +543,22 @@ priv fn has_bucket(buckets: Vec<Bucket>, name: str) -> bool {
         if bucket.name == name { return true }
     }
     false
+}
+
+priv fn state_has(state: Vec<(str, std.json.Value)>, name: str) -> bool {
+    for entry in state {
+        if entry.0 == name { return true }
+    }
+    false
+}
+
+priv fn state_first_field(state: Vec<(str, std.json.Value)>, bucket: str) -> Option<std.json.Value> {
+    for entry in state {
+        if entry.0 != bucket { continue }
+        let items = values(entry.1, "projections")
+        if !items.is_empty() { return .Some(any_value(items[0], "field")) }
+    }
+    .None
 }
 
 priv fn has_any_column(bindings: Vec<ResolvedBinding>, roles: Vec<str>) -> bool {
@@ -301,14 +582,57 @@ priv fn has_any_role(bindings: Vec<ResolvedBinding>, roles: Vec<str>) -> bool {
     false
 }
 
-priv fn query_state(bindings: Vec<ResolvedBinding>, kind: str, intent: str) -> Vec<(str, std.json.Value)> {
+priv fn placed_columns(bindings: Vec<ResolvedBinding>) -> Vec<ResolvedBinding> {
+    let places = std.BTreeSet.new<i64>()
+    for binding in bindings { let _ = places.insert(binding.position) }
+    let out: Vec<ResolvedBinding> = []
+    for place in places.to_vec_cloned() {
+        for binding in bindings {
+            if binding.position == place { out.push(binding.clone()) }
+        }
+    }
+    out
+}
+
+priv fn name_apart(mut buckets: Vec<Bucket>) {
+    let owners = std.BTreeMap.new<str, str>()
+    for i in 0..buckets.len() {
+        for j in 0..buckets[i].items.len() {
+            let item = buckets[i].items[j].clone()
+            let field = text(item, "queryRef", "")
+            let shown = text(item, "nativeQueryRef", "")
+            let name = shown.clone()
+            let copies: u64 = 0
+            while (owners.get_cloned(std.text.lower(name)) ?? field) != field {
+                copies += 1
+                name = "$shown$copies"
+            }
+            owners.insert(std.text.lower(name), field)
+            buckets[i].items[j] = with_entry(item, "nativeQueryRef", string_value(name))
+        }
+    }
+}
+
+priv fn across_axis(bindings: Vec<ResolvedBinding>) -> str {
+    if !has_any_column(bindings, ["x_axis"]) || !has_any_column(bindings, ["y_axis"]) { return "" }
+    if has_any_measure(bindings, ["x_axis"]) && !has_any_measure(bindings, ["y_axis"]) { "x_axis" } else { "y_axis" }
+}
+
+priv fn query_state(bindings: Vec<ResolvedBinding>, kind: str, intent: str, mut notes: Vec<str>) -> Vec<(str, std.json.Value)> {
+    if kind == "textbox" { return [] }
     let valid: Vec<ResolvedBinding> = [binding.clone() for binding in bindings if is_valid_binding(binding)]
     if valid.is_empty() { return [] }
 
     let buckets: Vec<Bucket> = []
     match kind {
-        "tableEx" | "slicer" | "card" | "multiRowCard" => {
-            for binding in valid { add_bucket(mut buckets, "Values", projection(binding)) }
+        "tableEx" | "slicer" | "textSlicer" | "listSlicer" | "card" | "multiRowCard" => {
+            for binding in placed_columns(valid) {
+                let is_tint = kind == "tableEx" && role_family(binding.role) == "color" && is_shown_twice(binding, valid)
+                if !is_tint { add_bucket(mut buckets, "Values", projection(binding)) }
+            }
+        }
+        "advancedSlicerVisual" => {
+            for binding in valid { add_bucket(mut buckets, if is_column_binding(binding) { "Values" } else { "Label" }, projection(binding)) }
         }
         "pivotTable" => {
             let has_row_role = has_any_column(valid, ["row", "y_axis"])
@@ -359,7 +683,7 @@ priv fn query_state(bindings: Vec<ResolvedBinding>, kind: str, intent: str) -> V
                     "Tooltips"
                 } else if is_column_binding(binding) {
                     if (role == "detail" || role == "series") && has_group_col { "Details" } else { "Group" }
-                } else if (role == "color" || role == "series" || role == "label") && has_val_measure {
+                } else if (role == "color" || role == "series" || role == "label" || role == "detail") && has_val_measure {
                     "Tooltips"
                 } else {
                     "Values"
@@ -384,8 +708,17 @@ priv fn query_state(bindings: Vec<ResolvedBinding>, kind: str, intent: str) -> V
             }
         }
         "scatterChart" => {
+            let is_detailed = has_any_column(valid, ["detail"])
+            let is_paired = has_any_column(valid, ["x_axis"]) && has_any_column(valid, ["y_axis"])
+            let is_split = has_any_column(valid, ["series", "color"])
+            let colors: Vec<str> = []
             for binding in valid {
                 let role = role_family(binding.role)
+                if role == "series" || role == "color" { colors.push(compact_json(projection(binding))) }
+            }
+            for binding in valid {
+                let role = role_family(binding.role)
+                if is_detailed && (role == "row" || role == "column") && has_text(colors, compact_json(projection(binding))) { continue }
                 let bucket = match role {
                     "x_axis" => "X",
                     "y_axis" => "Y",
@@ -405,20 +738,28 @@ priv fn query_state(bindings: Vec<ResolvedBinding>, kind: str, intent: str) -> V
                     },
                     _ => if is_column_binding(binding) { "Category" } else { "Tooltips" },
                 }
-                add_bucket(mut buckets, bucket, projection(binding))
+                if bucket != "Category" || !is_paired {
+                    add_bucket(mut buckets, bucket, projection(binding))
+                } else if !is_split && !has_bucket(buckets, "Series") {
+                    add_bucket(mut buckets, "Series", projection(binding))
+                } else if !has_text(colors, compact_json(projection(binding))) {
+                    notes.push("Power BI admite un solo campo de detalle cuando los ejes X e Y son columnas. Se omite el detalle de ${binding.name}.")
+                }
             }
         }
         "azureMap" => {
             let has_size_measure = has_any_measure(valid, ["size", "value", "y_axis", "x_axis"])
+            let is_placed = valid.any(|b| is_column_binding(b) && !has_text(["detail", "tooltip", "series", "color"], role_family(b.role)))
             for binding in valid {
                 let role = role_family(binding.role)
+                if role == "detail" && is_column_binding(binding) && is_placed { continue }
                 let bucket = if role == "tooltip" {
                     "Tooltips"
                 } else if role == "series" || role == "color" {
                     if is_column_binding(binding) { "Series" } else if has_size_measure { "Tooltips" } else { "Size" }
                 } else if is_column_binding(binding) {
                     "Category"
-                } else if role == "label" && has_size_measure {
+                } else if (role == "label" || role == "detail") && has_size_measure {
                     "Tooltips"
                 } else {
                     "Size"
@@ -455,19 +796,32 @@ priv fn query_state(bindings: Vec<ResolvedBinding>, kind: str, intent: str) -> V
                 add_bucket(mut buckets, bucket, projection(binding))
             }
         }
-        "lineClusteredColumnComboChart" | "lineStackedColumnComboChart" | "lineChart" => {
+        "lineClusteredColumnComboChart" | "lineStackedColumnComboChart" | "lineChart" | "areaChart" => {
             let is_combo = kind == "lineClusteredColumnComboChart" || kind == "lineStackedColumnComboChart"
             let has_explicit_y2 = has_any_role(valid, ["comparison_metric", "target_metric"])
             let has_cat_axis = has_any_column(valid, ["x_axis", "y_axis"])
             let has_primary_y = has_any_measure(valid, ["y_axis", "value", "x_axis"])
             let pareto_y_seen = false
+            let is_split = has_any_column(valid, ["series", "color"])
+            let across = across_axis(valid)
             for binding in valid {
                 let role = role_family(binding.role)
+                if role == "detail" {
+                    if is_split && is_column_binding(binding) {
+                        let kept = false
+                        for other in valid {
+                            if is_column_binding(other) && has_text(["series", "color"], role_family(other.role)) && other.table == binding.table && other.name == binding.name { kept = true }
+                        }
+                        if !kept { notes.push("Power BI admite un solo campo en Series. Se conserva el color y se agregan los valores sin el detalle de ${binding.name}.") }
+                        continue
+                    }
+                    role = "series"
+                }
                 let bucket = if role == "tooltip" {
                     "Tooltips"
                 } else if role == "small_multiple" && is_column_binding(binding) {
                     "Rows"
-                } else if role == "row" && is_column_binding(binding) && has_cat_axis {
+                } else if is_column_binding(binding) && ((role == "row" && has_cat_axis) || role == across) {
                     "Rows"
                 } else if role == "series" || role == "color" {
                     if is_column_binding(binding) { "Series" } else if has_primary_y { "Tooltips" } else { "Y" }
@@ -516,6 +870,8 @@ priv fn query_state(bindings: Vec<ResolvedBinding>, kind: str, intent: str) -> V
         }
         _ => {
             let has_cat_axis = has_any_column(valid, ["x_axis", "y_axis"])
+            let across = if dv.pycompat.lower(kind).contains("bar") { "x_axis" } else { "y_axis" }
+            let is_crossed = has_any_column(valid, ["x_axis"]) && has_any_column(valid, ["y_axis"])
             let has_primary_y = has_any_measure(valid, ["y_axis", "value", "x_axis", "comparison_metric", "target_metric", "size"])
             for binding in valid {
                 let role = role_family(binding.role)
@@ -523,7 +879,7 @@ priv fn query_state(bindings: Vec<ResolvedBinding>, kind: str, intent: str) -> V
                     "Tooltips"
                 } else if role == "small_multiple" && is_column_binding(binding) {
                     "Rows"
-                } else if role == "row" && is_column_binding(binding) && has_cat_axis {
+                } else if is_column_binding(binding) && ((role == "row" && has_cat_axis) || (role == across && is_crossed)) {
                     "Rows"
                 } else if role == "series" || role == "color" {
                     if is_column_binding(binding) { "Series" } else if has_primary_y { "Tooltips" } else { "Y" }
@@ -538,19 +894,29 @@ priv fn query_state(bindings: Vec<ResolvedBinding>, kind: str, intent: str) -> V
             }
         }
     }
+    name_apart(mut buckets)
     [(bucket.name.clone(), projections(bucket.items)) for bucket in buckets]
 }
 
-priv fn literal_property(name: str, content: str) -> (str, std.json.Value) {
-    let literal = object_value([("Literal", object_value([("Value", string_value(content))]))])
-    (name.clone(), object_value([("expr", literal)]))
+priv fn shows_labels(kind: str) -> bool {
+    match kind {
+        "clusteredBarChart"
+        | "barChart"
+        | "hundredPercentStackedBarChart"
+        | "clusteredColumnChart"
+        | "columnChart"
+        | "lineChart"
+        | "areaChart"
+        | "lineClusteredColumnComboChart"
+        | "lineStackedColumnComboChart"
+        | "ribbonChart"
+        | "waterfallChart"
+        | "treemap" => true,
+        _ => false,
+    }
 }
 
-priv fn property_list(move members: Vec<(str, std.json.Value)>) -> std.json.Value {
-    list_value([object_value([("properties", object_value(members))])])
-}
-
-priv fn visual_objects(kind: str) -> Vec<(str, std.json.Value)> {
+priv fn is_cartesian(kind: str) -> bool {
     match kind {
         "clusteredBarChart"
         | "barChart"
@@ -566,45 +932,1337 @@ priv fn visual_objects(kind: str) -> Vec<(str, std.json.Value)> {
         | "lineStackedColumnComboChart"
         | "ribbonChart"
         | "waterfallChart"
-        | "scatterChart" => {
-            let hidden = property_list([literal_property("showAxisTitle", "false")])
-            [("categoryAxis", hidden.clone()), ("valueAxis", hidden)]
-        }
-        "card" => [("categoryLabels", property_list([literal_property("show", "false")]))],
-        "shape" => [("shape", property_list([literal_property("tileShape", "'rectangle'")]))],
-        _ => [],
+        | "scatterChart" => true,
+        _ => false,
     }
 }
 
-priv fn title_objects(title: str) -> std.json.Value {
-    object_value([
-        ("title", property_list([
-            literal_property("text", quote_table(title)), literal_property("show", "true"), literal_property("titleWrap", "true"),
-        ])),
-        ("subTitle", property_list([literal_property("show", "false")])),
+priv fn is_drawn_value(bindings: Vec<ResolvedBinding>, label: ResolvedBinding) -> bool {
+    let wanted = compact_json(any_value(projection(label), "field"))
+    for binding in bindings {
+        if !has_text(["value", "x_axis", "y_axis", "size"], role_family(binding.role)) { continue }
+        if compact_json(any_value(projection(binding), "field")) == wanted { return true }
+    }
+    false
+}
+
+priv fn labelled_values(bindings: Vec<ResolvedBinding>) -> (u64, u64) {
+    let labels: u64 = 0
+    let drawn: u64 = 0
+    for binding in bindings {
+        if !is_measure_like(binding) || role_family(binding.role) != "label" { continue }
+        labels += 1
+        if is_drawn_value(bindings, binding) { drawn += 1 }
+    }
+    (labels, drawn)
+}
+
+priv fn label_style(visual: Visual, is_shown: bool) -> std.json.Value {
+    let style: Vec<(str, std.json.Value)> = [("show", dv.powerbi_compiler.pbir_bool_literal(is_shown))]
+    if is_shown && has_flag(visual.properties, EXACT_LABELS) {
+        if dv.powerbi_compiler.pbir_decimal_literal(1.0) is .Some(units) { style.push(("labelDisplayUnits", units)) }
+    }
+    property_list(style)
+}
+
+pub fn loses_labels(kind: str, bindings: Vec<ResolvedBinding>) -> bool {
+    if has_text(["tableEx", "pivotTable", "card", "multiRowCard", "kpi", "slicer", "textbox"], kind) { return false }
+    let found = labelled_values(bindings)
+    found.0 > found.1 || (found.0 > 0 && !shows_labels(kind))
+}
+
+priv fn property_list(move members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    list_value([object_value([("properties", object_value(members))])])
+}
+
+priv fn display_style_of(visual: Visual) -> std.json.Value { any_value(visual.properties, "display_style") }
+
+priv fn style_text(visual: Visual, key: str) -> str {
+    let from_display = text(display_style_of(visual), key, "")
+    if !from_display.is_empty() { return from_display }
+    let from_props = text(visual.properties, key, "")
+    if !from_props.is_empty() { return from_props }
+    text(visual.style, key, "")
+}
+
+priv fn style_number(visual: Visual, key: str) -> Option<f64> {
+    if any_value(display_style_of(visual), key).as_f64() is .Some(n) && std.f64.is_finite(n) { return .Some(n) }
+    if any_value(visual.properties, key).as_f64() is .Some(n) && std.f64.is_finite(n) { return .Some(n) }
+    if any_value(visual.style, key).as_f64() is .Some(n) && std.f64.is_finite(n) { return .Some(n) }
+    .None
+}
+
+priv fn style_flag(visual: Visual, key: str) -> Option<bool> {
+    if any_value(display_style_of(visual), key).as_bool() is .Some(b) { return .Some(b) }
+    if any_value(visual.properties, key).as_bool() is .Some(b) { return .Some(b) }
+    if any_value(visual.style, key).as_bool() is .Some(b) { return .Some(b) }
+    .None
+}
+
+priv fn add_number_properties(spec: std.json.Value, units: str, decimals: str, mut props: Vec<(str, std.json.Value)>) {
+    if any_value(spec, "units").as_f64() is .Some(scale) {
+        if dv.powerbi_compiler.pbir_decimal_literal(scale) is .Some(lit) { props.push((units.clone(), lit)) }
+    }
+    if any_value(spec, "decimals").as_i64() is .Some(digits) { props.push((decimals.clone(), dv.powerbi_compiler.pbir_integer_literal(digits))) }
+}
+
+priv fn axis_properties(spec: std.json.Value, default_hide_title: bool, can_invert: bool) -> Vec<(str, std.json.Value)> {
+    let props: Vec<(str, std.json.Value)> = []
+    if any_value(spec, "show").as_bool() is .Some(shown) {
+        props.push(("show", dv.powerbi_compiler.pbir_bool_literal(shown)))
+    }
+    let title = text(spec, "title", "")
+    let explicit_show_title = any_value(spec, "show_title").as_bool()
+    if explicit_show_title is .Some(shown) {
+        props.push(("showAxisTitle", dv.powerbi_compiler.pbir_bool_literal(shown)))
+    } else if !title.is_empty() {
+        props.push(("showAxisTitle", dv.powerbi_compiler.pbir_bool_literal(true)))
+    } else if default_hide_title {
+        props.push(("showAxisTitle", dv.powerbi_compiler.pbir_bool_literal(false)))
+    }
+    if !title.is_empty() {
+        props.push(("titleText", dv.powerbi_compiler.pbir_text_literal(title)))
+    }
+    for key in ["start", "end"] {
+        if any_value(spec, key).as_f64() is .Some(num) {
+            if dv.powerbi_compiler.pbir_decimal_literal(num) is .Some(lit) {
+                props.push((key.clone(), lit))
+            }
+        }
+    }
+    add_number_properties(spec, "labelDisplayUnits", "labelPrecision", mut props)
+    if has_flag(spec, "discrete") { props.push(("axisType", dv.powerbi_compiler.pbir_text_literal("Categorical"))) }
+    if can_invert && is_reversed(spec) { props.push(("invertAxis", dv.powerbi_compiler.pbir_bool_literal(true))) }
+    props
+}
+
+priv fn is_reversed(axis: std.json.Value) -> bool { any_value(axis, "reversed").as_bool() ?? false }
+
+priv fn inverts(visual: Visual, side: str, kind: str) -> bool {
+    is_cartesian(kind) && visual.intent != "circle_view" && (side != "category" || kind != "waterfallChart")
+}
+
+priv fn draws_steps(kind: str) -> bool {
+    match kind {
+        "lineChart"
+        | "areaChart"
+        | "stackedAreaChart"
+        | "hundredPercentStackedAreaChart"
+        | "lineClusteredColumnComboChart"
+        | "lineStackedColumnComboChart" => true,
+        _ => false,
+    }
+}
+
+priv fn has_free_start(kind: str) -> bool {
+    match kind {
+        "lineChart"
+        | "areaChart"
+        | "stackedAreaChart"
+        | "lineClusteredColumnComboChart"
+        | "lineStackedColumnComboChart"
+        | "scatterChart" => true,
+        _ => false,
+    }
+}
+
+priv fn has_flag(value: std.json.Value, key: str) -> bool { any_value(value, key).as_bool() ?? false }
+
+priv fn step_place(visual: Visual) -> Option<str> {
+    match text(visual.properties, "line_type", "") {
+        "step_before" => .Some("before"),
+        "step_center" => .Some("center"),
+        "step_after" => .Some("after"),
+        _ => .None,
+    }
+}
+
+pub fn lost_looks(document: std.json.Value, visual: Visual) -> Vec<(str, str)> {
+    let drawn = any_value(document, "visual")
+    let kind = text(drawn, "visualType", "")
+    let axes = any_value(visual.properties, "axes")
+    let value = is_reversed(any_value(axes, "value"))
+    let second = any_value(any_value(axes, "second"), "reversed").as_bool() ?? value
+    let shows_second = any_value(any_value(display_style_of(visual), "second_axis"), "show").as_bool() ?? true
+    let is_apart = shows_second && any_value(any_value(any_value(drawn, "query"), "queryState"), "Y2").is_object()
+    let is_lost = second != (value && !is_apart)
+    for side in ["category", "value"] {
+        if is_reversed(any_value(axes, side)) && !inverts(visual, side, kind) { is_lost = true }
+    }
+    let lost: Vec<(str, str)> = []
+    if is_lost { lost.push(("axis_direction", "Power BI cannot reverse this axis; exported in its usual direction")) }
+    if step_place(visual).is_some() && !draws_steps(kind) { lost.push(("line_type", "the exported visual cannot draw step lines; exported without them")) }
+    if has_flag(visual.properties, LOST_START) && has_free_start(kind) {
+        lost.push(("axis_start", "the value axis starts at zero in the source; exported with an automatic start because its values can be negative"))
+    }
+    let ranges = any_value(visual.properties, "axis_ranges")
+    for binding in visual.bindings {
+        if !text(any_value(ranges, source_role(visual, binding)), "missing", "").is_empty() {
+            lost.push(("missing_values", "Power BI uses its own display settings for missing values"))
+            break
+        }
+    }
+    if has_flag(visual.properties, LOST_MONTHS) { lost.push(("month_names", "the source shows month names; exported as month numbers")) }
+    for (name, category, note) in [
+        (LOST_FORMAT, "axis_format", "the axis has its own number format in the source; exported with the format of its measure"),
+        (LOST_VALUES, "row_values", "the source prints values beside each row; exported as tooltips"),
+        (LOST_ORDER, "row_order", "the source sorts its rows by a measure; exported in the order of their names"),
+    ] {
+        if has_flag(visual.properties, name) { lost.push((category.clone(), note.clone())) }
+    }
+    let has_labels = has_flag(display_style_of(visual), "show_data_labels")
+    if has_flag(visual.properties, "partial_labels") || (has_labels && kind == "scatterChart") {
+        lost.push(("labels", "the exported visual cannot show the data labels of the source; exported without them"))
+    }
+    if reference_lines_object(visual, kind, any_value(any_value(drawn, "query"), "queryState")).has_lost {
+        lost.push(("analytics_line", "Power BI cannot calculate or draw one of its reference lines; exported without it"))
+    }
+    lost
+}
+
+priv fn card_font_size(visual: Visual) -> Option<f64> {
+    let style = display_style_of(visual)
+    if any_value(style, "font_size_pt").as_f64() is .Some(size) && std.f64.is_finite(size) && size >= 6.0 && size <= 45.0 {
+        return .Some(size)
+    }
+    let has_title = !visual.title.is_empty() && !has_hidden_title(visual)
+    let title_h = if has_title { 26.0 } else { 0.0 }
+    let avail_h = visual.geometry.height - title_h - 10.0
+    if avail_h < 12.0 { avail_h = 12.0 }
+    let by_h = std.f64.trunc(avail_h / 1.45)
+    let by_w = std.f64.trunc(visual.geometry.width / 10.0)
+    if by_w < 10.0 { by_w = 10.0 }
+    let smaller = if by_h < by_w { by_h } else { by_w }
+    let fit = std.f64.clamp(smaller, 10.0, 45.0)
+    if fit < 45.0 { .Some(fit) } else { .None }
+}
+
+priv fn card_objects(visual: Visual) -> Vec<(str, std.json.Value)> {
+    let style = display_style_of(visual)
+    let show_cat = any_value(style, "show_category_labels").as_bool() ?? false
+    let objects: Vec<(str, std.json.Value)> = [
+        ("categoryLabels", property_list([("show", dv.powerbi_compiler.pbir_bool_literal(show_cat))])),
+    ]
+    let labels: Vec<(str, std.json.Value)> = []
+    if card_font_size(visual) is .Some(size) {
+        if dv.powerbi_compiler.pbir_decimal_literal(size) is .Some(lit) {
+            labels.push(("fontSize", lit))
+        }
+    }
+    let color = text(style, "text_color", "")
+    if !color.is_empty() && dv.powerbi_compiler.pbir_parse_hex_color(color) is .Some(parsed) {
+        labels.push(("color", dv.powerbi_compiler.pbir_solid_color(parsed.0)))
+    }
+    let family = text(style, "font_family", "")
+    if !family.is_empty() { labels.push(("fontFamily", dv.powerbi_compiler.pbir_text_literal(family))) }
+    for key in ["bold", "italic", "underline"] {
+        if any_value(style, key).as_bool() is .Some(b) {
+            labels.push((key.clone(), dv.powerbi_compiler.pbir_bool_literal(b)))
+        }
+    }
+    if !labels.is_empty() { objects.push(("labels", property_list(labels))) }
+    objects
+}
+
+priv fn default_state(move members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let selector = object_value([("id", string_value("default"))])
+    list_value([object_value([("properties", object_value(members)), ("selector", selector)])])
+}
+
+priv fn shape_objects(visual: Visual) -> Vec<(str, std.json.Value)> {
+    let shape = any_value(visual.properties, "shape")
+    let form = text(shape, "form", "rectangle")
+    let objects: Vec<(str, std.json.Value)> = [
+        ("shape", property_list([("tileShape", dv.powerbi_compiler.pbir_text_literal(dv.powerbi_compiler.pbir_tile_shape_name(form)))])),
+    ]
+    if !shape.is_object() { return objects }
+    let fill: Vec<(str, std.json.Value)> = []
+    let fill_has_show = false
+    if any_value(shape, "fill_opacity").as_f64() is .Some(opacity) && std.f64.is_finite(opacity) {
+        let clamped = std.f64.clamp(opacity, 0.0, 1.0)
+        fill.push(("show", dv.powerbi_compiler.pbir_bool_literal(clamped > 0.0)))
+        fill_has_show = true
+        if clamped > 0.0 {
+            if dv.powerbi_compiler.pbir_decimal_literal(std.f64.round((1.0 - clamped) * 100.0)) is .Some(lit) {
+                fill.push(("transparency", lit))
+            }
+        }
+    }
+    let fill_hex = text(shape, "fill", "")
+    if !fill_hex.is_empty() && dv.powerbi_compiler.pbir_parse_hex_color(fill_hex) is .Some(parsed) {
+        if !fill_has_show { fill.push(("show", dv.powerbi_compiler.pbir_bool_literal(true))) }
+        fill.push(("fillColor", dv.powerbi_compiler.pbir_solid_color(parsed.0)))
+    }
+    if !fill.is_empty() { objects.push(("fill", default_state(fill))) }
+
+    let outline: Vec<(str, std.json.Value)> = []
+    let outline_has_show = false
+    if any_value(shape, "stroke_width").as_f64() is .Some(width) && std.f64.is_finite(width) {
+        let clamped = std.f64.clamp(width, 0.0, 1024.0)
+        outline.push(("show", dv.powerbi_compiler.pbir_bool_literal(clamped > 0.0)))
+        outline_has_show = true
+        if clamped > 0.0 {
+            if dv.powerbi_compiler.pbir_decimal_literal(clamped) is .Some(lit) {
+                outline.push(("weight", lit))
+            }
+        }
+    }
+    let stroke_hex = text(shape, "stroke", "")
+    if !stroke_hex.is_empty() && dv.powerbi_compiler.pbir_parse_hex_color(stroke_hex) is .Some(parsed) {
+        if !outline_has_show { outline.push(("show", dv.powerbi_compiler.pbir_bool_literal(true))) }
+        outline.push(("lineColor", dv.powerbi_compiler.pbir_solid_color(parsed.0)))
+    }
+    if !outline.is_empty() { objects.push(("outline", default_state(outline))) }
+
+    if any_value(shape, "rotation").as_f64() is .Some(angle) && std.f64.is_finite(angle) && std.f64.abs(angle) > 1e-9 {
+        objects.push(("rotation", property_list([("shapeAngle", dv.powerbi_compiler.pbir_integer_literal(std.f64.round(angle).to_i64()))])))
+    }
+    let caption = text(shape, "text", "")
+    if !caption.is_empty() {
+        objects.push(("text", default_state([
+            ("show", dv.powerbi_compiler.pbir_bool_literal(true)),
+            ("text", dv.powerbi_compiler.pbir_text_literal(caption)),
+        ])))
+    }
+    objects
+}
+
+priv fn slicer_objects(visual: Visual, selections: Vec<std.json.Value>) -> Vec<(str, std.json.Value)> {
+    let objects: Vec<(str, std.json.Value)> = []
+    let style = display_style_of(visual)
+    let is_short = std.f64.is_finite(visual.geometry.height) && visual.geometry.height > 0.0 && visual.geometry.height <= 80.0
+
+    let header: Vec<(str, std.json.Value)> = []
+    if any_value(style, "show_title").as_bool() == .Some(false) {
+        header.push(("show", dv.powerbi_compiler.pbir_bool_literal(false)))
+    } else if !shown_title(visual).is_empty() {
+        header.push(("show", dv.powerbi_compiler.pbir_bool_literal(true)))
+        header.push(("text", dv.powerbi_compiler.pbir_text_literal(visual.title)))
+        let text_size: Option<f64> = .None
+        if any_value(style, "font_size_pt").as_f64() is .Some(size) && std.f64.is_finite(size) && size >= 6.0 && size <= 45.0 {
+            text_size = .Some(size)
+        } else if is_short {
+            text_size = .Some(9.0)
+        }
+        if text_size is .Some(size) {
+            if dv.powerbi_compiler.pbir_decimal_literal(size) is .Some(lit) {
+                header.push(("textSize", lit))
+            }
+        }
+        let color = text(style, "text_color", "")
+        if !color.is_empty() && dv.powerbi_compiler.pbir_parse_hex_color(color) is .Some(parsed) {
+            header.push(("fontColor", dv.powerbi_compiler.pbir_solid_color(parsed.0)))
+        }
+        let family = text(style, "font_family", "")
+        if !family.is_empty() { header.push(("fontFamily", dv.powerbi_compiler.pbir_text_literal(family))) }
+        for key in ["bold", "italic", "underline"] {
+            if any_value(style, key).as_bool() is .Some(b) {
+                header.push((key.clone(), dv.powerbi_compiler.pbir_bool_literal(b)))
+            }
+        }
+    }
+    if !header.is_empty() { objects.push(("header", property_list(header))) }
+
+    let slicer_style = text(style, "slicer_style", "")
+    let mode_and_orient: Option<(str, Option<str>)> = if !slicer_style.is_empty() {
+        dv.powerbi_compiler.pbir_slicer_mode_encoding(slicer_style)
+    } else if is_short {
+        .Some((dv.powerbi_compiler.SLICER_MODE_DROPDOWN.clone(), .None))
+    } else {
+        .None
+    }
+    let orientation: Option<str> = .None
+    if mode_and_orient is .Some(encoded) {
+        objects.push(("data", property_list([("mode", dv.powerbi_compiler.pbir_literal_expr(encoded.0))])))
+        orientation = encoded.1.clone()
+    }
+
+    let sel_mode = text(style, "selection_mode", "")
+    if sel_mode == "single" {
+        let selection: Vec<(str, std.json.Value)> = [("singleSelect", dv.powerbi_compiler.pbir_bool_literal(true))]
+        if !selections.is_empty() { selection.push(("strictSingleSelect", dv.powerbi_compiler.pbir_bool_literal(true))) }
+        objects.push(("selection", property_list(selection)))
+    } else if sel_mode == "multi" {
+        objects.push(("selection", property_list([
+            ("singleSelect", dv.powerbi_compiler.pbir_bool_literal(false)),
+        ])))
+    }
+
+    let general_entries: Vec<std.json.Value> = []
+    if orientation is .Some(orient) {
+        let orient_val = dv.powerbi_compiler.pbir_literal_expr(orient)
+        if selections.is_empty() {
+            general_entries.push(object_value([("properties", object_value([("orientation", orient_val)]))]))
+        } else {
+            for i in 0..selections.len() {
+                if i == 0 {
+                    let existing = any_value(selections[0], "properties")
+                    let props: Vec<(str, std.json.Value)> = [
+                        ("filter", any_value(existing, "filter")),
+                        ("orientation", orient_val.clone()),
+                    ]
+                    general_entries.push(object_value([("properties", object_value(props))]))
+                } else {
+                    general_entries.push(selections[i].clone())
+                }
+            }
+        }
+    } else {
+        for item in selections { general_entries.push(item.clone()) }
+    }
+    if !general_entries.is_empty() { objects.push(("general", list_value(general_entries))) }
+    objects
+}
+
+priv fn legend_object(visual: Visual) -> Option<std.json.Value> {
+    let spec = any_value(visual.properties, "legend")
+    if !spec.is_object() { return .None }
+    let props: Vec<(str, std.json.Value)> = []
+    if any_value(spec, "show").as_bool() is .Some(shown) {
+        props.push(("show", dv.powerbi_compiler.pbir_bool_literal(shown)))
+    }
+    let pos = text(spec, "position", "")
+    if !pos.is_empty() && dv.powerbi_compiler.pbir_legend_position_name(pos) is .Some(mapped) {
+        props.push(("position", dv.powerbi_compiler.pbir_text_literal(mapped)))
+    }
+    if any_value(spec, "show_title").as_bool() is .Some(shown) {
+        props.push(("showTitle", dv.powerbi_compiler.pbir_bool_literal(shown)))
+    }
+    let title = text(spec, "title", "")
+    if !title.is_empty() { props.push(("titleText", dv.powerbi_compiler.pbir_text_literal(title))) }
+    if props.is_empty() { .None } else { .Some(property_list(props)) }
+}
+
+priv struct ReferenceCards {
+    cards: Vec<(str, Vec<std.json.Value>)>
+    has_lost: bool
+}
+
+priv struct LineLabel {
+    name: str
+    shown: str
+}
+
+priv fn line_projections(query_state: std.json.Value, role: str) -> Vec<std.json.Value> { values(any_value(query_state, role), "projections") }
+
+priv fn line_measure(visual: Visual, kind: str, query_state: std.json.Value, line: std.json.Value) -> str {
+    if kind == "scatterChart" || text(line, "scope", "") != "table" || text(line, "measure", "") != text(line, "axis_measure", "") { return "" }
+    let .Object { keys, .. } = query_state else { return "" }
+    for i in 0..keys.len() { if keys.get(i) != "Category" && keys.get(i) != "Y" && keys.get(i) != "Tooltips" { return "" } }
+    for binding in visual.bindings {
+        let is_plain = match binding.role {
+            "category" | "tooltip" | "value" | "x_axis" | "y_axis" => true,
+            _ => false,
+        }
+        if !is_plain { return "" }
+    }
+    let measures = line_projections(query_state, "Y")
+    if line_projections(query_state, "Category").len() != 1 || measures.len() != 1 { return "" }
+    text(measures[0], "queryRef", "")
+}
+
+priv fn is_label_edge(byte: u8) -> bool { byte == ':' || byte == '=' || byte == '-' }
+
+priv fn line_label(line: std.json.Value) -> LineLabel {
+    let name = match text(line, "compute", "") {
+        "average" => "Average",
+        "median" => "Median",
+        "min" => "Minimum",
+        "max" => "Maximum",
+        _ => "Constant",
+    }
+    let label = text(line, "label", "").replace("<Computation>", name)
+    let plain = label.replace("<Value>", "")
+    let before: u64 = 0
+    while before != plain.len() {
+        before = plain.len()
+        plain = trim_text(plain)
+        if !plain.is_empty() && is_label_edge(plain.byte(0)) { plain = plain[1..].clone() }
+        if !plain.is_empty() && is_label_edge(plain.byte(plain.len() - 1)) { plain = plain[0..plain.len() - 1].clone() }
+    }
+    let shown = if !label.contains("<Value>") { "Name" } else if plain.is_empty() { "Value" } else { "ValueAndName" }
+    LineLabel { name: if plain.is_empty() { name } else { plain }, shown }
+}
+
+priv fn line_function(compute: str) -> i64 {
+    match compute {
+        "average" => 1,
+        "min" => 3,
+        "max" => 4,
+        "median" => 6,
+        "" | "constant" => 0,
+        _ => -1,
+    }
+}
+
+priv fn constant_card(line: std.json.Value, kind: str, query_state: std.json.Value) -> str {
+    match text(line, "axis", "") {
+        "x" => if kind == "scatterChart" { "xAxisReferenceLine" } else { "" },
+        "second" => if any_value(query_state, "Y2").is_object() { "y2AxisReferenceLine" } else { "" },
+        _ => "y1AxisReferenceLine",
+    }
+}
+
+priv fn reference_line(visual: Visual, kind: str, query_state: std.json.Value, line: std.json.Value, index: u64) -> Option<std.json.Value> {
+    let props: Vec<(str, std.json.Value)> = [("show", dv.powerbi_compiler.pbir_bool_literal(true))]
+    let selector: Vec<(str, std.json.Value)> = []
+    let compute = text(line, "compute", "")
+    let function = line_function(compute)
+    if function > 0 {
+        let measure = line_measure(visual, kind, query_state, line)
+        if measure.is_empty() { return .None }
+        selector.push(("metadata", string_value(measure)))
+        let expression = object_value([("SelectRef", object_value([("ExpressionName", string_value(measure))]))])
+        let aggregation = object_value([("Expression", expression), ("Function", std.json.Value.from_i64(function))])
+        props.push(("value", object_value([("expr", object_value([("Aggregation", aggregation)]))])))
+    } else {
+        let .Some(num) = any_value(line, "value").as_f64() else { return .None }
+        let .Some(literal) = dv.powerbi_compiler.pbir_decimal_literal(num) else { return .None }
+        props.push(("value", literal))
+    }
+    selector.push(("id", string_value("$index")))
+    let label = line_label(line)
+    if !compute.is_empty() {
+        props.push(("displayName", dv.powerbi_compiler.pbir_text_literal(label.name)))
+        if has_flag(line, "show_label") {
+            if any_value(line, "decimals").as_i64() is .Some(digits) { props.push(("dataLabelDecimalPoints", dv.powerbi_compiler.pbir_integer_literal(digits))) }
+            props.push(("dataLabelText", dv.powerbi_compiler.pbir_text_literal(label.shown)))
+        }
+    } else if !text(line, "label", "").is_empty() {
+        props.push(("displayName", dv.powerbi_compiler.pbir_text_literal(text(line, "label", ""))))
+    }
+    let color = text(line, "color", "")
+    if !color.is_empty() && dv.powerbi_compiler.pbir_parse_hex_color(color) is .Some(parsed) {
+        props.push(("lineColor", dv.powerbi_compiler.pbir_solid_color(parsed.0)))
+    }
+    let line_style = text(line, "style", if compute.is_empty() { "" } else { "solid" })
+    if line_style == "solid" || line_style == "dashed" || line_style == "dotted" {
+        props.push(("style", dv.powerbi_compiler.pbir_text_literal(line_style)))
+    }
+    if any_value(line, "show_label").as_bool() is .Some(shown) {
+        props.push(("dataLabelShow", dv.powerbi_compiler.pbir_bool_literal(shown)))
+    }
+    .Some(object_value([("selector", object_value(selector)), ("properties", object_value(props))]))
+}
+
+priv fn reference_lines_object(visual: Visual, kind: str, query_state: std.json.Value) -> ReferenceCards {
+    let out = ReferenceCards { cards: [], has_lost: false }
+    for line in values(visual.properties, "reference_lines") {
+        if any_value(line, "native").as_bool() ?? false { continue }
+        let function = line_function(text(line, "compute", ""))
+        let card = if function > 0 { "referenceLine" } else if function == 0 { constant_card(line, kind, query_state) } else { "" }
+        let place: u64 = 0
+        while place < out.cards.len() && out.cards[place].0 != card { place += 1 }
+        let index: u64 = if place < out.cards.len() { out.cards[place].1.len() } else { 0 }
+        let is_drawn = is_cartesian(kind) && !card.is_empty() && text(line, "style", "") != "none" && index < MAX_REFERENCE_LINES
+        let found: Option<std.json.Value> = if is_drawn { reference_line(visual, kind, query_state, line, index) } else { .None }
+        let .Some(item) = found else {
+            out.has_lost = true
+            continue
+        }
+        if place == out.cards.len() { out.cards.push((card, [])) }
+        out.cards[place].1.push(item)
+    }
+    out
+}
+
+priv fn visual_objects(
+    visual: Visual, kind: str, state: Vec<(str, std.json.Value)>, selections: Vec<std.json.Value>,
+) -> Vec<(str, std.json.Value)> {
+    if kind == "card" { return card_objects(visual) }
+    if kind == "shape" { return shape_objects(visual) }
+    if kind == "slicer" { return slicer_objects(visual, selections) }
+    if is_native_slicer(kind) { return [] }
+    let objects: Vec<(str, std.json.Value)> = []
+    let style = display_style_of(visual)
+    if is_cartesian(kind) {
+        let axes = any_value(visual.properties, "axes")
+        let cat_props = axis_properties(any_value(axes, "category"), true, inverts(visual, "category", kind))
+        if !cat_props.is_empty() { objects.push(("categoryAxis", property_list(cat_props))) }
+        let val_props = axis_properties(any_value(axes, "value"), true, inverts(visual, "value", kind))
+        if kind == "lineClusteredColumnComboChart" || kind == "lineStackedColumnComboChart" {
+            let sec = any_value(style, "second_axis")
+            if any_value(sec, "show").as_bool() is .Some(shown) {
+                val_props.push(("secShow", dv.powerbi_compiler.pbir_bool_literal(shown)))
+            } else if visual.intent == "custom_visual" && state_has(state, "Y2") {
+                val_props.push(("secShow", dv.powerbi_compiler.pbir_bool_literal(true)))
+            }
+            for pair in [("start", "secStart"), ("end", "secEnd")] {
+                if any_value(sec, pair.0).as_f64() is .Some(num) {
+                    if dv.powerbi_compiler.pbir_decimal_literal(num) is .Some(lit) {
+                        val_props.push((pair.1.clone(), lit))
+                    }
+                }
+            }
+            add_number_properties(sec, "secLabelDisplayUnits", "secLabelPrecision", mut val_props)
+        }
+        let rows = any_value(visual.properties, SMALL_ROWS).as_i64()
+        if state_has(state, "Rows") && rows is .Some(count) {
+            objects.push(("smallMultiplesLayout", property_list([
+                ("rowCount", dv.powerbi_compiler.pbir_integer_literal(count)), ("columnCount", dv.powerbi_compiler.pbir_integer_literal(1)),
+            ])))
+            if has_flag(any_value(axes, "value"), "independent") {
+                val_props.push(("sharedAxis", dv.powerbi_compiler.pbir_bool_literal(false)))
+                val_props.push(("scaleToFit", dv.powerbi_compiler.pbir_bool_literal(true)))
+            }
+        }
+        if !val_props.is_empty() { objects.push(("valueAxis", property_list(val_props))) }
+        if kind == "lineChart" {
+            let sec = any_value(style, "second_axis")
+            let y2_props: Vec<(str, std.json.Value)> = []
+            if any_value(sec, "show").as_bool() is .Some(shown) {
+                y2_props.push(("show", dv.powerbi_compiler.pbir_bool_literal(shown)))
+            } else if visual.intent == "custom_visual" && state_has(state, "Y2") {
+                y2_props.push(("show", dv.powerbi_compiler.pbir_bool_literal(true)))
+            }
+            for pair in [("start", "secStart"), ("end", "secEnd")] {
+                if any_value(sec, pair.0).as_f64() is .Some(num) {
+                    if dv.powerbi_compiler.pbir_decimal_literal(num) is .Some(lit) {
+                        y2_props.push((pair.1.clone(), lit))
+                    }
+                }
+            }
+            add_number_properties(sec, "secLabelDisplayUnits", "secLabelPrecision", mut y2_props)
+            if !y2_props.is_empty() { objects.push(("y2Axis", property_list(y2_props))) }
+        }
+        for card in reference_lines_object(visual, kind, object_value(state.clone())).cards { objects.push((card.0.clone(), list_value(card.1.clone()))) }
+    }
+    if kind == "scatterChart" {
+        if any_value(style, "show_category_labels").as_bool() is .Some(show_cat) {
+            objects.push(("categoryLabels", property_list([("show", dv.powerbi_compiler.pbir_bool_literal(show_cat))])))
+        }
+    }
+    let line_style: Vec<(str, std.json.Value)> = []
+    if kind == "lineChart" && visual.intent == "custom_visual" {
+        let layers = custom_layers(visual)
+        let has_area = false
+        let has_point = false
+        for layer in layers {
+            let mark = text(layer, "mark", "")
+            if mark == "area" { has_area = true }
+            if mark == "point" { has_point = true }
+        }
+        if has_area { line_style.push(("areaShow", dv.powerbi_compiler.pbir_bool_literal(true))) }
+        if has_point { line_style.push(("showMarker", dv.powerbi_compiler.pbir_bool_literal(true))) }
+    }
+    if step_place(visual) is .Some(place) && draws_steps(kind) {
+        line_style.push(("lineChartType", dv.powerbi_compiler.pbir_text_literal("step")))
+        line_style.push(("interpolationStep", dv.powerbi_compiler.pbir_text_literal(place)))
+    }
+    if !line_style.is_empty() { objects.push(("lineStyles", property_list(line_style))) }
+    if legend_object(visual) is .Some(legend) { objects.push(("legend", legend)) }
+    objects
+}
+
+priv const LOST_COLOR: str = "a measure colors this visual in the source; exported without its color scale"
+priv const SERIES_COLOR: str = "a measure colors this line or area in the source; Power BI gives each series one color, so it is exported without its color scale"
+priv const MIDDLE_COLOR: str = "the middle color sits halfway between the lowest and the highest value; the source puts it at zero when the values cross zero"
+pub const DEFAULT_SCALE: str = "without a chosen color scale the source goes from orange through gray to blue when there are negative values; this one could not be written and goes from light to dark blue"
+pub const CELL_TEXT: str = "the source writes white text on dark cells and dark text on light ones; Power BI keeps one text color"
+priv const LOWEST_COLOR: str = "#b9ddf1"
+priv const HIGHEST_COLOR: str = "#26588f"
+
+priv fn measure_colors(bindings: Vec<ResolvedBinding>) -> Vec<ResolvedBinding> {
+    [binding.clone() for binding in bindings if is_measure_like(binding) && role_family(binding.role) == "color"]
+}
+
+priv fn projected_count(state: Vec<(str, std.json.Value)>, buckets: Vec<str>) -> u64 {
+    let total: u64 = 0
+    for (name, bucket) in state {
+        if has_text(buckets, name) { total += values(bucket, "projections").len() }
+    }
+    total
+}
+
+priv fn literal_member(name: str, content: str) -> std.json.Value {
+    object_value([(name.clone(), object_value([("Literal", object_value([("Value", string_value(content))]))]))])
+}
+
+priv fn is_shown_twice(color: ResolvedBinding, bindings: Vec<ResolvedBinding>) -> bool {
+    let field = any_value(projection(color), "field")
+    bindings.any(|binding| is_valid_binding(binding) && role_family(binding.role) != "color" && same_json(any_value(projection(binding), "field"), field))
+}
+
+pub fn has_scale(visual: Visual) -> bool {
+    let custom = any_value(visual.properties, "color_scale")
+    dv.powerbi_compiler.pbir_clean_hex(text(custom, "min_color", "")).is_some()
+        && dv.powerbi_compiler.pbir_clean_hex(text(custom, "max_color", "")).is_some()
+}
+
+priv struct ColorRule {
+    measure: ResolvedBinding
+    card: str
+    property: str
+}
+
+priv fn colored_card(
+    visual: Visual, kind: str, measure: ResolvedBinding, bindings: Vec<ResolvedBinding>, state: Vec<(str, std.json.Value)>,
+) -> Option<(str, str)> {
+    match kind {
+        "treemap" | "scatterChart" => .Some(("dataPoint", "fill")),
+        "clusteredBarChart" | "barChart" | "clusteredColumnChart" | "columnChart" => {
+            if projected_count(state, ["Y"]) == 1 { .Some(("dataPoint", "fill")) } else { .None }
+        }
+        "azureMap" => .Some(("bubbleLayer", "fillColor")),
+        "tableEx" => {
+            let is_plain = has_text(["table", "text_box", "custom_visual"], visual.intent)
+            let is_tinted = visual.intent == "table" && is_shown_twice(measure, bindings)
+            if is_tinted || !is_plain { .Some(("values", "backColor")) } else { .None }
+        }
+        "pivotTable" => {
+            let is_crossed = projected_count(state, ["Rows"]) == 1 && projected_count(state, ["Columns"]) == 1
+            if !has_scale(visual) || !is_crossed || projected_count(state, ["Values"]) != 1 { return .None }
+            let .Some(shown) = state_first_field(state, "Values") else { return .None }
+            if same_json(shown, any_value(projection(measure), "field")) { .Some(("values", "backColor")) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn color_rule(
+    visual: Visual, kind: str, bindings: Vec<ResolvedBinding>, state: Vec<(str, std.json.Value)>,
+) -> Option<ColorRule> {
+    let measures = measure_colors(bindings)
+    if measures.is_empty() && kind == "pivotTable" {
+        measures = [binding.clone() for binding in bindings if is_measure_like(binding) && role_family(binding.role) == "value"]
+    }
+    if measures.len() != 1 || projected_count(state, ["Series", "Details"]) > 0 { return .None }
+    let has_members = measures[0].kind == "measure" && !text(visual.properties, COLOR_MEASURE, "").is_empty()
+    if !measures[0].is_numeric && !has_members { return .None }
+    let .Some(place) = colored_card(visual, kind, measures[0], bindings, state) else { return .None }
+    .Some(ColorRule { measure: measures[0].clone(), card: place.0.clone(), property: place.1.clone() })
+}
+
+priv fn middle_color(visual: Visual) -> Option<str> {
+    if !has_scale(visual) { return .None }
+    dv.powerbi_compiler.pbir_clean_hex(text(any_value(visual.properties, "color_scale"), "mid_color", ""))
+}
+
+pub struct Shaded {
+    is_measure: bool
+    table: str
+    name: str
+    aggregation: str
+    columns: Vec<(str, str)>
+}
+
+pub fn has_middle_color(visual: Visual) -> bool { middle_color(visual).is_some() }
+
+pub fn shaded(visual: Visual, bindings: Vec<ResolvedBinding>) -> Option<Shaded> {
+    let .Some(mapped) = visual_type(visual, bindings) else { return .None }
+    let ignored: Vec<str> = []
+    let state = query_state(bindings, mapped.name, visual.intent, mut ignored)
+    let .Some(rule) = color_rule(visual, mapped.name, bindings, state) else { return .None }
+    let columns: Vec<(str, str)> = []
+    for (bucket, shown) in state {
+        if bucket == "Tooltips" { continue }
+        for item in values(shown, "projections") {
+            let column = any_value(any_value(item, "field"), "Column")
+            let table = text(any_value(any_value(column, "Expression"), "SourceRef"), "Entity", "")
+            if !table.is_empty() { columns.push((table, text(column, "Property", ""))) }
+        }
+    }
+    .Some(Shaded {
+        is_measure: rule.measure.kind == "measure", table: rule.measure.table.clone(), name: rule.measure.name.clone(),
+        aggregation: rule.measure.aggregation ?? "", columns,
+    })
+}
+
+pub fn has_shaded_cells(document: std.json.Value) -> bool {
+    values(any_value(any_value(document, "visual"), "objects"), "values").any(|entry| {
+        has_wildcard(entry) && any_value(any_value(entry, "properties"), "backColor").is_object()
+    })
+}
+
+pub fn has_moved_middle(document: std.json.Value) -> bool {
+    let objects = any_value(any_value(document, "visual"), "objects")
+    for card in member_names(objects) {
+        for entry in values(objects, card) {
+            let properties = any_value(entry, "properties")
+            for name in member_names(properties) {
+                let expression = any_value(any_value(any_value(any_value(properties, name), "solid"), "color"), "expr")
+                let middle = any_value(any_value(any_value(any_value(expression, "FillRule"), "FillRule"), "linearGradient3"), "mid")
+                if middle.is_object() && !any_value(middle, "value").is_object() { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn written_measure(visual: Visual, rule: ColorRule, property: str) -> Option<std.json.Value> {
+    let name = if rule.measure.kind == "measure" { text(visual.properties, property, "") } else { "" }
+    if name.is_empty() { return .None }
+    let source = object_value([("SourceRef", object_value([("Entity", string_value(rule.measure.table))]))])
+    .Some(object_value([("Measure", object_value([("Expression", source), ("Property", string_value(name))]))]))
+}
+
+priv fn color_stop(color: str, share: str) -> std.json.Value {
+    let literal = object_value([("Literal", object_value([("Value", string_value("'$color'"))]))])
+    let entries: Vec<(str, std.json.Value)> = [("color", literal)]
+    if !share.is_empty() { entries.push(("value", object_value([("Literal", object_value([("Value", string_value(share))]))]))) }
+    object_value(move entries)
+}
+
+priv fn color_scale(visual: Visual, rule: ColorRule) -> std.json.Value {
+    if written_measure(visual, rule, COLOR_MEASURE) is .Some(color) { return every_mark_fill(rule, color) }
+    let shade = written_measure(visual, rule, SHADE_MEASURE)
+    let is_shaded = shade.is_some()
+    let custom: std.json.Value = if has_scale(visual) { any_value(visual.properties, "color_scale") } else { .Null }
+    let low = dv.powerbi_compiler.pbir_clean_hex(text(custom, "min_color", "")) ?? LOWEST_COLOR.clone()
+    let high = dv.powerbi_compiler.pbir_clean_hex(text(custom, "max_color", "")) ?? HIGHEST_COLOR.clone()
+    let limits: Vec<(str, std.json.Value)> = [("min", color_stop(low, if is_shaded { "0D" } else { "" }))]
+    let gradient = "linearGradient2"
+    if middle_color(visual) is .Some(middle) {
+        limits.push(("mid", color_stop(middle, if is_shaded { "0.5D" } else { "" })))
+        gradient = "linearGradient3"
+    }
+    limits.push(("max", color_stop(high, if is_shaded { "1D" } else { "" })))
+    limits.push(("nullColoringStrategy", literal_member("strategy", "'noColor'")))
+    let filled = object_value([
+        ("Input", shade ?? any_value(projection(rule.measure), "field")),
+        ("FillRule", object_value([(gradient, object_value(move limits))])),
     ])
+    every_mark_fill(rule, object_value([("FillRule", filled)]))
+}
+
+priv fn every_mark_fill(rule: ColorRule, expression: std.json.Value) -> std.json.Value {
+    let color = object_value([("expr", expression.clone())])
+    let fill = object_value([("solid", object_value([("color", color)]))])
+    let every_mark = object_value([("dataViewWildcard", object_value([("matchingOption", int_value(1))]))])
+    let selector: Vec<(str, std.json.Value)> = [("data", list_value([every_mark]))]
+    if rule.card == "values" { selector.push(("metadata", any_value(projection(rule.measure), "queryRef"))) }
+    list_value([object_value([
+        ("properties", object_value([(rule.property.clone(), fill)])),
+        ("selector", object_value(move selector)),
+    ])])
+}
+
+priv fn level_totals(totals: std.json.Value, axis: str, levels: Vec<std.json.Value>) -> (bool, Vec<std.json.Value>) {
+    let none: Vec<std.json.Value> = []
+    if !any_value(totals, axis).is_array() { return (true, none) }
+    let wanted = values(totals, axis)
+    let is_shown = [wanted.any(|known| known.as_i64() == .Some(i.to_i64())) for i in 0..levels.len()]
+    let has_shown = is_shown.contains(true)
+    if !has_shown || !is_shown.contains(false) { return (levels.is_empty() || has_shown, none) }
+    let entries: Vec<std.json.Value> = []
+    for i in 0..levels.len() {
+        entries.push(object_value([
+            ("properties", object_value([("levelSubtotalEnabled", dv.powerbi_compiler.pbir_bool_literal(is_shown[i]))])),
+            ("selector", object_value([("metadata", any_value(levels[i], "queryRef"))])),
+        ]))
+    }
+    (true, entries)
+}
+
+pub fn with_totals(document: std.json.Value, visual: Visual) -> std.json.Value {
+    let totals = any_value(display_style_of(visual), "totals")
+    if !totals.is_object() { return document.clone() }
+    let drawn = any_value(document, "visual")
+    if text(drawn, "visualType", "") != "pivotTable" {
+        let rows = any_value(totals, "rows")
+        return if rows.is_array() && values(totals, "rows").is_empty() { with_hidden_totals(document) } else { document.clone() }
+    }
+    let state = any_value(any_value(drawn, "query"), "queryState")
+    let shown: Vec<(str, std.json.Value)> = []
+    let entries: Vec<std.json.Value> = []
+    let position = text(totals, "row_position", "")
+    if position == "top" || position == "bottom" {
+        shown.push(("rowSubtotalsPosition", dv.powerbi_compiler.pbir_text_literal(if position == "top" { "Top" } else { "Bottom" })))
+    }
+    for (axis, bucket, every, by_level) in [
+        ("rows", "Rows", "rowSubtotals", "perRowLevel"), ("columns", "Columns", "columnSubtotals", "perColumnLevel"),
+    ] {
+        let (is_shown, levels) = level_totals(totals, axis, values(any_value(state, bucket), "projections"))
+        if !is_shown { shown.push((every.clone(), dv.powerbi_compiler.pbir_bool_literal(false))) }
+        if !levels.is_empty() { shown.push((by_level.clone(), dv.powerbi_compiler.pbir_bool_literal(true))) }
+        for level in levels { entries.push(level.clone()) }
+    }
+    if shown.is_empty() { return document.clone() }
+    let cards: Vec<std.json.Value> = [object_value([("properties", object_value(shown))])]
+    for entry in entries { cards.push(entry.clone()) }
+    let objects = any_value(drawn, "objects")
+    let card = with_entry(if objects.is_object() { objects } else { object_value([]) }, "subTotals", list_value(cards))
+    with_entry(document, "visual", with_entry(drawn, "objects", card))
+}
+
+pub fn with_hidden_totals(document: std.json.Value) -> std.json.Value {
+    let drawn = any_value(document, "visual")
+    let (card, names): (str, Vec<str>) = match text(drawn, "visualType", "") {
+        "tableEx" => ("total", ["totals"]),
+        "pivotTable" => ("subTotals", ["rowSubtotals", "columnSubtotals"]),
+        _ => return document.clone(),
+    }
+    let hidden = object_value([(name.clone(), dv.powerbi_compiler.pbir_bool_literal(false)) for name in names])
+    let objects = any_value(drawn, "objects")
+    let shown = with_entry(if objects.is_object() { objects } else { object_value([]) }, card, list_value([object_value([("properties", hidden)])]))
+    with_entry(document, "visual", with_entry(drawn, "objects", shown))
+}
+
+priv fn member_literal(member: str, is_numeric: bool, is_flag: bool) -> Option<str> {
+    if is_flag { return if member == "true" || member == "false" { .Some(member.clone()) } else { .None } }
+    if !is_numeric { return .Some("'${member.replace("'", "''")}'") }
+    let count: Option<i64> = try std.num.parse_i64(member)
+    if count is .Some(number) { return .Some("${number}L") }
+    let amount: Option<f64> = try std.num.parse_f64(member)
+    let .Some(number) = amount else { return .None }
+    if std.f64.is_finite(number) { .Some("${member}D") } else { .None }
+}
+
+priv fn member_colors(visual: Visual, bindings: Vec<ResolvedBinding>, state: Vec<(str, std.json.Value)>) -> Option<std.json.Value> {
+    if !measure_colors(bindings).is_empty() && projected_count(state, ["Series"]) == 0 { return .None }
+    let series_map = any_value(visual.properties, "series_colors")
+    let cat_map = any_value(visual.properties, "category_colors")
+    let color_map = if series_map.is_object() { series_map } else if cat_map.is_object() { cat_map } else { return .None }
+    let bucket = if series_map.is_object() { "Series" } else { "Category" }
+    let field_opt = state_first_field(state, bucket)
+    if field_opt.is_none() { field_opt = state_first_field(state, "Category") }
+    let .Some(field) = field_opt else { return .None }
+    let .Object { keys, values: color_vals } = color_map else { return .None }
+    let is_numeric = bindings.any(|binding| binding.is_numeric && same_json(any_value(projection(binding), "field"), field))
+    let is_flag = bindings.any(|binding| binding.is_flag && same_json(any_value(projection(binding), "field"), field))
+    let entries: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        let member = keys.get(i).clone()
+        let raw_color = color_vals.get(i).as_str() ?? ""
+        let .Some(parsed) = dv.powerbi_compiler.pbir_parse_hex_color(raw_color) else { continue }
+        let .Some(literal) = member_literal(member, is_numeric, is_flag) else { continue }
+        let scope = object_value([("scopeId", object_value([("Comparison", object_value([
+            ("ComparisonKind", int_value(0)),
+            ("Left", field.clone()),
+            ("Right", object_value([("Literal", object_value([("Value", string_value(literal))]))])),
+        ]))]))])
+        entries.push(object_value([
+            ("properties", object_value([("fill", dv.powerbi_compiler.pbir_solid_color(parsed.0))])),
+            ("selector", object_value([("data", list_value([scope]))])),
+        ]))
+    }
+    if entries.is_empty() { .None } else { .Some(list_value(entries)) }
+}
+
+priv fn layer_measure(layer: std.json.Value, bindings: Vec<ResolvedBinding>) -> Option<ResolvedBinding> {
+    for key in ["y_role", "x_role"] {
+        let role = text(layer, key, "")
+        for binding in bindings {
+            if !role.is_empty() && binding.role == role && is_measure_like(binding) { return .Some(binding.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn layer_colors(visual: Visual, bindings: Vec<ResolvedBinding>) -> Option<std.json.Value> {
+    let entries: Vec<std.json.Value> = []
+    let shown = Names.new()
+    for layer in custom_layers(visual) {
+        let .Some(parsed) = dv.powerbi_compiler.pbir_parse_hex_color(text(layer, "color", "")) else { continue }
+        let .Some(binding) = layer_measure(layer, bindings) else { continue }
+        let reference = text(projection(binding), "queryRef", "")
+        if !shown.claim(reference) { continue }
+        entries.push(object_value([
+            ("properties", object_value([("fill", dv.powerbi_compiler.pbir_solid_color(parsed.0))])),
+            ("selector", object_value([("metadata", string_value(reference))])),
+        ]))
+    }
+    if entries.len() > 1 { .Some(list_value(entries)) } else { .None }
+}
+
+priv fn single_mark_color(visual: Visual) -> Option<std.json.Value> {
+    let raw = text(display_style_of(visual), "color", "")
+    if raw.is_empty() {
+        let layers = custom_layers(visual)
+        if !layers.is_empty() { raw = text(layers[0], "color", "") }
+    }
+    if raw.is_empty() { return .None }
+    let .Some(parsed) = dv.powerbi_compiler.pbir_parse_hex_color(raw) else { return .None }
+    .Some(property_list([("fill", dv.powerbi_compiler.pbir_solid_color(parsed.0))]))
+}
+
+pub fn lost_measure_color(document: std.json.Value, bindings: Vec<ResolvedBinding>) -> Option<str> {
+    let visual = any_value(document, "visual")
+    let kind = text(visual, "visualType", "")
+    if kind == "textbox" || measure_colors(bindings).is_empty() { return .None }
+    let objects = any_value(visual, "objects")
+    for card in member_names(objects) {
+        if values(objects, card).any(|entry| has_wildcard(entry)) { return .None }
+    }
+    let is_series = has_text(["lineChart", "areaChart", "stackedAreaChart", "hundredPercentStackedAreaChart", "ribbonChart"], kind)
+    .Some(if is_series { SERIES_COLOR.clone() } else { LOST_COLOR.clone() })
+}
+
+priv fn picture_objects(name: str, fit: str) -> Vec<(str, std.json.Value)> {
+    let item = object_value([
+        ("PackageName", string_value(PICTURE_PACKAGE)), ("PackageType", int_value(1)), ("ItemName", string_value(name)),
+    ])
+    let source = object_value([("expr", object_value([("ResourcePackageItem", item)]))])
+    let scaling = match fit {
+        "contain" => "Fit",
+        "none" => "Normal",
+        _ => "Fill",
+    }
+    [("general", property_list([("imageUrl", source)])), ("imageScaling", property_list([("imageScalingType", dv.powerbi_compiler.pbir_text_literal(scaling))]))]
+}
+
+pub fn font_properties(style: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let props: Vec<(str, std.json.Value)> = []
+    let color = text(style, "text_color", "")
+    if !color.is_empty() && dv.powerbi_compiler.pbir_parse_hex_color(color) is .Some(parsed) {
+        props.push(("fontColor", dv.powerbi_compiler.pbir_solid_color(parsed.0)))
+    }
+    if any_value(style, "font_size_pt").as_f64() is .Some(size) && std.f64.is_finite(size) && size >= 6.0 && size <= 45.0 {
+        if dv.powerbi_compiler.pbir_decimal_literal(size) is .Some(lit) {
+            props.push(("fontSize", lit))
+        }
+    }
+    let family = text(style, "font_family", "")
+    if !family.is_empty() { props.push(("fontFamily", dv.powerbi_compiler.pbir_text_literal(family))) }
+    for key in ["bold", "italic", "underline"] {
+        if any_value(style, key).as_bool() is .Some(b) {
+            props.push((key.clone(), dv.powerbi_compiler.pbir_bool_literal(b)))
+        }
+    }
+    props
+}
+
+priv fn title_objects(visual: Visual) -> Vec<(str, std.json.Value)> {
+    let objects: Vec<(str, std.json.Value)> = []
+    let style = display_style_of(visual)
+    if has_hidden_title(visual) {
+        objects.push((dv.powerbi_compiler.VC_TITLE.clone(), property_list([("show", dv.powerbi_compiler.pbir_bool_literal(false))])))
+        return objects
+    }
+    if !visual.title.is_empty() {
+        let props: Vec<(str, std.json.Value)> = [
+            ("text", dv.powerbi_compiler.pbir_text_literal(visual.title)),
+            ("show", dv.powerbi_compiler.pbir_bool_literal(true)),
+            ("titleWrap", dv.powerbi_compiler.pbir_bool_literal(true)),
+        ]
+        for item in font_properties(style) { props.push(item.clone()) }
+        let title_bg = text(style, "title_background_color", "")
+        if !title_bg.is_empty() && dv.powerbi_compiler.pbir_parse_hex_color(title_bg) is .Some(parsed) {
+            props.push(("background", dv.powerbi_compiler.pbir_solid_color(parsed.0)))
+        }
+        let align = text(style, "text_align", "")
+        if !align.is_empty() && dv.powerbi_compiler.pbir_text_alignment_name(align) is .Some(mapped) {
+            props.push(("alignment", dv.powerbi_compiler.pbir_text_literal(mapped)))
+        }
+        objects.push((dv.powerbi_compiler.VC_TITLE.clone(), property_list(props)))
+        let sub_props: Vec<(str, std.json.Value)> = if visual.subtitle.is_empty() {
+            [("show", dv.powerbi_compiler.pbir_bool_literal(false))]
+        } else {
+            [("show", dv.powerbi_compiler.pbir_bool_literal(true)), ("text", dv.powerbi_compiler.pbir_text_literal(visual.subtitle))]
+        }
+        objects.push((dv.powerbi_compiler.VC_SUBTITLE.clone(), property_list(sub_props)))
+    } else if !visual.subtitle.is_empty() {
+        objects.push((dv.powerbi_compiler.VC_SUBTITLE.clone(), property_list([
+            ("show", dv.powerbi_compiler.pbir_bool_literal(true)),
+            ("text", dv.powerbi_compiler.pbir_text_literal(visual.subtitle)),
+        ])))
+    }
+    objects
+}
+
+priv fn visual_background_color(visual: Visual) -> str {
+    let from_display = text(display_style_of(visual), "background_color", "")
+    if !from_display.is_empty() { return from_display }
+    let from_props = text(visual.properties, "background_color", "")
+    if !from_props.is_empty() { return from_props }
+    let from_style = text(visual.style, "background_color", "")
+    if !from_style.is_empty() && dv.powerbi_compiler.pbir_clean_hex(from_style) != .Some("#FFFFFF") {
+        return from_style
+    }
+    ""
+}
+
+priv fn container_objects(visual: Visual, kind: str, is_picture: bool) -> Vec<(str, std.json.Value)> {
+    let skip_title = kind == "textbox" || kind == "slicer" || kind == "actionButton"
+    let objects: Vec<(str, std.json.Value)> = if skip_title { [] } else { title_objects(visual) }
+    let bg_color = visual_background_color(visual)
+    if !bg_color.is_empty() && dv.powerbi_compiler.pbir_background_object(bg_color, true) is .Some(bg) {
+        objects.push((dv.powerbi_compiler.VC_BACKGROUND.clone(), bg))
+    }
+    let border_w = style_number(visual, "border_width_px") ?? 0.0
+    let border_r = style_number(visual, "border_radius_px") ?? 0.0
+    if dv.powerbi_compiler.pbir_border_object(style_text(visual, "border_color"), border_w, border_r) is .Some(border) {
+        objects.push((dv.powerbi_compiler.VC_BORDER.clone(), border))
+    }
+    if style_flag(visual, "shadow_enabled") == .Some(true) {
+        objects.push((dv.powerbi_compiler.VC_DROP_SHADOW.clone(), property_list([("show", dv.powerbi_compiler.pbir_bool_literal(true))])))
+    }
+    let g = visual.geometry
+    if g.pad_top > 0.0 || g.pad_right > 0.0 || g.pad_bottom > 0.0 || g.pad_left > 0.0 {
+        let pads: Vec<(str, std.json.Value)> = []
+        for pair in [("top", g.pad_top), ("right", g.pad_right), ("bottom", g.pad_bottom), ("left", g.pad_left)] {
+            let clamped = if pair.1 < 0.0 { 0.0 } else { pair.1 }
+            if dv.powerbi_compiler.pbir_decimal_literal(clamped) is .Some(lit) {
+                pads.push((pair.0.clone(), lit))
+            }
+        }
+        if !pads.is_empty() { objects.push((dv.powerbi_compiler.VC_PADDING.clone(), property_list(pads))) }
+    }
+    let general: Vec<(str, std.json.Value)> = []
+    let picture = any_value(visual.properties, "image")
+    let alt = if is_picture { text(picture, "alt", "") } else { "" }
+    if alt.is_empty() { alt = text(visual.accessibility, "alt_text", "") }
+    if !alt.is_empty() { general.push(("altText", dv.powerbi_compiler.pbir_text_literal(alt))) }
+    if is_picture {
+        let href = text(picture, "href", "")
+        if !href.is_empty() {
+            objects.push((dv.powerbi_compiler.VC_VISUAL_LINK.clone(), property_list([
+                ("show", dv.powerbi_compiler.pbir_bool_literal(true)),
+                ("type", dv.powerbi_compiler.pbir_text_literal("WebUrl")),
+                ("webUrl", dv.powerbi_compiler.pbir_text_literal(href)),
+            ])))
+        }
+    }
+    if g.is_floating { general.push(("keepLayerOrder", dv.powerbi_compiler.pbir_bool_literal(true))) }
+    if !general.is_empty() { objects.push((dv.powerbi_compiler.VC_GENERAL.clone(), property_list(general))) }
+    objects
 }
 
 priv const MISSING_FIELDS: str = "This visual was not exported because the model has none of its fields. Add it again in Power BI."
 priv const UNKNOWN_TYPE: str = "This visual was not exported because its type cannot be converted to Power BI. Add it again in Power BI."
+priv const MISSING_PICTURE: str = "This image was not exported because its file is not available. Add it again in Power BI."
+priv const EMPTY_CONTAINER: str = "This container has no exported visuals. Recreate its layout in Power BI."
+priv const MISSING_LOCATION: str = "This map was not exported because it has no location field. Add it again in Power BI."
+priv const MISSING_VALUES: str = "This visual was not exported because it has no value field Power BI can plot. Add it again in Power BI."
+
+priv const DEFAULT_TEXT_PX: f64 = 14.0
+priv const DEFAULT_PADDING_PX: f64 = 5.0
+priv const LINE_HEIGHT: f64 = 1.35
+
+priv fn point_size(points: f64) -> str {
+    let .Some(shown) = dv.powerbi_compiler.pbir_decimal_literal(points) else { return "" }
+    let token = text(any_value(any_value(shown, "expr"), "Literal"), "Value", "")
+    "${token[0..token.len() - 1]}pt"
+}
+
+priv fn text_run_style(source: std.json.Value, default_font: bool) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = []
+    let family = text(source, "fontFamily", "")
+    if family.is_empty() { family = text(source, "font_family", "") }
+    if !family.is_empty() {
+        members.push(("fontFamily", string_value(family)))
+    } else if default_font {
+        members.push(("fontFamily", string_value("Segoe UI")))
+    }
+    let raw_size = text(source, "fontSize", "")
+    if !raw_size.is_empty() {
+        members.push(("fontSize", string_value(raw_size)))
+    } else {
+        let pt_opt = any_value(source, "font_size_pt").as_f64()
+        if pt_opt.is_none() { pt_opt = any_value(source, "fontSize").as_f64() }
+        if pt_opt is .Some(pt) && std.f64.is_finite(pt) && pt >= 1.0 && pt <= 400.0 {
+            members.push(("fontSize", string_value(point_size(pt))))
+        } else if default_font {
+            members.push(("fontSize", string_value("14px")))
+        }
+    }
+    if any_value(source, "bold").as_bool() == .Some(true) || text(source, "fontWeight", "") == "bold" {
+        members.push(("fontWeight", string_value("bold")))
+    }
+    if any_value(source, "italic").as_bool() == .Some(true) || text(source, "fontStyle", "") == "italic" {
+        members.push(("fontStyle", string_value("italic")))
+    }
+    if any_value(source, "underline").as_bool() == .Some(true) || text(source, "textDecoration", "") == "underline" {
+        members.push(("textDecoration", string_value("underline")))
+    }
+    let color = text(source, "color", "")
+    if color.is_empty() { color = text(source, "text_color", "") }
+    if !color.is_empty() && dv.powerbi_compiler.pbir_parse_hex_color(color) is .Some(parsed) {
+        members.push(("color", string_value(parsed.0)))
+    }
+    object_value(members)
+}
+
+priv fn text_paragraph(content: str, link: str) -> std.json.Value {
+    let style = object_value([("fontFamily", string_value("Segoe UI")), ("fontSize", string_value("14px"))])
+    let text_run: Vec<(str, std.json.Value)> = [("value", string_value(content)), ("textStyle", style)]
+    if !link.is_empty() { text_run.push(("url", string_value(link))) }
+    object_value([("textRuns", list_value([object_value(text_run)]))])
+}
+
+priv fn styled_text_paragraph(content: str, style_source: std.json.Value) -> std.json.Value {
+    let run_style = text_run_style(style_source, true)
+    let para: Vec<(str, std.json.Value)> = []
+    let align = text(style_source, "text_align", "")
+    if align.is_empty() { align = text(style_source, "horizontalTextAlignment", "") }
+    if !align.is_empty() && dv.powerbi_compiler.pbir_text_alignment_name(align) is .Some(mapped) {
+        para.push(("horizontalTextAlignment", string_value(mapped)))
+    }
+    para.push(("textRuns", list_value([object_value([("value", string_value(content)), ("textStyle", run_style)])])))
+    object_value(para)
+}
+
+priv fn inline_binding(run: std.json.Value, bindings: Vec<ResolvedBinding>) -> Option<u64> {
+    let .Some(reference) = any_value(run, "measure_ref").as_str() else { return .None }
+    for i in 0..bindings.len() {
+        if bindings[i].kind == "measure" && reference == "measure:${bindings[i].name}" { return .Some(i) }
+    }
+    .None
+}
+
+priv fn has_inline_value_roles(bindings: Vec<ResolvedBinding>) -> bool {
+    if !bindings.any(|binding| binding.role != "value") { return true }
+    if !bindings.any(|binding| binding.role == "value") { return false }
+    for i in 2..bindings.len() + 1 {
+        let role = "value_$i"
+        if !bindings.any(|binding| binding.role == role) { return false }
+    }
+    true
+}
+
+priv fn inline_measures(visual: Visual, bindings: Vec<ResolvedBinding>) -> bool {
+    let count = bindings.len()
+    if count == 0 || count > 8 || (!visual.bindings.is_empty() && visual.bindings.len() != count) || !has_inline_value_roles(bindings) { return false }
+    for binding in bindings {
+        if binding.name.is_empty() || binding.table.is_empty() || (count > 1 && !(binding.aggregation ?? "").is_empty()) { return false }
+    }
+    let found: Vec<str> = []
+    for paragraph in values(visual.properties, "paragraphs") {
+        if paragraph.get_view("textRuns").is_some() { return false }
+        for run in values(paragraph, "runs") {
+            if count > 1 && (run.get_view("cases").is_some() || (run.get_view("value").is_some() && any_value(run, "value").as_str().is_none())) { return false }
+            if run.get_view("measure_ref").is_some() {
+                let .Some(i) = inline_binding(run, bindings) else { return false }
+                if has_text(found, bindings[i].name) || text(run, "text", "") != "…" || run.get_view("value").is_some() { return false }
+                found.push(bindings[i].name.clone())
+            }
+        }
+    }
+    found.len() == count
+}
+
+priv fn textbox_selector(id: str) -> std.json.Value { object_value([("id", string_value(id))]) }
+
+priv fn textbox_value(binding: ResolvedBinding, id: str) -> std.json.Value {
+    let name = "${binding.table}.${binding.name}"
+    let source = object_value([("SourceRef", object_value([("Source", string_value("o"))]))])
+    let measure = object_value([("Expression", source), ("Property", string_value(binding.name))])
+    let query = object_value([
+        ("Version", int_value(2)),
+        ("From", list_value([object_value([("Name", string_value("o")), ("Entity", string_value(binding.table)), ("Type", int_value(0))])])),
+        ("Select", list_value([object_value([("Measure", measure), ("Name", string_value(name))])])),
+    ])
+    let subquery = object_value([("Subquery", object_value([("Query", query)]))])
+    let column = object_value([("Column", object_value([("Expression", subquery), ("Property", string_value(name))]))])
+    let language = object_value([
+        ("version", int_value(1)), ("kind", string_value("NaturalLanguage")),
+        ("annotation", object_value([("name", string_value(id)), ("utterance", string_value(binding.name))])),
+    ])
+    let expression = object_value([
+        ("Aggregation", object_value([("Expression", column), ("Function", int_value(3))])),
+        ("Annotations", object_value([("NaturalLanguage", language)])),
+    ])
+    let props: Vec<(str, std.json.Value)> = [("expr", object_value([("expr", expression)]))]
+    if !binding.format_string.is_empty() { props.push(("formatString", dv.powerbi_compiler.pbir_text_literal(power_bi_format(binding.format_string)))) }
+    object_value([("properties", object_value(props)), ("selector", textbox_selector(id))])
+}
+
+priv fn rich_paragraphs(visual: Visual, bindings: Vec<ResolvedBinding>, mut entries: Vec<std.json.Value>) -> Option<Vec<std.json.Value>> {
+    let items = values(visual.properties, "paragraphs")
+    if items.is_empty() { return .None }
+    let out: Vec<std.json.Value> = []
+    for item in items {
+        let runs_src = values(item, "textRuns")
+        if runs_src.is_empty() { runs_src = values(item, "runs") }
+        let runs: Vec<std.json.Value> = []
+        for run in runs_src {
+            let val_opt = any_value(run, "value").as_str()
+            if val_opt.is_none() { val_opt = any_value(run, "text").as_str() }
+            let .Some(val) = val_opt else { continue }
+            let style_src = any_value(run, "textStyle")
+            if !style_src.is_object() { style_src = run.clone() }
+            let content = if inline_binding(run, bindings) is .Some(i) {
+                let id = if entries.is_empty() { "Value" } else { "Value${entries.len() + 1}" }
+                entries.push(textbox_value(bindings[i], id))
+                let identifier = object_value([("objectName", string_value("values")), ("propertyName", string_value("expr"))])
+                object_value([("propertyIdentifier", identifier), ("selector", textbox_selector(id))])
+            } else { string_value(val) }
+            let run_members: Vec<(str, std.json.Value)> = [
+                ("value", content),
+                ("textStyle", text_run_style(style_src, true)),
+            ]
+            let url = text(run, "url", "")
+            if !url.is_empty() { run_members.push(("url", string_value(url))) }
+            runs.push(object_value(run_members))
+        }
+        if runs.is_empty() { continue }
+        let para: Vec<(str, std.json.Value)> = []
+        let align = text(item, "horizontalTextAlignment", "")
+        if align.is_empty() { align = text(item, "align", "") }
+        if !align.is_empty() && dv.powerbi_compiler.pbir_text_alignment_name(align) is .Some(mapped) {
+            para.push(("horizontalTextAlignment", string_value(mapped)))
+        }
+        para.push(("textRuns", list_value(runs)))
+        out.push(object_value(para))
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn paragraphs_objects(move paragraphs: Vec<std.json.Value>) -> std.json.Value {
+    property_list([("paragraphs", list_value(paragraphs))])
+}
+
+priv fn run_pixels(run: std.json.Value) -> f64 {
+    let size = text(any_value(run, "textStyle"), "fontSize", "")
+    let scale = if size.ends_with("pt") { 4.0 / 3.0 } else { 1.0 }
+    let digits = if size.ends_with("pt") || size.ends_with("px") { size[0..size.len() - 2].clone() } else { size }
+    let parsed: Option<f64> = try std.num.parse_f64(digits)
+    let .Some(number) = parsed else { return DEFAULT_TEXT_PX }
+    number * scale
+}
+
+priv fn text_height(objects: std.json.Value, width: f64) -> f64 {
+    let height = 0.0
+    for entry in values(objects, "general") {
+        for paragraph in values(any_value(entry, "properties"), "paragraphs") {
+            let line = 0.0
+            let length = 0.0
+            let breaks = 0.0
+            for run in values(paragraph, "textRuns") {
+                let content = text(run, "value", "")
+                let pixels = run_pixels(run)
+                line = std.f64.max(line, pixels)
+                length += std.text.char_count(content).to_f64() * pixels / 2.0
+                breaks += std.text.count(content, "\n").to_f64()
+            }
+            height += line * LINE_HEIGHT * (std.f64.max(1.0, 0.0 - std.f64.floor(0.0 - length / width)) + breaks)
+        }
+    }
+    height
+}
+
+priv fn fit_text(visual: Visual, objects: std.json.Value, mut container: Vec<(str, std.json.Value)>) {
+    let (width, height) = (visual.geometry.width, visual.geometry.height)
+    let room = 2.0 * DEFAULT_PADDING_PX
+    if state_has(container, dv.powerbi_compiler.VC_PADDING) || width <= room || height <= 0.0 { return }
+    if text_height(objects, width - room) + room <= height { return }
+    let none: Vec<(str, std.json.Value)> = []
+    for side in ["top", "right", "bottom", "left"] { none.push((side.clone(), dv.powerbi_compiler.pbir_literal_expr("0D"))) }
+    container.push((dv.powerbi_compiler.VC_PADDING.clone(), property_list(none)))
+}
 
 priv fn textbox_fallback(id: str, visual: Visual, reason: str) -> std.json.Value fails { ExportError } {
-    let message = if visual.title.is_empty() {
-        "Untitled visual"
-    } else {
-        visual.title.clone()
-    }
-    let style = object_value([("fontFamily", string_value("Segoe UI")), ("fontSize", string_value("14px"))])
-    let text_run = object_value([("value", string_value("$message\n$reason")), ("textStyle", style)])
-    let paragraphs = list_value([object_value([("textRuns", list_value([text_run]))])])
+    let title = shown_title(visual)
+    let native = native_kind(visual)
+    if title.is_empty() && !native.is_empty() { title = dv.powerbi_compiler.readable_title(native) }
+    let content = if title.is_empty() { reason.clone() } else { "$title\n$reason" }
+    textbox(id, visual, text_paragraph(content, ""))?
+}
+
+priv fn textbox(id: str, visual: Visual, paragraph: std.json.Value) -> std.json.Value fails { ExportError } {
+    fixed_visual(id, visual, "textbox", object_value([("general", paragraphs_objects([paragraph.clone()]))]))?
+}
+
+priv fn fixed_visual(id: str, visual: Visual, kind: str, objects: std.json.Value) -> std.json.Value fails { ExportError } {
+    let visual_members: Vec<(str, std.json.Value)> = [("visualType", string_value(kind)), ("objects", objects.clone())]
+    let container = container_objects(visual, kind, false)
+    if kind == "textbox" { fit_text(visual, objects, mut container) }
+    if !container.is_empty() { visual_members.push(("visualContainerObjects", object_value(container))) }
     let members: Vec<(str, std.json.Value)> = [
         ("$$schema", schema_url("item/report/definition/visualContainer/2.5.0")),
         ("name", string_value(id)),
         ("position", position(visual.geometry)?),
-        ("visual", object_value([
-            ("visualType", string_value("textbox")),
-            ("objects", object_value([("general", property_list([("paragraphs", paragraphs)]))])),
-        ])),
+        ("visual", object_value(visual_members)),
     ]
     if !visual.is_visible { members.push(("isHidden", bool_value(true))) }
     object_value(members)
@@ -625,12 +2283,100 @@ priv fn split_selections(filters: Vec<std.json.Value>, mut selections: Vec<std.j
     }
 }
 
-priv fn visual_body(visual: Visual, kind: str, state: Vec<(str, std.json.Value)>, selections: Vec<std.json.Value>) -> std.json.Value {
-    let objects = visual_objects(kind)
-    if !selections.is_empty() { objects.push(("general", list_value(selections.clone()))) }
-    let members: Vec<(str, std.json.Value)> = [("visualType", string_value(kind)), ("objects", object_value(objects))]
-    if !visual.title.is_empty() { members.push(("visualContainerObjects", title_objects(visual.title))) }
-    if !state.is_empty() { members.push(("query", object_value([("queryState", object_value(state.clone()))]))) }
+priv fn missing_required_role(kind: str, state: Vec<(str, std.json.Value)>) -> Option<(str, str)> {
+    if kind == "azureMap" && !state_has(state, "Category") {
+        return .Some(("mapa sin campo geográfico: degradado a textbox", MISSING_LOCATION.clone()))
+    }
+    if kind == "kpi" && !state_has(state, "Indicator") {
+        return .Some(("visual kpi sin medida principal: degradado a textbox", MISSING_VALUES.clone()))
+    }
+    if kind == "treemap" && !state_has(state, "Values") {
+        return .Some(("visual treemap sin medida de tamaño: degradado a textbox", MISSING_VALUES.clone()))
+    }
+    if kind == "scatterChart" && !state_has(state, "X") && !state_has(state, "Y") {
+        return .Some(("visual scatterChart sin ejes numéricos: degradado a textbox", MISSING_VALUES.clone()))
+    }
+    let needs_y = match kind {
+        "clusteredBarChart"
+        | "barChart"
+        | "hundredPercentStackedBarChart"
+        | "clusteredColumnChart"
+        | "columnChart"
+        | "hundredPercentStackedColumnChart"
+        | "lineChart"
+        | "areaChart"
+        | "stackedAreaChart"
+        | "hundredPercentStackedAreaChart"
+        | "lineClusteredColumnComboChart"
+        | "lineStackedColumnComboChart"
+        | "ribbonChart"
+        | "pieChart"
+        | "donutChart"
+        | "funnel"
+        | "waterfallChart"
+        | "gauge" => true,
+        _ => false,
+    }
+    if needs_y && !state_has(state, "Y") && !state_has(state, "Y2") {
+        return .Some(("visual sin medida en eje de valores: degradado a textbox", MISSING_VALUES.clone()))
+    }
+    .None
+}
+
+priv fn shown_state(visual: Visual, state: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
+    let has_every = has_flag(visual.properties, EVERY_CATEGORY)
+    [(entry.0.clone(), if has_every && entry.0 == "Category" { with_entry(entry.1, "showAll", bool_value(true)) } else { entry.1.clone() }) for entry in state]
+}
+
+priv fn visual_body(
+    visual: Visual, kind: str, bindings: Vec<ResolvedBinding>, state: Vec<(str, std.json.Value)>, selections: Vec<std.json.Value>,
+) -> std.json.Value {
+    let picture = picture_name(visual)
+    let objects = if picture is .Some(name) {
+        picture_objects(name, text(any_value(visual.properties, "image"), "fit", ""))
+    } else {
+        visual_objects(visual, kind, state, selections)
+    }
+    paint_labels(visual, kind, mut objects)
+    let style = display_style_of(visual)
+    if any_value(style, "show_data_labels").as_bool() is .Some(explicit_labels) {
+        if kind != "card" {
+            objects.push(("labels", label_style(visual, explicit_labels)))
+        }
+    } else if shows_labels(kind) && labelled_values(bindings).1 > 0 {
+        objects.push(("labels", label_style(visual, true)))
+    }
+    if color_rule(visual, kind, bindings, state) is .Some(rule) {
+        objects.push((rule.card.clone(), color_scale(visual, rule)))
+    } else if member_colors(visual, bindings, state) is .Some(colors) {
+        objects.push(("dataPoint", colors))
+    } else if layer_colors(visual, bindings) is .Some(colors) {
+        objects.push(("dataPoint", colors))
+    } else if single_mark_color(visual) is .Some(fill) {
+        objects.push(("dataPoint", fill))
+    }
+    if kind == "textbox" {
+        let entries: Vec<std.json.Value> = []
+        let rich = rich_paragraphs(visual, bindings, mut entries)
+        if !entries.is_empty() { objects.push(("values", list_value(entries))) }
+        if rich is .Some(paragraphs) {
+            objects.push(("general", paragraphs_objects(paragraphs)))
+        } else if !shown_title(visual).is_empty() {
+            objects.push(("general", paragraphs_objects([styled_text_paragraph(line, style) for line in visual.title.split("\n")])))
+        }
+    } else if kind != "slicer" && !selections.is_empty() {
+        objects.push(("general", list_value(selections.clone())))
+    }
+    let drawn = object_value(objects)
+    let members: Vec<(str, std.json.Value)> = [("visualType", string_value(kind)), ("objects", drawn.clone())]
+    let container = container_objects(visual, kind, picture.is_some())
+    if kind == "textbox" { fit_text(visual, drawn, mut container) }
+    if !container.is_empty() { members.push(("visualContainerObjects", object_value(container))) }
+    if !state.is_empty() {
+        let query: Vec<(str, std.json.Value)> = [("queryState", object_value(shown_state(visual, state)))]
+        if sort_definition(bindings, kind, state, !any_value(visual.properties, SMALL_ROWS).is_null()) is .Some(sort) { query.push(("sortDefinition", sort)) }
+        members.push(("query", object_value(query)))
+    }
     object_value(members)
 }
 
@@ -640,17 +2386,47 @@ pub fn visual_document(
     let intent = dv.pycompat.repr(visual.intent)
     let id = visual_hash(page_name, visual.visual_id)
     let notes: Vec<str> = []
-    let .Some(mapped) = visual_type(visual.intent, bindings) else {
+    let reason = text(visual.properties, "query_unavailable_reason", "")
+    if !reason.is_empty() {
+        return VisualDocument { content: textbox_fallback(id, visual, reason)?, notes: [reason.clone()] }
+    }
+    if is_button(visual) {
+        return VisualDocument { content: fixed_visual(id, visual, "actionButton", button_objects(visual, false))?, notes }
+    }
+    if is_page_navigator(visual) {
+        return VisualDocument { content: fixed_visual(id, visual, "pageNavigator", navigator_objects(visual, ""))?, notes }
+    }
+    if visual.intent == "container" {
+        notes.push("contenedor vacío: degradado a textbox")
+        return VisualDocument { content: textbox_fallback(id, visual, EMPTY_CONTAINER)?, notes }
+    }
+    if visual.intent == "image" && picture_name(visual).is_none() {
+        let picture = any_value(visual.properties, "image")
+        let href = text(picture, "href", "")
+        if href.is_empty() {
+            notes.push("imagen sin archivo disponible: degradada a textbox")
+            return VisualDocument { content: textbox_fallback(id, visual, MISSING_PICTURE)?, notes }
+        }
+        notes.push("página web aproximada como enlace en un textbox")
+        let alt = text(picture, "alt", "")
+        let paragraph = text_paragraph(if alt.is_empty() { href } else { alt }, href)
+        return VisualDocument { content: textbox(id, visual, paragraph)?, notes }
+    }
+    let .Some(mapped) = visual_type(visual, bindings) else {
         notes.push("intent visual desconocido $intent: degradado a textbox")
         return VisualDocument { content: textbox_fallback(id, visual, UNKNOWN_TYPE)?, notes }
     }
     let kind = mapped.name.clone()
     if !mapped.native { notes.push("intent $intent aproximado como ${dv.pycompat.repr(kind)}") }
     let placed = position(visual.geometry)?
-    let state = query_state(bindings, kind, visual.intent)
-    if state.is_empty() && kind != "textbox" && kind != "image" && kind != "group" && kind != "shape" {
+    let state = query_state(bindings, kind, visual.intent, mut notes)
+    if state.is_empty() && kind != "textbox" && kind != "image" && kind != "shape" {
         notes.push("visual $intent sin bindings resueltos: degradado a textbox con bindings preservados")
         return VisualDocument { content: textbox_fallback(id, visual, MISSING_FIELDS)?, notes }
+    }
+    if missing_required_role(kind, state) is .Some(missing) {
+        notes.push(missing.0.clone())
+        return VisualDocument { content: textbox_fallback(id, visual, missing.1)?, notes }
     }
     let selections: Vec<std.json.Value> = []
     let others: Vec<std.json.Value> = []
@@ -659,7 +2435,7 @@ pub fn visual_document(
         ("$$schema", schema_url("item/report/definition/visualContainer/2.5.0")),
         ("name", string_value(id)),
         ("position", placed),
-        ("visual", visual_body(visual, kind, state, selections)),
+        ("visual", visual_body(visual, kind, bindings, state, selections)),
     ]
     if !visual.is_visible { members.push(("isHidden", bool_value(true))) }
     if !others.is_empty() { members.push(("filterConfig", filter_config(others))) }

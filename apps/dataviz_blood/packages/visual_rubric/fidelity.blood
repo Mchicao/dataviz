@@ -7,13 +7,13 @@ priv const WEIGHTS: [f64; 6] = [0.3, 0.15, 0.15, 0.1, 0.2, 0.1]
 priv struct Pair {
     name: str
     reference: u64
+    rect: Option<Rect>
     actual: u64
 }
 
 priv struct Matching {
     pairs: Vec<Pair>
     missing: Vec<str>
-    reference_rects: std.BTreeMap<str, Rect>
     reference_count: u64
     actual_count: u64
 }
@@ -73,35 +73,43 @@ priv fn color_role(visual: std.json.Value) -> str fails { dv.visual_similarity.R
     if series.is_empty() { "" } else { "series:$series" }
 }
 
+priv fn add_position(mut groups: std.BTreeMap<str, Vec<u64>>, key: str, position: u64) {
+    let positions = groups.get_cloned(key) ?? []
+    positions.push(position)
+    groups.insert(key.clone(), move positions)
+}
+
 priv fn match_visuals(reference: std.json.Value, actual: std.json.Value, mut work: Work) -> Matching fails { dv.visual_similarity.Rejected } {
-    let actual_by_name = std.BTreeMap.new<str, u64>()
+    let actual_by_name = std.BTreeMap.new<str, Vec<u64>>()
     for i in 0..actual.len() {
         tick(mut work)?
-        actual_by_name.insert(field_text(visual_at(actual, i)?, "name")?, i)
+        add_position(mut actual_by_name, field_text(visual_at(actual, i)?, "name")?, i)
     }
-    let reference_by_name = std.BTreeMap.new<str, u64>()
-    let reference_rects = std.BTreeMap.new<str, Rect>()
+    let reference_by_name = std.BTreeMap.new<str, Vec<u64>>()
+    let rects: Vec<Option<Rect>> = []
     for i in 0..reference.len() {
         tick(mut work)?
         let visual = visual_at(reference, i)?
         let name = field_text(visual, "name")?
-        if rect_of(visual)? is .Some(rect) { reference_rects.insert(name.clone(), rect) }
-        reference_by_name.insert(move name, i)
+        rects.push(rect_of(visual)?)
+        add_position(mut reference_by_name, name, i)
     }
     let pairs: Vec<Pair> = []
     let missing: Vec<str> = []
     for entry in reference_by_name.entries_cloned() {
-        match actual_by_name.get_cloned(entry.0) {
-            .Some(found) => pairs.push(Pair { name: entry.0.clone(), reference: entry.1, actual: found }),
-            .None => missing.push(entry.0.clone()),
+        let candidates = actual_by_name.get_cloned(entry.0) ?? []
+        for k in 0..entry.1.len() {
+            if k < candidates.len() {
+                let position = entry.1[k]
+                pairs.push(Pair { name: entry.0.clone(), reference: position, rect: rects[position], actual: candidates[k] })
+            } else { missing.push(entry.0.clone()) }
         }
     }
     Matching {
         pairs,
         missing,
-        reference_rects,
-        reference_count: reference_by_name.len(),
-        actual_count: actual_by_name.len(),
+        reference_count: reference.len(),
+        actual_count: actual.len(),
     }
 }
 
@@ -176,10 +184,12 @@ priv fn comparable_title(title: str) -> str {
 priv fn compare_marks(matching: Matching, reference: std.json.Value, actual: std.json.Value, mut work: Work) -> MarkEvidence fails { dv.visual_similarity.Rejected } {
     let out = MarkEvidence { ratios: [], densities: [], reductions: [] }
     if reference.len() == 0 || actual.len() == 0 { return out }
+    let expected_marks = marks_by_name(reference, mut work)?
+    let found_marks = marks_by_name(actual, mut work)?
     for pair in matching.pairs {
         tick(mut work)?
-        let expected = marks_count(reference, pair.name)
-        let found = marks_count(actual, pair.name)
+        let expected = expected_marks.get_cloned(pair.name) ?? 0
+        let found = found_marks.get_cloned(pair.name) ?? 0
         if expected == 0 { continue }
         let ratio = py_round(std.f64.min(found.to_f64() / expected.to_f64(), 1.0), 4)?
         out.ratios.push(ratio)
@@ -206,7 +216,7 @@ priv fn structural_breaches(matching: Matching, reference: std.json.Value, actua
         if !expected.is_empty() && expected != found {
             out.push(mismatch("kind_mismatch", pair.name, expected, found))
         }
-        let .Some(expected_rect) = matching.reference_rects.get_cloned(pair.name) else { continue }
+        let .Some(expected_rect) = pair.rect else { continue }
         let overlap = if rect_of(visual)? is .Some(rect) { iou(expected_rect, rect) } else { 0.0 }
         if overlap < IOU_THRESHOLD {
             let breach = std.json.object()
@@ -243,7 +253,7 @@ priv fn compare_payloads(
     let ious: Vec<f64> = []
     for pair in matching.pairs {
         tick(mut work)?
-        let .Some(expected) = matching.reference_rects.get_cloned(pair.name) else { continue }
+        let .Some(expected) = pair.rect else { continue }
         if rect_of(visual_at(actual, pair.actual)?)? is .Some(found) { ious.push(iou(expected, found)) }
     }
 

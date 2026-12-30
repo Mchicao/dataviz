@@ -110,6 +110,7 @@ export function applyModelReply(reply: unknown, semantic: SemanticModel, present
     const base = index === -1 ? undefined : page.visuals[index];
     const previous = base?.properties;
     const projected = visualFromIR({ ...defaults, ...visual, properties: {
+      display_style: previous?.display_style,
       editor_show_title: previous?.editor_show_title ?? defaults.properties?.editor_show_title,
       editor_show_data_labels: previous?.editor_show_data_labels ?? defaults.properties?.editor_show_data_labels,
       editor_show_category_labels: previous?.editor_show_category_labels ?? defaults.properties?.editor_show_category_labels,
@@ -122,6 +123,8 @@ export function applyModelReply(reply: unknown, semantic: SemanticModel, present
       data_roles: base
         ? rolesForKindChange(visualFromIR(base).kind, kind, roles, categorical, numeric)
         : normalizeAnalysisRoles(kind, roles, categorical),
+      number_formats: projected.number_formats ?? (base && visualFromIR(base).number_formats),
+      sort: projected.sort ?? (base && visualFromIR(base).sort),
       name: base ? previous?.editor_name as string || op.name : op.name,
     }, base);
     if (op.kind === 'add') { page.visuals.push(normalized); }

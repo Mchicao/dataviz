@@ -1,0 +1,182 @@
+namespace dv.tableau_importer
+
+priv fn is_calc_attribute(name: str) -> bool {
+    match name {
+        "aggregation" | "diff-options" | "field" | "from" | "ordering-type" | "rank-options" => true,
+        "to" | "type" | "window-options" => true,
+        _ => false,
+    }
+}
+
+priv fn read_spec(d: dv.tableau_parser.xml.Document, mut s: State, calc: u64) -> TableSpec {
+    let spec = TableSpec { attributes: std.BTreeMap.new<str, str>(), order: [], offset: .None, is_plain: true }
+    for i in 0..d.attribute_count(calc) {
+        let name = d.attribute_name(calc, i).to_owned()
+        let value = d.attribute_value(calc, i).to_owned()
+        if name is "level-address" | "level-break" | "ordering-field" {
+            if last_ref(dated(mut s, value, false)) is .Some(field) { spec.attributes.insert(name, field) }
+        } else if is_calc_attribute(name) {
+            spec.attributes.insert(name, value)
+        } else {
+            spec.is_plain = false
+        }
+    }
+    for node in d.child_elements(calc) {
+        if d.has_local_name(node, "order") {
+            if last_ref(dated(mut s, attribute(d, node, "field"), false)) is .Some(field) { spec.order.push(field) }
+        } else if d.has_local_name(node, "address") {
+            if child(d, node, "value") is .Some(at) { spec.offset = .Some(d.leading_text(at)) }
+        } else {
+            spec.is_plain = false
+        }
+    }
+    spec
+}
+
+priv fn used_formulas(d: dv.tableau_parser.xml.Document, view: u64) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    for source in elements(d, view, "datasource-dependencies") {
+        for column in elements(d, source, "column") {
+            let .Some(calc) = child(d, column, "calculation") else { continue }
+            let formula = attribute(d, calc, "formula")
+            if formula.is_empty() { continue }
+            if last_ref(attribute(d, column, "name")) is .Some(name) { out.insert(name, formula) }
+        }
+    }
+    out
+}
+
+priv fn filled_dates(d: dv.tableau_parser.xml.Document, table: u64) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for range in elements(d, table, "show-full-range") {
+        for node in d.child_elements(range) {
+            if last_ref(trimmed_text(d, node)) is .Some(name) { out.insert(name, ()) }
+        }
+    }
+    out
+}
+
+priv fn filtered_pills(d: dv.tableau_parser.xml.Document, all: Vec<u64>) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for node in all {
+        if !d.has_local_name(node, "filter") { continue }
+        if last_ref(attribute(d, node, "column")) is .Some(pill) { out.insert(pill, ()) }
+    }
+    out
+}
+
+priv fn shown_pills(sheet: Sheet, placed: ShareView, totals: Vec<str>) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for pill in placed.rows { out.insert(pill.clone(), ()) }
+    for pill in placed.columns { out.insert(pill.clone(), ()) }
+    for pill in placed.marks { out.insert(pill.clone(), ()) }
+    if shows_values(sheet) {
+        for measure in sheet.measures {
+            if last_ref(measure) is .Some(pill) { out.insert(pill, ()) }
+        }
+    }
+    for pill in totals { let _ = out.remove(pill) }
+    out
+}
+
+priv fn keep_along(mut s: State, along: Along) -> str {
+    let start = "${along.base} (${along.label})"
+    let name = start.clone()
+    let index: u64 = 1
+    while s.alongs.get_cloned(name) is .Some(known) && (known.formula != along.formula || known.operation != along.operation) {
+        index += 1
+        name = "$start $index"
+    }
+    s.alongs.insert(name.clone(), along.clone())
+    name
+}
+
+priv fn along_measures(
+    d: dv.tableau_parser.xml.Document, mut s: State, table: u64, view: u64, placed: ShareView, shown: std.BTreeMap<str, ()>, filtered: std.BTreeMap<str, ()>,
+) -> Vec<std.json.Value> {
+    let formulas = used_formulas(d, view)
+    let filled = filled_dates(d, table)
+    let out: Vec<std.json.Value> = []
+    for source in elements(d, view, "datasource-dependencies") {
+        for instance in elements(d, source, "column-instance") {
+            let calcs = elements(d, instance, "table-calc")
+            if calcs.is_empty() || out.len() == MAX_LAYERS { continue }
+            let .Some(pill) = last_ref(attribute(d, instance, "name")) else { continue }
+            let is_filter = filtered.contains(pill)
+            if !is_filter && !shown.contains(pill) { continue }
+            let specs: Vec<TableSpec> = []
+            for calc in calcs { specs.push(read_spec(d, mut s, calc)) }
+            let entry = attributes()
+            put(mut entry, "pill", text_json(pill))
+            match try read_along(s.rules, formulas, pill, specs, placed, filled, is_filter) {
+                .Ok(.None) => continue,
+                .Ok(.Some(along)) => put(mut entry, "measure", text_json(keep_along(mut s, along))),
+                .Err(problem) => put(mut entry, "reason", text_json(problem.reason)),
+            }
+            out.push(object(move entry))
+        }
+    }
+    out
+}
+
+priv fn pills_of(entries: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in entries {
+        if entry.get_view("pill") is .Some(pill) { out.push(pill.as_str() ?? "") }
+    }
+    out
+}
+
+priv fn add_tables(d: dv.tableau_parser.xml.Document, mut s: State, table: u64, view: u64, all: Vec<u64>, sheet: Sheet, mut panes: Attributes) {
+    if sheet.is_forecast || sheet.blend.is_some() || position(sheet.attrs, "mixed_detail").is_some() { return }
+    let placed = share_view(sheet)
+    let totals = share_measures(d, mut s, view, placed)
+    let shown = shown_pills(sheet, placed, pills_of(totals))
+    let along = along_measures(d, mut s, table, view, placed, shown, filtered_pills(d, all))
+    if !totals.is_empty() { put(mut panes, "totals", list_json(move totals)) }
+    if !along.is_empty() { put(mut panes, "along", list_json(move along)) }
+}
+
+priv fn along_columns(mut s: State, source: str, columns: Vec<Node>) -> Vec<Node> fails { Rejected } {
+    let known = std.BTreeMap.new<str, u64>()
+    for i in 0..columns.len() {
+        let key = dv.pycompat.strip_brackets(columns[i].name)
+        if !known.contains(key) { known.insert(key, i) }
+    }
+    let out: Vec<Node> = []
+    for (name, along) in s.alongs.entries_cloned() {
+        let .Some(at) = known.get_cloned(along.base) else { continue }
+        let has_every = !known.contains(name)
+        for field in along.fields { if !known.contains(field) { has_every = false } }
+        if !has_every { continue }
+        let caption = string_at(columns[at].attributes, "caption") ?? ""
+        let title = if caption.is_empty() { along.base.clone() } else { caption }
+        let datatype = "real"
+        let scale = "quantitative"
+        if along.kind == "calculation" {
+            let own = string_at(columns[at].attributes, "datatype") ?? ""
+            if !own.is_empty() { datatype = own }
+            let given = string_at(columns[at].attributes, "type") ?? ""
+            if !given.is_empty() { scale = given }
+        }
+        let node = derived_node(mut s, DerivedColumn {
+            source: source.clone(),
+            group: "along",
+            name: name.clone(),
+            path_name: "[$name]",
+            caption: "${along.operation}$title",
+            datatype,
+            formula: along.formula.clone(),
+            scale,
+        })?
+        put(mut node.attributes, "role", text_json("measure"))
+        let format = match along.kind {
+            "percent" => "p0.00%",
+            "place" => "",
+            _ => string_at(columns[at].attributes, "default-format") ?? "",
+        }
+        if !format.is_empty() { put(mut node.attributes, "default-format", text_json(format)) }
+        out.push(move node)
+    }
+    out
+}

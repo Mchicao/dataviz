@@ -79,9 +79,10 @@ priv fn wrapped(expression: std.json.Value) -> Option<std.json.Value> {
 
 priv fn blended_formula(node: dv.service_migration.SourceNode, owner: str, sources: Vec<str>) -> Option<std.json.Value> {
     let formula = filled_text(node.attributes, "formula")
-    if parsed_formula(formula, []) is .Some(expression) { return .Some(expression.clone()) }
+    let locale = filled_text(node.attributes, "workbook_locale")
+    if localized_formula(formula, [], locale) is .Some(expression) { return .Some(expression.clone()) }
     if dv.pycompat.lower(filled_text(node.attributes, "role")) == "dimension" || !formula.contains("].[") { return .None }
-    let parsed = parsed_formula(formula, sources)?
+    let parsed = localized_formula(formula, sources, locale)?
     let owned = edit_fields(parsed, { read => if is_text(read, "entity", owner) { with(read, "entity", quoted("")) } else { read.clone() } })
     let out = wrapped(owned)?
     if nesting(out) <= dv.source_semantic.MAX_NESTING { .Some(out) } else { .None }
@@ -132,42 +133,44 @@ priv fn field_of(model: std.json.Value, entity: str, name: str) -> Option<std.js
     found
 }
 
-priv fn has_row_children(model: std.json.Value, entity: str, expression: std.json.Value, depth: u64) -> bool {
+priv fn has_row_children(model: std.json.Value, entity: str, expression: std.json.Value, depth: u64, mut remaining: u64) -> bool {
     for child in items(expression, "children") {
-        if !is_row_level(model, entity, child, depth) { return false }
+        if !is_row_level(model, entity, child, depth, mut remaining) { return false }
     }
     true
 }
 
-priv fn is_row_level(model: std.json.Value, entity: str, expression: std.json.Value, depth: u64) -> bool {
-    if depth > dv.source_semantic.MAX_NESTING { return false }
+priv fn is_row_level(model: std.json.Value, entity: str, expression: std.json.Value, depth: u64, mut remaining: u64) -> bool {
+    if depth > dv.source_semantic.MAX_NESTING || remaining == 0 { return false }
+    remaining -= 1
     match text(expression, "kind") {
         "agg" | "lod" | "window" | "modify" => false,
         "field_ref" => {
             let owner = text(expression, "entity")
             if !owner.is_empty() && owner != entity { return false }
             let .Some(found) = field_of(model, entity, text(expression, "name")) else { return false }
-            is_null_field(found, "expression") || is_row_level(model, entity, field(found, "expression"), depth + 1)
+            is_null_field(found, "expression") || is_row_level(model, entity, field(found, "expression"), depth + 1, mut remaining)
         }
         "measure_ref" => {
             let .Some(metric) = owned_metric(model, entity, text(expression, "name")) else { return false }
             let body = field(metric, "expression")
             let children = items(body, "children")
-            is_kind(body, "agg") && children.len() == 1 && is_row_level(model, entity, children[0], depth + 1) && !text(body, "name").starts_with("count")
+            is_kind(body, "agg") && children.len() == 1 && is_row_level(model, entity, children[0], depth + 1, mut remaining) && !text(body, "name").starts_with("count")
         }
-        _ => has_row_children(model, entity, expression, depth + 1),
+        _ => has_row_children(model, entity, expression, depth + 1, mut remaining),
     }
 }
 
-priv fn has_aggregated_children(model: std.json.Value, entity: str, expression: std.json.Value, depth: u64) -> bool {
+priv fn has_aggregated_children(model: std.json.Value, entity: str, expression: std.json.Value, depth: u64, mut remaining: u64) -> bool {
     for child in items(expression, "children") {
-        if !is_aggregated(model, entity, child, depth) { return false }
+        if !is_aggregated(model, entity, child, depth, mut remaining) { return false }
     }
     true
 }
 
-priv fn is_aggregated(model: std.json.Value, entity: str, expression: std.json.Value, depth: u64) -> bool {
-    if depth > dv.source_semantic.MAX_NESTING { return false }
+priv fn is_aggregated(model: std.json.Value, entity: str, expression: std.json.Value, depth: u64, mut remaining: u64) -> bool {
+    if depth > dv.source_semantic.MAX_NESTING || remaining == 0 { return false }
+    remaining -= 1
     match text(expression, "kind") {
         "agg" => {
             if among(["min", "max"], text(expression, "name")) {
@@ -175,27 +178,61 @@ priv fn is_aggregated(model: std.json.Value, entity: str, expression: std.json.V
                     if among(TEXT_TYPES, text(read, "data_type")) { return false }
                 }
             }
-            has_row_children(model, entity, expression, depth + 1)
+            has_row_children(model, entity, expression, depth + 1, mut remaining)
         }
         "measure_ref" => {
             let .Some(metric) = owned_metric(model, entity, text(expression, "name")) else { return false }
-            is_aggregated(model, entity, field(metric, "expression"), depth + 1)
+            is_aggregated(model, entity, field(metric, "expression"), depth + 1, mut remaining)
         }
         "field_ref" | "lod" | "window" | "modify" | "set_membership" | "lookup_map" => false,
-        _ => has_aggregated_children(model, entity, expression, depth + 1),
+        _ => has_aggregated_children(model, entity, expression, depth + 1, mut remaining),
     }
 }
 
-priv fn pill_of(reference: str) -> Option<Pill> {
-    if !reference.starts_with("[") || !reference.ends_with("]") || reference.len() < 2 { return .None }
-    let (source, column) = split_first(reference[1..reference.len() - 1].clone(), "].[")?
+priv struct Instance {
+    prefixes: Vec<str>
+    name: str
+}
+
+priv fn declares(document: dv.service_migration.SourceAst, source: str, name: str) -> bool {
+    for node in document.root.children {
+        if !is_blendable(node) || node.name != source { continue }
+        for child in node.children {
+            if child.kind is "field" | "calculation" && logical_field_name(child.name) == name { return true }
+        }
+    }
+    false
+}
+
+priv fn instance_of(document: dv.service_migration.SourceAst, source: str, column: str) -> Option<Instance> {
     let parts = column.split(":")
     let at = parts.len()
     while at > 2 {
         at -= 1
         if !among(["nk", "ok", "qk"], dv.pycompat.lower(parts[at])) { continue }
-        return .Some(Pill { source, prefixes: [dv.pycompat.lower(parts[i]) for i in 0..at - 1], name: parts[at - 1].clone() })
+        let start = name_start(parts, at)
+        if at > 2 {
+            for first in 1..at {
+                if !declares(document, source, joined_parts(parts, first, at)) { continue }
+                start = first
+                break
+            }
+        }
+        return .Some(Instance { prefixes: [dv.pycompat.lower(parts[i]) for i in 0..start], name: joined_parts(parts, start, at) })
     }
+    .None
+}
+
+priv fn placed_name(document: dv.service_migration.SourceAst, source: str, reference: str) -> str {
+    let tail = if split_last(reference, "].[") is .Some(parts) { parts.1.clone() } else { reference.clone() }
+    if instance_of(document, source, dv.pycompat.strip_brackets(tail)) is .Some(found) { return found.name.clone() }
+    logical_field_name(reference)
+}
+
+priv fn pill_of(document: dv.service_migration.SourceAst, reference: str) -> Option<Pill> {
+    if !reference.starts_with("[") || !reference.ends_with("]") || reference.len() < 2 { return .None }
+    let (source, column) = split_first(reference[1..reference.len() - 1].clone(), "].[")?
+    if instance_of(document, source, column) is .Some(found) { return .Some(Pill { source, prefixes: found.prefixes.clone(), name: found.name.clone() }) }
     .Some(Pill { source, prefixes: [], name: column })
 }
 

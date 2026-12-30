@@ -13,9 +13,8 @@ import {
   RUNTIME_RESULTS_SCHEMA_VERSION,
   SUPPORTED_VISUAL_KINDS,
 } from './types';
-import { parseCustomVisualSpec } from '../visuals/custom/spec';
-import type { CustomVisualSpec } from '../visuals/custom/spec';
 import { fieldLabel } from '../visuals/base/title';
+import { isObject } from '../interactions/slicerDefaults';
 
 const SUPPORTED: ReadonlySet<string> = new Set(SUPPORTED_VISUAL_KINDS);
 
@@ -23,15 +22,6 @@ const EMPTY_RESULTS: RuntimeResults = {
   schema_version: RUNTIME_RESULTS_SCHEMA_VERSION,
   visuals: {},
 };
-
-function safeParseCustomSpec(payload: unknown): CustomVisualSpec | undefined {
-  if (payload === undefined || payload === null) {return undefined;}
-  try {
-    return parseCustomVisualSpec(payload);
-  } catch {
-    return undefined;
-  }
-}
 
 export class RenderPlanInterpreter {
   private readonly results: RuntimeResults;
@@ -49,15 +39,23 @@ export class RenderPlanInterpreter {
       );
     }
     const labelled = plan.metadata?.origin === 'power_bi';
-    return plan.visuals.map((spec) => this.interpretVisual(labelled ? { ...spec, role_labels: { ...qualifiedLabels(spec), ...spec.role_labels } } : spec));
+    const source = plan.metadata?.source;
+    const tableau = plan.metadata?.origin === 'tableau'
+      || (isObject(source) && 'origin' in source && source.origin === 'tableau');
+    return plan.visuals.map((spec) => this.interpretVisual(labelled ? { ...spec, role_labels: { ...qualifiedLabels(spec), ...spec.role_labels } } : spec, tableau));
   }
 
-  private interpretVisual(spec: VisualSpec): InterpretedVisual {
-    const name = (spec.name ?? '').trim();
+  private interpretVisual(spec: VisualSpec, tableau = false): InterpretedVisual {
+    const { name } = spec;
     const { 'shape': figure, image, map_style, title: rawTitle, ...rest } = spec;
+    const picked = pickRenderProperties(spec.properties);
+    const hasLabel = Object.keys(spec.data_roles ?? {}).some((role) => /^label(?:_\d+)?$/.test(role));
+    const properties = tableau && !hasLabel && picked?.show_data_labels === undefined
+      ? { ...picked, show_data_labels: false }
+      : picked;
     return {
       ...rest,
-      custom_spec: safeParseCustomSpec(spec.custom_spec),
+      custom_spec: spec.custom_spec ?? undefined,
       forecast: spec.forecast ?? undefined,
       format_string: spec.format_string ?? undefined,
       geometry: { ...spec.geometry },
@@ -65,8 +63,9 @@ export class RenderPlanInterpreter {
       ...(figure && { figure }),
       ...(map_style && { map_style }),
       name,
-      properties: pickRenderProperties(spec.properties),
+      properties,
       roles: RenderPlanInterpreter.resolveRoles(spec, this.results.visuals[name] ?? {}),
+      ...(this.results.row_limited?.includes(name) && { row_limited: true }),
       supported: SUPPORTED.has(spec.kind),
       title: rawTitle || titleFromName(name),
     };
@@ -95,7 +94,7 @@ function qualifiedLabels(spec: VisualSpec): Record<string, string> {
 
 const DECIMAL = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
-function decimalNumbers(data: InterpretedRole['data']): InterpretedRole['data'] {
+export function decimalNumbers(data: InterpretedRole['data']): InterpretedRole['data'] {
   if (!Array.isArray(data)) {return DECIMAL.test(String(data)) ? Number(data) : data;}
   return data.every((value) => value === null || DECIMAL.test(String(value)))
     ? data.map((value) => (value === null ? null : Number(value))) : data;

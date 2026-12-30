@@ -18,6 +18,17 @@ use crate::bookmarks::validation::{
 
 pub type ClockFn = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
+const ROW_SECURITY_SAFE_STATE_KEYS: [&str; 2] = ["schema_version", "target_page_id"];
+
+fn redact_state_for_row_security(state: Map<String, Value>) -> Map<String, Value> {
+    state
+        .into_iter()
+        .filter(|(key, value)| {
+            ROW_SECURITY_SAFE_STATE_KEYS.contains(&key.as_str()) && value.is_string()
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct BookmarkCreateRequest {
     pub name: String,
@@ -107,6 +118,12 @@ impl BookmarkService {
 
     fn to_view(record: BookmarkRecord, principal: &Principal) -> BookmarkView {
         let is_owner = record.owner_principal_id == principal.id;
+        let values_withheld = !is_owner && record.version_has_row_security.unwrap_or(true);
+        let state = if values_withheld {
+            redact_state_for_row_security(record.state)
+        } else {
+            record.state
+        };
         BookmarkView {
             id: record.id,
             version_id: record.version_id,
@@ -121,7 +138,8 @@ impl BookmarkService {
             } else {
                 Vec::new()
             },
-            state: record.state,
+            state,
+            values_withheld,
             created_at: record.created_at,
             updated_at: record.updated_at,
         }

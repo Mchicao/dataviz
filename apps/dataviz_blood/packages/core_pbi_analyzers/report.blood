@@ -12,13 +12,71 @@ priv struct Group {
     parent: str
 }
 
-priv fn text_box_title(single: std.json.Value) -> Option<str> {
+struct TextRun {
+    source: std.json.Value
+    words: str
+}
+
+struct TextLine {
+    paragraph: std.json.Value
+    runs: Vec<TextRun>
+}
+
+struct TextBox {
+    lines: Vec<TextLine>
+    has_calculated_values: bool
+}
+
+fn clean_run_text(raw: str) -> str { raw.replace("\u{feff}", "") }
+
+fn text_box(single: std.json.Value) -> Option<TextBox> {
     let paragraphs = list(along(head(along(single, ["objects", "general"])), ["properties", "paragraphs"]))?
-    let title = ""
+    let lines: Vec<TextLine> = []
+    let has_calculated_values = false
+    let has_text = false
     for paragraph in paragraphs {
+        let source = list(at(paragraph, "textRuns"))?
+        let runs: Vec<TextRun> = []
+        let has_conditional = false
+        let has_visible = false
+        for run in source {
+            if at(run, "value").as_str() is .Some(raw) {
+                let part = clean_run_text(raw)
+                let visible = !part.trim().is_empty()
+                if visible {
+                    has_text = true
+                    has_visible = true
+                }
+                runs.push(TextRun { source: run.clone(), words: part })
+            } else if along(run, ["value", "propertyIdentifier"]).is_object() {
+                has_calculated_values = true
+                has_visible = true
+                runs.push(TextRun { source: run.clone(), words: "…" })
+            } else if at(run, "cases").is_array() {
+                has_calculated_values = true
+                has_conditional = true
+            } else {
+                return .None
+            }
+        }
+        if !has_conditional || has_visible { lines.push(TextLine { paragraph: paragraph.clone(), runs }) }
+    }
+    if has_calculated_values && !has_text { return .None }
+    if has_calculated_values && literal(at(title_properties(single), "show")) == .Some("true")
+        && title_text(single) is .Some(title) {
+        let headed: Vec<TextLine> = [TextLine { paragraph: .Null, runs: [TextRun { source: .Null, words: title.clone() }] }]
+        for line in lines { headed.push(line.clone()) }
+        lines = headed
+    }
+    .Some(TextBox { lines, has_calculated_values })
+}
+
+fn text_box_title(single: std.json.Value) -> Option<str> {
+    let title = ""
+    for line in text_box(single)?.lines {
         if !title.is_empty() { title.push("\n") }
-        for run in list(at(paragraph, "textRuns"))? {
-            let part = at(run, "value").as_str()?
+        for run in line.runs {
+            let part = run.words
             if title.len() + part.len() > 4096 || part.contains("\0") { return .None }
             title.push(part)
         }
@@ -43,6 +101,10 @@ priv fn only_property(fields: Vec<Binding>, role: str) -> Option<str> {
     for binding in fields {
         if binding.role != role { continue }
         if out.is_some() { return .None }
+        if binding.display_name is .Some(name) {
+            out = .Some(name.clone())
+            continue
+        }
         out = .Some(if binding.field.kind == SHARE { "%GT ${binding.field.property}" } else { binding.field.property.clone() })
     }
     out
@@ -58,16 +120,21 @@ priv fn bound_chart_title(fields: Vec<Binding>) -> Option<str> {
 }
 
 priv fn title_properties(single: std.json.Value) -> std.json.Value {
-    at(head(along(single, ["vcObjects", "title"])), "properties")
+    let container = if has(single, "vcObjects") { "vcObjects" } else { "visualContainerObjects" }
+    at(head(along(single, [container, "title"])), "properties")
 }
 
-priv fn visual_title(single: std.json.Value, kind: str) -> Option<str> {
-    if (kind == "textbox" || kind == "aiNarratives") && text_box_title(single) is .Some(body) && !body.is_empty() { return .Some(body.clone()) }
-    if kind == "actionButton" { return button_text(single) }
-    if kind == "shape" || kind == "basicShape" { return .None }
+priv fn title_text(single: std.json.Value) -> Option<str> {
     let properties = title_properties(single)
     if literal(at(properties, "show")) == .Some("false") { return .None }
     .Some(unquoted(identifier(along(properties, ["text", "expr", "Literal", "Value"]))?)?.replace("''", "'"))
+}
+
+pub fn visual_title(single: std.json.Value, kind: str) -> Option<str> {
+    if (kind == "textbox" || kind == "aiNarratives") && text_box_title(single) is .Some(body) && !body.is_empty() { return .Some(body.clone()) }
+    if kind == "actionButton" { return button_text(single) }
+    if kind == "shape" || kind == "basicShape" { return .None }
+    title_text(single)
 }
 
 priv fn saved_selections(single: std.json.Value, kind: str) -> Vec<std.json.Value> {
@@ -94,21 +161,51 @@ priv fn geometry(source: std.json.Value, keys: [str]) -> std.json.Value fails { 
 
 priv fn styled_properties(kind: str) -> Vec<(str, str)> {
     if kind == "slicer" || kind.starts_with("ChicletSlicer") {
-        return [("data", "mode"), ("selection", "singleSelect"), ("selection", "strictSingleSelect"), ("general", "orientation")]
+        return [("header", "show"), ("data", "mode"), ("selection", "singleSelect"), ("selection", "strictSingleSelect"), ("general", "orientation")]
     }
     match kind {
         "scatterChart" => [("categoryLabels", "show")],
+        "tableEx" => [("total", "totals")],
+        "pivotTable" => [("subTotals", "rowSubtotals"), ("subTotals", "columnSubtotals"), ("subTotals", "perRowLevel"), ("subTotals", "perColumnLevel"), ("subTotals", "rowSubtotalsPosition"), ("subTotals", "rowSubtotalsPositionV2"), ("rowHeaders", "stepped"), ("general", "layout")],
         "lineStackedColumnComboChart" | "lineClusteredColumnComboChart" => [("valueAxis", "secShow"), ("valueAxis", "secStart"), ("valueAxis", "secEnd")],
         _ => [],
     }
 }
 
+priv fn line_styles(objects: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for entry in list_or_empty(at(objects, "lineStyles")) {
+        let shape = std.json.object()
+        let is_shaped = false
+        for name in ["lineChartType", "interpolationStep", "stepped"] {
+            if !has(at(entry, "properties"), name) { continue }
+            shape.push(name, at(at(entry, "properties"), name))
+            is_shaped = true
+        }
+        if is_shaped { out.push(record([("properties", shape.finish()), ("selector", at(entry, "selector"))])) }
+    }
+    out
+}
+
+priv fn own_entry(entries: std.json.Value, property: str) -> std.json.Value {
+    for entry in list_or_empty(entries) {
+        if at(entry, "selector") is .Null && has(at(entry, "properties"), property) { return entry.clone() }
+    }
+    head(entries)
+}
+
 priv fn style_literals(kind: str, objects: std.json.Value) -> std.json.Value {
     let out = std.json.object()
-    for item in styled_properties(kind) {
-        let value = along(at(head(at(objects, item.0)), "properties"), [item.1.clone(), "expr", "Literal", "Value"])
+    let properties = styled_properties(kind)
+    if kind.ends_with("Chart") {
+        for name in ["valueAxis", "categoryAxis"] { properties.push((name.clone(), "invertAxis")) }
+    }
+    for item in properties {
+        let value = along(at(own_entry(at(objects, item.0), item.1), "properties"), [item.1.clone(), "expr", "Literal", "Value"])
         if value.as_str() is .Some(source) && source.len() <= 64 { out.push("${item.0}.${item.1}", value.clone()) }
     }
+    let lines = line_styles(objects)
+    if kind.ends_with("Chart") && !lines.is_empty() { out.push("lineStyles", array(lines)) }
     out.finish()
 }
 
@@ -214,12 +311,28 @@ priv fn report_visual(
     let is_group = at(config, "singleVisualGroup").is_object() && single.is_null()
     let kind = if is_group { "visualGroup" } else { required_label(at(single, "visualType"), "")? }
     let title = visual_title(single, kind)
-    let position = geometry(visual, ["x", "y", "width", "height", "z", "tabOrder"])?
+    let position = geometry(visual, ["x", "y", "width", "height", "z"])?
+    let order = at(visual, "tabOrder")
+    for layout in list_or_empty(at(config, "layouts")) {
+        if !is_number(at(layout, "id"), 0) { continue }
+        let desktop = at(layout, "position")
+        if has(desktop, "tabOrder") {
+            if !has(position, "z") { position = with_member(position, "z", if as_f64(order).is_some() { order.clone() } else { count(0) }) }
+            order = at(desktop, "tabOrder")
+        }
+        break
+    }
+    if as_f64(order).is_some() { position = with_member(position, "tabOrder", order) }
     if (kind == "shape" || kind == "basicShape") && at(single, "objects").is_object() {
         position = with_member(position, "visual", record([("objects", at(single, "objects"))]))
     }
     let style = style_literals(kind, at(single, "objects"))
+    text_style(single, mut style)
     if style.len() > 0 { position = with_member(position, "pbix_style", style) }
+    if visual_payload(config) is .Some(bg) {
+        position = with_member(position, "pbix_background", bg)
+    }
+    if native_format(single) is .Some(format) { position = with_member(position, "pbix_format", format) }
     let lower = std.text.ascii_lower_str(kind)
     if lower.starts_with("deneb") || lower.starts_with("betadeneb") {
         let spec = along(head(along(single, ["objects", "vega"])), ["properties", "jsonSpec", "expr", "Literal", "Value"])
@@ -311,7 +424,7 @@ priv fn report_page(page: std.json.Value, id: str, mut ids: std.BTreeSet<str>, r
         tag: "page",
         name: required_label(at(page, "displayName"), id)?,
         attributes,
-        raw: page_interactions(page),
+        raw: page_payload(page),
         children,
     })
 }
@@ -319,6 +432,7 @@ priv fn report_page(page: std.json.Value, id: str, mut ids: std.BTreeSet<str>, r
 priv fn project_report(payload: std.json.Value) -> std.json.Value fails { Failure } {
     let data = layout_json(required_text(at(payload, "layout_json"))?)?
     let sections = required_list(at(data, "sections"))?
+    sections.sort_by_key { page => as_i64(at(page, "ordinal")) ?? 0 }
     if sections.is_empty() { fail invalid() }
     let report = report_context(data, sections)
     let page_ids: std.BTreeSet<str> = std.BTreeSet.new<str>()

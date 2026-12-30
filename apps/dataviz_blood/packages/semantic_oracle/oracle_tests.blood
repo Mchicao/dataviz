@@ -39,12 +39,32 @@ test "TMDL capture is literal and respects candidate order and whitespace" {
     assert read_dax("A.+", files, [1, 0])? == Option.Some("1 + 2")
     assert read_dax("A.+", files, [0, 1])? == Option.Some("7")
     assert read_dax("A", files, [0, 1])?.is_none()
-    assert squeeze(" \u{2003}1\t +\u{1f} 2") == "1+2"
+    assert canonical_dax(" \u{2003}1\t +\u{1f} 2") == "1+2"
+}
+
+test "the whole measure expression is captured" {
+    let plain = "table T\n\tmeasure M =\n\t\t\tVAR x = 1\n\t\t\tRETURN x + 2\n\t\tformatString: 0\n\n\tmeasure N = 5\n"
+    let fenced = "table T\n\tmeasure 'M' = ```\n\t\tVAR x = 1\n\t\tRETURN x + 2\n\t\t```\n\t\tformatString: 0\n"
+    for content in [plain, fenced] {
+        let found = read_dax("M", [content.clone()], [0])? ?? ""
+        assert canonical_dax(found) == "VAR x=1 RETURN x+2"
+    }
+    assert read_dax("M", ["\tmeasure M = ```\n\t\t1\n"], [0])?.is_none()
+    assert read_dax("M", ["\tmeasure M =\n\tmeasure N = 5\n"], [0])?.is_none()
+}
+
+test "only meaningless spacing is ignored" {
+    for pair in [("SUM ( T[Net Sales] )", "SUM(T[Net Sales])"), ("1 + 2 // note", "1+2"), ("1 /* a */ + 2", "1 + 2")] {
+        assert canonical_dax(pair.0) == canonical_dax(pair.1)
+    }
+    for pair in [("\"New York\"", "\"NewYork\""), ("T[Net Sales]", "T[NetSales]"), ("'My T'[a]", "'MyT'[a]"), ("NOT a", "NOTa"), ("\"a//b\"", "\"a//c\""), ("1 - -2", "1 --2")] {
+        assert canonical_dax(pair.0) != canonical_dax(pair.1)
+    }
 }
 
 test "report validates table positions and matches coverage contexts" {
     let source = r#"{"schemaVersion":3,"measures":[{"name":"M","expected":2,"csv":"m.csv","expectedDax":"1+1","contexts":[{"filters":[1],"groupBy":["K"]}]}],"visuals":[{"name":"V","calculatedMeasures":["M"],"filters":["C"],"groupings":["C"]}]}"#
-    let manifest = r#"[{"name":"M","status":"unsupported"},{"name":"M","status":"supported","function":"f","table":"T"}]"#
+    let manifest = r#"[{"name":"M","status":"supported","function":"f","table":"T"}]"#
     let plan = build_plan(source, .Some(manifest))?
     let execution = std.json.Value.parse(r#"{"errors":[],"contexts":[{"name":"C","errors":[]}]}"#)?
     let ok = report(plan, ["measure M = 1 + 1"], [execution.clone()], [std.json.Value.parse("[0]")?], "o", "m")?
@@ -57,4 +77,34 @@ test "report validates table positions and matches coverage contexts" {
     assert (try report(plan, [], [execution.clone()], [positions], "o", "m")) is .Err(.Reject("bad_table_candidates"))
     assert (try report(plan, [], [], [], "o", "m")) is .Err(.Reject("report_shape"))
     assert (try report(plan, [], [std.json.Value.Null], [std.json.Value.List(std.buf.new<std.json.Value>())], "o", "m")) is .Err(.Reject("execution_mismatch"))
+}
+
+priv const SUPPORTED: str = "{\"name\":\"M\",\"status\":\"supported\",\"function\":\"f\",\"table\":\"T\"}"
+
+priv fn reported(source: str, manifest: str, executions: Vec<str>) -> str fails { Failure } {
+    let values: Vec<std.json.Value> = []
+    for execution in executions { values.push(document(execution, "bad_execution")?) }
+    (report(build_plan(source, .Some(manifest.clone()))?, [], values, [], "o", "m")?).encode()
+}
+
+test "a failed context is not hidden and names must agree" {
+    let start = "{\"schemaVersion\":3,\"visuals\":[{\"name\":\"V\",\"filters\":[\"C\"]}],\"measures\":[{\"name\":\"M\",\"expected\":1,\"csv\":\"c\",\"contexts\":["
+    let context = "{\"name\":\"C\",\"filters\":[1]}"
+    let twice = reported("$start$context,$context]}]}", "[$SUPPORTED]", ["{\"errors\":[],\"contexts\":[{\"name\":\"C\",\"errors\":[\"bad\"]},{\"name\":\"C\",\"errors\":[]}]}"])?
+    assert twice.contains("\"filters\":{\"covered\":false")
+    let other = try reported("$start$context]}]}", "[$SUPPORTED]", ["{\"errors\":[],\"contexts\":[{\"name\":\"D\",\"errors\":[]}]}"])
+    assert other is .Err(.Reject("bad_execution_context"))
+}
+
+test "repeated measures, manifest entries and labels stay visible" {
+    let measure = "{\"name\":\"M\",\"expected\":1,\"csv\":\"c\"}"
+    let clean = "{\"errors\":[],\"contexts\":[]}"
+    let again = reported("{\"schemaVersion\":3,\"measures\":[$measure,$measure]}", "[$SUPPORTED]", ["{\"errors\":[\"bad\"],\"contexts\":[]}", clean.clone()])?
+    assert again.contains("\"success\":false")
+    assert again.contains("\"errors\":[\"bad\"]")
+    let doubled = reported("{\"schemaVersion\":3,\"measures\":[$measure]}", "[{\"name\":\"M\",\"status\":\"unsupported\"},$SUPPORTED]", [clean.clone()])?
+    assert doubled.contains("\"errors\":[\"medida duplicada en el manifiesto generado\"]")
+    let labelled = reported("{\"schemaVersion\":3,\"measures\":[$measure],\"visuals\":[{\"name\":\"V\",\"calculatedMeasures\":[\"Lost\"]},{\"name\":\"V\",\"calculatedMeasures\":[\"M\"]}]}", "[$SUPPORTED]", [clean.clone()])?
+    assert labelled.contains("\"V\":{\"worksheet\":\"V\",\"calculatedMeasures\":{\"covered\":false")
+    assert labelled.contains("\"V (2)\":{\"worksheet\":\"V\",\"calculatedMeasures\":{\"covered\":true")
 }

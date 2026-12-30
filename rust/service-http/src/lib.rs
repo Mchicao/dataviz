@@ -7,6 +7,7 @@ mod identity;
 mod insight;
 mod motion;
 mod observability;
+mod power_bi;
 mod query;
 mod router;
 mod services;

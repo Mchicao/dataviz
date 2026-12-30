@@ -1,0 +1,180 @@
+namespace dv.pbip_exporter
+
+priv const MAX_ROW_NODES: u64 = 16384
+
+priv fn node_count(expr: Expression) -> u64 {
+    let total: u64 = 1
+    for child in expr.children { total += node_count(child) }
+    total
+}
+
+priv fn is_row_level(expr: Expression) -> bool {
+    if has_text(["agg", "lod", "window", "modify", "measure_ref"], expr.kind) { return false }
+    for child in expr.children {
+        if !is_row_level(child) { return false }
+    }
+    true
+}
+
+priv fn row_value(metric: Metric) -> Option<Expression> {
+    let expr = metric.expression.clone()
+    if expr.kind != "agg" || expr.children.len() != 1 { return .None }
+    if !has_text(["sum", "avg", "min", "max", "median"], expr.name) || !is_row_level(expr.children[0]) { return .None }
+    .Some(with_entity(expr.children[0], metric.entity))
+}
+
+priv fn repeats_its_measure(expr: Expression, metrics: Vec<Metric>) -> bool {
+    if expr.children.len() != 1 || expr.children[0].kind != "measure_ref" { return false }
+    named_metric(metrics, expr.children[0].name) is .Some(metric) && metric.expression.name == expr.name
+}
+
+priv fn read_rows(expr: Expression, metrics: Vec<Metric>, is_in_row: bool, mut budget: u64) -> Expression fails { ExportError } {
+    if expr.kind == "agg" && repeats_its_measure(expr, metrics) { return expr.clone() }
+    let is_inside = expr.kind == "agg" || (is_in_row && !has_text(["lod", "window", "modify"], expr.kind))
+    if is_inside && expr.kind == "measure_ref" && named_metric(metrics, expr.name) is .Some(metric) && row_value(metric) is .Some(value) {
+        let size = node_count(value)
+        if size > budget { fail bounds("expression size budget exceeded") }
+        budget -= size
+        return value
+    }
+    let out = expr.clone()
+    let children: Vec<Expression> = []
+    for child in expr.children { children.push(read_rows(child, metrics, is_inside, mut budget)?) }
+    out.children = children
+    out
+}
+
+pub fn read_measure_rows(mut model: SemanticModel) fails { ExportError } {
+    let metrics = model.metrics.clone()
+    for i in 0..metrics.len() {
+        let budget = MAX_ROW_NODES
+        model.metrics[i].expression = read_rows(metrics[i].expression, metrics, false, mut budget)?
+    }
+    for owner in 0..model.entities.len() {
+        for place in 0..model.entities[owner].fields.len() {
+            if model.entities[owner].fields[place].expression.is_empty() { continue }
+            let read = model.entities[owner].fields[place].expression[0].clone()
+            let budget = MAX_ROW_NODES
+            model.entities[owner].fields[place].expression = [read_rows(read, metrics, true, mut budget)?]
+        }
+    }
+}
+
+priv fn aggregated_with(metric: Metric, function: str) -> Option<Metric> {
+    let current = metric.expression.clone()
+    let operand = current.clone()
+    if row_value(metric).is_some() {
+        operand = current.children[0].clone()
+        if operand.kind == "field_ref" || current.name == function { return .None }
+    } else if current.kind != "lod" || current.name != "include" {
+        return .None
+    }
+    let expr = current.clone()
+    expr.kind = "agg"
+    expr.name = function.clone()
+    expr.children = [operand]
+    let translated: Option<Translation> = try expression_to_dax(expr, metric.entity)
+    let .Some(found) = translated else { return .None }
+    if found.loss == "formula_blank" { return .None }
+    let out = metric.clone()
+    out.expression = expr
+    .Some(out)
+}
+
+priv fn Export.distinct_values(x: Export, source: str) -> Option<Metric> {
+    let name = source.clone()
+    let table = ""
+    let value = Expression { kind: "field_ref", name: source.clone() }
+    if x.metric_named(source) is .Some(metric) {
+        let body = metric.expression
+        if body.kind != "agg" || body.name == "count_distinct" || body.children.len() != 1 || !is_row_level(body.children[0]) { return .None }
+        table = metric.entity.clone()
+        value = body.children[0].clone()
+    } else {
+        if x.model.parameters.any(|known| known.name == source) { return .None }
+        let owners = x.owners(source)
+        if x.qualified_field(source) is .Some(found) {
+            owners = [found.0.clone()]
+            name = found.1.clone()
+        }
+        if owners.is_empty() { return .None }
+        table = owners[0].clone()
+        value.name = name.clone()
+        value.data_type = x.data_type(table, name)
+    }
+    if value.kind == "field_ref" {
+        if value.entity.is_empty() { value.entity = table.clone() }
+        value.name = x.surrogates.get_cloned(pair_key(value.entity, value.name)) ?? value.name.clone()
+    }
+    .Some(Metric {
+        name, expression: Expression { kind: "agg", name: "count_distinct", children: [value] }, entity: table,
+        data_type: "integer", format_string: "", hidden: false,
+    })
+}
+
+pub fn Export.bind_distinct_counts(mut x: Export, mut view: Presentation) {
+    let taken = x.taken_names()
+    let counted = std.BTreeMap.new<str, str>()
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            for b in 0..view.pages[p].visuals[v].bindings.len() {
+                let binding = view.pages[p].visuals[v].bindings[b].clone()
+                if (binding.aggregation ?? "") != "count_distinct" { continue }
+                let .Some(made) = x.distinct_values(binding.field_name) else { continue }
+                let shown = made.name.clone()
+                let value = made.expression.children[0].clone()
+                let key = pair_key(shown, "${value.kind} ${value.entity} ${value.name}")
+                let name = counted.get_cloned(key) ?? ""
+                if name.is_empty() {
+                    name = "$shown (count_distinct)"
+                    while !taken.claim(dv.pycompat.casefold(name)) { name = "${name}_" }
+                    made.name = name.clone()
+                    x.model.metrics.push(made)
+                    counted.insert(key, name.clone())
+                }
+                if binding.display_name.is_empty() { binding.display_name = shown }
+                binding.field_name = name
+                binding.aggregation = .None
+                view.pages[p].visuals[v].bindings[b] = binding
+            }
+        }
+    }
+}
+
+pub fn bind_aggregates(mut model: SemanticModel, mut view: Presentation) {
+    let taken = std.BTreeMap<str, bool>.new()
+    let written = std.BTreeMap<str, str>.new()
+    for entity in model.entities {
+        for field in entity.fields { let _ = taken.insert(dv.pycompat.casefold(field.name), true) }
+    }
+    for metric in model.metrics { let _ = taken.insert(dv.pycompat.casefold(metric.name), true) }
+    let known = model.metrics.clone()
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            for b in 0..view.pages[p].visuals[v].bindings.len() {
+                let binding = view.pages[p].visuals[v].bindings[b].clone()
+                let function = binding.aggregation ?? ""
+                if !has_text(["sum", "avg", "min", "max", "median", "count"], function) { continue }
+                let .Some(metric) = named_metric(known, binding.field_name) else { continue }
+                let key = pair_key(metric.name, function)
+                if written.get_cloned(key).is_none() {
+                    let name = ""
+                    if aggregated_with(metric, function) is .Some(made) {
+                        name = "${metric.name} ($function)"
+                        while taken.get_cloned(dv.pycompat.casefold(name)).is_some() { name = "${name}_" }
+                        let _ = taken.insert(dv.pycompat.casefold(name), true)
+                        made.name = name.clone()
+                        model.metrics.push(made)
+                    }
+                    let _ = written.insert(key.clone(), name)
+                }
+                let name = written.get_cloned(key) ?? ""
+                if name.is_empty() { continue }
+                if binding.display_name.is_empty() { binding.display_name = binding.field_name.clone() }
+                binding.field_name = name
+                binding.aggregation = .None
+                view.pages[p].visuals[v].bindings[b] = binding
+            }
+        }
+    }
+}

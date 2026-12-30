@@ -14,6 +14,16 @@ fn rejection(xml: &str) -> &'static str {
 }
 
 #[test]
+fn date_calculations_keep_the_workbook_locale() {
+    let doc = import(
+        "<workbook locale='en_GB'><datasources><datasource name='T'><column name='[Day]' datatype='date'><calculation class='tableau' formula='DATE([s])'/></column></datasource></datasources></workbook>",
+    );
+    let attrs = &doc["root"]["children"][0]["children"][0]["attributes"];
+    assert_eq!(attrs["workbook_locale"], "en_GB");
+    assert_eq!(attrs["formula"], "DATE([s])");
+}
+
+#[test]
 fn original_package_identity_and_hash_are_not_recomputed() {
     let doc = import(
         "<workbook version='18.1'><future enabled='true'>original<x/>tail</future></workbook>",
@@ -270,6 +280,18 @@ fn descend<'a>(node: &'a Value, name: &str) -> Option<&'a Value> {
 }
 
 #[test]
+fn uncertain_clock_parts_keep_the_original_pill() {
+    let doc = import("<workbook><datasources><datasource name='ds'>
+        <column name='[Stamp]' datatype='datetime'/><column name='[Stamp (hour)]' datatype='integer'/>
+        <column name='[Day]' datatype='date'/></datasource></datasources><worksheets>
+        <worksheet name='Clock'><table><view/><rows>([ds].[hr:Stamp:ok] / [ds].[mi:Day:ok])</rows>
+        <cols>[ds].[tsc:Stamp:qk]</cols></table></worksheet></worksheets></workbook>");
+    let attrs = &descend(&doc["root"], "Clock").unwrap()["attributes"];
+    assert_eq!(attrs["rows"], json!(["hr:Stamp:ok", "mi:Day:ok"]));
+    assert_eq!(attrs["columns"], json!(["tsc:Stamp:qk"]));
+}
+
+#[test]
 fn saved_filters_dates_and_tabs_survive_the_import() {
     let doc = import(
         "<workbook>
@@ -522,6 +544,21 @@ fn dashboard_buttons_name_the_sheet_they_open() {
         descend(&doc["root"], "[A1]").unwrap()["attributes"]["navigation_targets"],
         json!(["Detail"])
     );
+}
+
+#[test]
+fn auto_clear_is_optional() {
+    for (attribute, expected) in [
+        ("", None),
+        ("auto-clear='true'", Some(true)),
+        ("auto-clear='false'", Some(false)),
+    ] {
+        let doc = import(&format!(
+            "<workbook><actions><action name='[A1]'><activation type='on-select' {attribute}/></action></actions></workbook>"
+        ));
+        let attrs = &doc["root"]["children"][0]["attributes"];
+        assert_eq!(attrs.get("auto_clear"), expected.map(Value::Bool).as_ref());
+    }
 }
 
 #[test]
@@ -806,6 +843,70 @@ fn sheet_titles_drop_run_markers_and_name_their_sheet_and_page() {
 }
 
 #[test]
+fn worksheets_keep_their_reference_lines() {
+    let line = |attributes: &str, value: &str| {
+        format!(
+            "<reference-line axis-column='[ds].[sum:Sales:qk]' {attributes} value-column='{value}'/>"
+        )
+    };
+    let sales = "[ds].[sum:Sales:qk]";
+    let band = "<reference-line axis-column='[ds].[sum:Sales:qk]' formula='average' scope='per-cell' value-column='[ds].[sum:Goal:qk]'><reference-line-value/></reference-line>";
+    let sheet = sheet_attributes(&format!(
+        "<style><style-rule element='refline'><format attr='stroke-color' value='#112233'/><format attr='line-pattern-only' id='a' value='dotted'/>\
+         <format attr='line-visibility' id='b' value='off'/><format attr='stroke-color' id='c' value='#00000000'/></style-rule></style>\
+         <panes><pane>{}{}{}{}{}{}{band}</pane></panes>",
+        line(
+            "formula='average' id='a' label='Avg: &lt;Value&gt;' label-type='custom' scope='per-table'",
+            sales
+        ),
+        line(
+            "formula='constant' id='b' label-type='automatic' paired-id='c' scope='per-pane' value='975.0'",
+            sales
+        ),
+        line(
+            "formula='constant' id='c' label-type='none' scope='per-pane' value='#2016-12-15#'",
+            sales
+        ),
+        line(
+            "formula='median' label-type='automatic' scope='per-cell'",
+            "[Parameters].[Parameter 1]"
+        ),
+        line(
+            "formula='total' label-type='value' scope='per-table'",
+            "[ds].[sum:Goal:qk]"
+        ),
+        line(
+            "boxplot-whisker-type='standard' formula='quantiles' scope='per-cell'",
+            sales
+        ),
+    ));
+    let sales = "sum:Sales:qk";
+    let color = "#112233";
+    assert_eq!(
+        sheet["reference_lines"],
+        json!([
+            {"axis": sales, "value": sales, "formula": "average", "scope": "table", "label": "Avg: <Value>", "color": color, "style": "dotted"},
+            {"axis": sales, "value": sales, "formula": "constant", "constant": 975.0, "scope": "pane", "label": "<Value>", "color": color, "hidden": true, "paired": true},
+            {"axis": sales, "value": sales, "formula": "constant", "constant": "#2016-12-15#", "scope": "pane", "hidden": true},
+            {"axis": sales, "parameter": "[Parameter 1]", "formula": "median", "scope": "cell", "label": "<Computation>", "color": color},
+            {"axis": sales, "value": "sum:Goal:qk", "formula": "total", "scope": "table", "label": "<Value>", "color": color},
+            {"axis": sales, "value": sales, "scope": "cell", "band": true, "boxplot": true, "color": color},
+            {"axis": sales, "value": "sum:Goal:qk", "scope": "cell", "band": true, "color": color},
+        ])
+    );
+    assert_eq!(sheet["panes"]["layers"][0]["target"], "sum:Goal:qk");
+    let lined = sheet_attributes(&format!(
+        "<panes><pane>{}</pane></panes>",
+        line("formula='average' scope='per-table'", "[ds].[sum:Goal:qk]")
+    ));
+    assert!(lined.get("panes").is_none());
+    let many = "<reference-line formula='average'/>".repeat(70);
+    let many = sheet_attributes(&format!("<panes><pane>{many}</pane></panes>"));
+    let kept = many["reference_lines"].as_array().unwrap();
+    assert_eq!((kept.len(), &kept[64]), (65, &json!({})));
+}
+
+#[test]
 fn worksheets_keep_how_their_marks_are_layered() {
     let layered = sheet_attributes(
         "<style><style-rule element='axis'><encoding attr='space' fold='true' scope='rows'/></style-rule></style>\
@@ -957,6 +1058,11 @@ fn percents_of_the_total_and_row_counts_become_measures() {
                 "[Sales (sum share over Region)]",
                 "% of Total Revenue",
                 "SUM([Sales]) / {EXCLUDE [Region] : SUM([Sales])}"
+            ],
+            [
+                "[Sales (sum % of total along Region every Kind)]",
+                "% of Total Revenue",
+                "{ALONG [Region] EVERY [Kind] : SUM([Sales]) / TOTAL(SUM([Sales]))\n}"
             ]
         ])
     );
@@ -965,8 +1071,293 @@ fn percents_of_the_total_and_row_counts_become_measures() {
         sheet("Share")["panes"]["totals"],
         json!([{"pill": "pcto:sum:Sales:qk", "measure": "Sales (sum share over Region)"}])
     );
-    assert_eq!(sheet("Split")["panes"]["totals"], Value::Null);
+    assert_eq!(
+        sheet("Split")["panes"],
+        json!({"along": [{"pill": "pcto:sum:Sales:qk", "measure": "Sales (sum % of total along Region every Kind)"}]})
+    );
     assert_eq!(sheet("Count")["columns"], json!(["usr:Orders_1:qk"]));
+    let filter = "<filter class='quantitative' column='[ds].[pcto:sum:Sales:qk]' included-values='in-range'><min>0.1</min></filter></view><rows>[ds].[none:Region:nk]</rows><cols>[ds].[pcto:sum:Sales:qk]</cols>";
+    let plain = "</view><rows>[ds].[none:Region:nk]</rows><cols>[ds].[pcto:sum:Sales:qk]</cols>";
+    let doc = import(&SHARES.replacen(plain, filter, 1));
+    let panes = &descend(&doc["root"], "Share").unwrap()["attributes"]["panes"];
+    assert_eq!(
+        panes["totals"][0]["measure"],
+        "Sales (sum share over Region)"
+    );
+    assert_eq!(
+        panes["along"],
+        json!([{"pill": "pcto:sum:Sales:qk", "measure": "Sales (sum % of total along Region)"}])
+    );
+}
+
+fn table_book(shelves: [&str; 3], instances: &str, more: &str) -> Value {
+    let [rows, columns, marks] = shelves;
+    import(&format!(
+        r#"<workbook><datasources><datasource name='ds'><column name='[Sales]' caption='Revenue' datatype='real' role='measure' type='quantitative'/><column name='[Region]' datatype='string' role='dimension' type='nominal'/><column name='[Kind]' datatype='string' role='dimension' type='nominal'/><column name='[Day]' caption='Order Date' datatype='date' role='dimension' type='ordinal'/><column name='[Calc]' caption='Named' datatype='real' role='measure' type='quantitative'><calculation class='tableau' formula='SUM([Sales])'/></column></datasource></datasources><worksheets><worksheet name='Table'><table><view><datasources><datasource name='ds'/></datasources><datasource-dependencies datasource='ds'>{instances}</datasource-dependencies></view>{more}<panes><pane><encodings>{marks}</encodings></pane></panes><rows>{rows}</rows><cols>{columns}</cols></table></worksheet></worksheets></workbook>"#
+    ))
+}
+
+fn instance(pill: &str, calculation: &str) -> String {
+    format!(
+        "<column-instance column='[Sales]' derivation='Sum' name='[{pill}]' pivot='key' type='quantitative'>{calculation}</column-instance>"
+    )
+}
+
+fn along_of(doc: &Value) -> Value {
+    descend(&doc["root"], "Table").unwrap()["attributes"]["panes"]["along"].clone()
+}
+
+const RUNNING: &str = "cum:sum:Sales:qk:3";
+const SHOWN: &str = "<text column='[ds].[cum:sum:Sales:qk:3]'/>";
+
+#[test]
+fn lines_address_existing_quarters_unless_the_domain_is_filled() {
+    let shelves = ["[ds].[none:Region:nk]", "[ds].[tqr:Day:qk]", SHOWN];
+    let calc = instance(
+        RUNNING,
+        "<table-calc aggregation='Sum' type='CumTotal' ordering-type='Rows'/>",
+    );
+    let doc = table_book(shelves, &calc, "");
+    assert_eq!(
+        formulas(&doc).as_array().unwrap().last().unwrap()[2],
+        "{ALONG [Day (quarter start)] : RUNNING_SUM(SUM([Sales]))\n}"
+    );
+    let filled = "<show-full-range><column>[ds].[Day]</column></show-full-range>";
+    assert_eq!(
+        along_of(&table_book(shelves, &calc, filled))[0]["reason"],
+        "dates"
+    );
+}
+
+#[test]
+fn quick_table_calculations_become_measures_with_their_own_formula() {
+    let previous = "LOOKUP(ZN(SUM([Sales])), -1)";
+    let change = format!("ZN(SUM([Sales])) - {previous}");
+    for (attributes, body, label, caption) in [
+        (
+            "aggregation='Sum' type='CumTotal'/>",
+            "RUNNING_SUM(SUM([Sales]))".to_owned(),
+            "running sum",
+            "Running total of Revenue",
+        ),
+        (
+            "diff-options='Relative' type='Difference'><address><value>-1</value></address></table-calc>",
+            change.clone(),
+            "difference -1",
+            "Difference in Revenue",
+        ),
+        (
+            "diff-options='Relative' type='PctDiff'><address><value>-1</value></address></table-calc>",
+            format!("({change}) / ABS({previous})"),
+            "% difference -1",
+            "% Difference in Revenue",
+        ),
+        (
+            "rank-options='Unique,Descending' type='Rank'/>",
+            "RANK_UNIQUE(SUM([Sales]), 'desc')".to_owned(),
+            "unique rank desc",
+            "Rank of Revenue",
+        ),
+        (
+            "aggregation='Avg' from='-2' to='0' type='WindowTotal' window-options='IncludeCurrent'/>",
+            "WINDOW_AVG(SUM([Sales]), -2, 0)".to_owned(),
+            "window avg -2 to 0",
+            "Moving calculation of Revenue",
+        ),
+    ] {
+        let prefix = match label {
+            "running sum" => "cum",
+            "difference -1" => "diff",
+            "% difference -1" => "pcdf",
+            "unique rank desc" => "rank",
+            _ => "win",
+        };
+        let pill = format!("{prefix}:sum:Sales:qk:3");
+        let doc = table_book(
+            [
+                "[ds].[none:Region:nk]",
+                "",
+                &format!("<text column='[ds].[{pill}]'/>"),
+            ],
+            &instance(
+                &pill,
+                &format!("<table-calc ordering-type='Columns' {attributes}"),
+            ),
+            "",
+        );
+        let name = format!("Sales (sum {label} along Region)");
+        assert_eq!(along_of(&doc), json!([{"pill": pill, "measure": name}]));
+        assert_eq!(
+            formulas(&doc)[1],
+            json!([
+                format!("[{name}]"),
+                caption,
+                format!("{{ALONG [Region] : {body}\n}}")
+            ])
+        );
+    }
+}
+
+#[test]
+fn a_table_calculation_runs_along_the_dimensions_it_addresses() {
+    let (region, kind) = ("[ds].[none:Region:nk]", "[ds].[none:Kind:nk]");
+    let both = format!("({region} / {kind})");
+    let color = format!("<color column='{kind}'/>{SHOWN}");
+    for (shelves, ordering, scope) in [
+        (
+            [both.as_str(), "", SHOWN],
+            "ordering-type='Columns'/>",
+            "[Region], [Kind]",
+        ),
+        (
+            [both.as_str(), "", SHOWN],
+            "ordering-type='ColumnInPane'/>",
+            "[Kind]",
+        ),
+        (
+            [region, kind, SHOWN],
+            "ordering-type='Rows'/>",
+            "[Kind] EVERY [Region]",
+        ),
+        (
+            [region, kind, SHOWN],
+            "ordering-field='[ds].[Region]' ordering-type='Field'/>",
+            "[Region] EVERY [Kind]",
+        ),
+        (
+            [region, "", color.as_str()],
+            "ordering-type='Rows'/>",
+            "[Kind]",
+        ),
+        (
+            [both.as_str(), "", SHOWN],
+            "ordering-type='Field'><order field='[ds].[none:Kind:nk]'/><order field='[ds].[none:Region:nk]'/></table-calc>",
+            "[Kind], [Region]",
+        ),
+        (
+            [both.as_str(), "", SHOWN],
+            "level-address='[ds].[none:Region:nk]' ordering-type='Field'><order field='[ds].[none:Region:nk]'/><order field='[ds].[none:Kind:nk]'/></table-calc>",
+            "[Region] EVERY [Kind]",
+        ),
+        (
+            ["", "([ds].[yr:Day:ok] / [ds].[qr:Day:ok])", SHOWN],
+            "ordering-field='[ds].[yr:Day:ok]' ordering-type='Field'/>",
+            "YEAR([Day])",
+        ),
+        (
+            ["", "([ds].[yr:Day:ok] / [ds].[qr:Day:ok])", SHOWN],
+            "ordering-field='[ds].[Day]' ordering-type='Field'/>",
+            "YEAR([Day]), [Day (quarter)]",
+        ),
+    ] {
+        let calculation = format!("<table-calc aggregation='Sum' type='CumTotal' {ordering}");
+        let doc = table_book(shelves, &instance(RUNNING, &calculation), "");
+        let found = formulas(&doc);
+        let found = found.as_array().unwrap().last().unwrap()[2].clone();
+        assert_eq!(
+            found,
+            format!("{{ALONG {scope} : RUNNING_SUM(SUM([Sales]))\n}}"),
+            "{ordering}"
+        );
+    }
+}
+
+#[test]
+fn a_calculated_field_keeps_its_table_functions_and_its_direction() {
+    let filtered = |formula: &str, filter: &str| {
+        let column = format!(
+            "<column name='[Calc]' caption='Named' datatype='real' role='measure' type='quantitative'><calculation class='tableau' formula='{formula}'/></column><column-instance column='[Calc]' derivation='User' name='[usr:Calc:qk]' pivot='key' type='quantitative'><table-calc ordering-type='Columns'/></column-instance>"
+        );
+        let shelves = [
+            "[ds].[none:Region:nk]",
+            "",
+            "<text column='[ds].[usr:Calc:qk]'/>",
+        ];
+        table_book(shelves, &column, filter)
+    };
+    let calculated = |formula: &str| filtered(formula, "");
+    let doc = calculated("SUM([Sales]) - LOOKUP(SUM([Sales]), -1)");
+    assert_eq!(
+        along_of(&doc),
+        json!([{"pill": "usr:Calc:qk", "measure": "Calc (table along Region)"}])
+    );
+    assert_eq!(
+        formulas(&doc)[1],
+        json!([
+            "[Calc (table along Region)]",
+            "Named",
+            "{ALONG [Region] : SUM([Sales]) - LOOKUP(SUM([Sales]), -1)\n}"
+        ])
+    );
+    assert_eq!(
+        along_of(&calculated("WINDOW_SUM(SUM([Sales]))")),
+        Value::Null
+    );
+    let filter = "<filter class='quantitative' column='[ds].[usr:Calc:qk]' included-values='in-range'><min>5</min></filter>";
+    assert_eq!(
+        along_of(&filtered("WINDOW_SUM(SUM([Sales]))", filter)),
+        json!([{"pill": "usr:Calc:qk", "measure": "Calc (table along Region)"}])
+    );
+    assert_eq!(
+        formulas(&calculated("PREVIOUS_VALUE(0) + SUM([Sales])"))[1][2],
+        "{ALONG [Region] : IF RUNNING_COUNT(SUM([Sales])) = INDEX() THEN 0 + RUNNING_SUM(SUM([Sales])) END\n}"
+    );
+    assert_eq!(
+        formulas(&calculated("SUM([Sales]) * PREVIOUS_VALUE(1)"))[1][2],
+        "{ALONG [Region] : IF RUNNING_COUNT(SUM([Sales])) = INDEX() THEN 1 * RUNNING_PRODUCT(SUM([Sales])) END\n}"
+    );
+    for (formula, reason) in [
+        ("MAX(PREVIOUS_VALUE(0), SUM([Sales]))", "recursive"),
+        ("WINDOW_STDEV(SUM([Sales]))", "function"),
+    ] {
+        assert_eq!(
+            along_of(&calculated(formula)),
+            json!([{"pill": "usr:Calc:qk", "reason": reason}])
+        );
+    }
+}
+
+#[test]
+fn a_table_calculation_that_cannot_be_exact_keeps_its_reason() {
+    let region = "[ds].[none:Region:nk]";
+    let filled = "<show-full-range><column>[ds].[Day]</column></show-full-range>";
+    let names = "<text column='[ds].[Multiple Values]'/>";
+    let names = format!("{names}{SHOWN}");
+    for (shelves, ordering, more, reason) in [
+        (
+            [region, "", SHOWN],
+            "ordering-type='Rows'/>",
+            "",
+            "direction",
+        ),
+        (
+            [region, "[ds].[:Measure Names]", names.as_str()],
+            "ordering-type='Rows'/>",
+            "",
+            "names",
+        ),
+        (
+            [region, "", SHOWN],
+            "ordering-type='Columns'><sort direction='DESC'/></table-calc>",
+            "",
+            "sorted",
+        ),
+        (
+            ["[ds].[tqr:Day:ok]", "", SHOWN],
+            "ordering-type='Columns'/>",
+            filled,
+            "dates",
+        ),
+    ] {
+        let calculation = format!("<table-calc aggregation='Sum' type='CumTotal' {ordering}");
+        let doc = table_book(shelves, &instance(RUNNING, &calculation), more);
+        assert_eq!(
+            along_of(&doc),
+            json!([{"pill": RUNNING, "reason": reason}]),
+            "{ordering}"
+        );
+        assert!(!formulas(&doc).to_string().contains("ALONG"), "{ordering}");
+    }
 }
 
 #[test]
@@ -979,7 +1370,7 @@ fn only_used_tables_are_counted_and_related_tables_are_not_one_table() {
         json!(["[Orders_1]", "Count of Orders", "COUNT_ROWS()"])
     );
     assert_eq!(found[1][0], "[Sales (sum share over Region)]");
-    assert_eq!(found.as_array().unwrap().len(), 2);
+    assert_eq!(found.as_array().unwrap().len(), 3);
 }
 
 #[test]
@@ -1020,7 +1411,7 @@ fn data_sources_name_the_extract_they_use_and_the_columns_it_records() {
 #[test]
 fn sets_with_fixed_members_can_be_shown_as_in_or_out() {
     let doc = import(
-        r#"<workbook><datasources><datasource name='ds'><column name='[Region]' datatype='string' role='dimension'/><group name='[Listed]' caption='Listed set'><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;O&apos;Neil \&quot;A\&quot;&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='%null%'/></groupfilter></group><group name='[Empty]' caption='Empty set'><groupfilter function='empty-level' member='[none:Region:nk]'/></group><group name='[Others]' caption='Others set'><groupfilter function='except'><groupfilter function='level-members' level='[none:Region:nk]'/><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;East&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;West&quot;'/></groupfilter></groupfilter></group><group name='[Unused]' caption='Unused set'><groupfilter function='member' level='[none:Region:nk]' member='&quot;East&quot;'/></group><group name='[Dated]' caption='Dated set'><groupfilter function='member' level='[yr:Day:ok]' member='2020'/></group><group name='[Large]' caption='Large set'><groupfilter function='filter' expression='SUM([n]) &gt; [Parameters].[limit]'><groupfilter function='level-members' level='[none:Region:nk]'/></groupfilter></group></datasource></datasources><worksheets><worksheet name='W'><table><view><datasources><datasource name='ds'/></datasources><filter class='categorical' column='[ds].[io:Listed:nk]'><groupfilter function='member' level='[io:Listed:nk]' member='true'/></filter></view><panes><pane><encodings><color column='[ds].[io:Empty:nk]'/><shape column='[ds].[io:Large:nk]'/><lod column='[ds].[io:Dated:nk]'/></encodings></pane></panes><rows>[ds].[io:Others:nk]</rows></table></worksheet></worksheets></workbook>"#,
+        r#"<workbook><datasources><datasource name='ds'><column name='[Region]' datatype='string' role='dimension'/><group name='[Listed]' caption='Listed set'><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;O&apos;Neil \&quot;A\&quot;&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='%null%'/></groupfilter></group><group name='[Empty]' caption='Empty set'><groupfilter function='empty-level' member='[none:Region:nk]'/></group><group name='[Others]' caption='Others set'><groupfilter function='except'><groupfilter function='level-members' level='[none:Region:nk]'/><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;East&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;West&quot;'/></groupfilter></groupfilter></group><group name='[All]' caption='All set'><groupfilter function='level-members' level='[none:Region:nk]'/></group><group name='[Unused]' caption='Unused set'><groupfilter function='member' level='[none:Region:nk]' member='&quot;East&quot;'/></group><group name='[Dated]' caption='Dated set'><groupfilter function='member' level='[yr:Day:ok]' member='2020'/></group><group name='[Large]' caption='Large set'><groupfilter function='filter' expression='SUM([n]) &gt; [Parameters].[limit]'><groupfilter function='level-members' level='[none:Region:nk]'/></groupfilter></group></datasource></datasources><worksheets><worksheet name='W'><table><view><datasources><datasource name='ds'/></datasources><filter class='categorical' column='[ds].[io:Listed:nk]'><groupfilter function='member' level='[io:Listed:nk]' member='true'/></filter></view><panes><pane><encodings><color column='[ds].[io:Empty:nk]'/><shape column='[ds].[io:Large:nk]'/><lod column='[ds].[io:Dated:nk]'/><size column='[ds].[io:All:nk]'/></encodings></pane></panes><rows>[ds].[io:Others:nk]</rows></table></worksheet></worksheets></workbook>"#,
     );
     let source = &doc["root"]["children"][0]["children"];
     let named = |name: &str| {
@@ -1030,7 +1421,7 @@ fn sets_with_fixed_members_can_be_shown_as_in_or_out() {
             .iter()
             .find(|column| column["name"] == name)
     };
-    for name in ["Listed", "Empty", "Others"] {
+    for name in ["Listed", "Empty", "Others", "All"] {
         let set = named(&format!("[{name}]")).unwrap();
         assert_eq!(
             (&set["kind"], &set["origin_tag"]),
@@ -1058,10 +1449,411 @@ fn sets_with_fixed_members_can_be_shown_as_in_or_out() {
         ("io:Listed (In/Out):nk", true),
         ("io:Empty (In/Out):nk", true),
         ("io:Others (In/Out):nk", true),
+        ("io:All (In/Out):nk", true),
         ("io:Large:nk", true),
         ("io:Large (In/Out):nk", false),
         ("io:Dated (In/Out):nk", false),
     ] {
         assert_eq!(sheet.contains(pill), is_kept, "{pill}");
+    }
+}
+
+#[test]
+fn filters_are_read_in_full_or_reported() {
+    let cases = [
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='level-members' level='[none:Region:nk]'/>",
+            json!([null, null, null]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='union'><groupfilter function='level-members' level='[none:Region:nk]'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/></groupfilter>",
+            json!([null, null, null]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='intersect'><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;B&quot;'/></groupfilter><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;B&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;C&quot;'/></groupfilter></groupfilter>",
+            json!(["eq", ["B"], null]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='intersection'><groupfilter function='except'><groupfilter function='level-members' level='[none:Region:nk]'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/></groupfilter><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;B&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;C&quot;'/></groupfilter></groupfilter>",
+            json!(["in", ["B", "C"], null]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='except'><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;B&quot;'/></groupfilter><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/></groupfilter>",
+            json!(["eq", ["B"], null]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='union'><groupfilter function='except'><groupfilter function='level-members' level='[none:Region:nk]'/><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;B&quot;'/></groupfilter></groupfilter><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/></groupfilter>",
+            json!(["ne", ["B"], null]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='intersect'><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;B&quot;'/></groupfilter>",
+            json!([null, null, "filters that keep no member are not applied"]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='range' from='&quot;A&quot;' level='[none:Region:nk]' to='&quot;M&quot;'/>",
+            json!([
+                null,
+                null,
+                "filters on a range of text values are not applied"
+            ]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;C&quot;'/><groupfilter function='range' from='&quot;A&quot;' level='[none:Region:nk]' to='&quot;B&quot;'/></groupfilter>",
+            json!([
+                null,
+                null,
+                "filters on a range of text values are not applied"
+            ]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='range' from='&quot;A&quot;' level='[none:Region:nk]' to='&quot;A&quot;'/>",
+            json!(["eq", ["A"], null]),
+        ),
+        (
+            "[ds].[none:Units:ok]",
+            "<groupfilter function='range' from='2' level='[none:Units:ok]' to='7'/>",
+            json!(["between", [2, 7], null]),
+        ),
+        (
+            "[ds].[yr:Day:ok]",
+            "<groupfilter function='range' from='2019' level='[yr:Day:ok]' to='2021'/>",
+            json!(["in", [2019, 2020, 2021], null]),
+        ),
+        (
+            "[ds].[yr:Day:ok]",
+            "<groupfilter function='except'><groupfilter function='level-members' level='[yr:Day:ok]'/><groupfilter function='range' from='2019' level='[yr:Day:ok]' to='2020'/></groupfilter>",
+            json!(["not_in", [2019, 2020], null]),
+        ),
+        (
+            "[ds].[tmn:Day:ok]",
+            "<groupfilter function='range' from='#2020-01-01#' level='[tmn:Day:ok]' to='#2020-03-01#'/>",
+            json!(["between", ["2020-01-01", "2020-03-01"], null]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='filter' expression='SUM([Sales]) &gt; 100'><groupfilter function='level-members' level='[none:Region:nk]'/></groupfilter>",
+            json!([
+                null,
+                null,
+                "filters that keep the members that meet a condition are not applied"
+            ]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='filter' expression='SUM([Sales]) &gt; 100'><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;B&quot;'/></groupfilter></groupfilter>",
+            json!([
+                null,
+                null,
+                "filters that combine lists, ranges and conditions in this way are not applied"
+            ]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='filter' expression='CONTAINS([Region], &quot;x&quot;)'><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/></groupfilter>",
+            json!([
+                null,
+                null,
+                "filters that combine lists, ranges and conditions in this way are not applied"
+            ]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='filter' expression='CONTAINS([Region], &quot;x&quot;)'><groupfilter function='level-members' level='[none:Region:nk]'/></groupfilter>",
+            json!(["contains", ["x"], null]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='end' count='5' end='top' units='records'><groupfilter function='order' direction='DESC' expression='SUM([Sales])'><groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/><groupfilter function='member' level='[none:Region:nk]' member='&quot;B&quot;'/></groupfilter></groupfilter></groupfilter>",
+            json!([
+                null,
+                null,
+                "filters that combine lists, ranges and conditions in this way are not applied"
+            ]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='end' count='5' end='top' units='records'><groupfilter function='order' direction='DESC' expression='SUM([Sales])'><groupfilter function='level-members' level='[none:Region:nk]'/></groupfilter></groupfilter>",
+            json!([null, null, "top_n execution pending"]),
+        ),
+        (
+            "[ds].[none:Region:nk]",
+            "<groupfilter function='union'><groupfilter function='member' level='[none:Region:nk]' member='&quot;A&quot;'/><groupfilter function='member' level='[none:City:nk]' member='&quot;x&quot;'/></groupfilter>",
+            json!([
+                null,
+                null,
+                "filters that combine lists, ranges and conditions in this way are not applied"
+            ]),
+        ),
+    ];
+    let read = |owner: &str, column: &str, groups: &str| {
+        let filter = format!("<filter class='categorical' column='{column}'>{groups}</filter>");
+        let doc = import(&match owner {
+            "datasource" => {
+                format!(
+                    "<workbook><datasources><datasource name='ds'>{filter}</datasource></datasources></workbook>"
+                )
+            }
+            _ => format!(
+                "<workbook><worksheets><worksheet name='W'>{filter}</worksheet></worksheets></workbook>"
+            ),
+        });
+        doc["root"]["children"][0]["children"][0]["attributes"].clone()
+    };
+    for (column, groups, expected) in cases {
+        let attrs = read("worksheet", column, groups);
+        assert_eq!(
+            json!([attrs["operator"], attrs["values"], attrs["manual_reason"]]),
+            expected,
+            "{groups}"
+        );
+        let is_ranked =
+            groups.contains("'end'") && attrs["manual_reason"] == "top_n execution pending";
+        assert_eq!(attrs["top_n"].is_object(), is_ranked, "{groups}");
+    }
+    let text = "<groupfilter function='range' from='&quot;A&quot;' to='&quot;M&quot;'/>";
+    let owned = read("datasource", "[Region]", text);
+    assert!(owned["operator"].is_null() && owned["manual_reason"].is_null());
+}
+
+#[test]
+fn ranges_without_limits_still_drop_empty_values() {
+    let doc = import(
+        "<workbook><datasources><datasource name='ds'><column name='[Sales]' datatype='real' role='measure'/></datasource></datasources><worksheets><worksheet name='W'><table><view><filter class='quantitative' column='[ds].[none:Sales:qk]' included-values='in-range'/><filter class='quantitative' column='[ds].[sum:Sales:qk]' included-values='in-range'/></view></table></worksheet></worksheets></workbook>",
+    );
+    let filters = &descend(&doc["root"], "W").unwrap()["children"];
+    assert_eq!(filters[0]["name"], "[ds].[none:Sales (not empty):nk]");
+    assert_eq!(filters[0]["attributes"]["values"], json!([true]));
+    assert_eq!(filters[1]["attributes"]["operator"], "is_not_null");
+}
+
+#[test]
+fn every_data_source_keeps_its_own_week_start() {
+    let source = |name: &str, options: &str| {
+        format!(
+            "<datasource name='{name}'>{options}<column name='[Day]' datatype='date'/></datasource>"
+        )
+    };
+    let doc = import(&format!(
+        "<workbook><datasources>{}{}{}</datasources><worksheets><worksheet name='W'><table><view/><rows>[a].[twk:Day:ok]</rows><cols/></table></worksheet></worksheets></workbook>",
+        source("a", "<date-options start-of-week='monday'/>"),
+        source("b", "<date-options start-of-week='Sunday'/>"),
+        source("c", "")
+    ));
+    for (name, declared, used) in [
+        ("a", json!("monday"), "monday"),
+        ("b", json!("sunday"), "sunday"),
+        ("c", Value::Null, "sunday"),
+    ] {
+        let source = descend(&doc["root"], name).unwrap();
+        assert_eq!(source["attributes"]["week_start"], declared);
+        assert_eq!(
+            descend(source, "[Day (week start)]").unwrap()["attributes"]["formula"],
+            format!("DATETRUNC('week', [Day], '{used}')")
+        );
+    }
+}
+
+const STYLED: &str = "<workbook><preferences><color-palette name='Brand' type='regular'><color>#abcdef</color><color>#123456</color></color-palette><color-palette type='regular'><color>#ffffff</color></color-palette></preferences><style><style-rule element='all'><format attr='font-family' value='Arial'/></style-rule></style><worksheets><worksheet name='W'><layout-options><title><formatted-text><run bold='true' fontalignment='1' fontcolor='#dc561b'>&lt;Sheet Name&gt;</run><run>&#10;</run><run>more</run></formatted-text></title></layout-options><table><view/><style><style-rule element='mark'><encoding attr='color' field='[ds].[none:Region:nk]' palette='Brand' type='palette'><map to='#ff0000'><bucket>&quot;East&quot;</bucket><bucket>%null%</bucket></map></encoding><encoding attr='color' field='[ds].[sum:Sales:qk]' type='interpolated'/></style-rule><style-rule element='axis'><format attr='display' class='0' field='[ds].[sum:Sales:qk]' scope='rows' value='false'/><format attr='title' class='0' field='[ds].[sum:Sales:qk]' scope='rows' value=''/></style-rule><style-rule element='worksheet'><format attr='font-size' value='14'/><format attr='font-size' scope='rows' value='9'/></style-rule></style><panes><pane y-axis-name='[ds].[sum:Sales:qk]'><style><style-rule element='mark'><format attr='mark-color' value='#59a14f'/></style-rule></style></pane></panes></table></worksheet><worksheet name='Plain'><table><view/></table></worksheet></worksheets><dashboards><dashboard name='D'><layout-options><title><formatted-text><run>&lt;Sheet Name&gt;</run></formatted-text></title></layout-options><zones><zone id='1' name='Root' type-v2='layout-basic'><zone id='2' name='Note' type-v2='text'><formatted-text><run fontsize='20'>Note</run></formatted-text><zone-style><format attr='border-color' value='#000000'/><format attr='border-style' value='solid'/><format attr='border-width' value='2'/><format attr='margin' value='4'/><format attr='margin-top' value='0'/><format attr='background-color' value='#dfedeb'/></zone-style></zone><zone id='3' name='Bare' type-v2='text'><zone-style><format attr='border-color' value='#000000'/><format attr='border-style' value='none'/><format attr='border-width' value='2'/></zone-style></zone><zone-style><format attr='background-color' value='#f0f0f0ff'/></zone-style></zone></zones></dashboard></dashboards></workbook>";
+
+#[test]
+fn styles_the_workbook_declares_reach_the_source() {
+    let doc = import(STYLED);
+    let root = &doc["root"];
+    assert_eq!(
+        root["attributes"]["palettes"],
+        json!([{"name": "Brand", "colors": ["#ABCDEF", "#123456"]}])
+    );
+    assert_eq!(
+        root["attributes"]["style"],
+        json!({"all": {"font_family": "Arial"}})
+    );
+    let sheet = &descend(root, "W").unwrap()["attributes"];
+    assert_eq!(
+        sheet["title_runs"],
+        json!([
+            {"bold": true, "color": "#DC561B", "align": "center", "text": "W"},
+            {"text": "\nmore"},
+        ])
+    );
+    assert_eq!(
+        sheet["style"],
+        json!({
+            "worksheet": {"font_size_pt": 14.0},
+            "axis": {"[ds].[sum:Sales:qk]": {"show": false, "title": ""}},
+            "color_encodings": [{
+                "field": "[ds].[none:Region:nk]",
+                "type": "palette",
+                "palette": "Brand",
+                "map": {"East": "#FF0000"},
+            }],
+            "pane_colors": {"[ds].[sum:Sales:qk]": "#59A14F"},
+        })
+    );
+    let dashboard = &descend(root, "D").unwrap()["attributes"];
+    assert_eq!(dashboard["title_runs"], json!([{"text": "D"}]));
+    assert_eq!(
+        dashboard["style"],
+        json!({"dashboard": {"background_color": "#F0F0F0"}})
+    );
+    let note = &descend(root, "Note").unwrap()["attributes"];
+    assert_eq!(
+        note["text_runs"],
+        json!([{"font_size_pt": 20.0, "text": "Note"}])
+    );
+    assert_eq!(
+        note["zone_style"],
+        json!({
+            "background_color": "#DFEDEB",
+            "border_width_px": 2.0,
+            "border_color": "#000000",
+            "margin": [0.0, 4.0, 4.0, 4.0],
+        })
+    );
+}
+
+const TURNED: &str = "<workbook><worksheets><worksheet name='W'><table><view/><style><style-rule element='axis'><encoding attr='space' class='0' field='[ds].[sum:Rank:qk]' field-type='quantitative' reverse='true' scope='rows' type='space'/><encoding attr='space' class='1' field='[ds].[sum:Rank:qk]' fold='true' reverse='true' scope='rows' type='space'/><encoding attr='space' class='0' field='[ds].[sum:Sales:qk]' reverse='false' scope='cols' type='space'/><encoding attr='space' class='0' field='[ds].[sum:Both:qk]' reverse='true' scope='cols' type='space'/><encoding attr='space' class='0' field='[ds].[sum:Both:qk]' reverse='true' scope='rows' type='space'/></style-rule><style-rule element='mark'><encoding attr='color' field='[ds].[sum:Sales:qk]' reverse='true' type='interpolated'/></style-rule></style><panes>PANES</panes></table></worksheet></worksheets></workbook>";
+
+#[test]
+fn reversed_axes_and_line_types_reach_the_source() {
+    let pane = |axis: &str, mark: &str, shape: &str| {
+        let shape = match shape {
+            "" => String::new(),
+            shape => format!("<format attr='line-interpolation' value='{shape}'/>"),
+        };
+        format!(
+            "<pane{axis}><mark class='{mark}'/><style><style-rule element='mark'>{shape}</style-rule></style></pane>"
+        )
+    };
+    let (left, right) = (" y-axis-name='[ds].[a]'", " y-axis-name='[ds].[b]'");
+    for (panes, expected) in [
+        (pane("", "Line", "step"), json!("step")),
+        (pane("", "Automatic", "step"), json!("step")),
+        (pane("", "Area", "Other"), json!("other")),
+        (pane("", "Line", "linear"), Value::Null),
+        (pane("", "Line", ""), Value::Null),
+        (pane("", "Bar", "step"), Value::Null),
+        (
+            pane("", "Line", "step") + &pane(left, "Bar", "step") + &pane(right, "Line", ""),
+            Value::Null,
+        ),
+        (
+            pane("", "Automatic", "") + &pane(left, "Bar", "") + &pane(right, "Line", "step"),
+            json!("step"),
+        ),
+        (
+            pane(left, "Line", "") + &pane(right, "Line", "step"),
+            json!("mixed"),
+        ),
+    ] {
+        let doc = import(&TURNED.replace("PANES", &panes));
+        let style = &descend(&doc["root"], "W").unwrap()["attributes"]["style"];
+        assert_eq!(style["line_interpolation"], expected, "{panes}");
+        assert_eq!(
+            style["axis"],
+            json!({
+                "[ds].[sum:Rank:qk]": {"reversed": "rows", "reversed_second": true},
+                "[ds].[sum:Both:qk]": {"reversed": ""},
+            })
+        );
+    }
+}
+
+const RANGED: &str = "<workbook><worksheets><worksheet name='W'><table><view/><style><style-rule element='axis'><encoding attr='space' class='0' field='[ds].[sum:Rank:qk]' include-zero='false' type='space'/><encoding attr='space' class='0' field='[ds].[sum:Sales:qk]' range-type='fixed' min='700.0' max='1200.0' type='space'/><encoding attr='space' class='0' field='[ds].[tdy:Day:qk]' range-type='fixed' min='#2020-01-01#' type='space'/><encoding attr='space' class='1' field='[ds].[sum:Both:qk]' include-zero='false' type='space'/><encoding attr='space' class='0' field='[ds].[sum:Open:qk]' range-type='independent' min='1' type='space'/></style-rule><style-rule element='label'><format attr='text-format' field='[ds].[sum:Sales:qk]' value='c&quot;$&quot;#,##0,K'/><format attr='text-format' class='1' field='[ds].[sum:Both:qk]' value='n0'/><format attr='text-format' value='n0'/><format attr='text-align' field='[ds].[sum:Rank:qk]' value='right'/></style-rule></style><panes>PANES</panes></table></worksheet></worksheets></workbook>";
+
+#[test]
+fn axis_ranges_and_mark_labels_reach_the_source() {
+    let pane = |axis: &str, labels: &str| {
+        let labels = match labels {
+            "" => String::new(),
+            labels => format!("<format attr='mark-labels-show' value='{labels}'/>"),
+        };
+        format!(
+            "<pane{axis}><mark class='Line'/><style><style-rule element='mark'>{labels}</style-rule></style></pane>"
+        )
+    };
+    let (left, right) = (" y-axis-name='[ds].[a]'", " y-axis-name='[ds].[b]'");
+    for (panes, expected) in [
+        (pane("", "true"), json!("all")),
+        (pane("", "false"), Value::Null),
+        (pane("", ""), Value::Null),
+        (
+            pane("", "") + &pane(left, "true") + &pane(right, "true"),
+            json!("all"),
+        ),
+        (
+            pane("", "true") + &pane(left, "true") + &pane(right, ""),
+            json!("some"),
+        ),
+    ] {
+        let doc = import(&RANGED.replace("PANES", &panes));
+        let style = &descend(&doc["root"], "W").unwrap()["attributes"]["style"];
+        assert_eq!(style["mark_labels"], expected, "{panes}");
+        assert_eq!(
+            style["axis"],
+            json!({
+                "[ds].[sum:Rank:qk]": {"include_zero": false},
+                "[ds].[sum:Sales:qk]": {"start": 700.0, "end": 1200.0, "format": "c\"$\"#,##0,K"},
+                "[ds].[sum:Open:qk]": {"independent": true},
+            })
+        );
+    }
+}
+
+const SPECIAL: &str = "<workbook><worksheets><worksheet name='W'><table><view/><style><style-rule element='axis'><encoding attr='space' class='0' field='[ds].[sum:Zero:qk]' include-zero='false' type='space'/></style-rule><style-rule element='table'><format attr='omit-on-special' value='true'/><format attr='omit-on-special' field='[ds].[sum:Zero:qk]' value='false'/><format attr='break-on-special' field='[ds].[sum:Zero:qk]' value='false'/><format attr='omit-on-special' field='[ds].[sum:Join:qk]' value='true'/><format attr='break-on-special' field='[ds].[sum:Join:qk]' value='false'/><format attr='omit-on-special' field='[ds].[sum:Gap:qk]' value='true'/><format attr='break-on-special' field='[ds].[sum:Gap:qk]' value='true'/><format attr='show-null-value-warning' field='[ds].[sum:Gap:qk]' value='false'/><format attr='omit-on-special' field='[ds].[sum:Count:qk]' value='true'/><format attr='break-on-special' field='[ds].[sum:Count:qk]' value='true'/><format attr='show-null-value-warning' field='[ds].[sum:Count:qk]' value='true'/></style-rule></style><panes/></table></worksheet></worksheets></workbook>";
+
+#[test]
+fn the_way_to_draw_missing_values_reaches_the_source() {
+    let doc = import(SPECIAL);
+    let style = &descend(&doc["root"], "W").unwrap()["attributes"]["style"];
+    assert_eq!(
+        style["axis"],
+        json!({
+            "[ds].[sum:Zero:qk]": {"include_zero": false, "missing": "zero"},
+            "[ds].[sum:Join:qk]": {"missing": "connect"},
+            "[ds].[sum:Gap:qk]": {"missing": "break"},
+            "[ds].[sum:Count:qk]": {"missing": "count"},
+        })
+    );
+}
+
+#[test]
+fn sources_without_styles_stay_without_them() {
+    let doc = import(STYLED);
+    let plain = &descend(&doc["root"], "Plain").unwrap()["attributes"];
+    assert!(plain.get("style").is_none() && plain.get("title_runs").is_none());
+    let bare = &descend(&doc["root"], "Bare").unwrap()["attributes"];
+    assert!(bare.get("zone_style").is_none() && bare.get("text_runs").is_none());
+}
+
+#[test]
+fn bins_group_their_values_by_the_saved_size() {
+    for (size, expected) in [
+        ("size='2' peg='0'", "FLOOR([n] / 2) * 2"),
+        (
+            "size='0.5' peg='-1.5'",
+            "FLOOR(([n] - (-1.5)) / 0.5) * 0.5 + (-1.5)",
+        ),
+        (
+            "size-parameter='[Parameters].[P]'",
+            "FLOOR([n] / [Parameters].[P]) * [Parameters].[P]",
+        ),
+        ("size='x'", "[n]"),
+    ] {
+        let doc = import(&format!(
+            "<workbook><datasources><datasource name='S'><column name='[n (bin)]' datatype='integer' role='dimension'>\
+             <calculation class='bin' formula='[n]' {size}/></column></datasource></datasources></workbook>"
+        ));
+        let bin = descend(&doc["root"], "[n (bin)]").unwrap();
+        assert_eq!(bin["attributes"]["formula"], expected);
     }
 }

@@ -4,6 +4,7 @@ priv struct Measure {
     name: str
     spec: std.json.Value
     generated: std.json.Value
+    is_duplicated: bool
     execution: std.json.Value
     table: Option<str>
 }
@@ -22,14 +23,20 @@ priv fn schema_version(v: std.json.Value) -> u64 fails { Failure } {
     fail Failure.Oracle("ValueError", "schemaVersion de oracle semántico no soportada")
 }
 
-priv fn manifest_index(source: str) -> std.BTreeMap<str, std.json.Value> fails { Failure } {
+priv struct Manifest {
+    entries: std.BTreeMap<str, std.json.Value>
+    duplicated: std.BTreeMap<str, ()>
+}
+
+priv fn manifest_index(source: str) -> Manifest fails { Failure } {
     let entries = list(document(source, "manifest_json")?, "manifest_not_list")?
-    let index = std.BTreeMap.new<str, std.json.Value>()
+    let index = Manifest { entries: std.BTreeMap.new<str, std.json.Value>(), duplicated: std.BTreeMap.new<str, ()>() }
     for entry in move entries {
         if !entry.is_object() { fail reject("manifest_item_not_object") }
         let .Some(name) = entry.get_view("name") else { fail Failure.Oracle("KeyError", "name") }
         let key = text(name)
-        index.insert(move key, move entry)
+        if index.entries.contains(key) { index.duplicated.insert(key.clone(), ()) }
+        index.entries.insert(move key, move entry)
     }
     index
 }
@@ -48,7 +55,7 @@ priv fn build_plan(source: str, manifest: Option<str>) -> Plan fails { Failure }
         if !spec.is_object() { fail reject("measure_not_object") }
         let name = required(spec, "name", "measure_name_missing")?
         if spec.get_view("expected").is_none() { fail reject("measure_expected_missing") }
-        let generated = index.get_cloned(name) ?? std.json.Value.Null
+        let generated = index.entries.get_cloned(name) ?? std.json.Value.Null
         let execution = std.json.Value.Null
         let table: Option<str> = .None
         if !generated.is_null() {
@@ -67,7 +74,8 @@ priv fn build_plan(source: str, manifest: Option<str>) -> Plan fails { Failure }
                 table = .Some(t)
             }
         }
-        plan.measures.push(Measure { name, spec, generated, execution, table })
+        let is_duplicated = index.duplicated.contains(name)
+        plan.measures.push(Measure { name, spec, generated, is_duplicated, execution, table })
     }
     plan
 }

@@ -102,8 +102,8 @@ struct StoredProposal {
 const LISTED_COLUMNS: &str = "p.proposal_id, p.proposal_sha256, p.status, p.author,
     p.base_version, p.base_checksum, p.created_at, p.decided_at,
     p.draft_version_id, p.proposal_payload->'identity' AS identity,
-    COALESCE(p.base_checksum = (
-        SELECT v.checksum FROM versions v
+    COALESCE((p.base_version, p.base_checksum) = (
+        SELECT v.version_number, v.checksum FROM versions v
         WHERE v.tenant_id=p.tenant_id AND v.project_id=p.project_id
         ORDER BY v.version_number DESC LIMIT 1
     ), false) AS current";

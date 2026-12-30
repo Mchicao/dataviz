@@ -1,8 +1,9 @@
-import type { InteractionIR } from '../interactions';
+import type { InteractionIR } from '../interactions/types';
 import { validateInteractionValues } from '../interactions/types';
 import { parseCustomVisualSpec, uniqueRolesForSpec } from '../visuals/custom/spec';
 import type { CustomVisualSpec } from '../visuals/custom/spec';
-import type { FigureSpec } from '../runtime/types';
+import type { FigureSpec, TextStyle, VisualLook } from '../runtime/types';
+import { isCellFormats } from '../runtime/cellFormats';
 
 
 
@@ -104,6 +105,7 @@ export const CANONICAL_CONTRACT = {
       "workbook"
     ],
     "navigation_kinds": [
+      "apply_filters",
       "back",
       "bookmark",
       "clear_filters",
@@ -428,6 +430,8 @@ export const CANONICAL_CONTRACT = {
         "lower",
         "month",
         "now",
+        "parse_date",
+        "parse_datetime",
         "quarter",
         "regexp_extract",
         "regexp_replace",
@@ -811,11 +815,24 @@ export interface VisualLayoutSpec {
   data_roles: Record<string, string>;
   geometry: VisualGeometry;
   format_settings: VisualFormatSettings;
+  paletteAccent?: string;
+  display_style?: TextStyle;
+  look?: VisualLook;
+  look_title?: string;
   custom_spec?: CustomVisualSpec;
   figure?: FigureSpec;
   map_style?: 'density';
+  number_formats?: Record<string, string>;
+  queryBlock?: string;
+  sort?: VisualSort;
   hidden?: true;
   layer?: number;
+  tab_order?: number;
+}
+
+export interface VisualSort {
+  by: string;
+  direction: 'asc' | 'desc';
 }
 
 interface VisualGeometry {
@@ -835,11 +852,13 @@ export interface VisualFormatSettings {
 }
 
 export interface PresentationSnapshot {
+  pbi_backgrounds?: boolean;
   visuals: VisualLayoutSpec[];
   canvas: {
     width: number;
     height: number;
     background_color: string;
+    picture?: unknown;
   };
 }
 
@@ -1606,6 +1625,11 @@ function rejectUnknownKeys(record: Record<string, unknown>, allowed: Set<string>
   }
 }
 
+function hasCarrierKey(value: unknown): boolean {
+  if (Array.isArray(value)) {return value.some(hasCarrierKey);}
+  return isRecord(value) && Object.entries(value).some(([key, item]) => FORBIDDEN_CARRIER_KEYS.has(key) || hasCarrierKey(item));
+}
+
 function validateSafeProperties(props: unknown, context: string): Record<string, unknown> {
   if (!isRecord(props)) {throw new Error(`${context} properties must be an object`);}
   for (const k of Object.keys(props)) {
@@ -1613,16 +1637,58 @@ function validateSafeProperties(props: unknown, context: string): Record<string,
       throw new Error(`${context} properties contains forbidden carrier key(s): ${k}`);
     }
     const v = props[k];
+    if (context === 'visual display_style' && k === 'cell_formats') {
+      if (!isCellFormats(v)) {throw new TypeError('Invalid visual display_style cell_formats');}
+      continue;
+    }
+    if (context === 'visual display_style' && k === 'totals') {
+      const levels = (list: unknown) => Array.isArray(list) && list.length <= 64 && list.every((level, index) => (
+        Number.isInteger(level) && level >= 0 && level < 64 && (!index || level > list[index - 1])
+      ));
+      if (!isRecord(v) || !Object.keys(v).every((key) => ['rows', 'columns', 'row_position'].includes(key))
+        || (v.row_position !== undefined && v.row_position !== 'top' && v.row_position !== 'bottom') || !levels(v.rows) || !levels(v.columns)) {
+        throw new TypeError('Invalid visual display_style totals');
+      }
+      continue;
+    }
     if (k === 'custom_visual_spec') {
       parseCustomVisualSpec(v);
       continue;
     }
     if (k === 'sort_by_columns' && isRecord(v)
       && Object.values(v).every((target) => typeof target === 'string' && target.length > 0)) {continue;}
-    if (((k === 'source' && context.endsWith(' metadata')) || k === 'data_reduction' || k === 'image' || k === 'shape') && isRecord(v)
+    if (((k === 'source' && context.endsWith(' metadata')) || k === 'data_reduction' || k === 'image' || k === 'shape'
+      || k === 'series_colors' || k === 'category_colors' || k === 'color_scale' || k === 'panel_marks') && isRecord(v)
       && !Object.keys(v).some((item) => FORBIDDEN_CARRIER_KEYS.has(item)) && Object.values(v).every((item) => (
       item === null || typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean'
     ))) {continue;}
+    if (k === 'display_style' && isRecord(v)) {
+      const { second_axis: axis = {}, ...style } = v;
+      validateSafeProperties(style, `${context} ${k}`);
+      validateSafeProperties(axis ?? {}, `${context} ${k} second_axis`);
+      continue;
+    }
+    if (k === 'native_formatting' && Array.isArray(v) && v.every((entry) => isRecord(entry)
+      && typeof entry.card === 'string' && isRecord(entry.properties)
+      && Object.keys(entry).every((key) => ['card', 'properties', 'selector'].includes(key))) && !hasCarrierKey(v)) {continue;}
+    if ((k === 'axes' || k === 'axis_ranges') && isRecord(v)) {
+      for (const axis of Object.values(v)) {validateSafeProperties(axis, `${context} ${k}`);}
+      continue;
+    }
+    if (k === 'reference_lines' && Array.isArray(v)) {
+      for (const line of v) {validateSafeProperties(line, `${context} ${k}`);}
+      continue;
+    }
+    if (k === 'paragraphs' && Array.isArray(v)) {
+      for (const paragraph of v) {
+        const record: Record<string, unknown> = isRecord(paragraph) ? paragraph : {};
+        const { runs, ...style } = record;
+        if (!Array.isArray(runs)) {throw new Error(`${context} ${k} must list runs`);}
+        validateSafeProperties(style, `${context} ${k}`);
+        for (const run of runs) {validateSafeProperties(run, `${context} ${k}`);}
+      }
+      continue;
+    }
     if (k === 'editor_data_roles' && isRecord(v) && Object.entries(v).every(([role, reference]) => (
       ['category', ...CONTRACT.presentation.field_roles].includes(role.replace(/_\d+$/, ''))
       && typeof reference === 'string' && /^(field|measure):[^\r\n]+$/.test(reference)
@@ -2274,33 +2340,6 @@ export function runCanonicalContractSelfCheck(): void {
     'page presentation op name mismatch',
   );
 
-  expectRejection(
-    () => validateRemoteInteractionOperation({ extra: 1, kind: 'remove', name: 'f1', target: 'global_filter' }),
-    'unknown field in interaction operation',
-  );
-  expectRejection(
-    () => validateRemoteInteractionOperation({ kind: 'remove', name: 'f1', payload: {}, target: 'global_filter' }),
-    'remove interaction op with payload',
-  );
-  expectRejection(
-    () => validateRemoteInteractionOperation({
-      kind: 'add',
-      name: 'f1',
-      payload: { filter_id: 'f2', operator: 'equals', target_field: 'Region' },
-      target: 'global_filter',
-    }),
-    'global_filter interaction op name mismatch',
-  );
-  expectRejection(
-    () => validateRemoteInteractionOperation({
-      kind: 'add',
-      name: 'p1',
-      payload: { page_id: 'p2' },
-      target: 'page',
-    }),
-    'page interaction op name mismatch',
-  );
-
   for (const carrier of ['raw_sql', 'query', 'secret', 'password', 'token', 'connection_string', 'dsn', 'sql']) {
     expectRejection(
       () => validateCanonicalVisual({ intent: 'bar', properties: { [carrier]: 'evil' }, visual_id: 'v1' }),
@@ -2565,60 +2604,16 @@ export interface RemoteInteractionOperation {
   payload: unknown;
 }
 
-export function validateRemoteInteractionOperation(payload: unknown): RemoteInteractionOperation {
-  if (!isRecord(payload)) {throw new Error('Interaction operation must be an object');}
-  const allowedKeys = new Set(['kind', 'target', 'name', 'payload']);
-  for (const k of Object.keys(payload)) {
-    if (!allowedKeys.has(k)) {
-      throw new Error(`unknown field "${k}" in interaction operation`);
-    }
-  }
-  const kind = requireEnum(payload.kind, CONTRACT.operations.interaction.kinds, 'InteractionOperation.kind') as 'add' | 'update' | 'remove';
-  const target = requireEnum(payload.target, CONTRACT.operations.interaction.targets, 'InteractionOperation.target') as 'page' | 'global_filter';
-  const name = requireString(payload.name, 'InteractionOperation.name');
-  if (!name.trim()) {throw new Error('InteractionOperation.name must be non-empty');}
-  if (kind === 'remove') {
-    if (payload.payload !== undefined && payload.payload !== null) {
-      throw new Error('remove interaction ops must not carry a payload');
-    }
-    return {
-      kind,
-      name,
-      payload: null,
-      target,
-    };
-  }
-  if (!isRecord(payload.payload)) {
-    throw new Error(`${kind} interaction ops require a payload object`);
-  }
-  if (target === 'global_filter') {
-    validateCanonicalInteractionFilter(payload.payload);
-    const payloadId = (payload.payload as Record<string, unknown>).filter_id;
-    if (payloadId !== name) {
-      throw new Error(`payload id "${String(payloadId)}" must equal interaction op name "${name}"`);
-    }
-  } else if (target === 'page') {
-    validateCanonicalPageInteraction(payload.payload);
-    const payloadId = (payload.payload as Record<string, unknown>).page_id;
-    if (payloadId !== name) {
-      throw new Error(`payload id "${String(payloadId)}" must equal interaction op name "${name}"`);
-    }
-  }
-  return {
-    kind,
-    name,
-    payload: payload.payload,
-    target,
-  };
-}
-
-export interface RemoteDraftRequest {
-  base_version: number;
-  base_checksum: string;
+export interface RemoteEdits {
   semantic_ops: Operation[];
   presentation_ops: RemotePresentationOperation[];
   interaction_ops: RemoteInteractionOperation[];
   message: string;
+}
+
+export interface RemoteDraftRequest extends RemoteEdits {
+  base_version: number;
+  base_checksum: string;
 }
 
 export interface RemoteRollbackRequest {

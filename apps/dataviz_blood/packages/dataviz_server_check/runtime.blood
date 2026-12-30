@@ -43,6 +43,62 @@ priv fn refused_without_a_role(client: Client, root: str, reader: str) needs { C
     require(same(visual, value(r#"{"status":"data_unavailable","reason":"data_role_required"}"#)), "refused visual: ${page.text}")?
 }
 
+priv fn materialize(runtime: dv.dataviz_server.Runtime, pool: sql.pg.Pool, seed: Seed, material: dv.store_authoring.Materialization) needs { dv.dataviz_server.Host, dv.service_query.ObjectBackend } fails { Failed } {
+    provide { std.Log.Null, sql.pg.Pooled(pool), dv.store_platform.Sessions.Dedicated(runtime.database), dv.store_platform.LifecycleEvents.Silent, dv.service_query.SnapshotCache.Memory, dv.dataviz_server.SnapshotStorage.Live(runtime.options) } {
+        stored(try dv.store_authoring.materialize_version(runtime.lifecycle, seed.tenant, seed.version, material))?
+    }
+}
+
+priv fn open_dashboard(seed: Seed) -> dv.store_authoring.Materialization {
+    let card = "\"query\":$TOTAL,\"kind\":\"card\",\"data_roles\":{\"value\":\"measure:total\"}"
+    let lost = r#"{"page":"Broken","name":"Lost","query":null,"kind":"card","data_roles":{"value":"measure:total"}}"#
+    let plan = "{\"schema_version\":\"2.1.0\",\"visuals\":[{\"page\":\"Notes\",\"name\":\"Draft\",$card},{\"page\":\"Overview\",\"name\":\"Sales\",$card},{\"page\":\"Costs\",\"name\":\"Spent\",$card},{\"page\":\"Broken\",\"name\":\"Kept\",$card},$lost],\"interactions\":[]}"
+    let semantic = r#"{"schema_version":"2.0.0","name":"orders","entities":[{"name":"orders","fields":[{"name":"owner","data_type":"string"},{"name":"amount","data_type":"integer"},{"name":"region","data_type":"string"}]}],"rls_intents":[]}"#
+    let secured = dashboard(seed)
+    let presentation = "{\"schema_version\":\"1.0.0\",\"doc_id\":\"${seed.project}\",\"title\":\"Orders\",\"pages\":[{\"page_id\":\"Notes\",\"name\":\"Notes\",\"is_hidden\":true},{\"page_id\":\"overview\",\"name\":\"Overview\"}]}"
+    dv.store_authoring.Materialization {
+        render_plan: value(plan), runtime_results: .None, semantic_model: .Some(value(semantic)), presentation_ir: .Some(value(presentation)), ..secured
+    }
+}
+
+priv fn recomputed_pages(client: Client, runtime: dv.dataviz_server.Runtime, pool: sql.pg.Pool) needs { Calls, dv.dataviz_server.Host, dv.service_query.ObjectBackend } fails { Failed } {
+    let seed = empty_version()?
+    let alice = token(seed.tenant, "alice", READ)
+    let bob = token(seed.tenant, "bob", READ)
+    let root = "/api/versions/${seed.version}/runtime"
+    materialize(runtime, pool, seed, open_dashboard(seed))?
+    grant_viewer(seed, "one#alice")?
+    grant_viewer(seed, "one#bob")?
+    let author = token(seed.tenant, "carol", READ)
+    grant_role(seed, "one#carol", "owner")?
+    let summary = "/api/projects/${seed.project}/versions/${seed.version}/power-bi"
+    let told = client.get(summary, author)?
+    told.is(200, "a Power BI file")?
+    require(said(told, "media_type") == "application/zip" && said(told, "file_name").ends_with(".zip"), "the Power BI file: ${told.text}")?
+    let file = client.get("$summary/file", author)?
+    require(file.status == 200 && file.text.contains(".pbip") && file.text.contains(".SemanticModel/definition/tables/orders.tmdl"), "the files of the Power BI project")?
+    client.get(summary, alice)?.error(403, "ACCESS_DENIED")?
+    let first = client.get("$root?first_page=true", alice)?
+    first.is(200, "a recomputed page")?
+    require(first.text.contains("\"measure:total\":5930"), "recomputed total: ${first.text}")?
+    require(said(first, "page_id") == "Overview", "the first visible page: ${first.text}")?
+    let broken = client.get("$root?page=Broken", alice)?
+    require(broken.status == 200 && broken.text.contains("data_unavailable"), "a failed visual: ${broken.text}")?
+    define("ALTER TABLE version_dataset_bindings DISABLE TRIGGER dataset_binding_immutable")?
+    let dropped = try change(seed.tenant, "DELETE FROM version_dataset_bindings WHERE tenant_id=$$1", [sql.text(seed.tenant)])
+    define("ALTER TABLE version_dataset_bindings ENABLE TRIGGER dataset_binding_immutable")?
+    dropped?
+    require(client.get("$root?page=Broken", alice)?.text == broken.text, "a visual without a query keeps its page")?
+    for (who, page) in [(alice.clone(), "first_page=true"), (alice.clone(), "page=Overview"), (bob.clone(), "first_page=true")] {
+        let again = client.get("$root?$page", who)?
+        require(again.status == 200 && again.text == first.text, "a second open: ${again.text}")?
+    }
+    stored(try dv.store_platform.delete_role_assignment(seed.tenant, "one#alice", "version", seed.version))?
+    client.get("$root?first_page=true", alice)?.error(403, "ACCESS_DENIED")?
+    change(seed.tenant, "UPDATE versions SET render_plan=render_plan WHERE tenant_id=$$1 AND id=$$2", [sql.text(seed.tenant), sql.text(seed.version)])?
+    require(client.get("$root?first_page=true", bob)?.status != 200, "a new revision was not queried")?
+}
+
 priv fn secured_runtime(client: Client, runtime: dv.dataviz_server.Runtime, pool: sql.pg.Pool) needs { Calls, dv.dataviz_server.Host, dv.service_query.ObjectBackend } fails { Failed } {
     let seed = empty_version()?
     let other = seed_project()?
@@ -50,10 +106,7 @@ priv fn secured_runtime(client: Client, runtime: dv.dataviz_server.Runtime, pool
     let bob = token(seed.tenant, "bob", READ)
     let root = "/api/versions/${seed.version}"
     client.get("$root/runtime?first_page=true", alice)?.error(403, "ACCESS_DENIED")?
-    let material = dashboard(seed)
-    provide { std.Log.Null, sql.pg.Pooled(pool), dv.store_platform.Sessions.Dedicated(runtime.database), dv.store_platform.LifecycleEvents.Silent, dv.service_query.SnapshotCache.Memory, dv.dataviz_server.SnapshotStorage.Live(runtime.options) } {
-        stored(try dv.store_authoring.materialize_version(runtime.lifecycle, seed.tenant, seed.version, material))?
-    }
+    materialize(runtime, pool, seed, dashboard(seed))?
     client.post("$root/query", alice, TOTAL)?.error(403, "ACCESS_DENIED")?
     stored(try dv.store_platform.upsert_permission_assignment(seed.tenant, "one#alice", "version", seed.version, "read"))?
     refused_without_a_role(client, root, alice)?
@@ -65,6 +118,9 @@ priv fn secured_runtime(client: Client, runtime: dv.dataviz_server.Runtime, pool
     grant_viewer(seed, "one#bob")?
     grant_role(other, "one#alice", "owner")?
     client.post("$root/query", token(other.tenant, "alice", READ), TOTAL)?.error(403, "ACCESS_DENIED")?
+    grant_role(seed, "one#carol", "owner")?
+    let locked = client.get("/api/projects/${seed.project}/versions/${seed.version}/power-bi", token(seed.tenant, "carol", READ))?
+    locked.error(409, "POWER_BI_EXPORT_ROW_SECURITY")?
     let payload = client.get("$root/runtime?first_page=true", alice)?
     payload.is(200, "secured page")?
     require(payload.text.contains("\"measure:total\":30"), "secured total: ${payload.text}")?

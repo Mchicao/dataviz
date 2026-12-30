@@ -302,22 +302,87 @@ priv fn apply_identity(
     }
 }
 
-priv fn guarded(previous: std.json.Value, replacement: std.json.Value) -> std.json.Value {
+priv fn follow_measure(previous: std.json.Value, replacement: std.json.Value, metrics: std.BTreeMap<str, ()>) -> std.json.Value {
+    if text(previous, "intent") != text(replacement, "intent") || text(previous, "intent") == "custom_visual" { return replacement.clone() }
+    let old = entries(previous, "bindings", [])
+    let edited = entries(replacement, "bindings", [])
+    if old.len() != edited.len() { return replacement.clone() }
+    let main = old.len()
+    for i in 0..old.len() {
+        let role = text(old[i], "role")
+        if text(old[i], "binding_id") != text(edited[i], "binding_id") || role != text(edited[i], "role") { return replacement.clone() }
+        let name = text(old[i], "field_name")
+        let axis = (role == "x_axis" || role == "y_axis") && (!member(old[i], "aggregation").is_null() || metrics.contains(name))
+        if (role == "value" || axis) && name != text(edited[i], "field_name") {
+            if main != old.len() { return replacement.clone() }
+            main = i
+        }
+    }
+    if main == old.len() { return replacement.clone() }
+    let from_name = text(old[main], "field_name")
+    let to_name = text(edited[main], "field_name").to_owned()
+    let next_aggregation = member(edited[main], "aggregation")
+    if to_name.len() > 1024 || !(next_aggregation.is_null() || next_aggregation.is_str()) || text(edited[main], "aggregation").len() > 64 { return replacement.clone() }
+    let aggregation = member(old[main], "aggregation")
+    let bindings: Vec<std.json.Value> = []
+    for i in 0..old.len() {
+        let role = text(old[i], "role")
+        let repeated = (role == "label" || role == "color" || role == "size" || role == "tooltip") && text(edited[i], "field_name") == from_name && member(edited[i], "aggregation") == aggregation
+        let binding = edited[i].clone()
+        if i == main || (repeated && text(old[i], "field_name") == from_name && member(old[i], "aggregation") == aggregation) {
+            binding = with_member(binding, "field_name", string(to_name))
+            binding = with_member(binding, "aggregation", member(edited[main], "aggregation"))
+            if member(binding, "display_name") == member(old[i], "display_name") { binding = with_member(binding, "display_name", string(to_name)) }
+            if member(binding, "format_string") == member(old[i], "format_string") { binding = with_member(binding, "format_string", .Null) }
+        }
+        bindings.push(binding)
+    }
+    let result = with_member(replacement, "bindings", list_value(bindings))
+    let properties = member(replacement, "properties")
+    let before = member(member(previous, "properties"), "sort_by_columns")
+    if member(properties, "sort_by_columns") is .Object { keys, values } {
+        let columns = Record.new()
+        for i in 0..keys.len() {
+            let id = keys.get(i)
+            if values.get(i) == string("measure:$from_name") && text(before, id) == "measure:$from_name" {
+                columns.put(id, string("measure:$to_name"))
+            } else { columns.put(id, values.get(i).clone()) }
+        }
+        return with_member(result, "properties", with_member(properties, "sort_by_columns", columns.finish()))
+    }
+    result
+}
+
+priv fn repairs_field(previous: std.json.Value, replacement: std.json.Value) -> bool {
+    let reason = text(member(previous, "properties"), QUERY_GUARD)
+    if reason != "the data source no longer has a field that this visual uses" && reason != "a field this visual uses has the same name in more than one data source" { return false }
+    let fields = id_set(entries(previous, "bindings", []), "field_name")
+    for binding in entries(replacement, "bindings", []) {
+        if !fields.contains(text(binding, "field_name")) { return true }
+    }
+    false
+}
+
+priv fn guarded(previous: std.json.Value, edited: std.json.Value, metrics: Option<std.BTreeMap<str, ()>>) -> std.json.Value {
+    let replacement = match metrics {
+        .Some(names) => follow_measure(previous, edited, names),
+        .None => edited.clone(),
+    }
     let reason = member(member(previous, "properties"), QUERY_GUARD)
     let guarded_before = member(previous, "properties").get_view(QUERY_GUARD).is_some()
     let properties = member(replacement, "properties")
-    if !guarded_before || !properties.is_object() || properties.get_view(QUERY_GUARD).is_some() {
+    if !guarded_before || !properties.is_object() || repairs_field(previous, replacement) {
         return replacement.clone()
     }
     with_member(replacement, "properties", with_member(properties, QUERY_GUARD, reason))
 }
 
-priv fn guarded_page(previous: std.json.Value, replacement: std.json.Value) -> std.json.Value {
+priv fn guarded_page(previous: std.json.Value, replacement: std.json.Value, metrics: Option<std.BTreeMap<str, ()>>) -> std.json.Value {
     let old = keyed(list_items(previous, "visuals"), "visual_id")
     let visuals: Vec<std.json.Value> = []
     for visual in entries(replacement, "visuals", []) {
         visuals.push(match keyed_get(old, text(visual, "visual_id")) {
-            .Some(before) => guarded(before, visual),
+            .Some(before) => guarded(before, visual, metrics),
             .None => visual.clone(),
         })
     }
@@ -330,7 +395,7 @@ priv fn check_operation_count(size: u64, budget: Budget) fails { EngineError } {
     }
 }
 
-priv fn apply_visual_operation(mut pages: Keyed, operation: PresentationOperation, page_id: str) fails { EngineError } {
+priv fn apply_visual_operation(mut pages: Keyed, operation: PresentationOperation, page_id: str, metrics: Option<std.BTreeMap<str, ()>>) -> Option<std.json.Value> fails { EngineError } {
     let .Some(found) = keyed_get(pages, page_id) else {
         fail EngineError.rejected("missing_identity", "cannot ${operation.kind.label()} visual: page ${py_str(page_id)} not found")
     }
@@ -338,11 +403,12 @@ priv fn apply_visual_operation(mut pages: Keyed, operation: PresentationOperatio
     let visuals = keyed(list_items(page, "visuals"), "visual_id")
     let payload = operation.payload.clone()
     if operation.kind == .Update && keyed_get(visuals, operation.name) is .Some(previous) {
-        if operation.payload is .Some(replacement) { payload = .Some(guarded(previous, replacement)) }
+        if operation.payload is .Some(replacement) { payload = .Some(guarded(previous, replacement, metrics)) }
     }
     let described = "visual ${py_str(operation.name)} on page ${py_str(page_id)}"
-    apply_identity(mut visuals, operation.kind, operation.name, payload, described)?
+    apply_identity(mut visuals, operation.kind, operation.name, payload.clone(), described)?
     keyed_set(mut pages, page_id, with_member(page, "visuals", list_value(keyed_items(visuals))))
+    payload
 }
 
 pub fn materialize_presentation(
@@ -350,24 +416,32 @@ pub fn materialize_presentation(
     operations: [PresentationOperation],
     budget: Budget,
 ) -> std.json.Value fails { EngineError } {
+    let (result, _) = apply_presentation(document, operations, budget, .None)?
+    result
+}
+
+priv fn apply_presentation(document: std.json.Value, operations: [PresentationOperation], budget: Budget, metrics: Option<std.BTreeMap<str, ()>>) -> (std.json.Value, Vec<PresentationOperation>) fails { EngineError } {
     check_operation_count(operations.len(), budget)?
     check_presentation_invariant(document)?
     let pages = keyed(list_items(document, "pages"), "page_id")
+    let applied: Vec<PresentationOperation> = []
     for operation in operations {
-        match operation.target {
+        let normalized = match operation.target {
             .Page => {
                 let payload = operation.payload.clone()
                 if operation.kind == .Update && keyed_get(pages, operation.name) is .Some(previous) {
-                    if operation.payload is .Some(replacement) { payload = .Some(guarded_page(previous, replacement)) }
+                    if operation.payload is .Some(replacement) { payload = .Some(guarded_page(previous, replacement, metrics)) }
                 }
-                apply_identity(mut pages, operation.kind, operation.name, payload, "page ${py_str(operation.name)}")?
+                apply_identity(mut pages, operation.kind, operation.name, payload.clone(), "page ${py_str(operation.name)}")?
+                payload
             }
-            .Visual { page_id } => apply_visual_operation(mut pages, operation, page_id)?,
+            .Visual { page_id } => apply_visual_operation(mut pages, operation, page_id, metrics)?,
         }
+        applied.push(PresentationOperation { kind: operation.kind, target: operation.target.clone(), name: operation.name.clone(), payload: normalized })
     }
     let result = with_member(document, "pages", list_value(keyed_items(pages)))
     check_presentation_invariant(result)?
-    result
+    (result, applied)
 }
 
 priv fn check_presentation_invariant(document: std.json.Value) fails { EngineError } {

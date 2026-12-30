@@ -252,6 +252,7 @@ priv fn images_follow_their_versions() needs { sql.Db, dv.store_platform.Session
     let old = std.time.Timestamp { ns: std.time.wall_ns() - 7200000000000 }
     provide { FakeImages(old) } {
         let used = put_image(seed.tenant, seed.project, "used")?
+        let behind = put_image(seed.tenant, seed.project, "page")?
         let unused = put_image(seed.tenant, seed.project, "unused")?
         let foreign = put_image(other.tenant, other.project, "unused")?
         let created = dv.service_core.Version {
@@ -260,12 +261,20 @@ priv fn images_follow_their_versions() needs { sql.Db, dv.store_platform.Session
         }
         let plan = "{\"visuals\":[{\"kind\":\"image\",\"image\":{\"sha256\":\"$used\"}}]}"
         dv.store.create_version(seed.tenant, created, .Some(plan), .None)?
+        dv.store.tenant(seed.tenant, |mut tx: dv.store.Tenant| {
+            let _ = tx.exec(
+                "UPDATE versions SET semantic_model='{}'::jsonb, interaction_ir='{}'::jsonb, presentation_ir=jsonb_build_object('pages', jsonb_build_array(jsonb_build_object('properties', jsonb_build_object('image', jsonb_build_object('sha256', $$3::text))))) WHERE tenant_id=$$1 AND id=$$2",
+                [sql.text(seed.tenant), sql.text(seed.version), sql.text(behind)],
+            )?
+        })?
         expect(dv.store.sha256_hex(dv.store_platform.version_image(seed.tenant, seed.version, used)?) == used, "a referenced image is served")?
+        expect(dv.store.sha256_hex(dv.store_platform.version_image(seed.tenant, seed.version, behind)?) == behind, "a page picture is served")?
         refused(try dv.store_platform.version_image(seed.tenant, seed.version, unused), 404, "")?
         refused(try dv.store_platform.version_image(other.tenant, seed.version, used), 404, "")?
         let seen = collected(seed, .None)?
         expect(seen.starts_with("3 "), "two snapshots and one image are deleted, got '$seen'")?
         expect(dv.store_platform.ImageObjects.exists(dv.store_platform.image_key(seed.tenant, seed.project, used)?)?, "a referenced image is kept")?
+        expect(dv.store_platform.ImageObjects.exists(dv.store_platform.image_key(seed.tenant, seed.project, behind)?)?, "a page picture is kept")?
         expect(!dv.store_platform.ImageObjects.exists(dv.store_platform.image_key(seed.tenant, seed.project, unused)?)?, "an unused image is deleted")?
         expect(dv.store_platform.ImageObjects.exists(dv.store_platform.image_key(other.tenant, other.project, foreign)?)?, "another tenant keeps its image")?
     }

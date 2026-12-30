@@ -1,11 +1,14 @@
 import React from 'react';
 import type { InspectorPanelProps } from './InspectorPanel';
 import { modelLabel } from './modelLabel';
+import { chosenAccent } from './presentationBridge';
 import type { VisualLayoutSpec } from './types';
+import { assignWells } from './wellRoles';
 import { isAnalysisKind, rolesForKindChange } from './analysisRoles';
 import { FIGURE_FORMS } from '../runtime/types';
 import type { FigureSpec } from '../runtime/types';
 import { tr } from '../uiText';
+import { VisualDataFormat } from './VisualDataFormat';
 
 const CustomVisualEditor = React.lazy(() => import('./CustomVisualEditor'));
 
@@ -22,6 +25,8 @@ const fW = (role: string, label: string, optional?: boolean): FieldWell => (
 const vW = (role: string, label: string, optional?: boolean): FieldWell => (
   optional ? { role, label, source: 'values', optional: true } : { role, label, source: 'values' }
 );
+const REPEATS_VALUE = /^(?:color|label|size|tooltip)(?:_\d+)?$/;
+
 function fieldWells(): Record<string, readonly FieldWell[]> {
   const cartesianWells = (xLabel: string, yLabel: string): readonly FieldWell[] => [
     fW('category', xLabel),
@@ -38,7 +43,8 @@ function fieldWells(): Record<string, readonly FieldWell[]> {
     fW('series', tr('Serie', 'Series'), optSeries),
   ];
   const stdCartesian = cartesianWells(tr('Eje X · categoría', 'X axis · category'), tr('Eje Y · valores', 'Y axis · values'));
-  const barStack = cartesianWells(tr('Eje Y · categoría', 'Y axis · category'), tr('Eje X · valores', 'X axis · values'));
+  const labelWell = vW('label', tr('Etiqueta', 'Label'), true);
+  const barStack = [...cartesianWells(tr('Eje Y · categoría', 'Y axis · category'), tr('Eje X · valores', 'X axis · values')), labelWell];
   const matrixWells: readonly FieldWell[] = [fW('row', tr('Filas', 'Rows')), fW('column', tr('Columnas', 'Columns')), vW('value', tr('Valores', 'Values'))];
   const singleVal: readonly FieldWell[] = [vW('value', tr('Valores', 'Values'))];
   const explainByWells: readonly FieldWell[] = [
@@ -49,7 +55,7 @@ function fieldWells(): Record<string, readonly FieldWell[]> {
 
   return {
     area: temporalWells(true),
-    bar: stdCartesian,
+    bar: barStack,
     box_plot: [fW('category', tr('Eje X · categoría', 'X axis · category'), true), vW('value', tr('Valores · distribución', 'Values · distribution'))],
     bullet: [fW('category', tr('Filas · categoría', 'Rows · category'), true), vW('value', tr('Valores', 'Values')), vW('comparison_metric', tr('Objetivo', 'Target'))],
     card: singleVal,
@@ -93,7 +99,7 @@ function fieldWells(): Record<string, readonly FieldWell[]> {
     word_cloud: [fW('category', tr('Palabras', 'Words')), vW('value', tr('Tamaño · valores', 'Size · values')), fW('series', 'Color', true)],
     gantt: [fW('category', tr('Filas · tareas', 'Rows · tasks')), fW('x_axis', tr('Inicio · fecha', 'Start · date')), vW('value', tr('Duración · valores', 'Duration · values'))],
     gauge: [vW('value', tr('Valores', 'Values')), vW('target_metric', tr('Objetivo', 'Target'), true), vW('min', tr('Mínimo', 'Minimum'), true), vW('max', tr('Máximo', 'Maximum'), true)],
-    heatmap: [...matrixWells, vW('label', tr('Etiqueta', 'Label'), true)],
+    heatmap: [...matrixWells, labelWell],
     histogram: [vW('value', tr('Valores · numérico', 'Values · numeric'))],
     key_influencers: [fW('value', tr('Analizar · resultado', 'Analyze · outcome')), ...explainByWells],
     kpi: singleVal,
@@ -181,12 +187,12 @@ function FigureProperties({ figure, onChange }: { figure: FigureSpec; onChange: 
   );
 }
 
-type VisualPropertiesProps = Pick<InspectorPanelProps, 'canvas' | 'model' | 'onUpdateVisual'> & {
+type VisualPropertiesProps = Pick<InspectorPanelProps, 'canvas' | 'isPowerBi' | 'model' | 'onUpdateVisual' | 'planned'> & {
   selected: VisualLayoutSpec;
   kinds: readonly (readonly [string, string])[];
 };
 
-export default function VisualProperties({ canvas, model, selected, onUpdateVisual, kinds }: VisualPropertiesProps) {
+export default function VisualProperties({ canvas, isPowerBi, model, planned, selected, onUpdateVisual, kinds }: VisualPropertiesProps) {
   const wells = fieldWells();
   const occurrences = new Map<string, number>();
   for (const entity of model.entities) {
@@ -201,7 +207,8 @@ export default function VisualProperties({ canvas, model, selected, onUpdateVisu
       const qualified = `${entity.name}.${field.name}`;
       const token = occurrences.get(field.name) === 1 ? field.name : qualified;
       if (occurrences.get(token) !== 1) {return [];}
-      return [{ dataType: field.data_type, label: modelLabel(field), ref: `field:${token}`, token }];
+      const label = modelLabel(field);
+      return [{ dataType: field.data_type, label, ref: `field:${token}`, shown: label === field.name ? token : label, token }];
     }),
     label: modelLabel(entity),
     name: entity.name,
@@ -239,26 +246,51 @@ export default function VisualProperties({ canvas, model, selected, onUpdateVisu
     if (bounded === selected.geometry[name]) {return;}
     patchSelected({ geometry: { ...selected.geometry, [name]: bounded } }, tr(`Ajustar ${name}`, `Adjust ${name}`));
   };
-  const patchRole = (name: string, value: string) => {
-    const roles = { ...selected.data_roles };
-    if (value) {roles[name] = value;} else {delete roles[name];}
-    patchSelected({ data_roles: roles }, tr(`Asignar ${name}`, `Assign ${name}`));
-  };
   const patchFormat = (updates: Partial<VisualLayoutSpec['format_settings']>, message: string) => {
     patchSelected({ format_settings: { ...selected.format_settings, ...updates } }, message);
   };
-  const wellValue = (well: FieldWell) => (
-    selected.data_roles[well.role] ?? (well.source === 'values' && !well.optional ? metrics[0]?.ref ?? '' : '')
-  );
+  const nameOf = (ref: string) => ref.slice(ref.indexOf(':') + 1);
+  const metricOf = (ref: string) => (fields.some((field) => field.ref === ref) ? undefined
+    : metrics.find((metric) => metric.ref === `measure:${nameOf(ref)}`));
+  const queried = planned?.query as { select?: { alias?: string; expression?: { kind?: string } }[] } | null | undefined;
+  const isMeasure = (ref: string) => {
+    const item = queried?.select?.find(({ alias }) => alias === nameOf(ref));
+    return ref.startsWith('measure:') || metricOf(ref) !== undefined
+      || (item ? item.expression?.kind !== 'field_ref' : numericFields.some((field) => field.ref === ref));
+  };
+  const shownWells = wells[selected.kind] ?? wells.bar;
+  const assignments = assignWells(shownWells, selected.data_roles, isMeasure);
+  const assignedTo = (well: FieldWell) => assignments.get(well.role)!;
+  const shownRef = (ref: string) => metricOf(ref)?.ref ?? ref;
+  const wellValue = (well: FieldWell) => shownRef(assignedTo(well).ref);
+  const patchWell = (well: FieldWell, value: string) => {
+    const { ref, role: name } = assignedTo(well);
+    const roles = { ...selected.data_roles };
+    if (value) {roles[name] = value;} else {delete roles[name];}
+    const isMain = well.role === 'value' && well.source === 'values';
+    if (isMain && ref && value) {
+      const plannedRoles = planned?.data_roles ?? {};
+      const drawnAs = (role: string) => {
+        const drawn = nameOf(plannedRoles[role] ?? (role === 'category' ? plannedRoles.x_axis : undefined) ?? ref);
+        return drawn.startsWith(`${nameOf(ref)}__`) ? drawn : nameOf(ref);
+      };
+      for (const [role, other] of Object.entries(selected.data_roles)) {
+        if (REPEATS_VALUE.test(role) && shownRef(other) === shownRef(ref) && drawnAs(role) === drawnAs(name)) {roles[role] = value;}
+      }
+    }
+    const { sort } = selected;
+    const follows = sort && value && sort.by === nameOf(ref) && (isMain || !Object.values(roles).some((other) => nameOf(other) === sort.by));
+    patchSelected({ data_roles: roles, ...(follows ? { sort: { ...sort, by: nameOf(value) } } : {}) }, tr(`Asignar ${name}`, `Assign ${name}`));
+  };
   const renderWellOptions = (well: FieldWell) => {
-    const unassigned = well.optional ? <option value="">{tr('— Sin asignar —', '— Unassigned —')}</option> : null;
     const assigned = wellValue(well);
+    const unassigned = well.optional || !assigned ? <option disabled={!well.optional} value="">{tr('— Sin asignar —', '— Unassigned —')}</option> : null;
     const available = well.source === 'fields' ? fields : [...metrics, ...numericFields];
     const retained = assigned && !available.some((option) => option.ref === assigned)
-      ? <option disabled value={assigned}>{assigned.slice(assigned.indexOf(':') + 1)}</option>
+      ? <option disabled value={assigned}>{metricOf(assigned)?.label ?? fields.find((field) => field.ref === assigned)?.label ?? nameOf(assigned)}</option>
       : null;
     const taken = new Set(isAnalysisKind(selected.kind)
-      ? Object.entries(selected.data_roles).filter(([role]) => role !== well.role).map(([, ref]) => ref)
+      ? Object.entries(selected.data_roles).filter(([role]) => role !== assignedTo(well).role).map(([, ref]) => ref)
       : []);
     if (well.source === 'fields') {
       return (
@@ -281,7 +313,7 @@ export default function VisualProperties({ canvas, model, selected, onUpdateVisu
           {metrics.map((opt) => <option disabled={taken.has(opt.ref)} key={opt.ref} value={opt.ref}>{opt.label}</option>)}
         </optgroup>
         <optgroup label={tr('Campos numéricos', 'Numeric fields')}>
-          {numericFields.map((opt) => <option disabled={taken.has(opt.ref)} key={opt.ref} value={opt.ref}>{opt.token}</option>)}
+          {numericFields.map((opt) => <option disabled={taken.has(opt.ref)} key={opt.ref} value={opt.ref}>{opt.shown}</option>)}
         </optgroup>
       </>
     );
@@ -290,6 +322,10 @@ export default function VisualProperties({ canvas, model, selected, onUpdateVisu
     <>
       <section className="dv-property-section">
         <h2>{tr('Contenido', 'Content')}</h2>
+        {selected.queryBlock && <p role="alert">{selected.queryBlock}. {tr(
+          'Si falta un campo, agrega su reemplazo. Para una restricción sin traducir, crea un visual nuevo y reconstruye el filtro antes de eliminar el original.',
+          'For a missing field, add its replacement. For an untranslated restriction, create a new visual and rebuild the filter before deleting the original.',
+        )}</p>}
         <label>
           {tr('Título', 'Title')}
           <input
@@ -322,10 +358,10 @@ export default function VisualProperties({ canvas, model, selected, onUpdateVisu
 
       {selected.kind !== 'shape' && <section className="dv-property-section">
         <h2>{tr('Campos del visual', 'Visual fields')}</h2>
-        {(wells[selected.kind] ?? wells.bar).map((well) => (
+        {shownWells.map((well) => (
           <label key={`${well.role}-${well.label}`}>
             {well.label}
-            <select value={wellValue(well)} onChange={(e) => patchRole(well.role, e.target.value)}>
+            <select value={wellValue(well)} onChange={(e) => patchWell(well, e.target.value)}>
               {renderWellOptions(well)}
             </select>
           </label>
@@ -337,6 +373,16 @@ export default function VisualProperties({ canvas, model, selected, onUpdateVisu
           </label>
         )}
       </section>}
+
+      <VisualDataFormat
+        formatOf={(name) => model.metrics.find((metric) => metric.name === name)?.format_string}
+        isMetric={(name) => model.metrics.some((metric) => metric.name === name)}
+        isPowerBi={isPowerBi}
+        labelOf={(name) => metrics.find((metric) => metric.ref === `measure:${name}`)?.label ?? fields.find((field) => field.token === name)?.label ?? name}
+        onChange={patchSelected}
+        planned={planned}
+        selected={selected}
+      />
 
       <section className="dv-property-section">
         <h2>{tr('Posición y tamaño', 'Position and size')}</h2>
@@ -359,8 +405,8 @@ export default function VisualProperties({ canvas, model, selected, onUpdateVisu
       <section className="dv-property-section">
         <h2>{tr('Apariencia', 'Appearance')}</h2>
         <div className="dv-color-fields">
-          <label>{tr('Color principal', 'Main color')}<input aria-label={tr('Color principal', 'Main color')} type="color" value={selected.format_settings.accent_color} onChange={(e) => patchFormat({ accent_color: e.target.value }, tr('Cambiar color principal', 'Change main color'))} /></label>
-          <label>{tr('Fondo', 'Background')}<input aria-label={tr('Color de fondo', 'Background color')} type="color" value={selected.format_settings.background_color} onChange={(e) => patchFormat({ background_color: e.target.value }, tr('Cambiar fondo', 'Change background'))} /></label>
+          <label>{tr('Color principal', 'Main color')}<input aria-label={tr('Color principal', 'Main color')} type="color" value={chosenAccent(selected) ?? '#1677b8'} onChange={(e) => patchFormat({ accent_color: e.target.value }, tr('Cambiar color principal', 'Change main color'))} /></label>
+          <label>{tr('Fondo', 'Background')}<input aria-label={tr('Color de fondo', 'Background color')} type="color" value={/^#[\da-f]{6}/i.test(selected.format_settings.background_color) ? selected.format_settings.background_color.slice(0, 7) : '#ffffff'} onChange={(e) => patchFormat({ background_color: e.target.value }, tr('Cambiar fondo', 'Change background'))} /></label>
         </div>
         <label className="dv-check-row">
           <input checked={selected.format_settings.show_title} onChange={(e) => patchFormat({ show_title: e.target.checked }, tr('Mostrar u ocultar título', 'Show or hide title'))} type="checkbox" />

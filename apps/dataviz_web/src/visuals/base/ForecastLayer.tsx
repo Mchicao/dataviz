@@ -1,5 +1,6 @@
 import type { InterpretedRole, Scalar } from '../../runtime/types';
 import { ACCENT_COLOR, AXIS_TEXT, tr } from './chartPrimitives';
+import { stepped } from './visualLook';
 
 const FORECAST_REF = 'field:Forecast Indicator';
 const BAND_OPACITY = 0.16;
@@ -33,27 +34,25 @@ const rangeName = (forecast: ForecastBounds): string => (
   `${tr('intervalo', 'interval')}${forecast.confidence ? ` ${forecast.confidence} %` : ''}`
 );
 
-export function ForecastLayer({ forecast, formatValue, joint, marks, yAt }: {
+export function ForecastLayer({ forecast, formatValue, joint, marks, shape, yAt }: {
   forecast: ForecastBounds;
   formatValue: (value: number) => string;
   joint?: { x: number; y: number };
   marks: EstimatedMark[];
+  shape?: string;
   yAt: (value: number) => number;
 }) {
-  const start = joint ? [`${joint.x},${joint.y}`] : [];
+  const start = joint ? [[joint.x, joint.y] as const] : [];
   const banded = marks.flatMap(({ lower, upper, x }) => (isBound(lower) && isBound(upper) ? [{ lower, upper, x }] : []));
-  const band = [
-    ...start,
-    ...banded.map(({ upper, x }) => `${x},${yAt(upper)}`),
-    ...[...banded].reverse().map(({ lower, x }) => `${x},${yAt(lower)}`),
-  ];
+  const [ceiling, base] = (['upper', 'lower'] as const).map((edge) => stepped([...start, ...banded.map((mark) => [mark.x, yAt(mark[edge])] as const)], shape));
+  const band = [...ceiling, ...base.slice(start.length).reverse()];
   return (
     <g data-forecast="true">
       {banded.length > 0 && <polygon data-forecast-band="true" fill={ACCENT_COLOR} fillOpacity={BAND_OPACITY} points={band.join(' ')} />}
       <polyline
         data-forecast-line="true"
         fill="none"
-        points={[...start, ...marks.map(({ x, y }) => `${x},${y}`)].join(' ')}
+        points={stepped([...start, ...marks.map(({ x, y }) => [x, y] as const)], shape).join(' ')}
         stroke={ACCENT_COLOR}
         strokeDasharray={DASH}
         strokeLinejoin="round"

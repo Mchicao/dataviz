@@ -215,7 +215,7 @@ describe('visual review fixes', () => {
 
   it('sends the table of a cross-filter field', () => {
     const engine = new InteractionEngine({ pages: [{ page_id: 'P' }], schema_version: INTERACTION_IR_SCHEMA_VERSION } as unknown as ConstructorParameters<typeof InteractionEngine>[0]);
-    engine.select('source', 'Category', ['Devices'], undefined, undefined, 'Products');
+    engine.select('source', 'Category', 'Devices', 'Products');
     expect(engine.generateAllowlistedQueries('target')).toEqual([
       expect.objectContaining({ entity: 'Products', field: 'Category', source: 'cross_filter', values: ['Devices'] }),
     ]);
@@ -224,7 +224,7 @@ describe('visual review fixes', () => {
   it('sends no filter for the level of a drill', () => {
     const engine = new InteractionEngine({ pages: [{ page_id: 'P', drills: [{ drill_id: 'd', target_visual_id: 'target', hierarchy_levels: ['Category', 'Product'],
       allow_drill_down: true, allow_drill_up: true, drill_through_page_id: null }] }], schema_version: INTERACTION_IR_SCHEMA_VERSION } as unknown as ConstructorParameters<typeof InteractionEngine>[0]);
-    engine.drillDown('target');
+    engine.drill('target', 1);
     expect(engine.drillForVisual('target', 'P')?.current_level_index).toBe(1);
     expect(engine.generateAllowlistedQueries('target')).toEqual([]);
   });

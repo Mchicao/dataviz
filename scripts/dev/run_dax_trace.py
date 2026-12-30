@@ -277,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     for row in rows:
         counts[row["status"]] = counts.get(row["status"], 0) + 1
     print(f"origen_consultas={origin} filas={len(rows)} {counts} -> {args.output}")
-    return 0
+    return 1 if not rows or counts.get("error") else 0
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -14,7 +14,7 @@ interface PublicationActionPermissions {
   readonly canActivate: boolean;
   readonly canRollback: boolean;
 }
-export interface PublicationActionsPanelProps extends Omit<PublicationReviewPanelProps, 'locale'> {
+export interface PublicationActionsPanelProps extends Omit<PublicationReviewPanelProps, 'locale' | 'requests'> {
   readonly locale?: 'en' | 'es';
   readonly contextKey: string | number | symbol;
   readonly principal?: PublicationPrincipal;
@@ -40,7 +40,12 @@ export function PublicationActionsPanel(props: PublicationActionsPanelProps) {
     context.current = { dependencies, revision: context.current.revision + 1 };
   }
   if (!principal || !(p.canApprove || p.canActivate || p.canRollback)) {
-    return <PublicationReviewPanel key={context.current.revision} projectId={projectId} initialCandidateId={initialCandidateId} fetchReview={fetchReview} locale={props.locale ?? 'en'} onClose={props.onClose} />;
+    const locale = props.locale ?? 'en';
+    const requests: PublicationReviewPanelProps['requests'] = principal && p.canRequest && !initialCandidateId
+      ? (selectedId, busy, review) => <PublicationRequests projectId={projectId} fetchReview={fetchReview} principalId={principal.id} locale={locale}
+          revision="" selectedId={selectedId} busy={busy} onReview={review} />
+      : undefined;
+    return <PublicationReviewPanel key={context.current.revision} projectId={projectId} initialCandidateId={initialCandidateId} fetchReview={fetchReview} locale={locale} onClose={props.onClose} requests={requests} />;
   }
   const revision = context.current.revision;
   return <ActionsSession key={revision} {...props} principal={principal} isCurrentContext={() => context.current.revision === revision} />;

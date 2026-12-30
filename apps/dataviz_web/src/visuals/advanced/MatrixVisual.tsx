@@ -1,15 +1,17 @@
 import React from 'react';
-import type { InterpretedVisual, Row } from '../../runtime/types';
+import type { InterpretedVisual, Row, Scalar } from '../../runtime/types';
 import type { MatrixPivotResult, MatrixCell } from './types';
 import { displayTitle } from '../base/title';
 import { TableVisual } from '../base/TableVisual';
 import type { VisualProps } from '../base/types';
-import { PivotTable } from './PivotTable';
+import { PivotTable, matrixSelection } from './PivotTable';
 import { SideScroll, useSideRoom } from '../base/sideScroll';
 import { useVisualWindow } from '../base/useVisualWindow';
 import { NotAddable, addition, rowTotals, sumNote } from '../base/RowTotals';
-import { dateOrder } from '../base/chartPrimitives';
+import { axisOrder } from '../base/axisOrder';
+import { dateOrder, useChartMarks, visualSid } from '../base/chartPrimitives';
 import { columnForRef, datePartText, dateText, formatScalar, roleFormat } from '../base/data';
+import { inkOn, measureShade } from '../base/measureColor';
 import { tr } from '../../uiText';
 
 function fieldFromRef(ref: string | undefined, fallback: string): string {
@@ -24,6 +26,7 @@ export function buildMatrixPivot(
   colField: string,
   valueField: string,
   format: (value: number) => string = (value) => value.toLocaleString('en-US'),
+  order: (field: string, values: readonly Scalar[]) => number[] = (_field, values) => dateOrder(values),
 ): MatrixPivotResult {
   if (!rows || rows.length === 0) {
     return {
@@ -36,15 +39,15 @@ export function buildMatrixPivot(
     };
   }
 
-  const rowSet = new Set<string>();
-  const colSet = new Set<string>();
+  const rowSet = new Map<string, Scalar>();
+  const colSet = new Map<string, Scalar>();
   const valueMap = new Map<string, Map<string, number | string | null>>();
 
   for (const r of rows) {
     const rVal = r[rowField] !== undefined && r[rowField] !== null ? String(r[rowField]) : tr('(En blanco)', '(Blank)');
     const cVal = r[colField] !== undefined && r[colField] !== null ? String(r[colField]) : tr('(En blanco)', '(Blank)');
-    rowSet.add(rVal);
-    colSet.add(cVal);
+    if (!rowSet.has(rVal)) {rowSet.set(rVal, (r[rowField] as Scalar) ?? null);}
+    if (!colSet.has(cVal)) {colSet.set(cVal, (r[colField] as Scalar) ?? null);}
     let rowValues = valueMap.get(rVal);
     if (!rowValues) {
       rowValues = new Map();
@@ -53,10 +56,9 @@ export function buildMatrixPivot(
     rowValues.set(cVal, (r[valueField] as number | string | null) ?? null);
   }
 
-  const [rowHeaders, colHeaders] = [rowSet, colSet].map((headers) => {
-    const names = [...headers];
-    const blank = tr('(En blanco)', '(Blank)');
-    return dateOrder(names.map((name) => (name === blank ? null : name))).map((index) => names[index]);
+  const [rowHeaders, colHeaders] = ([[rowField, rowSet], [colField, colSet]] as const).map(([field, headers]) => {
+    const names = [...headers.keys()];
+    return order(field, [...headers.values()]).map((index) => names[index]);
   });
   const cells: MatrixCell[][] = [];
   const rowTotals: Record<string, number> = {};
@@ -113,7 +115,8 @@ export const MatrixVisual: React.FC<MatrixVisualProps> = (props) => {
   const roles = props.visual.roles;
   if (!roles.entity && !roles.data) {
     const [down, across] = [roles.row ?? roles.rows, roles.column ?? roles.columns];
-    if (down && across && roles.value && (roles.row_2 || roles.column_2 || roles.value_2)) {return <PivotTable {...props} />;}
+    if (props.visual.totals && roles.value && (across || props.visual.totals.rows.some(Boolean))) {return <PivotTable {...props} />;}
+    if (down && across && roles.value && (roles.row_2 || roles.column_2 || roles.value_2 || props.visual.cell_formats?.[roles.value.ref])) {return <PivotTable {...props} />;}
     if (down ? !across || roles.row_2 || roles.column_2 || roles.value_2 : !across && roles.value?.ref) {return <TableVisual {...props} />;}
   }
   return <PivotMatrix {...props} />;
@@ -121,24 +124,36 @@ export const MatrixVisual: React.FC<MatrixVisualProps> = (props) => {
 
 const pivotRoles = ({ roles }: InterpretedVisual) => ({ colRole: roles.columns ?? roles.column, rowRole: roles.rows ?? roles.row });
 
-const PivotMatrix: React.FC<MatrixVisualProps> = ({
-  visual: first, paging,
-  rowField = 'row',
-  colField = 'col',
-  valueField = 'value',
-  showSubtotals: totals = true,
-}) => {
-  const { visual: loaded, onScroll, footer } = useVisualWindow(first, paging);
+const PivotMatrix: React.FC<MatrixVisualProps> = (props) => {
+  const {
+    visual: first, paging,
+    rowField = 'row',
+    colField = 'col',
+    valueField = 'value',
+    showSubtotals: totals = true,
+  } = props;
+  const { visual: loaded, onScroll, footer, loadMore } = useVisualWindow(first, paging);
   const pivot = pivotRoles(loaded);
   const sums = loaded.roles.entity || loaded.roles.data ? null : rowTotals(loaded, { keys: [pivot.rowRole, pivot.colRole], values: pivot.rowRole && pivot.colRole ? [loaded.roles.value] : [] });
   const visual = sums?.visual ?? loaded;
   const frame = React.useRef<HTMLDivElement>(null);
+  const tableRef = React.useRef<HTMLTableElement>(null);
   const room = useSideRoom(frame);
+  useChartMarks(tableRef, {
+    hintId: `${visualSid(visual.name)}-hint`,
+    onEdge: (direction) => {
+      if (direction === 'down' || direction === 'end') {loadMore?.();}
+      return false;
+    },
+    scrollRef: frame,
+  });
   const title = displayTitle(visual.title, visual.name);
   const { colRole, rowRole } = pivotRoles(visual);
   const resolvedRowField = fieldFromRef(rowRole?.ref, rowField);
   const resolvedColField = fieldFromRef(colRole?.ref, colField);
   const resolvedValueField = fieldFromRef(visual.roles.value?.ref, valueField);
+  const headings = [[rowRole, resolvedRowField], [colRole, resolvedColField]] as const;
+  const [rowHeading, columnHeading] = headings.map(([role, name]) => visual.role_labels?.[role?.ref ?? ''] ?? name);
   let rowsData: Row[] = [];
 
   if (Array.isArray(visual.roles.entity?.data)) {
@@ -160,7 +175,7 @@ const PivotMatrix: React.FC<MatrixVisualProps> = ({
   }
 
   const pattern = roleFormat(visual, visual.roles.value?.ref);
-  const showSubtotals = totals && !footer && !(visual.roles.value && addition(visual, visual.roles.value.ref) === 'no');
+  const showSubtotals = totals && !footer && !visual.row_limited && !(visual.roles.value && addition(visual, visual.roles.value.ref) === 'no');
   const format = pattern
     ? (value: number) => formatScalar(value, undefined, pattern)
     : (value: number) => value.toLocaleString('en-US');
@@ -170,8 +185,35 @@ const PivotMatrix: React.FC<MatrixVisualProps> = ({
     return datePartText(ref ?? '', Number(header)) ?? (code ? formatScalar(header, undefined, code) : dateText(header));
   };
   if (sums?.refused) {return <NotAddable visual={visual} />;}
-  const matrix = buildMatrixPivot(rowsData, resolvedRowField, resolvedColField, resolvedValueField, format);
+  const matrix = buildMatrixPivot(rowsData, resolvedRowField, resolvedColField, resolvedValueField, format, (field, values) => (
+    axisOrder(visual, (field === resolvedRowField ? rowRole : colRole)?.ref ?? '', values)
+  ));
   const numericColumns = matrix.colHeaders.map((_, cIdx) => matrix.cells.some((row) => row[cIdx]?.numeric));
+  const { color, value: measured } = visual.roles;
+  const scale = !color || color.ref === measured?.ref ? visual.look?.color_scale : undefined;
+  const shown = scale ? matrix.cells.flat().map(({ value }) => value).filter((value) => typeof value === 'number') : [];
+  const { shade } = measureShade(Math.min(...shown), Math.max(...shown), scale);
+  const shading = (value: unknown): React.CSSProperties | undefined => {
+    if (!scale || typeof value !== 'number') {return undefined;}
+    const background = shade(value);
+    return { background, color: inkOn(background) };
+  };
+  const blank = tr('(En blanco)', '(Blank)');
+  const rowRaw = new Map<string, Scalar>();
+  const colRaw = new Map<string, Scalar>();
+  const cellRows = new Map<string, number | undefined>();
+  rowsData.forEach((row, index) => {
+    const rawRow = row[resolvedRowField];
+    const rawCol = row[resolvedColField];
+    const rKey = rawRow !== undefined && rawRow !== null ? String(rawRow) : blank;
+    const cKey = rawCol !== undefined && rawCol !== null ? String(rawCol) : blank;
+    if (!rowRaw.has(rKey) || rawRow === null || rawRow === undefined) {rowRaw.set(rKey, (rawRow as Scalar) ?? null);}
+    if (!colRaw.has(cKey) || rawCol === null || rawCol === undefined) {colRaw.set(cKey, (rawCol as Scalar) ?? null);}
+    const cellKey = JSON.stringify([rKey, cKey]);
+    const sourceRow = sums ? (sums.rows[index]?.length === 1 ? sums.rows[index][0] : undefined) : index;
+    cellRows.set(cellKey, cellRows.has(cellKey) ? undefined : sourceRow);
+  });
+  const select = matrixSelection({ ...props, visual: loaded });
 
   if (matrix.rowHeaders.length === 0 || matrix.colHeaders.length === 0) {
     return (
@@ -187,28 +229,98 @@ const PivotMatrix: React.FC<MatrixVisualProps> = ({
     );
   }
 
+  let hasSelectable = false;
+  const colHeaderNodes = matrix.colHeaders.map((col, cIdx) => {
+    const text = headerText(colRole?.ref, col);
+    const state = select(colRole ? [{ fieldRef: colRole.ref, value: colRaw.get(col) ?? null }] : [], text, undefined, true, { x: cIdx + 1, y: 0 });
+    if (state.selectable) {hasSelectable = true;}
+    const baseStyle = numericColumns[cIdx] ? numericStyle : undefined;
+    return (
+      <th
+        key={col}
+        role="columnheader"
+        scope="col"
+        className={state.exact ? 'dataviz-matrix-col-header dv-table-row--selected' : 'dataviz-matrix-col-header'}
+        style={baseStyle || state.style ? { ...baseStyle, ...state.style } : undefined}
+        {...state.attrs}
+      >
+        {text}
+      </th>
+    );
+  });
+  const bodyRowNodes = matrix.rowHeaders.map((rHeader, rIdx) => {
+    const rowText = headerText(rowRole?.ref, rHeader);
+    const rowVal = rowRaw.get(rHeader) ?? null;
+    const rowState = select(rowRole ? [{ fieldRef: rowRole.ref, value: rowVal }] : [], rowText, undefined, true, { x: 0, y: rIdx + 1 });
+    if (rowState.selectable) {hasSelectable = true;}
+    return (
+      <tr key={rHeader}>
+        <th
+          role="rowheader"
+          scope="row"
+          className={rowState.exact ? 'dataviz-matrix-row-header dv-table-row--selected' : 'dataviz-matrix-row-header'}
+          style={rowState.style}
+          {...rowState.attrs}
+        >
+          {rowText}
+        </th>
+        {matrix.colHeaders.map((cHeader, cIdx) => {
+          const cell = matrix.cells[rIdx][cIdx];
+          const colText = headerText(colRole?.ref, cHeader);
+          const colVal = colRaw.get(cHeader) ?? null;
+          const cellKey = JSON.stringify([rHeader, cHeader]);
+          const label = `${rowText}, ${colText}: ${cell.formattedValue}`;
+          const cellFields = rowRole && colRole
+            ? [{ fieldRef: rowRole.ref, value: rowVal }, { fieldRef: colRole.ref, value: colVal }]
+            : [];
+          const cellState = select(cellFields, label, cellRows.get(cellKey), cellRows.has(cellKey) && cell.value !== null, { x: cIdx + 1, y: rIdx + 1 });
+          if (cellState.selectable) {hasSelectable = true;}
+          const tinted = shading(cell.value);
+          const baseStyle = cell.numeric || tinted ? { ...(cell.numeric && numericStyle), ...tinted } : undefined;
+          return (
+            <td
+              key={`${rHeader}-${cHeader}`}
+              className={cellState.exact ? 'dataviz-matrix-cell dv-table-row--selected' : 'dataviz-matrix-cell'}
+              style={baseStyle || cellState.style ? { ...baseStyle, ...cellState.style } : undefined}
+              aria-label={label}
+              {...cellState.attrs}
+            >
+              {cell.formattedValue}
+            </td>
+          );
+        })}
+        {showSubtotals && (
+          <td
+            className="dataviz-matrix-cell dataviz-matrix-row-total"
+            style={numericStyle}
+            aria-label={tr(`Total de ${rHeader}: ${format(matrix.rowTotals[rHeader])}`, `${rHeader} Total: ${format(matrix.rowTotals[rHeader])}`)}
+          >
+            {format(matrix.rowTotals[rHeader])}
+          </td>
+        )}
+      </tr>
+    );
+  });
+
   return (
-    <div className="dataviz-matrix-container" role="region" aria-label={title} tabIndex={0} ref={frame}
+    <div className="dataviz-matrix-container" role="region" aria-label={title} tabIndex={hasSelectable ? undefined : 0} ref={frame}
       style={{ height: '100%', overflow: 'auto' }} onScroll={({ currentTarget }) => onScroll(currentTarget)}>
       <h4 className="dataviz-matrix-title">{title}</h4>
       {sums && addition(visual, visual.roles.value.ref) === 'unknown' && <p data-row-note="true" style={{ fontSize: 11, margin: '0 0 4px' }}>{sumNote(sums.merged)}</p>}
       <table
+        ref={tableRef}
         className="dataviz-matrix-table"
         role="grid"
         aria-label={tr(`Matriz de ${title}`, `Pivot matrix for ${title}`)}
       >
         {room && <caption><SideScroll frame={frame} room={room} /></caption>}
-        {!room && <caption className="sr-only">{tr(`Matriz de ${resolvedRowField} por ${resolvedColField}`, `Matrix visualization displaying ${resolvedRowField} by ${resolvedColField}`)}</caption>}
+        {!room && <caption className="sr-only">{tr(`Matriz de ${rowHeading} por ${columnHeading}`, `Matrix visualization displaying ${rowHeading} by ${columnHeading}`)}</caption>}
         <thead>
           <tr>
             <th role="columnheader" scope="col" className="dataviz-matrix-header-corner">
-              {`${resolvedRowField} / ${resolvedColField}`}
+              {`${rowHeading} / ${columnHeading}`}
             </th>
-            {matrix.colHeaders.map((col, cIdx) => (
-              <th key={col} role="columnheader" scope="col" className="dataviz-matrix-col-header" style={numericColumns[cIdx] ? numericStyle : undefined}>
-                {headerText(colRole?.ref, col)}
-              </th>
-            ))}
+            {colHeaderNodes}
             {showSubtotals && (
               <th role="columnheader" scope="col" className="dataviz-matrix-total-header" style={numericStyle}>
                 Total
@@ -217,35 +329,7 @@ const PivotMatrix: React.FC<MatrixVisualProps> = ({
           </tr>
         </thead>
         <tbody>
-          {matrix.rowHeaders.map((rHeader, rIdx) => (
-            <tr key={rHeader}>
-              <th role="rowheader" scope="row" className="dataviz-matrix-row-header">
-                {headerText(rowRole?.ref, rHeader)}
-              </th>
-              {matrix.colHeaders.map((cHeader, cIdx) => {
-                const cell = matrix.cells[rIdx][cIdx];
-                return (
-                  <td
-                    key={`${rHeader}-${cHeader}`}
-                    className="dataviz-matrix-cell"
-                    style={cell.numeric ? numericStyle : undefined}
-                    aria-label={`${headerText(rowRole?.ref, rHeader)}, ${headerText(colRole?.ref, cHeader)}: ${cell.formattedValue}`}
-                  >
-                    {cell.formattedValue}
-                  </td>
-                );
-              })}
-              {showSubtotals && (
-                <td
-                  className="dataviz-matrix-cell dataviz-matrix-row-total"
-                  style={numericStyle}
-                  aria-label={tr(`Total de ${rHeader}: ${format(matrix.rowTotals[rHeader])}`, `${rHeader} Total: ${format(matrix.rowTotals[rHeader])}`)}
-                >
-                  {format(matrix.rowTotals[rHeader])}
-                </td>
-              )}
-            </tr>
-          ))}
+          {bodyRowNodes}
         </tbody>
         {showSubtotals && (
           <tfoot>

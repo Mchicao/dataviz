@@ -87,17 +87,51 @@ priv fn validate_source(source: std.json.Value, has_root: bool, files: std.BTree
     Source { digest: expected, rows: .Some(source_rows(payload, demo_id)?) }
 }
 
+priv struct WholeSum {
+    positive: u64
+    negative: u64
+    is_exact: bool
+}
+
+priv fn add_whole(mut sum: WholeSum, text: str) {
+    let .Some(parts) = whole_parts(text) else {
+        sum.is_exact = false
+        return
+    }
+    let current = if parts.0 { sum.negative } else { sum.positive }
+    if parts.1 > std.u64.MAX - current {
+        sum.is_exact = false
+    } else if parts.0 {
+        sum.negative = current + parts.1
+    } else {
+        sum.positive = current + parts.1
+    }
+}
+
+priv fn total_json(sum: WholeSum, total: f64) -> std.json.Value {
+    let rounded = std.json.Value.from_f64(total)
+    if !sum.is_exact { return rounded }
+    let is_negative = sum.negative > sum.positive
+    let magnitude = if is_negative { sum.negative - sum.positive } else { sum.positive - sum.negative }
+    if is_negative && magnitude > 9223372036854775808 { return rounded }
+    let text = if is_negative { "-$magnitude" } else { "$magnitude" }
+    if number_equal(text, number_text(rounded)) { return rounded }
+    .Number { value: std.json.Number { text } }
+}
+
 priv fn recompute_sum(recipe: std.json.Value, rows: std.json.Value, label: str) -> std.json.Value fails { Failure } {
     let name = required_text(recipe, "field", "$label.recompute.field")?
     let total: f64 = 0.0
+    let whole = WholeSum { positive: 0, negative: 0, is_exact: true }
     for i in 0..rows.len() {
         let .Some(row) = rows.at_view(i) else { continue }
         let cell = row.get_view(name)
         if cell.is_none() { fail invalid("$label.recompute.field is absent from synthetic source rows") }
         total += number_from(cell, "$label.source.$name")?
+        add_whole(mut whole, number_text(field(row, name)))
     }
     if !std.f64.is_finite(total) { fail invalid("$label must be finite") }
-    std.json.Value.from_f64(total)
+    total_json(whole, total)
 }
 
 priv fn recompute_fields(recipe: std.json.Value, rows: std.json.Value, label: str) -> std.json.Value fails { Failure } {
@@ -158,6 +192,9 @@ priv fn observe_runtime(check: std.json.Value, label: str, dimension: str, conte
     if !matches_value(field(check, "observed"), field(found, "observed"), field(check, "tolerance"), label)? {
         fail invalid("$label.observed differs from the hashed observation artifact")
     }
+    if !matches_value(field(check, "expected"), field(found, "observed"), field(check, "tolerance"), label)? {
+        fail invalid("$label.evidence does not match expected within tolerance")
+    }
     observation(check, dimension, context, field(check, "evidence"), .Null)
 }
 
@@ -172,6 +209,7 @@ priv fn observe_numeric(check: std.json.Value, label: str, dimension: str, conte
     if !matches_value(recomputed, field(check, "observed"), tolerance, label)? {
         fail invalid("$label.observed does not match the recomputed synthetic source value")
     }
+    if !matches_fields(check, tolerance, label)? { fail invalid("$label.observed does not match expected within tolerance") }
     let evidence = field(check, "evidence")
     if !evidence.is_null() {
         let found = artifact_check(check, label, dimension, context, files)?

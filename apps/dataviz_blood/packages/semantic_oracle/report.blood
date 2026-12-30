@@ -1,5 +1,26 @@
 namespace dv.semantic_oracle
 
+priv const FENCE: str = "```"
+priv const MEASURE_PROPERTIES: [str; 17] = [
+    "annotation",
+    "changedProperty",
+    "dataCategory",
+    "dataType",
+    "description",
+    "detailRowsDefinition",
+    "displayFolder",
+    "errorMessage",
+    "extendedProperty",
+    "formatString",
+    "formatStringDefinition",
+    "isHidden",
+    "isSimpleMeasure",
+    "kpi",
+    "lineageTag",
+    "sourceLineageTag",
+    "state",
+]
+
 @derive(Copy)
 priv struct ContextEntry {
     grouping: bool
@@ -37,25 +58,155 @@ priv fn escape(name: str) -> str {
     out
 }
 
-priv fn read_dax(name: str, files: Vec<str>, positions: Vec<u64>) -> Option<str> fails { Failure } {
-    let quoted = escape(name)
-    let space = r"[\s\x1c-\x1f]"
-    let pattern = "(?m)^${space}*measure${space}+(?:'$quoted'|\"$quoted\"|$quoted)${space}*=${space}*(.+)$"
-    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch {
-        regex.Refused { .. } => fail reject("measure_regex"),
+priv fn indent_width(line: str) -> u64 {
+    let width: u64 = 0
+    for c in line.chars() {
+        if !dv.pycompat.is_space(c) { return width }
+        width += 1
     }
-    for i in positions {
-        if matcher.captures(files[i]) is .Some(found) && found.text(files[i], 1) is .Some(s) {
-            return .Some(dv.pycompat.strip(s))
+    width
+}
+
+priv fn is_measure_property(line: str) -> bool {
+    let word = ""
+    for c in dv.pycompat.strip(line).chars() {
+        if dv.pycompat.is_space(c) || c == ':' || c == '=' { break }
+        word.push_scalar(c)
+    }
+    for property in MEASURE_PROPERTIES { if property == word { return true } }
+    false
+}
+
+priv fn fenced_expression(first: str, lines: Vec<str>) -> Option<str> {
+    let body: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = if i == 0 { dv.pycompat.rstrip(first) } else { dv.pycompat.rstrip(lines[i]) }
+        if line.ends_with(FENCE) {
+            body.push(line[..line.len() - FENCE.len()].clone())
+            return .Some(std.text.join(body, "\n"))
         }
+        body.push(move line)
     }
     .None
 }
 
-priv fn squeeze(s: str) -> str {
-    let out = ""
+priv fn plain_expression(first: str, lines: Vec<str>, base: u64) -> str {
+    let children: Vec<str> = []
+    let depth: u64 = std.u64.MAX
+    for i in 1..lines.len() {
+        let line = dv.pycompat.rstrip(lines[i])
+        if !line.is_empty() {
+            let width = indent_width(line)
+            if width <= base { break }
+            depth = std.num.min(depth, width)
+        }
+        children.push(move line)
+    }
+    let body: Vec<str> = [first.clone()]
+    for line in children {
+        if indent_width(line) == depth && is_measure_property(line) { break }
+        body.push(line.clone())
+    }
+    std.text.join(body, "\n")
+}
+
+priv fn measure_expression(indent: str, rest: str) -> Option<str> {
+    let lines = rest.split("\n")
+    let leading = indent.split("\n")
+    let first = dv.pycompat.strip(lines[0])
+    let expression = ""
+    if first.starts_with(FENCE) {
+        let .Some(body) = fenced_expression(first[FENCE.len()..], lines) else { return .None }
+        expression = dv.pycompat.strip(body)
+    } else {
+        expression = dv.pycompat.strip(plain_expression(first, lines, indent_width(leading[leading.len() - 1])))
+    }
+    if expression.is_empty() { .None } else { .Some(expression) }
+}
+
+priv fn read_dax(name: str, files: Vec<str>, positions: Vec<u64>) -> Option<str> fails { Failure } {
+    let quoted = escape(name)
+    let space = r"[\s\x1c-\x1f]"
+    let pattern = "(?m)^(${space}*)measure${space}+(?:'$quoted'|\"$quoted\"|$quoted)${space}*="
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { .. } => fail reject("measure_regex"),
+    }
+    for i in positions {
+        let .Some(found) = matcher.captures(files[i]) else { continue }
+        let .Some(whole) = found.get(0) else { continue }
+        let indent = found.text(files[i], 1) ?? ""
+        if measure_expression(indent, files[i][whole.hi..]) is .Some(expression) { return .Some(expression) }
+    }
+    .None
+}
+
+priv fn is_word(c: u32) -> bool {
+    c >= 0x80 || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' || c == '.'
+}
+
+priv fn needs_gap(left: u32, right: u32) -> bool {
+    if is_word(left) && is_word(right) { return true }
+    if left == '<' { return right == '=' || right == '>' }
+    if left == '>' { return right == '=' }
+    if left == '/' { return right == '/' || right == '*' }
+    left == right && (left == '=' || left == '&' || left == '|' || left == '-' || left == '"' || left == '\'')
+}
+
+priv fn comment_end(chars: Vec<u32>, start: u64) -> Option<u64> {
+    if start + 1 >= chars.len() { return .None }
+    let first = chars[start]
+    let second = chars[start + 1]
+    if first == second && (first == '/' || first == '-') {
+        let at = start + 2
+        while at < chars.len() && chars[at] != '\n' && chars[at] != '\r' { at += 1 }
+        return .Some(at)
+    }
+    if first != '/' || second != '*' { return .None }
+    for at in start + 3..chars.len() {
+        if chars[at - 1] == '*' && chars[at] == '/' { return .Some(at + 1) }
+    }
+    .Some(chars.len())
+}
+
+priv fn canonical_dax(s: str) -> str {
+    let chars: Vec<u32> = []
     for c in s.chars() {
-        if !dv.pycompat.is_space(c) && std.text.Char.check(c) is .Some(ch) { out.push_char(ch) }
+        let scalar: u32 = c
+        chars.push(scalar)
+    }
+    let out = ""
+    let last: u32 = 0
+    let has_gap = false
+    let at: u64 = 0
+    while at < chars.len() {
+        let c = chars[at]
+        if dv.pycompat.is_space(c) {
+            has_gap = true
+            at += 1
+            continue
+        }
+        if comment_end(chars, at) is .Some(end) {
+            has_gap = true
+            at = end
+            continue
+        }
+        if has_gap && !out.is_empty() && needs_gap(last, c) { out.push(" ") }
+        has_gap = false
+        out.push_scalar(c)
+        last = c
+        at += 1
+        if c != '"' && c != '\'' && c != '[' { continue }
+        let close: u32 = if c == '[' { ']' } else { c }
+        while at < chars.len() {
+            let inner = chars[at]
+            out.push_scalar(inner)
+            last = inner
+            at += 1
+            if inner != close { continue }
+            if at >= chars.len() || chars[at] != close { break }
+            out.push_scalar(close)
+            at += 1
+        }
     }
     out
 }
@@ -72,18 +223,22 @@ priv fn execution_errors(spec: std.json.Value, execution: std.json.Value, mut in
         if !entry.is_object() || entry.len() != 2 { fail reject("bad_execution_context") }
         let name = string(entry, "name", "bad_execution_context")?
         let issues = strings(field(entry, "errors"), "bad_execution_context")?
+        if decl.get_view("name") is .Some(declared_name) && text(declared_name) != name {
+            fail reject("bad_execution_context")
+        }
+        let known = index.get_cloned(name) ?? ContextEntry { grouping: false, filter: false, selection: false, failed: false }
         index.insert(name.clone(), ContextEntry {
-            grouping: dv.pycompat.truthy(field(decl, "groupBy")),
-            filter: dv.pycompat.truthy(field(decl, "filters")),
-            selection: dv.pycompat.truthy(field(decl, "selections")),
-            failed: !issues.is_empty(),
+            grouping: known.grouping || dv.pycompat.truthy(field(decl, "groupBy")),
+            filter: known.filter || dv.pycompat.truthy(field(decl, "filters")),
+            selection: known.selection || dv.pycompat.truthy(field(decl, "selections")),
+            failed: known.failed || !issues.is_empty(),
         })
         for issue in issues { errors.push("contexto $name: $issue") }
     }
     errors
 }
 
-priv fn measure_report(measure: Measure, execution: std.json.Value, files: Vec<str>, candidates: std.BTreeMap<str, Vec<u64>>, mut index: std.BTreeMap<str, ContextEntry>) -> std.json.Value fails { Failure } {
+priv fn measure_report(measure: Measure, execution: std.json.Value, files: Vec<str>, candidates: std.BTreeMap<str, Vec<u64>>, earlier: Vec<str>, mut index: std.BTreeMap<str, ContextEntry>) -> std.json.Value fails { Failure } {
     let errors: Vec<str> = []
     if measure.generated.is_null() && execution.is_null() {
         errors.push("medida ausente en el manifiesto generado")
@@ -93,23 +248,26 @@ priv fn measure_report(measure: Measure, execution: std.json.Value, files: Vec<s
     } else if !measure.execution.is_null() && execution.is_object() {
         errors = execution_errors(measure.spec, execution, mut index)?
     } else { fail reject("execution_mismatch") }
+    if measure.is_duplicated { errors.push("medida duplicada en el manifiesto generado") }
     let dax = std.json.Value.Null
     if measure.table is .Some(table) {
         let .Some(positions) = candidates.get_view(table) else { fail reject("bad_table_candidates") }
         if read_dax(measure.name, files, positions)? is .Some(actual) {
             let expected = field(measure.spec, "expectedDax")
-            if squeeze(actual) != squeeze(text(expected)) {
+            if canonical_dax(actual) != canonical_dax(text(expected)) {
                 errors.push("DAX esperado=${repr(expected)} actual=${dv.pycompat.repr(actual)}")
             }
             dax = std.json.Value.Str(actual.clone())
         } else { errors.push("medida ausente en TMDL") }
     }
+    let reported = [issue.clone() for issue in earlier if !errors.contains(issue)]
+    for issue in errors { reported.push(issue.clone()) }
     let out = std.json.object()
     out.push("actual", .Null)
     out.push("expected", field(measure.spec, "expected"))
     out.push("dax", dax)
     out.push("contexts", std.json.object().finish())
-    out.push("errors", string_list(errors))
+    out.push("errors", string_list(reported))
     out.finish()
 }
 
@@ -124,6 +282,7 @@ priv fn healthy(measures: Entries, index: std.BTreeMap<str, ContextEntry>, categ
 
 priv fn visual_coverage(oracle: std.json.Value, measures: Entries, index: std.BTreeMap<str, ContextEntry>) -> (std.json.Value, std.json.Value) fails { Failure } {
     let coverage = Entries { values: std.BTreeMap.new<str, std.json.Value>() }
+    let seen = std.BTreeMap.new<str, u64>()
     let gaps = std.buf.new<std.json.Value>()
     let visuals = field(oracle, "visuals")
     if !dv.pycompat.truthy(visuals) { return (object(coverage), std.json.Value.List(gaps)) }
@@ -155,7 +314,14 @@ priv fn visual_coverage(oracle: std.json.Value, measures: Entries, index: std.BT
             entry.push(category, detail.finish())
         }
         entry.push("complete", .Bool(complete))
-        insert(mut coverage, label, entry.finish())
+        let key = label.clone()
+        let count = (seen.get_cloned(label) ?? 0) + 1
+        while coverage.values.contains(key) {
+            if key != label { count += 1 }
+            key = "$label ($count)"
+        }
+        seen.insert(label.clone(), count)
+        insert(mut coverage, key, entry.finish())
     }
     (object(coverage), std.json.Value.List(gaps))
 }
@@ -176,7 +342,11 @@ priv fn report(plan: Plan, files: Vec<str>, executions: Vec<std.json.Value>, tab
     let index = std.BTreeMap.new<str, ContextEntry>()
     for i in 0..plan.measures.len() {
         let measure = plan.measures[i]
-        let result = measure_report(measure, executions[i], files, candidates, mut index)?
+        let earlier: Vec<str> = []
+        if measures.values.get_view(measure.name) is .Some(known) {
+            earlier = strings(field(known, "errors"), "bad_execution_errors")?
+        }
+        let result = measure_report(measure, executions[i], files, candidates, earlier, mut index)?
         insert(mut measures, measure.name, move result)
     }
     let coverage = visual_coverage(plan.oracle, measures, index)?

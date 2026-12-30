@@ -19,21 +19,46 @@ export const measuresOn = (visual: InterpretedVisual, family: string): [string, 
   });
 };
 
+const hasSeriesField = (visual: InterpretedVisual, family: string): boolean => Object.entries(visual.roles).some(([name, role]) => (
+  role.ref.startsWith('field:') && (/^(?:series|color)(?:_\d+)?$/.test(name) || familyOf(name) === family)
+));
+
 export function measurePanels(visual: InterpretedVisual, variant: string): { horizontal: boolean; panels: InterpretedVisual[] } | null {
   if (!PANEL_VARIANTS.has(variant)) {return null;}
   const vertical = measuresOn(visual, 'y_axis');
   const horizontal = variant === 'bar' && vertical.length === 0;
-  const measures = horizontal ? measuresOn(visual, 'x_axis') : vertical;
+  const family = horizontal ? 'x_axis' : 'y_axis';
+  const measures = measuresOn(visual, family);
   if (measures.length < 2) {return null;}
+  const shared = hasSeriesField(visual, family) ? new Set<string>() : new Set(visual.look?.shared_axis);
+  const groups: [string, InterpretedRole][][] = [];
+  let sharedGroup: [string, InterpretedRole][] | undefined;
+  for (const entry of measures) {
+    if (shared.has(entry[0])) {
+      if (!sharedGroup) {sharedGroup = []; groups.push(sharedGroup);}
+      sharedGroup.push(entry);
+    } else {
+      groups.push([entry]);
+    }
+  }
+  if (groups.length < 2) {return null;}
   const refs = new Set(measures.map(([, role]) => role.ref));
+  const { look } = visual;
+  const axes = look?.axes;
+  const secondLook = axes?.second ? { ...look, axes: { ...axes, value: { ...axes.value, ...axes.second } } } : look;
   return {
     horizontal,
-    panels: measures.map(([, own], index) => ({
-      ...visual,
-      name: `${visual.name}::${own.ref}`,
-      roles: Object.fromEntries(Object.entries(visual.roles).filter(([, role]) => role.ref === own.ref || !refs.has(role.ref))),
-      title: roleLabel(visual, own.ref) || tr(`Medida ${index + 1}`, `Measure ${index + 1}`),
-    })),
+    panels: groups.map((group, index) => {
+      const kept = new Set(group.map(([, role]) => role.ref));
+      const title = group.map(([, role]) => roleLabel(visual, role.ref)).filter(Boolean).join(' · ') || tr(`Medida ${index + 1}`, `Measure ${index + 1}`);
+      return {
+        ...visual,
+        look: index > 0 ? secondLook : look,
+        name: `${visual.name}::${group.map(([, role]) => role.ref).join('::')}`,
+        roles: Object.fromEntries(Object.entries(visual.roles).filter(([, role]) => kept.has(role.ref) || !refs.has(role.ref))),
+        title,
+      };
+    }),
   };
 }
 
@@ -41,9 +66,14 @@ export const MEASURE_NAMES_REF = 'field:__measure';
 const CLUSTER_VARIANTS = new Set(['area', 'bar', 'column', 'line', 'percent_stacked_area', 'percent_stacked_bar', 'percent_stacked_column', 'ribbon', 'stacked_area', 'stacked_bar', 'stacked_column']);
 
 export function clusterMeasures(visual: InterpretedVisual, variant: string): { formats: Record<string, string | null>; rows: number; visual: InterpretedVisual } | null {
-  if (!CLUSTER_VARIANTS.has(variant) || Object.entries(visual.roles).some(([name, role]) => /^(?:series|color)(?:_\d+)?$/.test(name) && role.ref.startsWith('field:'))) {return null;}
-  const families = visual.clustered_measures ? ['value', 'y_axis', 'x_axis'] : ['value'];
-  const family = families.find((name) => measuresOn(visual, name).length > 1);
+  if (!CLUSTER_VARIANTS.has(variant)) {return null;}
+  const sharedRoles = new Set(visual.look?.shared_axis);
+  const families = visual.clustered_measures || sharedRoles.size > 1 ? ['value', 'y_axis', 'x_axis'] : ['value'];
+  const family = families.find((name) => {
+    const own = measuresOn(visual, name);
+    if (own.length < 2 || hasSeriesField(visual, name)) {return false;}
+    return name === 'value' || Boolean(visual.clustered_measures) || own.every(([role]) => sharedRoles.has(role));
+  });
   if (!family) {return null;}
   const measures = measuresOn(visual, family);
   const own = Object.fromEntries(measures.map(([, role]) => [roleLabel(visual, role.ref), (visual.role_formats ? visual.role_formats[role.ref] : visual.format_string) ?? null]));

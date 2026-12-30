@@ -15,9 +15,11 @@ priv fn member(value: std.json.Value, key: str) -> view std.json.Value from valu
     found
 }
 
-priv fn shape(value: std.json.Value, names: [str]) fails { Failure } {
+priv fn shape(value: std.json.Value, names: [str]) fails { Failure } { sized_shape(value, names, names.len())? }
+
+priv fn sized_shape(value: std.json.Value, names: [str], size: u64) fails { Failure } {
     if !value.is_object() { fail failure("object required") }
-    if value.len() != names.len() { fail failure("closed shape") }
+    if value.len() != size { fail failure("closed shape") }
     for name in names {
         if value.get_view(name).is_none() { fail failure("closed shape") }
     }
@@ -87,7 +89,6 @@ priv fn decimal_text(raw: str) -> bool {
 
 priv fn tagged_items(payload: std.json.Value, is_mapping: bool, depth: u64) fails { Failure } {
     if !payload.is_array() { fail failure("scalar collection") }
-    if payload.len() > 4096 { fail failure("scalar collection bound") }
     let keys = std.BTreeMap.new<str, ()>()
     for i in 0..payload.len() {
         let item = element(payload, i)?
@@ -124,6 +125,20 @@ priv fn tagged(value: std.json.Value, depth: u64) fails { Failure } {
             || (tag == "string" && payload.is_str())
         if !valid { fail failure("invalid scalar") }
     }
+}
+
+priv fn is_oversized(tagged_value: std.json.Value) -> bool {
+    let .Some(payload) = tagged_value.at_view(1) else { return false }
+    payload.is_array() && payload.len() > MAX_LISTED
+}
+
+priv fn lists_too_much(value: std.json.Value) -> bool fails { Failure } {
+    if value.is_null() { return false }
+    if is_oversized(member(value, "value")?) { return true }
+    for i in 0..array_len(value, "children", 65536)? {
+        if lists_too_much(array_item(value, "children", i)?)? { return true }
+    }
+    false
 }
 
 priv fn scalar(value: std.json.Value, nullable: bool) -> bool {
@@ -164,12 +179,12 @@ priv fn expression_contract(value: std.json.Value, count: u64, tag: str) -> bool
         "principal" => count == 0,
         "unary" => count == 1 && one_of(op, ["neg", "not"]),
         "binary" => count == 2 && one_of(op, [
-            "add", "sub", "mul", "div", "concat", "eq", "ne", "lt", "le", "gt", "ge", "and", "or",
+            "add", "sub", "mul", "div", "mod", "concat", "eq", "ne", "lt", "le", "gt", "ge", "and", "or",
         ]),
         "func" => one_of(name, [
             "abs", "round", "floor", "ceil", "coalesce", "is_blank", "lower", "upper", "substring", "length",
-            "trim", "year", "month", "day", "quarter", "date_add", "date_diff", "date_trunc", "today", "now",
-            "cast", "contains", "regexp_extract", "regexp_replace", "split", "to_string", "to_integer",
+            "trim", "year", "month", "day", "quarter", "hour", "minute", "second", "date_add", "date_diff", "parse_date", "parse_datetime", "date_trunc",
+            "today", "now", "cast", "contains", "regexp_extract", "regexp_replace", "split", "to_string", "to_integer",
         ]),
         "agg" => count >= 1 && count <= 2
             && one_of(name, ["sum", "avg", "count", "count_distinct", "min", "max", "median"]),
@@ -202,7 +217,8 @@ priv fn expression(value: std.json.Value, depth: u64) fails { Failure } {
     for i in 0..count { expression(array_item(value, "children", i)?, depth + 1)? }
     let .Some(tag) = tag_of(payload) else { fail failure("value tag") }
     if !one_of(text(value, "data_type")?, [
-        "string", "integer", "decimal", "boolean", "date", "datetime", "time", "binary", "variant", "unknown",
+        "string", "integer", "decimal", "boolean", "date", "datetime", "timestamp", "time", "binary", "variant",
+        "unknown",
     ]) {
         fail failure("expression data type")
     }
@@ -237,10 +253,7 @@ priv fn set_rule(value: std.json.Value) -> SetRule fails { Failure } {
     if functions.len() > 2 && functions[0] == "except" && functions[1] == "level-members" && only_members(functions, 2) {
         return .AllButListed
     }
-    for function in functions {
-        if one_of(function, ["end", "filter", "except"]) { return .Computed }
-    }
-    .Listed
+    if only_members(functions, 0) { .Listed } else { .Computed }
 }
 
 priv fn index_of(value: std.json.Value) -> u64 fails { Failure } {
@@ -253,10 +266,12 @@ priv fn index_of(value: std.json.Value) -> u64 fails { Failure } {
 }
 
 priv fn validate_child(child: std.json.Value, mut indices: std.BTreeMap<u64, ()>) fails { Failure } {
-    shape(child, [
+    let is_formatted = child.get_view("format_string").is_some()
+    if is_formatted { let _ = text(child, "format_string")? }
+    sized_shape(child, [
         "index", "kind", "name", "datatype", "role", "aggregation", "is_set", "security", "target", "members",
         "raw_set", "default", "supported", "failed", "proof",
-    ])?
+    ], if is_formatted { 16 } else { 15 })?
     let index = index_of(member(child, "index")?)?
     if index == 0 || indices.contains(index) { fail failure("duplicate index") }
     indices.insert(index, ())

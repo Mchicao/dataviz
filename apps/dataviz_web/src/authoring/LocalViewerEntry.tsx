@@ -1,19 +1,21 @@
 import React from 'react';
 
 import App from '../app';
-import { compileLocalRuntimePayload } from './localRuntime';
+import renderer from '../report/renderer';
 import type { LocalPreviewSource } from './localRuntime';
 import type { sampleResultsFor } from './samplePreview';
 import { loadLocalDataset } from './datasetStorage';
-import { AUTHORING_STORAGE_KEY, loadDraft } from './storage';
+import { AUTHORING_STORAGE_KEY, readDraft } from './draftReader';
 import { LOADING_TEXT } from '../language';
 import { tr, uiLang } from '../uiText';
 
-interface Evaluators { resultsFor?: LocalPreviewSource['resultsFor']; samplesFor: typeof sampleResultsFor }
+interface Evaluators { compile: typeof import('./localRuntime').compileLocalRuntimePayload; resultsFor?: LocalPreviewSource['resultsFor']; samplesFor: typeof sampleResultsFor }
+
+const loadLegacyWriter = () => import('./presentationBridge');
 
 const loadEvaluators = async (hasDataset: boolean): Promise<Evaluators> => {
-  const [samples, preview] = await Promise.all([import('./samplePreview'), hasDataset ? import('./preview') : undefined]);
-  return { resultsFor: preview?.previewResultsFor, samplesFor: samples.sampleResultsFor };
+  const [runtime, samples, preview] = await Promise.all([import('./localRuntime'), import('./samplePreview'), hasDataset ? import('./preview') : undefined]);
+  return { compile: runtime.compileLocalRuntimePayload, resultsFor: preview?.previewResultsFor, samplesFor: samples.sampleResultsFor };
 };
 
 export interface LocalViewerEntryProps {
@@ -30,8 +32,20 @@ function parseLocalVersion(value?: string): number | undefined {
 
 export default function LocalViewerEntry({ localVersion, storageKey = AUTHORING_STORAGE_KEY }: LocalViewerEntryProps): React.JSX.Element {
   const dataset = React.useMemo(() => loadLocalDataset(window.localStorage, `${storageKey}.dataset`), [storageKey]);
+  const [writer, setWriter] = React.useState<typeof import('./presentationBridge').presentationToIR>();
+  const draft = React.useMemo(() => readDraft(window.localStorage, storageKey, writer), [storageKey, writer]);
+  const legacy = draft === 'legacy';
   const [evaluators, setEvaluators] = React.useState<Evaluators | null>(null);
   const [evaluatorError, setEvaluatorError] = React.useState(false);
+  React.useEffect(() => {
+    let current = true;
+    if (legacy) {
+      void loadLegacyWriter()
+        .then((bridge) => {if (current) {setWriter(() => bridge.presentationToIR);}})
+        .catch(() => {if (current) {setEvaluatorError(true);}});
+    }
+    return () => {current = false;};
+  }, [legacy]);
   React.useEffect(() => {
     let current = true;
     void loadEvaluators(dataset !== null)
@@ -42,12 +56,13 @@ export default function LocalViewerEntry({ localVersion, storageKey = AUTHORING_
   const resolved = React.useMemo(() => {
     if (evaluatorError) {return { payload: null, error: tr('No se pudieron calcular los datos locales. Recarga la página.', 'The local data could not be calculated. Reload the page.') };}
     try {
-      const document = loadDraft(window.localStorage, storageKey);
+      if (draft === 'legacy') {return null;}
+      const document = draft;
       if (!document) {return { payload: null, error: tr('No hay un documento de autoría local disponible.', 'No local authoring document is available.') };}
       const number = parseLocalVersion(localVersion);
       if (!evaluators) {return null;}
       const { resultsFor, samplesFor } = evaluators;
-      const payload = compileLocalRuntimePayload(document, number, dataset && resultsFor ? { dataset, resultsFor } : null, samplesFor);
+      const payload = evaluators.compile(document, number, dataset && resultsFor ? { dataset, resultsFor } : null, samplesFor);
       return { error: '', payload };
     } catch (error) {
       return {
@@ -55,9 +70,9 @@ export default function LocalViewerEntry({ localVersion, storageKey = AUTHORING_
         error: error instanceof Error ? error.message : tr('La versión de autoría local no está disponible.', 'The local authoring version is not available.'),
       };
     }
-  }, [dataset, evaluatorError, evaluators, localVersion, storageKey]);
+  }, [dataset, draft, evaluatorError, evaluators, localVersion]);
 
   if (!resolved) {return <p className="dv-runtime-loading">{LOADING_TEXT[uiLang()]}</p>;}
   if (resolved.error) {return <main className="dv-runtime-error" role="alert">{resolved.error}</main>;}
-  return <App initialPayload={resolved.payload} shell />;
+  return <App initialPayload={resolved.payload} renderer={renderer} shell />;
 }

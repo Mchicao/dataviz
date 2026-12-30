@@ -73,58 +73,115 @@ pub fn open_reader() -> dv.duckdb.Connection needs { dv.duckdb.Sys } fails { dv.
     dv.duckdb.Connection.open(":memory:", settings)?
 }
 
-priv fn export_dataset(connection: dv.duckdb.Connection, name: str, dataset: dv.service_migration.MaterializedDataset) -> dv.pbip_exporter.Dataset needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
-    let sql = parquet_scan(dataset.parquet_path)?
-    let rows: Vec<Vec<std.json.Value>> = []
-    let columns = connection.scan(sql, [], { chunk =>
-        for r in 0..chunk.len() {
-            let row = Vec.with_capacity<std.json.Value>(chunk.columns.len())
-            for c in 0..chunk.columns.len() { row.push(cell_value(chunk.cell(c, r), chunk.columns[c].kind)) }
-            rows.push(move row)
+priv fn export_schema(name: str, dataset: dv.service_migration.MaterializedDataset) -> dv.pbip_exporter.Dataset {
+    dv.pbip_exporter.Dataset { key: name.clone(), name: dataset.name.clone(), columns: [column.name.clone() for column in dataset.schema], rows: [] }
+}
+
+test "Power BI summary uses only schema" {
+    let dataset = dv.service_migration.MaterializedDataset {
+        name: "orders", parquet_path: "", row_count: 1000000, aliases: std.BTreeMap.new<str, str>(),
+        schema: [dv.service_migration.DatasetColumn { name: "city", data_type: "string", nullable: false }],
+    }
+    let summary = export_schema("orders", dataset)
+    assert summary.columns == ["city"] && summary.row_count() == 0
+}
+
+priv fn scanned(source: dv.pbip_exporter.StoredRows, places: Vec<u64>) -> str fails { dv.service_core.ServiceError } {
+    let names = ["\"${source.columns[slot].replace("\"", "\"\"")}\"" for slot in places]
+    let sql = parquet_scan(source.path)?
+    "SELECT ${std.text.join(names, ", ")} ${sql["SELECT * ".len()..]}"
+}
+
+pub layer StoredTables: dv.pbip_exporter.TableRows needs { dv.duckdb.Sys } {
+    fn read(source: dv.pbip_exporter.StoredRows, wanted: Vec<u64>, body: |Vec<std.json.Value>| -> bool) fails { dv.pbip_exporter.ExportError } {
+        let places = [slot for slot in wanted if slot < source.columns.len()]
+        if places.is_empty() { places = [slot for slot in 0..source.columns.len()] }
+        let sql = scanned(source, places) catch { problem => fail dv.pbip_exporter.invalid("table rows failed: ${problem.message}") }
+        let connection = open_reader() catch { dv.duckdb.Error { message } => fail dv.pbip_exporter.invalid("table rows failed: $message") }
+        defer dv.duckdb.Connection.close(move connection)
+        let _ = connection.scan(sql, [], { chunk =>
+            for r in 0..chunk.len() {
+                let row = Vec.filled<std.json.Value>(source.columns.len(), .Null)
+                for c in 0..chunk.columns.len() { row[places[c]] = cell_value(chunk.cell(c, r), chunk.columns[c].kind) }
+                if !body(row) { return false }
+            }
+            true
+        }) catch { dv.duckdb.Error { message } => fail dv.pbip_exporter.invalid("table rows failed: $message") }
+    }
+}
+
+priv fn stored_columns(connection: dv.duckdb.Connection, path: str) -> Vec<str> needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let sql = parquet_scan(path)?
+    let columns = connection.scan("$sql LIMIT 0", [], { _ => true }) catch { dv.duckdb.Error { message } => fail internal(message) }
+    [column.name.clone() for column in columns]
+}
+
+priv fn payload_of(request: dv.service_migration.PbipProjectRequest) -> std.json.Value {
+    object([
+        ("protocol", quoted(PBIP_PROTOCOL)),
+        ("operation", quoted("build_project")),
+        ("origin", quoted(request.origin)),
+        ("display_name", quoted(request.display_name)),
+        ("relationship_strategy", quoted(request.relationship_strategy)),
+        ("model", request.semantic_model.clone()),
+        ("presentation", request.presentation.clone()),
+        ("interaction", request.interaction.clone()),
+    ])
+}
+
+priv fn exported_project(request: dv.service_migration.PbipProjectRequest) -> Result<dv.pbip_exporter.Project, dv.pbip_exporter.ExportError> needs { dv.duckdb.Sys, dv.pbip_exporter.TableRows } fails { dv.service_core.ServiceError } {
+    let payload = std.bytes.of_str(payload_of(request).encode())
+    let datasets: Vec<dv.pbip_exporter.Dataset> = []
+    request.datasets.for_each { name, dataset => datasets.push(export_schema(name, dataset)) }
+    if !datasets.is_empty() && request.data != dv.service_migration.PbipData.Summary {
+        let connection = open_reader() catch { dv.duckdb.Error { message } => fail internal(message) }
+        defer dv.duckdb.Connection.close(move connection)
+        for i in 0..datasets.len() {
+            let .Some(dataset) = request.datasets.get_cloned(datasets[i].key) else { continue }
+            let columns = stored_columns(connection, dataset.parquet_path)?
+            datasets[i].columns = columns.clone()
+            datasets[i].stored = .Some(dv.pbip_exporter.StoredRows { path: dataset.parquet_path.clone(), columns, rows: dataset.row_count })
         }
-        true
-    }) catch { dv.duckdb.Error { message } => fail internal(message) }
-    dv.pbip_exporter.Dataset { key: name.clone(), name: dataset.name.clone(), columns: [column.name.clone() for column in columns], rows }
+    }
+    try dv.pbip_exporter.build_files(payload, move datasets)
 }
 
-priv fn export_datasets(datasets: std.BTreeMap<str, dv.service_migration.MaterializedDataset>) -> Vec<dv.pbip_exporter.Dataset> needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
-    let out: Vec<dv.pbip_exporter.Dataset> = []
-    if datasets.is_empty() { return out }
-    let connection = open_reader() catch { dv.duckdb.Error { message } => fail internal(message) }
-    defer dv.duckdb.Connection.close(move connection)
-    datasets.for_each { name, dataset => out.push(export_dataset(connection, name, dataset)?) }
-    out
-}
-
-pub layer PbipProjectBuilder.Live: dv.service_migration.PbipProjectBuilder needs { std.Log, dv.duckdb.Sys } {
-    fn build_project(request: dv.service_migration.PbipProjectRequest) -> Vec<dv.service_migration.PbipFile> fails { dv.service_core.ServiceError } {
-        let datasets = export_datasets(request.datasets)?
-        let payload = object([
-            ("protocol", quoted(PBIP_PROTOCOL)),
-            ("operation", quoted("build_project")),
-            ("origin", quoted(request.origin)),
-            ("display_name", quoted(request.display_name)),
-            ("relationship_strategy", quoted(request.relationship_strategy)),
-            ("model", request.semantic_model.clone()),
-            ("presentation", request.presentation.clone()),
-            ("interaction", request.interaction.clone()),
-        ])
-        let files = dv.pbip_exporter.build_files(std.bytes.of_str(payload.encode()), move datasets) catch {
-            problem => {
+pub layer PbipProjectBuilder.Live: dv.service_migration.PbipProjectBuilder needs { std.Log, dv.duckdb.Sys, dv.pbip_exporter.TableRows } {
+    fn build_project(request: dv.service_migration.PbipProjectRequest) -> dv.service_migration.PbipProject fails { dv.service_core.ServiceError } {
+        let built = exported_project(request)?
+        match move built {
+            .Ok(project) => {
+                let bytes: u64 = 0
+                for file in project.files { bytes += file.content.len() }
+                if request.data == dv.service_migration.PbipData.Download && bytes > dv.service_migration.MAX_PROJECT_BYTES { fail dv.service_migration.too_large() }
+                let files: Vec<dv.service_migration.PbipFile> = []
+                for file in move project.files { files.push(dv.service_migration.PbipFile { relative_path: file.relative_path, content: file.content }) }
+                dv.service_migration.PbipProject {
+                    files, notes: [dv.service_migration.PbipNote { category: note.category.clone(), source: note.source.clone() } for note in project.approximations],
+                }
+            }
+            .Err(problem) => {
+                if problem.is_value_error && request.data != dv.service_migration.PbipData.Migration {
+                    fail dv.service_migration.migration_input_error("UNSUPPORTED", problem.message)
+                }
                 let _ = accepted(PBIP_PROTOCOL, dv.pbip_exporter.refusal(problem).view_of())?
                 fail engine_rejected()
             }
         }
-        [dv.service_migration.PbipFile { relative_path: file.relative_path.clone(), content: file.content.clone() } for file in files]
     }
 }
 
-priv fn refused_project(error: dv.pbir_importer.Error) -> dv.service_core.ServiceError {
-    let is_limit = dv.pbir_importer.rejection_code(error) == "input_limit"
-    dv.service_migration.invalid_migration_input(if is_limit { "Power BI project exceeded input limits." } else { "Invalid Power BI project." })
+priv fn refused_project(error: dv.pbir_importer.Error) -> dv.service_core.ServiceError needs { std.Log } {
+    let code = dv.pbir_importer.rejection_code(error)
+    std.Log.warn("powerbi_project_rejected", [.Str("code", code)])
+    if code == "input_limit" {
+        dv.service_migration.migration_input_error("TOO_LARGE", "Power BI project exceeded input limits.")
+    } else {
+        dv.service_migration.migration_input_error("PROJECT", "Invalid Power BI project.")
+    }
 }
 
-pub layer ProjectReader.Live: dv.service_migration.ProjectReader needs { std.sys.Fs } {
+pub layer ProjectReader.Live: dv.service_migration.ProjectReader needs { std.Log, std.sys.Fs } {
     fn import_project(project: str, workspace_root: str) -> dv.service_migration.SourceAst fails { dv.service_core.ServiceError } {
         let value = dv.pbir_importer.import_project(project, workspace_root) catch { problem => fail refused_project(problem) }
         dv.service_migration.SourceAst.from_value(value) catch { _ => fail internal("Imported Power BI project is not a valid SourceAST") }

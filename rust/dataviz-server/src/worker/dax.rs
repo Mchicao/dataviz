@@ -175,7 +175,7 @@ impl DaxLowering for Native {
             .keys()
             .map(|name| {
                 format!(
-                    "measure {}: DAX not representable in neutral grammar; preserved as opaque DAX",
+                    "measure {}: its DAX formula could not be converted, so visuals that use it show no data",
                     python_repr(name)
                 )
             })
@@ -219,7 +219,7 @@ fn described(metrics: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-fn linked_calendars(model: &Value) -> Vec<Value> {
+pub(super) fn linked_calendars(model: &Value) -> Vec<Value> {
     let mut found: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
     for link in items(model, "relationships") {
         if link["active"] != true
@@ -321,7 +321,7 @@ fn lowered_measures(model: &Value, culture: Option<&str>) -> BTreeMap<String, Va
     };
     candidates
         .into_iter()
-        .filter(|(name, _)| check.cost(name, &mut Vec::new()).is_some())
+        .filter(|(name, _)| check.cost(name).is_some())
         .map(|(name, expression)| (name.to_owned(), expression.clone()))
         .collect()
 }
@@ -361,6 +361,14 @@ fn lowered_expressions(mut request: Value, count: usize) -> Vec<Value> {
     results
 }
 
+struct CostFrame<'a> {
+    name: &'a str,
+    owner: &'a str,
+    count: usize,
+    depth: usize,
+    pending: Vec<&'a Value>,
+}
+
 struct ContextCheck<'a> {
     measures: BTreeMap<&'a str, (&'a str, &'a Value)>,
     fields: BTreeSet<(&'a str, &'a str)>,
@@ -368,60 +376,109 @@ struct ContextCheck<'a> {
 }
 
 impl<'a> ContextCheck<'a> {
-    fn cost(&mut self, name: &'a str, visiting: &mut Vec<&'a str>) -> Option<(usize, usize)> {
-        if visiting.contains(&name) || visiting.len() >= MAX_CONTEXT_DEPTH {
-            return None;
+    fn fail_frames(&mut self, mut stack: Vec<CostFrame<'a>>) -> Option<(usize, usize)> {
+        for frame in stack.drain(..) {
+            self.costs.insert(frame.name, None);
         }
-        if let Some(cost) = self.costs.get(name) {
-            return *cost;
-        }
-        visiting.push(name);
-        let cost = self.measured(name, visiting);
-        visiting.pop();
-        self.costs.insert(name, cost);
-        cost
+        None
     }
 
-    fn measured(&mut self, name: &'a str, visiting: &mut Vec<&'a str>) -> Option<(usize, usize)> {
-        let (owner, root) = *self.measures.get(name)?;
-        let (mut count, mut depth) = (0, 1);
-        let mut pending = vec![root];
-        while let Some(node) = pending.pop() {
-            count += 1;
+    fn cost(&mut self, root_name: &'a str) -> Option<(usize, usize)> {
+        if let Some(&cost) = self.costs.get(root_name) {
+            return cost;
+        }
+        let Some(&(owner, root)) = self.measures.get(root_name) else {
+            self.costs.insert(root_name, None);
+            return None;
+        };
+        let mut stack = vec![CostFrame {
+            name: root_name,
+            owner,
+            count: 0,
+            depth: 1,
+            pending: vec![root],
+        }];
+        let mut active = BTreeSet::from([root_name]);
+        loop {
+            let next_node = stack.last_mut().and_then(|frame| frame.pending.pop());
+            let Some(node) = next_node else {
+                let done = stack.pop()?;
+                active.remove(done.name);
+                let result = Some((done.count, done.depth));
+                self.costs.insert(done.name, result);
+                let Some(parent) = stack.last_mut() else {
+                    return result;
+                };
+                parent.count += done.count;
+                parent.depth = parent.depth.max(done.depth + 1);
+                if parent.count > MAX_CONTEXT_VISITS || parent.depth > MAX_CONTEXT_DEPTH {
+                    return self.fail_frames(stack);
+                }
+                continue;
+            };
+            let owner = stack.last().map_or("", |frame| frame.owner);
             let children = items(node, "children");
             let node_name = node["name"].as_str().unwrap_or_default();
-            match node["kind"].as_str()? {
-                "opaque" => return None,
-                "field_ref" => {
+            let mut failed = false;
+            let mut callee: Option<(&'a str, &'a str, &'a Value)> = None;
+            let mut added_cost: Option<(usize, usize)> = None;
+            match node["kind"].as_str() {
+                None | Some("opaque") => failed = true,
+                Some("field_ref") => {
                     let entity = node["entity"]
                         .as_str()
                         .filter(|entity| !entity.is_empty())
                         .unwrap_or(owner);
                     if !self.fields.contains(&(entity, node_name)) {
-                        return None;
+                        failed = true;
                     }
                 }
-                "modify" if !self.modifies(node, node_name, children) => return None,
-                "measure_ref" => {
-                    let (size, height) = self.cost(node_name, visiting)?;
-                    count += size;
-                    depth = depth.max(height + 1);
+                Some("modify") if !self.modifies(node, node_name, children) => failed = true,
+                Some("measure_ref") => {
+                    if let Some(&known) = self.costs.get(node_name) {
+                        match known {
+                            Some(pair) => added_cost = Some(pair),
+                            None => failed = true,
+                        }
+                    } else if active.contains(node_name) {
+                        failed = true;
+                    } else if let Some(&(callee_owner, callee_root)) = self.measures.get(node_name)
+                    {
+                        callee = Some((node_name, callee_owner, callee_root));
+                    } else {
+                        failed = true;
+                    }
                 }
                 _ => (),
             }
-            if count > MAX_CONTEXT_VISITS || depth > MAX_CONTEXT_DEPTH {
-                return None;
+            let frame = stack.last_mut()?;
+            frame.count += 1;
+            if let Some((size, height)) = added_cost {
+                frame.count += size;
+                frame.depth = frame.depth.max(height + 1);
             }
-            pending.extend(children);
+            if failed || frame.count > MAX_CONTEXT_VISITS || frame.depth > MAX_CONTEXT_DEPTH {
+                return self.fail_frames(stack);
+            }
+            frame.pending.extend(children);
+            if let Some((callee_name, callee_owner, callee_root)) = callee {
+                active.insert(callee_name);
+                stack.push(CostFrame {
+                    name: callee_name,
+                    owner: callee_owner,
+                    count: 0,
+                    depth: 1,
+                    pending: vec![callee_root],
+                });
+            }
         }
-        Some((count, depth))
     }
 
     fn modifies(&self, node: &Value, name: &str, children: &[Value]) -> bool {
         match name {
             "year_to_date" | "replace_filter" | "selected_value" | "multiple_round"
             | "add_filter" | "reset_filter" | "selected_filter" | "avg_values" | "sum_values"
-            | "min_values" | "max_values" | "filter_values" => children.len() == 2,
+            | "min_values" | "max_values" | "filter_values" | "among_values" => children.len() == 2,
             "in_scope" | "all_selected" | "is_filtered" | "is_cross_filtered" | "row_value"
             | "outer_context" | "descending" | "unavailable" => children.len() == 1,
             "table_values" | "total" | "largest" | "smallest" | "mean" => !children.is_empty(),
@@ -586,7 +643,7 @@ mod tests {
         ]});
         let note = |name: &str| {
             format!(
-                "measure '{name}': DAX not representable in neutral grammar; preserved as opaque DAX"
+                "measure '{name}': its DAX formula could not be converted, so visuals that use it show no data"
             )
         };
         let (lowered, notes) = Native
@@ -603,6 +660,78 @@ mod tests {
             ]
         );
         assert_eq!(notes, [note("Broken")]);
+    }
+
+    #[test]
+    fn measure_lowering_is_order_independent_and_bounded_on_deep_and_branching_chains() {
+        let opaque = |name: String, text: String| {
+            json!({"name":name,"entity":"Sales",
+                "expression":{"kind":"opaque","name":"dax","value":text,"children":[]}})
+        };
+        let chain = |prefix: &str, ascending: bool| {
+            let mut metrics = Vec::new();
+            for i in 0..35 {
+                let name = if ascending {
+                    format!("{prefix}{i:02}")
+                } else {
+                    format!("{prefix}{:02}", 34 - i)
+                };
+                let text = if i == 34 {
+                    "SUM(Sales[Amount])".to_owned()
+                } else {
+                    let next = if ascending {
+                        format!("{prefix}{:02}", i + 1)
+                    } else {
+                        format!("{prefix}{:02}", 33 - i)
+                    };
+                    format!("[{next}]")
+                };
+                metrics.push(opaque(name, text));
+            }
+            let model = json!({
+                "entities":[{"name":"Sales","fields":[{"name":"Amount","expression":null}]}],
+                "metrics": metrics,
+            });
+            let (lowered, _) = Native.lower_context(model, Vec::new(), None).unwrap();
+            items(&lowered, "metrics")
+                .iter()
+                .map(|metric| metric["expression"]["kind"] != "opaque")
+                .collect::<Vec<_>>()
+        };
+        let forward = chain("M", true);
+        let reverse = chain("A", false);
+        assert_eq!(forward, reverse);
+        assert!(forward[..3].iter().all(|kept| !kept));
+        assert!(forward[3..].iter().all(|kept| *kept));
+
+        let mut diamond = Vec::new();
+        for i in 0..25 {
+            let next = format!("B{:02}", i + 1);
+            diamond.push(opaque(format!("B{i:02}"), format!("[{next}] + [{next}]")));
+        }
+        diamond.push(opaque("B25".to_owned(), "[C00] + 1".to_owned()));
+        for i in 0..35 {
+            let text = if i == 34 {
+                "SUM(Sales[Amount])".to_owned()
+            } else {
+                format!("[C{:02}]", i + 1)
+            };
+            diamond.push(opaque(format!("C{i:02}"), text));
+        }
+        diamond.push(opaque("CycleA".to_owned(), "[CycleB] + 1".to_owned()));
+        diamond.push(opaque("CycleB".to_owned(), "[CycleA] + 1".to_owned()));
+        let model = json!({
+            "entities":[{"name":"Sales","fields":[{"name":"Amount","expression":null}]}],
+            "metrics": diamond,
+        });
+        let (lowered, _) = Native.lower_context(model, Vec::new(), None).unwrap();
+        let kept: Vec<_> = items(&lowered, "metrics")
+            .iter()
+            .map(|metric| metric["expression"]["kind"] != "opaque")
+            .collect();
+        assert!(kept[..29].iter().all(|ok| !ok));
+        assert!(kept[29..61].iter().all(|ok| *ok));
+        assert_eq!(&kept[61..], &[false, false]);
     }
 
     #[test]

@@ -1,0 +1,66 @@
+namespace dv.pbip_exporter
+
+pub const NEVER_BLANK: str = "never_blank"
+priv const MAX_PASSES: u64 = 32
+
+priv struct TestedMeasure {
+    name: str
+    has_value: bool
+}
+
+pub fn is_null_literal(expr: Expression) -> bool {
+    expr.kind == "literal" && expr.value.is_null()
+}
+
+priv fn tested_measure(condition: Expression) -> Option<TestedMeasure> {
+    let count = condition.children.len()
+    if condition.kind == "unary" && condition.op == "not" && count == 1 {
+        let .Some(inner) = tested_measure(condition.children[0]) else { return .None }
+        return .Some(TestedMeasure { name: inner.name.clone(), has_value: !inner.has_value })
+    }
+    let place: u64 = 0
+    if condition.kind == "binary" && (condition.op == "eq" || condition.op == "ne") && count == 2 {
+        if is_null_literal(condition.children[0]) {
+            place = 1
+        } else if !is_null_literal(condition.children[1]) {
+            return .None
+        }
+    } else if condition.kind != "func" || condition.name != "is_blank" || count != 1 {
+        return .None
+    }
+    let operand = condition.children[place].clone()
+    if operand.kind != "measure_ref" { return .None }
+    .Some(TestedMeasure { name: operand.name.clone(), has_value: condition.op == "ne" })
+}
+
+priv fn mark(mut expr: Expression, never: Names, present: Vec<str>) {
+    if expr.kind == "measure_ref" {
+        if never.seen.contains(expr.name) || has_text(present, expr.name) { expr.op = NEVER_BLANK.clone() }
+        return
+    }
+    let inherited: Vec<str> = if has_text(["agg", "lod", "modify", "window"], expr.kind) { [] } else { present.clone() }
+    let branch: u64 = 0
+    let name = ""
+    if expr.kind == "conditional" && !expr.children.is_empty() && tested_measure(expr.children[0]) is .Some(found) {
+        branch = if found.has_value { 1 } else { 2 }
+        name = found.name.clone()
+    }
+    for i in 0..expr.children.len() {
+        let known = inherited.clone()
+        if branch > 0 && i == branch { known.push(name.clone()) }
+        mark(mut expr.children[i], never, known)
+    }
+}
+
+pub fn mark_never_blank(mut model: SemanticModel) {
+    let never = Names.new()
+    for parameter in model.parameters { let _ = never.claim(parameter.name) }
+    for _ in 0..MAX_PASSES {
+        let grew = false
+        for i in 0..model.metrics.len() {
+            mark(mut model.metrics[i].expression, never, [])
+            if !can_be_blank(model.metrics[i].expression) && never.claim(model.metrics[i].name) { grew = true }
+        }
+        if !grew { return }
+    }
+}

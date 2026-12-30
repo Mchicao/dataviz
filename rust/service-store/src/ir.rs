@@ -257,12 +257,27 @@ pub fn materialize_authoring_candidate(
     presentation_ops: &[PresentationOperation],
     interaction_ops: &[InteractionOperation],
 ) -> ServiceResult<CanonicalIr> {
+    let mut semantic = materialize(&base.semantic, semantic_ops, &BUDGET).map_err(engine_error)?;
+    let presentation = materialize_presentation(&base.presentation, presentation_ops, &BUDGET)
+        .map_err(engine_error)?;
+    let mut interaction = materialize_interactions(&base.interaction, interaction_ops, &BUDGET)
+        .map_err(engine_error)?;
+    if !presentation_ops.is_empty() {
+        use dataviz_semantic_authoring::coherence::{deleted_slicers, prune_slicer_conditions};
+        prune_slicer_conditions(
+            &mut interaction,
+            &deleted_slicers(&base.presentation, &presentation),
+        );
+        dataviz_semantic_authoring::coherence::prune_deleted_scopes(
+            &mut semantic,
+            &base.presentation,
+            &presentation,
+        );
+    }
     Ok(CanonicalIr {
-        semantic: materialize(&base.semantic, semantic_ops, &BUDGET).map_err(engine_error)?,
-        presentation: materialize_presentation(&base.presentation, presentation_ops, &BUDGET)
-            .map_err(engine_error)?,
-        interaction: materialize_interactions(&base.interaction, interaction_ops, &BUDGET)
-            .map_err(engine_error)?,
+        semantic,
+        presentation,
+        interaction,
     })
 }
 

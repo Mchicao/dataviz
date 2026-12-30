@@ -54,6 +54,12 @@ pub trait ReadinessCheck: Send + Sync {
     async fn check(&self) -> ServiceResult<bool>;
 }
 
+pub struct PowerBiProject {
+    pub file_name: String,
+    pub content: Vec<u8>,
+    pub notices: Value,
+}
+
 #[async_trait]
 pub trait RuntimeStore: AuthorizationRepository {
     async fn ready(&self) -> ServiceResult<bool>;
@@ -91,6 +97,13 @@ pub trait RuntimeStore: AuthorizationRepository {
     async fn get_project(&self, _tenant_id: &str, _project_id: &str) -> ServiceResult<Project> {
         Err(ServiceError::access_denied())
     }
+    async fn published_version_id(
+        &self,
+        _tenant_id: &str,
+        _project_id: &str,
+    ) -> ServiceResult<Option<String>> {
+        Ok(None)
+    }
     async fn get_version_image(
         &self,
         _tenant_id: &str,
@@ -98,6 +111,15 @@ pub trait RuntimeStore: AuthorizationRepository {
         _principal: &Principal,
         _digest: &str,
     ) -> ServiceResult<(&'static str, Vec<u8>)> {
+        Err(ServiceError::access_denied())
+    }
+    async fn power_bi_project(
+        &self,
+        _principal: &Principal,
+        _project_id: &str,
+        _version_id: &str,
+        _include_data: bool,
+    ) -> ServiceResult<PowerBiProject> {
         Err(ServiceError::access_denied())
     }
     async fn get_runtime_payload(
@@ -636,6 +658,7 @@ pub trait ExternalSourceService: Send + Sync {
     async fn list(&self, p: &Principal, project: &str) -> ServiceResult<Vec<Value>>;
     async fn warnings(&self, p: &Principal, project: &str) -> ServiceResult<Vec<Value>>;
     async fn advice(&self, p: &Principal, project: &str) -> ServiceResult<Vec<Value>>;
+    async fn review_count(&self, p: &Principal, project: &str) -> ServiceResult<i64>;
     async fn connect(
         &self,
         p: &Principal,

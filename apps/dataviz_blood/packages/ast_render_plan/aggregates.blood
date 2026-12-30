@@ -28,24 +28,47 @@ priv fn reads_the_whole_view(calculation: Calculation, formula: str) -> bool {
     false
 }
 
-priv fn needs_the_whole_view(c: Compiler, start: str, datasource: str) -> bool {
+priv fn read_formula(calculation: Calculation, previous: u64) -> Formula {
+    let formula = text_or(calculation.attrs, "formula") catch { Fail { .. } => return Formula { reads_the_view: true, fields: [], size: 0, previous } }
+    let fields = bracketed(formula)
+    let size: u64 = 0
+    for field in fields { size += field.len() + 1 }
+    Formula { reads_the_view: reads_the_whole_view(calculation, formula), fields, size, previous }
+}
+
+priv fn formulas_of(c: Compiler, name: str, datasource: str, mut work: u64) -> Vec<u64> fails { Fail } {
+    let out: Vec<u64> = []
+    let known: Vec<str> = [name.clone()]
+    while (try known.pop()).ok() is .Some(suffix) {
+        spend(mut work, suffix.len() + 1)?
+        let place = c.last_formula.get_cloned(suffix) ?? 0
+        while place > 0 {
+            spend(mut work, 1)?
+            if defines(c, c.request.calculations[place - 1], name, .Some(datasource.clone())) { out.push(place - 1) }
+            place = c.formulas[place - 1].previous
+        }
+        if split_once(suffix, ".") is .Some(parts) { known.push(parts.1.clone()) }
+    }
+    out
+}
+
+priv fn needs_the_whole_view(c: Compiler, start: str, datasource: str, mut work: u64) -> bool fails { Fail } {
     let seen = std.BTreeSet.new<str>()
     let pending: Vec<str> = [start.clone()]
     while (try pending.pop()).ok() is .Some(raw) {
         let name = strip_prefix(raw, "$datasource.") ?? raw.clone()
         if !seen.insert(name.clone()) { continue }
         if !is_plain_metric(c, name, datasource) { return true }
-        for calculation in c.request.calculations {
-            if calculation.logical != name { continue }
-            let formula = text_or(calculation.attrs, "formula") catch { Fail { .. } => return true }
-            if reads_the_whole_view(calculation, formula) { return true }
-            for field in bracketed(formula) { pending.push(lookup_field(c.lookups, .Some(datasource.clone()), field)) }
+        for index in formulas_of(c, name, datasource, mut work)? {
+            if c.formulas[index].reads_the_view { return true }
+            spend(mut work, c.formulas[index].size)?
+            for field in c.formulas[index].fields { pending.push(lookup_field(c.lookups, .Some(datasource.clone()), field)) }
         }
     }
     false
 }
 
-priv fn aggregate_target(c: Compiler, pill: str, datasource: str) -> Option<std.json.Value> {
+priv fn aggregate_target(c: Compiler, pill: str, datasource: str, mut work: u64) -> Option<std.json.Value> fails { Fail } {
     if is_foreign(pill, datasource) { return .None }
     let clean = dv.pycompat.strip_brackets(last_segment(pill))
     let .Some(raw_prefix) = before_colon(clean) else { return .None }
@@ -56,29 +79,91 @@ priv fn aggregate_target(c: Compiler, pill: str, datasource: str) -> Option<std.
         "sum" | "avg" | "min" | "max" | "usr" => prefix.clone(),
         _ => return .None,
     }
+    aggregated(c, function, logical(clean), datasource, mut work)?
+}
+
+priv fn is_calculated(c: Compiler, name: str, datasource: str, mut work: u64) -> bool fails { Fail } {
+    let found = formulas_of(c, name, datasource, mut work)?
+    !found.is_empty()
+}
+
+priv fn aggregate_of(function: str, name: str) -> std.json.Value { expression_of("agg", function, "", [expression("field_ref", name, "")]) }
+
+priv fn aggregated(c: Compiler, function: str, field: str, datasource: str, mut work: u64) -> Option<std.json.Value> fails { Fail } {
     let source: Option<str> = .Some(datasource.clone())
-    let .Some(name) = exact_field(c.lookups, source, logical(clean)) else { return .None }
-    if needs_the_whole_view(c, name, datasource) { return .None }
+    let .Some(name) = exact_field(c.lookups, source, field) else { return .None }
+    if needs_the_whole_view(c, name, datasource, mut work)? { return .None }
     if resolve_measure(c, name, source) is .Some(metric) {
         let is_own = c.request.entities.get_cloned(metric) == .Some(dv.pycompat.strip_brackets(datasource))
         if is_own && (function == "usr" || metric_of(c, metric) == function) { return .Some(expression("measure_ref", metric, "")) }
     }
-    if function == "usr" { return .None }
-    for calculation in c.request.calculations {
-        if calculation.logical == name { return .None }
+    if function == "usr" || is_calculated(c, name, datasource, mut work)? { return .None }
+    .Some(aggregate_of(function, name))
+}
+
+priv fn ranked_value(c: Compiler, ranked: std.json.Value, datasource: str, mut work: u64) -> Option<std.json.Value> fails { Fail } {
+    let function = "usr"
+    let field = ranked.clone()
+    if is_text_at(ranked, "kind", "agg") {
+        if !has_one_child(ranked) { return .None }
+        function = text_at(ranked, "name") ?? ""
+        field = first_child(ranked)
     }
-    .Some(expression_of("agg", function, "", [expression("field_ref", name, "")]))
+    let entity = text_at(field, "entity") ?? ""
+    if !is_text_at(field, "kind", "field_ref") || (!entity.is_empty() && entity != datasource) { return .None }
+    let name = text_at(field, "name") ?? ""
+    let .Some(target) = aggregated(c, function, name, datasource, mut work)? else { return .None }
+    let column = lookup_field(c.lookups, .Some(datasource.clone()), name)
+    if !is_calculated(c, column, datasource, mut work)? {
+        return match function {
+            "sum" | "avg" | "count" | "count_distinct" => .Some(aggregate_of(function, column)),
+            _ => .None,
+        }
+    }
+    let owner = c.request.entities.get_cloned(text_at(target, "name") ?? "") ?? ""
+    if !is_text_at(target, "kind", "measure_ref") || owner.is_empty() || owner.contains(".") { return .None }
+    .Some(target)
+}
+
+priv fn has_one_child(source: std.json.Value) -> bool {
+    let .Some(children) = source.get_view("children") else { return false }
+    children.len() == 1
 }
 
 priv fn is_number_tag(value: Py) -> bool { value is .Int(_) || value is .Float(_, _) }
 
-priv fn aggregate_predicates(c: Compiler, filter: SourceFilter, datasource: str) -> Option<Vec<Predicate>> fails { Fail } {
-    let .Some(target) = aggregate_target(c, filter.name, datasource) else { return .None }
+priv fn chooses_values(operator: str, values: Vec<Py>) -> bool {
+    for value in values {
+        if !is_number_tag(value) && !(value is .Bool(_)) && !(value is .Str(_)) { return false }
+    }
+    match operator {
+        "in" | "not_in" => !values.is_empty(),
+        "eq" | "ne" => values.len() == 1,
+        _ => false,
+    }
+}
+
+priv fn aggregate_predicates(
+    c: Compiler, filter: SourceFilter, alongs: Alongs, datasource: str, mut work: u64,
+) -> Option<Vec<Predicate>> fails { Fail } {
+    let along = strip_prefix(listed_for(alongs.measures, filter.name) ?? "", "measure:")
+    let found: Option<std.json.Value> = match along {
+        .Some(metric) => .Some(expression("measure_ref", metric, "")),
+        .None => aggregate_target(c, filter.name, datasource, mut work)?,
+    }
+    let .Some(target) = found else { return .None }
     if !is_list_at(filter.attrs, "values") { return .None }
     let values = items_at(filter.attrs, "values")
+    let operator = text_or(filter.attrs, "operator")?
+    if along.is_some() && chooses_values(operator, values) {
+        let out: Vec<Predicate> = []
+        if operator == "eq" || operator == "in" { out.push(Predicate { op: "is_not_null", target: target.clone(), values: [] }) }
+        out.push(Predicate { op: operator, target, values: [encode(value) for value in values] })
+        return .Some(out)
+    }
     for value in values { if !is_number_tag(value) { return .None } }
     let bounds: Vec<str> = []
-    match text_or(filter.attrs, "operator")? {
+    match operator {
         "is_not_null" if values.is_empty() => (),
         "gte" if values.len() == 1 => bounds.push("gte"),
         "lte" if values.len() == 1 => bounds.push("lte"),
@@ -121,9 +206,14 @@ priv fn is_kept_pill(c: Compiler, pill: str, query: Query) -> bool {
     }
 }
 
-priv fn is_plain_expression(c: Compiler, value: std.json.Value, datasource: str) -> bool {
+priv fn is_plain_expression(c: Compiler, value: std.json.Value, alongs: Alongs, datasource: str, mut work: u64) -> bool fails { Fail } {
     let .Some(name) = text_at(value, "name") else { return false }
-    !needs_the_whole_view(c, name, datasource)
+    let needs_more = if shows_along(alongs, value) {
+        reads_every_group(c, name, datasource, mut work)?
+    } else {
+        needs_the_whole_view(c, name, datasource, mut work)?
+    }
+    !needs_more
 }
 
 priv fn is_plain_key(query: Query, key: std.json.Value) -> bool {
@@ -135,19 +225,33 @@ priv fn is_plain_key(query: Query, key: std.json.Value) -> bool {
     false
 }
 
-priv fn keeps_the_view_detail(c: Compiler, attrs: Py, query: Query) -> bool fails { Fail } {
-    if is_set(attrs, "mixed_detail") || query.limit.is_some() { return false }
+priv fn has_one_source(attrs: Py, query: Query) -> bool fails { Fail } {
+    if is_set(attrs, "mixed_detail") { return false }
     for name in texts_at(attrs, "datasources")? {
         if name != "Parameters" && name != query.datasource { return false }
     }
+    true
+}
+
+priv fn keeps_every_group(c: Compiler, attrs: Py, bindings: Bindings, query: Query) -> bool fails { Fail } {
+    if !has_one_source(attrs, query)? { return false }
     for pill in every_pill(attrs)? {
-        if !is_kept_pill(c, pill, query) { return false }
+        let is_calculated = listed_for(bindings.alongs.measures, pill).is_some() || listed_for(bindings.totals, pill).is_some()
+        if !is_calculated && !is_kept_pill(c, pill, query) { return false }
+    }
+    true
+}
+
+priv fn keeps_the_view_detail(c: Compiler, attrs: Py, alongs: Alongs, query: Query, mut work: u64) -> bool fails { Fail } {
+    if !has_one_source(attrs, query)? { return false }
+    for pill in every_pill(attrs)? {
+        if listed_for(alongs.measures, pill).is_none() && !is_kept_pill(c, pill, query) { return false }
     }
     for item in query.select {
-        if !is_text_at(item.expression, "kind", "parameter_ref") && !is_plain_expression(c, item.expression, query.datasource) { return false }
+        if !is_text_at(item.expression, "kind", "parameter_ref") && !is_plain_expression(c, item.expression, alongs, query.datasource, mut work)? { return false }
     }
     for predicate in query.filters {
-        if !is_aggregate(predicate) && !is_plain_expression(c, predicate.target, query.datasource) { return false }
+        if !is_aggregate(predicate) && !is_plain_expression(c, predicate.target, alongs, query.datasource, mut work)? { return false }
     }
     for key in query.sort_by {
         if !is_plain_key(query, key.expression) { return false }

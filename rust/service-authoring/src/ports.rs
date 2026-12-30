@@ -96,6 +96,7 @@ pub trait McpStore: Send + Sync {
     async fn get_authoring_history_summaries(
         &self,
         tenant_id: &str,
+        _principal_id: &str,
         project_id: &str,
     ) -> ServiceResult<Value> {
         self.get_authoring_state(tenant_id, project_id).await
@@ -204,17 +205,6 @@ pub trait DocumentSearch: Send + Sync {
 }
 
 #[async_trait]
-pub trait LegacySearch: Send + Sync {
-    async fn search(
-        &self,
-        principal: &Principal,
-        project_id: &str,
-        query: &str,
-        limit: usize,
-    ) -> ServiceResult<Value>;
-}
-
-#[async_trait]
 pub trait AnalysisQuery: Send + Sync {
     async fn plan_query(&self) -> ServiceResult<Value>;
     async fn run(
@@ -289,8 +279,6 @@ pub struct Services {
     pub knowledge: Option<Arc<dyn KnowledgeRead>>,
     pub knowledge_repository: Option<Arc<dyn KnowledgeRepository>>,
     pub enterprise_knowledge: Option<Arc<dyn DocumentSearch>>,
-    pub enterprise_search: Option<Arc<dyn LegacySearch>>,
-    pub knowledge_search: Option<Arc<dyn LegacySearch>>,
     pub analysis: Option<Arc<dyn AnalysisService>>,
     pub analysis_agent: Option<Arc<dyn AnalysisAgent>>,
     pub dashboard_bridge: Option<Arc<dyn DashboardBridge>>,
@@ -310,8 +298,6 @@ impl Services {
             knowledge: None,
             knowledge_repository: None,
             enterprise_knowledge: None,
-            enterprise_search: None,
-            knowledge_search: None,
             analysis: None,
             analysis_agent: None,
             dashboard_bridge: None,

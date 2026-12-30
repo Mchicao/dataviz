@@ -313,7 +313,11 @@ async fn analysis_context_continuations_recheck_head_authorization_and_output_sa
                     "/api/connectors",
                     Some("Bearer tok-alpha-111" | "Bearer tok-denied-222"),
                 ) => (200, vec![], "{}".into(), 0),
-                ("GET", "/api/projects/proj-1/authoring", Some("Bearer tok-alpha-111")) => {
+                (
+                    "GET",
+                    "/api/projects/proj-1/authoring?part=semantic",
+                    Some("Bearer tok-alpha-111"),
+                ) => {
                     let mut state = synthetic_authoring_state("alpha");
                     state["head"]["semantic"]["entities"][0]["fields"] =
                         json!([{"name": "first"}, {"name": "second"}]);
@@ -324,9 +328,11 @@ async fn analysis_context_continuations_recheck_head_authorization_and_output_sa
                     }
                     (200, vec![], state.to_string(), 0)
                 }
-                ("GET", "/api/projects/proj-1/authoring", Some("Bearer tok-denied-222")) => {
-                    (403, vec![], "{}".into(), 0)
-                }
+                (
+                    "GET",
+                    "/api/projects/proj-1/authoring?part=semantic",
+                    Some("Bearer tok-denied-222"),
+                ) => (403, vec![], "{}".into(), 0),
                 _ => (404, vec![], "{}".into(), 0),
             },
         );

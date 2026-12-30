@@ -6,12 +6,12 @@ use dataviz_custom_visual::{
     Error as CustomVisualError, parse_spec,
 };
 use dataviz_pycompat::{strip, truthy};
+use dataviz_semantic_authoring::batch::materialize_agent_batch;
 use dataviz_semantic_authoring::interaction::InteractionTarget;
 use dataviz_semantic_authoring::presentation::PresentationTarget;
 use dataviz_semantic_authoring::{
     BatchRequest, Change, CostBudgets, DEFAULT_BUDGET, InteractionOperation, Operation,
     PresentationOperation, SemanticModel, Target, diff, estimate_presentation_operations,
-    materialize_batch,
 };
 use dataviz_service_core::time::isoformat;
 use dataviz_service_core::{Permission, ServiceError, ServiceResult, Version};
@@ -222,7 +222,7 @@ fn diff_view(changes: &[Change], preview: bool) -> ServiceResult<Value> {
 
 impl Prepared {
     fn new(head: Arc<Head>, args: Value) -> ServiceResult<Self> {
-        let operations = Operations::decode(&args)?;
+        let mut operations = Operations::decode(&args)?;
         if (!args["expected_base_version_id"].is_null()
             && args["expected_base_version_id"] != head.version_id)
             || (!args["expected_base_version"].is_null()
@@ -232,13 +232,13 @@ impl Prepared {
         {
             return Err(conflict());
         }
-        let batch = materialize_batch(
+        let batch = materialize_agent_batch(
             BatchRequest {
                 semantic: head.semantic.clone(),
                 presentation: Some(head.presentation.clone()),
                 interaction: Some(head.interaction.clone()),
                 semantic_ops: operations.semantic_ops.clone(),
-                presentation_ops: operations.presentation_ops.clone(),
+                presentation_ops: std::mem::take(&mut operations.presentation_ops),
                 interaction_ops: operations.interaction_ops.clone(),
             },
             &DEFAULT_BUDGET,
@@ -250,6 +250,7 @@ impl Prepared {
             }
             rejected(reason)
         })?;
+        operations.presentation_ops = batch.presentation_ops;
         let semantic = batch.semantic;
         let presentation = batch.presentation.ok_or_else(invalid)?;
         let interaction = batch.interaction.ok_or_else(invalid)?;

@@ -1,5 +1,6 @@
 import React from 'react';
 import type { VisualProps } from './types';
+import { memberColor } from './visualLook';
 import { formatScalar, roleFormat } from './data';
 import {
   ACCENT_COLOR, AXIS_TEXT, ChartFrame, EmptyVisual, chartSummary, formatAxis, formatDetail, maxOf, minOf, roleColumn, tr, useVisualMeta,
@@ -31,6 +32,7 @@ export const BulletVisual: React.FC<VisualProps> = (props) => {
   const measures = familyRoles(visual, ['value', 'y_axis', 'x_axis'], (role) => isMeasure(role) && role.ref !== targetName?.ref);
   const valueRole = measures[0] ?? measureRole(visual, ['value']);
   const labels = roleColumn(categoryRole);
+  const colors = roleColumn(visual.roles.color);
   const values = roleColumn(valueRole);
   const targets = roleColumn(targetName ?? measures[1]);
   const groups = new Map<string, BulletRow>();
@@ -92,7 +94,7 @@ export const BulletVisual: React.FC<VisualProps> = (props) => {
             <rect
               className="dv-bullet-bar"
               data-bullet-on-target={onTarget ? 'true' : 'false'}
-              fill={onTarget ? '#59a14f' : ACCENT_COLOR}
+              fill={memberColor(visual.look, colors[row.row]) ?? (onTarget ? '#59a14f' : ACCENT_COLOR)}
               fillOpacity={selection.muted(row.row) ? MUTED_OPACITY : undefined}
               height={barHeight * 0.46}
               width={Math.max(1, Math.abs(xAt(row.value) - xAt(0)))}

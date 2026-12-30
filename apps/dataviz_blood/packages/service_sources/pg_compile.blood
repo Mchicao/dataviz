@@ -1,8 +1,8 @@
 namespace dv.service_sources
 
-pub const ALLOWED_OPS: [str; 18] = [
+pub const ALLOWED_OPS: [str; 17] = [
     "eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "between", "contains", "not_contains", "starts_with", "not_starts_with",
-    "ends_with", "not_ends_with", "is_null", "is_not_null", "relative_date",
+    "ends_with", "not_ends_with", "is_null", "is_not_null",
 ]
 
 @derive(Eq)
@@ -75,7 +75,6 @@ pub struct QuerySpec {
 @derive(Eq)
 pub struct CompiledQuery {
     pub sql: str
-    pub sql_percent: str
     pub params: Vec<PredicateValue>
     pub output_names: Vec<str>
 }
@@ -117,15 +116,9 @@ pub fn output_column_names(spec: QuerySpec) -> Vec<str> {
 }
 
 priv struct Clauses {
-    dollar: Vec<str>
-    percent: Vec<str>
+    parts: Vec<str>
     params: Vec<PredicateValue>
     next: u64
-}
-
-priv fn add_clause(mut clauses: Clauses, dollar: str, percent: str) {
-    clauses.dollar.push(dollar.clone())
-    clauses.percent.push(percent.clone())
 }
 
 priv fn take_slot(mut clauses: Clauses) -> str {
@@ -159,7 +152,7 @@ priv fn add_pattern(mut clauses: Clauses, predicate: Predicate, column: str) fai
     }
     let word = if predicate.op.starts_with("not_") { "NOT LIKE" } else { "LIKE" }
     let slot = take_slot(mut clauses)
-    add_clause(mut clauses, "$column $word $slot ESCAPE '\\'", "$column $word %s ESCAPE '\\'")
+    clauses.parts.push("$column $word $slot ESCAPE '\\'")
     clauses.params.push(.String(pattern))
 }
 
@@ -167,12 +160,8 @@ priv fn add_membership(mut clauses: Clauses, predicate: Predicate, column: str) 
     if predicate.values.is_empty() { fail unsupported_query("set membership requires at least one value") }
     let word = if predicate.op == "in" { "IN" } else { "NOT IN" }
     let slots: Vec<str> = []
-    let marks: Vec<str> = []
-    for _ in 0..predicate.values.len() {
-        slots.push(take_slot(mut clauses))
-        marks.push("%s")
-    }
-    add_clause(mut clauses, "$column $word (${std.text.join(slots, ", ")})", "$column $word (${std.text.join(marks, ", ")})")
+    for _ in 0..predicate.values.len() { slots.push(take_slot(mut clauses)) }
+    clauses.parts.push("$column $word (${std.text.join(slots, ", ")})")
     keep_values(mut clauses, predicate.values)
 }
 
@@ -186,7 +175,7 @@ priv fn add_predicate(mut clauses: Clauses, predicate: Predicate) fails { dv.ser
     if comparison_symbol(op) is .Some(symbol) {
         if predicate.values.len() != 1 { fail unsupported_query("$op requires exactly one value") }
         let slot = take_slot(mut clauses)
-        add_clause(mut clauses, "$column $symbol $slot", "$column $symbol %s")
+        clauses.parts.push("$column $symbol $slot")
         keep_values(mut clauses, predicate.values)
         return
     }
@@ -196,12 +185,11 @@ priv fn add_predicate(mut clauses: Clauses, predicate: Predicate) fails { dv.ser
             if predicate.values.len() != 2 { fail unsupported_query("between requires exactly two values") }
             let low = take_slot(mut clauses)
             let high = take_slot(mut clauses)
-            add_clause(mut clauses, "$column BETWEEN $low AND $high", "$column BETWEEN %s AND %s")
+            clauses.parts.push("$column BETWEEN $low AND $high")
             keep_values(mut clauses, predicate.values)
         }
-        "is_null" => add_clause(mut clauses, "$column IS NULL", "$column IS NULL"),
-        "is_not_null" => add_clause(mut clauses, "$column IS NOT NULL", "$column IS NOT NULL"),
-        "relative_date" => fail unsupported_query("operator ${dv.json.debug_quoted(op)} is not supported by the postgres query compiler"),
+        "is_null" => clauses.parts.push("$column IS NULL"),
+        "is_not_null" => clauses.parts.push("$column IS NOT NULL"),
         _ => add_pattern(mut clauses, predicate, column)?,
     }
 }
@@ -235,8 +223,7 @@ pub fn compile_query(spec: QuerySpec, row_cap: Option<i64>) -> CompiledQuery fai
     if spec.select.is_empty() { fail unsupported_query("policy requires an explicit select list (SELECT * is not allowed)") }
     let output_names = output_column_names(spec)
     check_labels(output_names)?
-    let dollar: Vec<str> = []
-    let percent: Vec<str> = []
+    let selected: Vec<str> = []
     for item in spec.select {
         if !item.expression.is_field_ref() {
             fail unsupported_query("only plain field_ref select items are supported (aggregations and expressions are fail-closed unsupported)")
@@ -244,33 +231,23 @@ pub fn compile_query(spec: QuerySpec, row_cap: Option<i64>) -> CompiledQuery fai
         let column = quote_column(item.expression.name)?
         let value = if item.as_text { "${column}::text" } else { column.clone() }
         if item.alias.is_empty() {
-            let selected = if item.as_text { "$value AS $column" } else { value.clone() }
-            dollar.push(selected.clone())
-            percent.push(selected)
+            selected.push(if item.as_text { "$value AS $column" } else { value.clone() })
             continue
         }
         let alias = item.alias.replace("\"", "\"\"")
-        dollar.push("$value AS \"$alias\"")
-        percent.push("$value AS \"${alias.replace("%", "%%")}\"")
+        selected.push("$value AS \"$alias\"")
     }
-    let clauses = Clauses { dollar: [], percent: [], params: [], next: 1 }
+    let clauses = Clauses { parts: [], params: [], next: 1 }
     for predicate in spec.filters { add_predicate(mut clauses, predicate)? }
     for predicate in spec.selections { add_predicate(mut clauses, predicate)? }
-    let sql_text = "SELECT ${std.text.join(dollar, ", ")} FROM $table"
-    let sql_percent = "SELECT ${std.text.join(percent, ", ")} FROM $table"
-    if !clauses.dollar.is_empty() {
-        sql_text.push(" WHERE ${std.text.join(clauses.dollar, " AND ")}")
-        sql_percent.push(" WHERE ${std.text.join(clauses.percent, " AND ")}")
-    }
+    let sql_text = "SELECT ${std.text.join(selected, ", ")} FROM $table"
+    if !clauses.parts.is_empty() { sql_text.push(" WHERE ${std.text.join(clauses.parts, " AND ")}") }
     if spec.group_by { fail unsupported_query("group_by is fail-closed unsupported (aggregation pushdown=false)") }
-    let order = order_clause(spec.sort_by)?
-    sql_text.push(order)
-    sql_percent.push(order)
+    sql_text.push(order_clause(spec.sort_by)?)
     if effective_limit(spec.limit, row_cap) is .Some(limit) {
         if limit < 0 { fail unsupported_query("limit must be a non-negative int, got $limit") }
         sql_text.push(" LIMIT ${take_slot(mut clauses)}")
-        sql_percent.push(" LIMIT %s")
         clauses.params.push(.Int64(limit))
     }
-    CompiledQuery { sql: sql_text, sql_percent, params: clauses.params.clone(), output_names }
+    CompiledQuery { sql: sql_text, params: clauses.params.clone(), output_names }
 }

@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { VisualAuthoringEditor, createAuthoringDocument, createVisual, getHeadVersion } from '../src/authoring';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { createAuthoringDocument, createVisual } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
 import { visualToIR } from '../src/authoring/presentationBridge';
 import { applyModelReply } from '../src/worker';
 

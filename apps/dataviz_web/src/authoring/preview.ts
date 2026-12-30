@@ -2,8 +2,8 @@ import { RUNTIME_RESULTS_SCHEMA_VERSION } from '../runtime/types';
 import type { RuntimeResults, Scalar } from '../runtime/types';
 import { evaluateExpression, evaluateFieldColumn } from './modeling/evaluate';
 import { isLocalEvaluationError, LocalEvaluationError } from './modeling/localEvaluationError';
-import { emptySeriesFor, filterApplies, isScalarVisual, keepsSourceRows, sampleSeriesFor } from './samplePreview';
-import type { LocalDataset } from './csv';
+import { emptySeriesFor, filterApplies, isScalarVisual, keepsSourceRows, sampleSeriesFor, sortedSeries } from './samplePreview';
+import type { LocalDataset } from './dataset';
 import type { Expression, Filter, SemanticFilterOperator, SemanticModel, VisualLayoutSpec } from './types';
 
 const FILTER_ARITY: Record<SemanticFilterOperator, 0 | 1 | 2 | 'many'> = {
@@ -49,7 +49,7 @@ export function previewResultsFor(
 
   return {
     schema_version: RUNTIME_RESULTS_SCHEMA_VERSION,
-    visuals: Object.fromEntries(visuals.map((visual) => [visual.name, series(visual)])),
+    visuals: Object.fromEntries(visuals.map((visual) => [visual.name, sortedSeries(visual, series(visual))])),
   };
 }
 

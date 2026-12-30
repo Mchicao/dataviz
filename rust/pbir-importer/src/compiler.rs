@@ -794,7 +794,15 @@ fn query(
             {
                 walk_resolve(lookup, expression, &BTreeSet::new(), &mut groups, budget, 0)?;
             }
-            facts = dataviz_render_plan::query_facts(&read, &groups, &model["lookups"])?;
+            facts = dataviz_render_plan::query_facts(
+                &read,
+                &groups,
+                &BTreeSet::new(),
+                &model["lookups"],
+                &model["bridged_lookups"],
+                dataviz_render_plan::needs_a_measure(&filters)
+                    .then_some(&model["related_lookups"]),
+            )?;
             facts[0].as_str()
         }
         None => return Err("visual query requires exactly one unambiguous entity; cross-source joins are not inferred".into()),
@@ -890,8 +898,13 @@ fn visual_format<'a>(lookup: &ModelLookup<'_>, v: &'a Value, kind: &str) -> Opti
             .map(|b| s(b, "format_string"))
             .filter(|f| !f.is_empty());
     }
-    if matches!(kind, "card" | "kpi" | "decomposition_tree") {
-        return ["value", "y_axis", "label"].into_iter().find_map(|role| {
+    let shown: &[&str] = match kind {
+        "card" | "kpi" | "decomposition_tree" => &["value", "y_axis", "label"],
+        "slicer" => &["label"],
+        _ => &[],
+    };
+    if !shown.is_empty() {
+        return shown.iter().find_map(|&role| {
             bindings.iter().find_map(|binding| {
                 (s(binding, "role") == role && !s(binding, "format_string").is_empty())
                     .then(|| s(binding, "format_string"))

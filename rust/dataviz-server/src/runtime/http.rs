@@ -1,7 +1,7 @@
 use super::*;
 use chrono::Utc;
 use dataviz_service_core::{Job, Project, UploadLink};
-use std::sync::atomic::Ordering;
+use std::{borrow::Cow, sync::atomic::Ordering};
 use versions::VersionModel;
 
 #[async_trait]
@@ -184,25 +184,30 @@ impl Runtime {
         revision: String,
     ) -> ServiceResult<Delivery> {
         let t = &p.tenant_id;
-        if let Some(model) = self.models.get(t, v, &revision) {
+        if let Some(model) = self.versions.get(t, v, &revision) {
             return self.deliver(p, v, revision, model).await;
         }
         let version = self.store.query_version_row(t, v).await?;
-        self.delivery(p, v, version).await
+        self.delivery(p, v, Cow::Owned(version)).await
     }
     async fn delivery(
         &self,
         p: &Principal,
         v: &str,
-        version: st::QueryVersion,
+        version: Cow<'_, st::QueryVersion>,
     ) -> ServiceResult<Delivery> {
         let revision = version.runtime_revision.clone();
-        let model = match self.models.get(&p.tenant_id, v, &revision) {
+        let model = match self.versions.get(&p.tenant_id, v, &revision) {
             Some(model) => model,
             None => {
+                let source = version.semantic_model.as_ref();
+                let weight = 2 * source.map_or(0, st::document_weight);
+                let version = version.into_owned();
                 let model = st::load_semantic_model_for_analytics(version, Some(p)).await?;
-                let model = VersionModel::new(model);
-                self.models.put(&p.tenant_id, v, revision.clone(), model)
+                let model = Arc::new(VersionModel::new(model));
+                let (revision, kept) = (revision.clone(), model.clone());
+                self.versions.put(&p.tenant_id, v, revision, weight, kept);
+                model
             }
         };
         self.deliver(p, v, revision, model).await
@@ -214,7 +219,7 @@ impl Runtime {
         revision: String,
         model: Arc<VersionModel>,
     ) -> ServiceResult<Delivery> {
-        let token = st::runtime_materialization_token(&p.tenant_id, v, &revision);
+        let token = q::runtime_materialization_token(&p.tenant_id, v, &revision)?;
         let roles = self
             .store
             .query_rls_roles(&p.tenant_id, v, model.authored.as_ref(), Some(p))
@@ -269,6 +274,9 @@ impl api::RuntimeStore for Runtime {
     }
     async fn get_project(&self, t: &str, project: &str) -> ServiceResult<Project> {
         self.store.get_project(t, project).await
+    }
+    async fn published_version_id(&self, t: &str, project: &str) -> ServiceResult<Option<String>> {
+        self.store.published_version_id(t, project).await
     }
     async fn create_upload_link(
         &self,
@@ -340,6 +348,24 @@ impl api::RuntimeStore for Runtime {
         delivery.validate().await?;
         Ok(result)
     }
+    async fn power_bi_project(
+        &self,
+        p: &Principal,
+        project: &str,
+        v: &str,
+        include_data: bool,
+    ) -> ServiceResult<api::PowerBiProject> {
+        let t = &p.tenant_id;
+        let revision = self.ensure_access(t, v, p).await?;
+        if self.store.get_version(t, v).await?.project_id != project {
+            return Err(ServiceError::not_found("Version", v));
+        }
+        let name = self.store.get_project(t, project).await?.name;
+        let delivery = self.current_delivery(p, v, revision).await?;
+        let built = self.build_power_bi(t, v, &name, include_data).await?;
+        delivery.validate().await?;
+        Ok(built)
+    }
     async fn get_runtime_payload(
         &self,
         t: &str,
@@ -351,39 +377,47 @@ impl api::RuntimeStore for Runtime {
     ) -> ServiceResult<Value> {
         let revision = self.ensure_access(t, v, p).await?;
         let select = first || page.is_some();
-        let mut row = if select {
+        let (content, page_row) = if select {
             self.store
                 .runtime_page_row(t, v, page, Some(&revision))
                 .await?
         } else {
-            self.store.runtime_row(t, v).await?
+            let (content, page_row) = self.store.runtime_row(t, v).await?;
+            (Arc::new(content), Arc::new(page_row))
         };
-        let interaction = row.version.interaction_ir.clone();
-        let presentation = row.version.presentation_ir.clone();
-        let delivery = self.delivery(p, v, row.version).await?;
+        let version = Cow::Borrowed(&content.version);
+        let delivery = self.delivery(p, v, version).await?;
         if token.is_some_and(|s| !select || s != delivery.token) {
             return Err(changed());
         }
-        if row.render_plan.is_none() && row.runtime_results.is_none() {
+        if content.render_plan.is_none() && page_row.runtime_results.is_none() {
             delivery.validate().await?;
             return Ok(json!({"plan":null,"results":null}));
         }
         let today = Utc::now().date_naive();
-        let stale = row
+        let stale = page_row
             .runtime_results
             .as_ref()
             .and_then(|m| m.get("as_of"))
             .is_some_and(|d| !d.is_null() && *d != json!(today));
-        let recompute = row.runtime_results.is_none() || stale;
+        let recompute = page_row.runtime_results.is_none() || stale;
         let model = delivery.model.queried()?;
         let refresh = model
             .as_ref()
             .is_some_and(|m| !m.rls_intents.is_empty() || recompute);
-        let raw = row.render_plan.unwrap_or(Value::Null);
+        let raw = content.render_plan.as_ref().unwrap_or(&Value::Null);
+        let key = st::ResultsKey {
+            tenant_id: t,
+            version_id: v,
+            revision: &delivery.revision,
+            as_of: today,
+        };
+        let mut refreshed = None;
+        let mut is_shareable = false;
         let mut page = page.map(str::to_owned);
         let mut names = None;
         if refresh || select && !raw.is_null() {
-            let plan: q::RenderPlan = serde_json::from_value(raw.clone()).map_err(|_| {
+            let plan = <q::RenderPlan as serde::Deserialize>::deserialize(raw).map_err(|_| {
                 st::runtime_materialization("Runtime requires a valid render plan.")
             })?;
             if select {
@@ -391,7 +425,7 @@ impl api::RuntimeStore for Runtime {
                     q::validate_runtime_rls_identity(&plan, model, Some(p))?
                 }
                 if first && !plan.visuals.is_empty() {
-                    page = Some(page_of(&raw["visuals"][0]).to_owned())
+                    page.clone_from(&page_row.selected_page);
                 }
                 if let Some(id) = page.as_deref() {
                     names = Some(
@@ -409,7 +443,13 @@ impl api::RuntimeStore for Runtime {
             {
                 return Err(ServiceError::not_found("Runtime page", id));
             }
-            if let Some(model) = model.as_ref().filter(|_| refresh) {
+            let shared = model
+                .as_ref()
+                .is_some_and(|model| recompute && model.rls_intents.is_empty());
+            if shared {
+                refreshed = self.recomputed.get(key, page.as_deref());
+            }
+            if let Some(model) = model.as_ref().filter(|_| refresh && refreshed.is_none()) {
                 let lease = self.store.lifecycle_lease(t).await?;
                 let runner = q::ServiceVisualRunner {
                     service: self.queries.clone(),
@@ -418,25 +458,32 @@ impl api::RuntimeStore for Runtime {
                     materialization_token: delivery.token.clone(),
                     forecasts: Some(Arc::new(Forecast)),
                 };
-                row.runtime_results = Some(
-                    materialize_page(
-                        plan,
-                        model,
-                        Some(p),
-                        Arc::new(runner),
-                        names.as_ref(),
-                        today,
-                    )
-                    .await?,
-                );
+                let results = materialize_page(
+                    plan,
+                    model,
+                    Some(p),
+                    Arc::new(runner),
+                    names.as_ref(),
+                    today,
+                )
+                .await?;
                 self.store.finish_lease(lease, false).await?;
+                refreshed = Some(Arc::new(results));
+                is_shareable = shared;
             }
         } else if let Some(id) = page.as_deref() {
             return Err(ServiceError::not_found("Runtime page", id));
         }
         delivery.validate().await?;
-        let mut payload = json!({"plan":st::viewer_plan(raw,presentation.as_ref(),interaction.as_ref()),"results":null,"credential_scan":row.credential_scan});
-        payload["results"] = row.runtime_results.unwrap_or(Value::Null);
+        if let Some(results) = refreshed.as_ref().filter(|_| is_shareable) {
+            self.recomputed
+                .keep(key, page.as_deref(), raw, results.clone());
+        }
+        let documents = content.into_documents(page_row, refreshed.map(Arc::unwrap_or_clone));
+        let mut payload = json!({"plan":null,"results":null,"credential_scan":null});
+        payload["plan"] = documents.plan;
+        payload["results"] = documents.results;
+        payload["credential_scan"] = documents.credential_scan;
         if names.is_some() {
             payload["page_id"] = json!(page);
             payload["materialization_token"] = json!(delivery.token)
@@ -651,6 +698,10 @@ fn unavailable_reason(error: &ServiceError) -> Option<&'static str> {
         "RUNTIME_NOT_MATERIALIZED" => Some("external_datasource_requires_connector"),
         "UNSUPPORTED_QUERY" | "OPAQUE_DAX_EXECUTION_UNAVAILABLE" => Some("query_unavailable"),
         "DATA_ROLE_REQUIRED" => Some("data_role_required"),
+        "BAD_REQUEST"
+        | "QUERY_EXECUTION_ERROR"
+        | "QUERY_INPUT_TOO_LARGE"
+        | "QUERY_RESULT_TOO_LARGE" => Some("query_execution_unavailable"),
         _ => None,
     }
 }
@@ -865,8 +916,27 @@ mod tests {
         assert_eq!(recovered["visuals"]["Other"]["field:amount"], 17);
         let full = run("", 1, false).await.unwrap();
         assert_eq!(full["visuals"]["Other"], json!({"field:amount":17}));
-        let denied = run("SEMANTIC_RLS_UNAVAILABLE", 12, false).await;
-        assert_eq!(denied.unwrap_err().code, "SEMANTIC_RLS_UNAVAILABLE");
+        for code in [
+            "BAD_REQUEST",
+            "QUERY_EXECUTION_ERROR",
+            "QUERY_INPUT_TOO_LARGE",
+            "QUERY_RESULT_TOO_LARGE",
+        ] {
+            let kept = run(code, 5, false).await.unwrap();
+            assert_eq!(kept["visuals"]["j"]["field:amount"], 17, "{code}");
+            assert_eq!(
+                kept["visuals"]["Other"]["reason"],
+                "query_execution_unavailable"
+            );
+        }
+        for code in [
+            "SEMANTIC_RLS_UNAVAILABLE",
+            "QUERY_DEADLINE_EXCEEDED",
+            "RUNTIME_MATERIALIZATION_ERROR",
+        ] {
+            let denied = run(code, 12, false).await;
+            assert_eq!(denied.unwrap_err().code, code);
+        }
     }
 
     #[test]

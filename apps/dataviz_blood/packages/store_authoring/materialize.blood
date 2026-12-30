@@ -84,17 +84,6 @@ priv fn canonical_columns(materialization: Materialization) -> CanonicalColumns 
     }
 }
 
-priv fn is_legacy_dataset_wire(raw: Option<std.json.Value>) -> bool {
-    let .Some(datasets) = raw else { return true }
-    let .Object { keys, values } = datasets else { return false }
-    for i in 0..keys.len() {
-        for key in ["name", "columns", "rows"] {
-            if values.get(i).get_view(key).is_none() { return false }
-        }
-    }
-    true
-}
-
 priv fn persist(
     tx: dv.store.Tenant,
     target: MaterializedTarget,
@@ -310,79 +299,4 @@ priv fn complete_held(
     provide { dv.store_platform.LeaseDb(lease.session_for(tenant_id)) } {
         dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool { complete_version_job_in(tx, tenant_id, completion, prepared)? })?
     }
-}
-
-@derive(sql.Row)
-priv struct LegacyRow {
-    datasets: Option<str>
-    dataset_binding_sha256: Option<str>
-}
-
-pub fn backfill_dataset_snapshots(
-    settings: dv.store_platform.LifecycleSettings,
-    tenant_id: str,
-    version_id: str,
-) -> str needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
-    let lease = dv.store_platform.publication_lease(settings, tenant_id, version_id)?
-    match (try backfill_held(lease, tenant_id, version_id)) {
-        .Ok(digest) => {
-            dv.store_platform.finish_lease(settings, move lease, false)?
-            digest.clone()
-        }
-        .Err(problem) => {
-            lease.release()
-            fail problem.clone()
-        }
-    }
-}
-
-priv fn backfill_held(lease: dv.store_platform.LifecycleLease, tenant_id: str, version_id: str) -> str needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage } fails { dv.service_core.ServiceError } {
-    if !dv.store_platform.SnapshotStorage.available() { fail dv.service_core.ServiceError.internal("Snapshot storage is not configured") }
-    let session = lease.session_for(tenant_id)
-    let found = provide { dv.store_platform.LeaseDb(session) } {
-        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<LegacyRow> {
-            tx.first<LegacyRow>("SELECT datasets, dataset_binding_sha256 FROM versions WHERE tenant_id=$$1 AND id=$$2", [sql.text(tenant_id), sql.text(version_id)])?
-        })?
-    }
-    let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Version", version_id) }
-    if row.dataset_binding_sha256 is .Some(bound) { return bound.clone() }
-    let stored = json_column(row.datasets)?
-    if !is_legacy_dataset_wire(stored) {
-        fail dv.store_platform.runtime_materialization("Legacy dataset payload is invalid for snapshot backfill.")
-    }
-    let raw = stored ?? std.json.Value.Null
-    let fingerprint = dv.store_platform.canonical_sha256(raw)?
-    let legacy = dv.semantic_authoring.Record.new()
-    let prepared = std.BTreeMap.new<str, dv.store_platform.PreparedSnapshot>()
-    if raw is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let dataset = dv.store_platform.SnapshotStorage.normalize_dataset(keys.get(i), values.get(i))?
-            prepared.insert(keys.get(i).clone(), dv.store_platform.SnapshotStorage.prepare(tenant_id, keys.get(i), dataset)?)
-            legacy.put(keys.get(i), dataset)
-        }
-    }
-    let restored = dv.semantic_authoring.Record.new()
-    for entry in prepared.entries_cloned() {
-        restored.put(
-            entry.0,
-            dv.store_platform.SnapshotStorage.load(tenant_id, entry.1.manifest, entry.1.dataset_name, entry.1.manifest_sha256)?,
-        )
-    }
-    if !dv.store_platform.same_dataset_wire(legacy.finish(), restored.finish())? {
-        fail dv.store_platform.runtime_materialization("Snapshot backfill requires exact scalar wire equality; version remains on legacy reads.")
-    }
-    provide { dv.store_platform.LeaseDb(session) } {
-        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| {
-            let locked = tx.first<LegacyRow>(
-                "SELECT datasets, dataset_binding_sha256 FROM versions WHERE tenant_id=$$1 AND id=$$2 FOR UPDATE",
-                [sql.text(tenant_id), sql.text(version_id)],
-            )?
-            let .Some(current) = locked else { fail dv.service_core.ServiceError.not_found("Version", version_id) }
-            if dv.store_platform.canonical_sha256(json_column(current.datasets)? ?? std.json.Value.Null)? != fingerprint {
-                fail conflict("Legacy dataset changed during snapshot backfill.")
-            }
-            dv.store_platform.bind_prepared_snapshots(tx, tenant_id, version_id, prepared)?
-        })?
-    }
-    dv.store_platform.snapshot_binding_digest(prepared)?
 }

@@ -193,7 +193,7 @@ fn parse_scalar(value: &Value, nodes: &mut usize, work: &mut Work) -> Res<Scalar
     }
 }
 
-fn expect_str(map: &Map<String, Value>, key: &str) -> Res<String> {
+pub fn expect_str(map: &Map<String, Value>, key: &str) -> Res<String> {
     map.get(key)
         .and_then(Value::as_str)
         .map(str::to_owned)
@@ -430,7 +430,7 @@ fn parse_query(
     }))
 }
 
-fn parse_visual(
+pub fn parse_visual(
     val: &Value,
     expr_nodes: &mut usize,
     scalar_nodes: &mut usize,
@@ -460,7 +460,10 @@ fn parse_visual(
     })
 }
 
-fn parse_case_surrogates(val: &Value, work: &mut Work) -> Res<HashMap<(String, String), String>> {
+pub fn parse_case_surrogates(
+    val: &Value,
+    work: &mut Work,
+) -> Res<HashMap<(String, String), String>> {
     let Some(items) = val.as_array() else {
         return reject("invalid_case_surrogates");
     };

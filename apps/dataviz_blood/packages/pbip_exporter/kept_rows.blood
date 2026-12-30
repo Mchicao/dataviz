@@ -1,0 +1,144 @@
+namespace dv.pbip_exporter
+
+pub const HIDDEN_ROWS: str = "hidden_rows"
+
+priv struct RowGuard {
+    condition: str
+    added: Vec<Metric>
+}
+
+priv fn hides_blank_marks(intent: str) -> bool {
+    match intent {
+        "area" | "bar" | "column" | "combo" | "donut" | "line" | "percent_stacked_area" | "percent_stacked_bar" | "percent_stacked_column" | "pie" | "scatter" | "stacked_area" | "stacked_bar" | "stacked_column" | "treemap" => true,
+        _ => false,
+    }
+}
+
+priv fn is_only_for(condition: Condition, id: str) -> bool {
+    !condition.is_interactive_slicer && condition.scope == "visual" && condition.target_visual_ids.len() == 1 && condition.target_visual_ids[0] == id
+}
+
+priv fn kept_test(name: str, condition: Condition) -> str {
+    let shown = bracket_column(name)
+    if condition.operator == "is_not_null" { return "NOT ISBLANK($shown)" }
+    let texts: Vec<str> = []
+    for value in condition.values { if value.as_str() is .Some(chosen) { texts.push("EXACT($shown, ${quoted_text(chosen)})") } }
+    if (condition.operator == "eq" || condition.operator == "equals" || condition.operator == "in") && !texts.is_empty() && texts.len() == condition.values.len() {
+        return "(${std.text.join(texts, " || ")})"
+    }
+    let numbers: Vec<str> = []
+    for value in condition.values {
+        if value.as_f64().is_none() { return "" }
+        numbers.push(value.encode())
+    }
+    if condition.operator == "between" {
+        return if numbers.len() == 2 { "NOT ISBLANK($shown) && $shown >= ${numbers[0]} && $shown <= ${numbers[1]}" } else { "" }
+    }
+    let sign = match condition.operator {
+        "gt" | "greater_than" => ">",
+        "gte" | "greater_than_or_equals" => ">=",
+        "lt" | "less_than" => "<",
+        "lte" | "less_than_or_equals" => "<=",
+        _ => "",
+    }
+    if sign.is_empty() || numbers.len() != 1 { "" } else { "NOT ISBLANK($shown) && $shown $sign ${numbers[0]}" }
+}
+
+priv fn Export.filtered_calculation(x: Export, condition: Condition) -> Option<Metric> {
+    let target = x.value_target(condition.target_field)?
+    if target.kind != "measure" { return .None }
+    let metric = x.metric_named(target.property)?
+    if reads_along(metric, x.model.metrics) { .Some(metric) } else { .None }
+}
+
+priv fn Export.can_hide_rows(x: Export, page_id: str, visual: Visual, interaction: Vec<Interaction>) -> bool {
+    if !hides_blank_marks(visual.intent) || !text(visual.properties, "query_unavailable_reason", "").is_empty() { return false }
+    if any_value(visual.properties, "keep_blank_rows").as_bool() ?? false { return false }
+    if any_value(visual.properties, "hidden_sorts").is_array() { return false }
+    for binding in visual.bindings {
+        if !(binding.aggregation ?? "").is_empty() { return false }
+        if x.metric_named(binding.field_name) is .Some(metric) {
+            if metric.written.is_empty() && (binding.role == "color" || contains_window(metric.expression)) { return false }
+        }
+    }
+    !x.has_value_filter(page_id, visual.visual_id, interaction)
+}
+
+priv fn written_as(metrics: Vec<Metric>, dax: str) -> str {
+    for metric in metrics {
+        if !metric.written.is_empty() && metric.written[0].reason.is_empty() && metric.written[0].dax == dax { return metric.name.clone() }
+    }
+    ""
+}
+
+priv fn Export.row_guard(x: Export, visual: Visual, conditions: Vec<Condition>, mut taken: Names) -> Option<RowGuard> needs { TableRows } {
+    let sheet = x.read_sheet(visual) catch { ExportError { .. } => return .None }
+    let added: Vec<Metric> = []
+    let tests: Vec<str> = []
+    for condition in conditions {
+        let metric = x.filtered_calculation(condition)?
+        let dax = measure_dax(metric, sheet, x.model.metrics) catch { ExportError { .. } => return .None }
+        let name = written_as(x.model.metrics, dax)
+        if name.is_empty() { name = written_as(added, dax) }
+        if name.is_empty() {
+            let hidden = metric.clone()
+            name = unused_name(metric.name, mut taken)
+            hidden.name = name.clone()
+            hidden.written = [Written { dax }]
+            hidden.hidden = true
+            added.push(hidden)
+        }
+        let kept = kept_test(name, condition)
+        if kept.is_empty() { return .None }
+        tests.push(kept)
+    }
+    .Some(RowGuard { condition: std.text.join(tests, " && "), added })
+}
+
+priv fn Export.read_when_kept(mut x: Export, mut visual: Visual, guard: str, mut taken: Names) {
+    for b in 0..visual.bindings.len() {
+        let binding = visual.bindings[b].clone()
+        let .Some(metric) = x.metric_named(binding.field_name) else { continue }
+        let label = metric.name.clone()
+        let dax = "IF($guard, ${bracket_column(label)})"
+        let name = written_as(x.model.metrics, dax)
+        if name.is_empty() {
+            name = unused_name(label, mut taken)
+            metric.name = name.clone()
+            metric.written = [Written { dax }]
+            x.model.metrics.push(metric)
+        }
+        binding.field_name = name
+        if binding.display_name.is_empty() { binding.display_name = label }
+        visual.bindings[b] = binding
+    }
+}
+
+priv fn Export.is_applied(x: Export, condition: Condition, id: str) -> bool {
+    is_only_for(condition, id) && x.filtered_calculation(condition).is_some()
+}
+
+pub fn Export.write_kept_rows(mut x: Export, mut view: Presentation, mut interaction: Interaction) needs { TableRows } {
+    if !x.model.metrics.any(|metric| reads_along(metric, x.model.metrics)) { return }
+    let taken = x.taken_names()
+    for p in 0..view.pages.len() {
+        let place: u64 = 0
+        while place < interaction.pages.len() && interaction.pages[place].page_id != view.pages[p].page_id { place += 1 }
+        if place == interaction.pages.len() { continue }
+        for v in 0..view.pages[p].visuals.len() {
+            let visual = view.pages[p].visuals[v].clone()
+            let conditions: Vec<Condition> = []
+            let kept: Vec<Condition> = []
+            for condition in interaction.pages[place].filters {
+                if x.is_applied(condition, visual.visual_id) { conditions.push(condition.clone()) } else { kept.push(condition.clone()) }
+            }
+            if conditions.is_empty() || !x.can_hide_rows(view.pages[p].page_id, visual, [interaction.clone()]) { continue }
+            let .Some(guard) = x.row_guard(visual, conditions, mut taken) else { continue }
+            interaction.pages[place].filters = kept
+            for metric in guard.added { x.model.metrics.push(metric.clone()) }
+            x.read_when_kept(mut visual, guard.condition, mut taken)
+            visual.properties = with_entry(visual.properties, HIDDEN_ROWS, bool_value(true))
+            view.pages[p].visuals[v] = visual
+        }
+    }
+}

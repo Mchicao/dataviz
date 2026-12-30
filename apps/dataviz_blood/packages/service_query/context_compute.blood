@@ -62,11 +62,18 @@ priv fn ctx_aggregate(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str f
         let detached = c.plan.detached.contains(owner)
         if !detached && !is_standalone(c.plan.steps, owner) { continue }
         chosen = .Some(owner)
-        away = away || (detached && !c.plan.query.group_by.is_empty())
+        away = away || (detached && !c.plan.query.group_by.is_empty() && is_linked(c.model, c.plan.owners[owner]))
     }
     if chosen.is_some() && (owners.len() != 1 || away) { fail unsupported() }
     let source = table_of(chosen)
-    "(SELECT ${render(c.sql, mut c.b, e)?} FROM $source${conditions(c.plan, terms, chosen)?})"
+    let aggregate = render(c.sql, mut c.b, e)?
+    let text = "(SELECT $aggregate FROM $source${conditions(c.plan, terms, chosen)?})"
+    if chosen.is_none() { ctx_gather(mut c, e, aggregate, text, terms)? ?? text } else { text }
+}
+
+priv fn is_linked(model: SemanticModel, name: str) -> bool {
+    for link in model.relationships { if link.active && (link.from_entity == name || link.to_entity == name) { return true } }
+    false
 }
 
 priv fn table_of(domain: Option<u64>) -> str {
@@ -192,7 +199,7 @@ priv fn changed_terms(mut c: Compiler, e: Expression, terms: Vec<Term>) -> Vec<T
         return aside(c, e.op, terms, next)?
     }
     if n != 2 { fail unsupported() }
-    if e.name == "year_to_date" { return year_to_date(c, e.children[1], terms)? }
+    if e.name == "year_to_date" { return year_to_date(mut c, e.children[1], terms)? }
     if e.name == "selected_filter" && e.entity.is_empty() { fail unsupported() }
     let target = row_fields(e.children[1])
     if e.name is "add_filter" | "replace_filter" && target.is_empty() { fail unsupported() }
@@ -213,7 +220,7 @@ priv fn changed_terms(mut c: Compiler, e: Expression, terms: Vec<Term>) -> Vec<T
     next
 }
 
-priv fn year_to_date(c: Compiler, key: Expression, terms: Vec<Term>) -> Vec<Term> fails { dv.service_core.ServiceError } {
+priv fn year_to_date(mut c: Compiler, key: Expression, terms: Vec<Term>) -> Vec<Term> fails { dv.service_core.ServiceError } {
     if key.kind != "field_ref" || !is_calendar(c.plan, c.model, key.name) { fail unsupported() }
     let .Some(i) = alias_owner(c.plan, key.name) else { fail unsupported() }
     let columns: Vec<str> = []
@@ -223,6 +230,7 @@ priv fn year_to_date(c: Compiler, key: Expression, terms: Vec<Term>) -> Vec<Term
     let next = without(terms, columns)?
     let day = "CAST(${ident(key.name)?} AS DATE)"
     let anchor = "(SELECT MAX($day) FROM dimension_$i${conditions(c.plan, terms, .Some(i))?})"
+    if anchor.contains("g.") { anchor = lift(mut c, anchor) }
     next.push(Term { fields: columns, sql: "$day BETWEEN CAST(date_trunc('year',$anchor) AS DATE) AND $anchor" })
     next
 }

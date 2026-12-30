@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 
 pub const PROTOCOL: &str = "dataviz.web_numeric_oracle.v1";
 pub const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_JSON_DEPTH: usize = 127;
+const MAX_JSON_NODES: usize = 16_000_000;
+const MAX_NUMBER_LEN: usize = 4400;
 
 pub fn handle(input: &[u8]) -> Vec<u8> {
     let response = match process(input) {
@@ -31,11 +34,29 @@ fn integers_in_range(root: &Value) -> bool {
     true
 }
 
+fn parse_error(reason: &'static str) -> String {
+    match reason {
+        "integer_out_of_range" | "json_duplicate_key" => reason.to_owned(),
+        _ => "invalid_json".to_owned(),
+    }
+}
+
 fn process(input: &[u8]) -> Result<Value, String> {
     if input.len() > MAX_REQUEST_BYTES {
         return Err("request_too_large".to_owned());
     }
-    let request: Value = serde_json::from_slice(input).map_err(|_| "invalid_json".to_owned())?;
+    let limits = dataviz_json::Limits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_REQUEST_BYTES,
+        max_number_len: MAX_NUMBER_LEN,
+    };
+    let policy = dataviz_json::Policy {
+        big_int: dataviz_json::BigInt::Reject("integer_out_of_range"),
+        negative_zero: dataviz_json::NegativeZero::Integer,
+        non_finite: "invalid_json",
+    };
+    let request = dataviz_json::parse_with(input, &limits, &policy).map_err(parse_error)?;
     let Value::Object(map) = &request else {
         return Err("invalid_request".to_owned());
     };

@@ -1,6 +1,7 @@
 import type { RemoteDurableHead, RemoteHistoryPage, RemoteVersionMetadata } from './types';
 import { validateCanonicalInteractionIR, validateCanonicalPresentationIR, validateCanonicalSemanticModel } from './types';
-import { isRemoteChecksum, remoteHeadDocument } from './versioning';
+import { isRemoteChecksum, remoteHeadDocument } from './remoteHead';
+import { describeServiceRefusal, serviceCodeOf } from './serviceRefusal';
 import { tr } from '../uiText';
 
 function record(value: unknown): Record<string, unknown> {
@@ -79,9 +80,8 @@ export class RemoteHistory {
         this.detailRecency.clear();
         this.update({ details: new Map(), page: null });
       }
-      const detail = body && typeof body === 'object' && 'error' in body && typeof body.error === 'string' && body.error.trim()
-        ? body.error : `HTTP ${response.status}`;
-      throw new Error(tr(`No se pudo leer el historial (${detail}). Reintenta o recarga desde el servicio.`, `The history could not be read (${detail}). Retry or reload from the service.`));
+      const refusal = describeServiceRefusal('read', response.status, serviceCodeOf(body));
+      throw new Error(`${tr('No se pudo leer el historial.', 'The history could not be read.')} ${refusal.reason}${refusal.retry ? ` ${tr('Reintenta o recarga desde el servicio.', 'Retry or reload from the service.')}` : ''}`);
     }
     const envelope = record(body);
     if (envelope.schema_version !== '1.0' || envelope.project_id !== this.project) { throw new Error(tr('Respuesta de historial incompatible con este proyecto.', 'The history response does not match this project.')); }

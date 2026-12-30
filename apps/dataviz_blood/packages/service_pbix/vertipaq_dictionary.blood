@@ -6,16 +6,6 @@ pub enum DictionaryValues {
     Floats(Vec<f64>)
 }
 
-pub fn DictionaryValues.len(values: DictionaryValues) -> u64 {
-    match values {
-        .Strings(items) => items.len()
-        .Integers(items) => items.len()
-        .Floats(items) => items.len()
-    }
-}
-
-pub fn DictionaryValues.is_empty(values: DictionaryValues) -> bool { values.len() == 0 }
-
 priv struct ByteRange {
     start: u64
     len: u64
@@ -51,7 +41,6 @@ priv fn integer_values(mut cursor: Cursor, mut budget: DecodeBudget) -> Vec<i64>
             std.bytes.load_u64_le(cursor.data, at).cast_signed()
         })
     }
-    budget.release(count * 8)
     values
 }
 
@@ -62,7 +51,6 @@ priv fn float_values(mut cursor: Cursor, mut budget: DecodeBudget) -> Vec<f64> f
     budget.reserve(count * 8)?
     let values = Vec.with_capacity<f64>(count)
     for i in 0..count { values.push(std.f64.from_bits(std.bytes.load_u64_le(cursor.data, raw.start + i * 8))) }
-    budget.release(count * 8)
     values
 }
 
@@ -105,15 +93,17 @@ priv fn read_page(mut cursor: Cursor) -> DictionaryPage fails { PbixModelError }
     page
 }
 
-priv fn offsets_by_page(mut cursor: Cursor, pages: u64) -> Vec<Vec<u32>> fails { PbixModelError } {
+priv fn offsets_by_page(mut cursor: Cursor, pages: u64, mut budget: DecodeBudget) -> Vec<Vec<u32>> fails { PbixModelError } {
     let handles = cursor.count(MAX_DICTIONARY_STRINGS)?
     cursor.mark(HANDLE_ELEMENT_SIZE)?
     let raw = read_range(mut cursor, scaled(handles, 8)?)?
+    budget.reserve(raw.len + pages * TEXT_ITEM_BYTES)?
     let offsets: Vec<Vec<u32>> = []
     for _ in 0..pages { offsets.push([]) }
     for i in 0..handles {
         let page = std.bytes.load_u32_le(cursor.data, raw.start + i * 8 + 4).to_u64()
-        if page < pages { offsets[page].push(std.bytes.load_u32_le(cursor.data, raw.start + i * 8)) }
+        if page >= pages { fail invalid("vertipaq_page_strings") }
+        offsets[page].push(std.bytes.load_u32_le(cursor.data, raw.start + i * 8))
     }
     offsets
 }
@@ -127,14 +117,18 @@ priv fn find_nul(text: str, from: u64) -> Option<u64> {
     .None
 }
 
-priv fn plain_strings(raw: [u8]) -> Vec<str> fails { PbixModelError } {
+priv fn plain_strings(raw: [u8], mut budget: DecodeBudget) -> Vec<str> fails { PbixModelError } {
+    let scratch = raw.len + raw.len / 2
+    budget.reserve(scratch)?
     let text = utf16_strict(raw, false, "vertipaq_utf16_decode")?
     let parts: Vec<str> = []
     let start: u64 = 0
     while find_nul(text, start) is .Some(end) {
+        budget.reserve(TEXT_ITEM_BYTES + end - start)?
         parts.push(text[start..end].clone())
         start = end + 1
     }
+    budget.release(scratch)
     parts
 }
 
@@ -148,9 +142,10 @@ priv fn string_values(mut cursor: Cursor, mut budget: DecodeBudget) -> Vec<str> 
         budget.check_deadline()?
         pages.push(read_page(mut cursor)?)
     }
-    let offsets = offsets_by_page(mut cursor, pages.len())?
+    let before = budget.current_allocated()
+    let offsets = offsets_by_page(mut cursor, pages.len(), mut budget)?
+    let scratch = budget.current_allocated() - before
     let values: Vec<str> = []
-    let total: u64 = 0
     for i in 0..pages.len() {
         budget.check_deadline()?
         let page: view DictionaryPage = pages[i]
@@ -159,16 +154,13 @@ priv fn string_values(mut cursor: Cursor, mut budget: DecodeBudget) -> Vec<str> 
             let encoding = cursor.data[page.encode_array.start..page.encode_array.start + page.encode_array.len]
             decode_page_strings(content, encoding, offsets[i].view_of(), page.store_total_bits, page.is_general, page.charset, mut budget)?
         } else {
-            plain_strings(content)?
+            plain_strings(content, mut budget)?
         }
         if strings.len() != page.string_count { fail invalid("vertipaq_page_strings") }
         if strings.len() > MAX_DICTIONARY_STRINGS - values.len() { fail memory_error() }
-        for text in strings {
-            total += text.len()
-            if total > budget.memory_cap() { fail memory_error() }
-            values.push(text.clone())
-        }
+        for text in move strings { values.push(move text) }
     }
+    budget.release(scratch)
     values
 }
 

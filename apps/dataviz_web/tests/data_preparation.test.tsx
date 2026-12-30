@@ -52,6 +52,28 @@ describe('CSV preparation', () => {
     expect(fetchImpl.mock.calls[4][1].headers).toEqual(headers);
   });
 
+  it('keeps the steps after a conflict and saves on the current version', async () => {
+    const { fetchImpl, body, onImported } = await open();
+    fetchImpl.mockResolvedValueOnce(Response.json(sample))
+      .mockResolvedValueOnce(Response.json({ ...sample, schema: [{ ...sample.schema[0], physical_type: 'int64' }] }))
+      .mockResolvedValueOnce(Response.json({ error: 'TABULAR_CONFLICT' }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ ...state, base_version: 7 }))
+      .mockResolvedValueOnce(Response.json({ version, replayed: true }))
+      .mockResolvedValueOnce(Response.json({ ...state, base_version: 8 }));
+    change('Destination name', 'totals');
+    file('Primary CSV', 'amount\n9007199254740993');
+    click('Preview');
+    await screen.findByText('9007199254740993');
+    click('amount'); click('Apply step');
+    await screen.findByText('Applied: Integer');
+    click('Save draft');
+    expect((await screen.findByRole('alert')).textContent).toContain('conflicted with the project state');
+    click('Save draft');
+    await waitFor(() => expect(onImported).toHaveBeenCalledWith(version));
+    expect(body(5)).toEqual({ ...body(3), base_version: 7 });
+    expect(fetchImpl.mock.calls[5][1].headers['Idempotency-Key']).not.toBe(fetchImpl.mock.calls[3][1].headers['Idempotency-Key']);
+  });
+
   it('loads a saved recipe, edits, moves and deletes steps, then reuses it with replacement files', async () => {
     const { fetchImpl, body, onImported } = await open('es');
     const append = { op: 'append', table: 'extra' };

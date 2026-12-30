@@ -1,6 +1,7 @@
 namespace dv.core_pbi_analyzers
 
 priv const TOOLTIP_PAGE: i64 = 1
+priv const HIDDEN_PAGE: i64 = 1
 priv const NAVIGATOR_BUTTONS: u64 = 100
 priv const UNSUPPORTED_STATE: str = "bookmark state is not supported"
 priv const DATA_STATE: str = "bookmark changes data state"
@@ -27,6 +28,8 @@ priv struct Scope {
 
 priv struct BookmarkEffect {
     target: Option<str>
+    resets_data: bool
+    reset_visuals: Option<Vec<str>>
     shown: std.BTreeSet<str>
     hidden: std.BTreeSet<str>
 }
@@ -96,18 +99,112 @@ priv fn bookmark_targets(options: std.json.Value) -> Option<std.BTreeSet<str>> f
     .Some(out)
 }
 
-priv fn authored_visuals(report: Report, page_id: str) -> std.BTreeMap<str, std.json.Value> {
-    let out = std.BTreeMap.new<str, std.json.Value>()
+priv fn authored_filters(saved: std.json.Value, raw: std.json.Value) -> Option<bool> {
+    if object_size(saved) != 1 { return .None }
+    let cards: Vec<std.json.Value> = []
+    for card in list(embedded(raw)?)? {
+        if !at(card, "filter").is_null() { cards.push(card.clone()) }
+    }
+    let index: u64 = 0
+    for item in list(at(saved, "byExpr"))? {
+        let .Object { keys, values } = item else { return .None }
+        if at(item, "filter").is_null() { continue }
+        if !at(item, "filter").is_object() || index >= cards.len() { return .None }
+        for i in 0..keys.len() {
+            let found = cards[index].get_view(keys.get(i))?
+            if !dv.json.same(values.get(i), found.to_owned()) { return .None }
+        }
+        index += 1
+    }
+    .Some(index == cards.len())
+}
+
+priv fn matches_query(saved: std.json.Value, definition: std.json.Value, aliases: std.BTreeMap<str, str>) -> bool {
+    if saved is .Object { keys, values } {
+        if !definition.is_object() || keys.len() != definition.len() { return false }
+        if has(definition, "SourceRef") {
+            let .Some(entity) = source_entity(definition, aliases) else { return false }
+            return keys.len() == 1 && object_size(at(definition, "SourceRef")) == 1 && object_size(at(saved, "SourceRef")) == 1 && is_text(along(saved, ["SourceRef", "Entity"]), entity)
+        }
+        for i in 0..keys.len() {
+            let .Some(other) = definition.get_view(keys.get(i)) else { return false }
+            if !matches_query(values.get(i), other, aliases) { return false }
+        }
+        return true
+    }
+    if saved is .List { items } {
+        let .List { items: other } = definition else { return false }
+        if items.len() != other.len() { return false }
+        for i in 0..items.len() {
+            if !matches_query(items.get(i), other.get(i), aliases) { return false }
+        }
+        return true
+    }
+    dv.json.same(saved, definition)
+}
+
+priv fn authored_query(key: str, saved: std.json.Value, authored: std.json.Value) -> Option<bool> {
+    let visual = at(authored, "single")
+    if !query_agrees(key, saved, visual, at(visual, "prototypeQuery"))? { return .Some(false) }
+    let data = embedded(at(authored, "query"))?
+    let command = along(head(at(data, "Commands")), ["SemanticQueryDataShapeCommand", "Query"])
+    if command.is_null() || (key == "orderBy" && !has(command, "OrderBy")) { return .Some(true) }
+    query_agrees(key, saved, visual, command)
+}
+
+priv fn query_agrees(key: str, saved: std.json.Value, visual: std.json.Value, query: std.json.Value) -> Option<bool> {
+    let aliases = sources(query)?
+    if key == "orderBy" {
+        return .Some(saved.is_array() && saved.len() > 0 && matches_query(saved, at(query, "OrderBy"), aliases))
+    }
+    let fields = std.BTreeMap.new<str, std.json.Value>()
+    for field in list(at(query, "Select"))? {
+        let name = identifier(at(field, "Name"))?
+        if fields.contains(name) { return .None }
+        let .Object { keys, values } = field else { return .None }
+        let expression = std.json.object()
+        for i in 0..keys.len() {
+            if keys.get(i) != "Name" { expression.push(keys.get(i), values.get(i).clone()) }
+        }
+        fields.insert(name, expression.finish())
+    }
+    let .Object { keys: roles, values: bindings } = at(visual, "projections") else { return .None }
+    let count_roles: u64 = 0
+    for i in 0..roles.len() {
+        let entries = at(saved, roles.get(i))
+        let index: u64 = 0
+        for binding in list(bindings.get(i))? {
+            if !is_bool(at(binding, "active"), true) { continue }
+            let field = fields.get_cloned(identifier(at(binding, "queryRef"))?)?
+            if !matches_query(entries.at_view(index)?, field, aliases) { return .None }
+            index += 1
+        }
+        if index > 0 {
+            if !entries.is_array() || index != entries.len() { return .None }
+            count_roles += 1
+        }
+    }
+    .Some(count_roles > 0 && count_roles == object_size(saved))
+}
+
+priv fn authored_page(report: Report, page_id: str) -> std.json.Value {
     let index: u64 = 0
     for page in report.pages {
         if label(at(page, "name"), "section_$index") == .Some(page_id.clone()) {
-            for visual in list_or_empty(at(page, "visualContainers")) {
-                let config = embedded(at(visual, "config")) ?? std.json.Value.Null
-                if at(config, "name").as_str() is .Some(name) && has(config, "singleVisual") { out.insert(name, at(config, "singleVisual")) }
-            }
-            return out
+            return page.clone()
         }
         index += 1
+    }
+    .Null
+}
+
+priv fn authored_visuals(report: Report, page_id: str) -> std.BTreeMap<str, std.json.Value> {
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    for visual in list_or_empty(at(authored_page(report, page_id), "visualContainers")) {
+        let config = embedded(at(visual, "config")) ?? std.json.Value.Null
+        if at(config, "name").as_str() is .Some(name) && has(config, "singleVisual") {
+            out.insert(name, record([("single", at(config, "singleVisual")), ("filters", at(visual, "filters")), ("query", at(visual, "query"))]))
+        }
     }
     out
 }
@@ -116,6 +213,13 @@ priv fn is_authored(authored: std.json.Value, card: str, entry: std.json.Value, 
     for item in list_or_empty(along(authored, ["objects", card.clone()])) {
         if has(item, "selector") != has(entry, "selector") || !dv.json.same(at(item, "selector"), at(entry, "selector")) { continue }
         if at(item, "properties").get_view(name) is .Some(found) && dv.json.same(found.to_owned(), value) { return true }
+    }
+    false
+}
+
+priv fn has_slicer_filter(objects: std.json.Value) -> bool {
+    for entry in list_or_empty(at(objects, "general")) {
+        if along(entry, ["properties", "filter"]).is_object() { return true }
     }
     false
 }
@@ -134,7 +238,7 @@ priv fn check_objects(objects: std.json.Value, authored: std.json.Value, scope: 
                 let .Object { keys: names, values } = at(entry, "properties") else { fail state_error(UNSUPPORTED_STATE) }
                 for k in 0..names.len() {
                     if cards.get(j) == "general" && names.get(k) == "filter" {
-                        if scope.data { fail state_error(DATA_STATE) }
+                        if scope.data && !is_authored(authored, cards.get(j), entry, names.get(k), values.get(k)) { fail state_error(DATA_STATE) }
                         continue
                     }
                     if scope.display && !is_authored(authored, cards.get(j), entry, names.get(k), values.get(k)) { fail state_error(DISPLAY_STATE) }
@@ -150,12 +254,13 @@ priv fn single_visual_state(value: std.json.Value, authored: std.json.Value, sco
     for i in 0..keys.len() {
         match keys.get(i) {
             "visualType" => {}
-            "objects" => if (scope.data || scope.display) && !is_empty_object(values.get(i)) { check_objects(values.get(i), authored, scope)? },
+            "objects" => if (scope.data || scope.display) && !is_empty_object(values.get(i)) { check_objects(values.get(i), at(authored, "single"), scope)? },
             "display" => if scope.display {
                 if !is_text(at(values.get(i), "mode"), "hidden") { fail state_error(DISPLAY_STATE) }
                 hidden = true
             },
-            "activeProjections" | "orderBy" | "expansionStates" => if scope.data { fail state_error(DATA_STATE) },
+            "activeProjections" | "orderBy" => if scope.data && authored_query(keys.get(i), values.get(i), authored) != .Some(true) { fail state_error(DATA_STATE) },
+            "expansionStates" => if scope.data { fail state_error(DATA_STATE) },
             _ => fail state_error(UNSUPPORTED_STATE),
         }
     }
@@ -167,7 +272,7 @@ priv fn visual_state(visual: std.json.Value, authored: std.json.Value, scope: Sc
     let hidden = false
     for i in 0..keys.len() {
         match keys.get(i) {
-            "filters" => if scope.data && !has_neutral_filters(values.get(i)) { fail state_error(DATA_STATE) },
+            "filters" => if scope.data && !has_neutral_filters(values.get(i)) && authored_filters(values.get(i), at(authored, "filters")) != .Some(true) { fail state_error(DATA_STATE) },
             "singleVisual" => { hidden = single_visual_state(values.get(i), authored, scope)? }
             _ => fail state_error(UNSUPPORTED_STATE),
         }
@@ -203,7 +308,9 @@ priv fn section_visuals(value: std.json.Value, name: str, report: Report, scope:
         let visual = values.get(i)
         let own = std.json.Value.Null
         let objects = along(visual, ["singleVisual", "objects"])
-        if (scope.data || scope.display) && objects.is_object() && !is_empty_object(objects) {
+        let single = at(visual, "singleVisual")
+        let data_state = scope.data && (has(single, "activeProjections") || has(single, "orderBy") || !has_neutral_filters(at(visual, "filters")))
+        if data_state || ((scope.data || scope.display) && objects.is_object() && !is_empty_object(objects)) {
             if authored.is_none() { authored = .Some(authored_visuals(report, name)) }
             if authored is .Some(found) { own = found.get_cloned(keys.get(i)) ?? std.json.Value.Null }
         }
@@ -217,7 +324,7 @@ priv fn section_state(entry: std.json.Value, name: str, report: Report, scope: S
     for i in 0..keys.len() {
         match keys.get(i) {
             "visualContainers" => section_visuals(values.get(i), name, report, scope, mut effect)?,
-            "filters" => if scope.data && !has_neutral_filters(values.get(i)) { fail state_error(DATA_STATE) },
+            "filters" => if scope.data && !has_neutral_filters(values.get(i)) && authored_filters(values.get(i), at(authored_page(report, name), "filters")) != .Some(true) { fail state_error(DATA_STATE) },
             "visualContainerGroups" => if scope.display { group_state(values.get(i), scope, 0, mut effect)? },
             _ => fail state_error(UNSUPPORTED_STATE),
         }
@@ -238,7 +345,7 @@ priv fn sections_state(value: std.json.Value, report: Report, scope: Scope, mut 
     let .Object { keys, values } = value else { fail state_error(UNSUPPORTED_STATE) }
     let changed: Vec<str> = []
     for i in 0..keys.len() {
-        if !report.sections.contains(keys.get(i)) { fail state_error(MISSING_PAGE) }
+        if !report.sections.contains(keys.get(i)) { continue }
         let before = effect.shown.len() + effect.hidden.len()
         section_state(values.get(i), keys.get(i), report, scope, mut effect)?
         if effect.shown.len() + effect.hidden.len() > before { changed.push(keys.get(i).clone()) }
@@ -256,7 +363,7 @@ priv fn bookmark_effect(bookmark: std.json.Value, report: Report, page_id: str) 
         display: !is_bool(at(options, "suppressDisplay"), true),
         targets: bookmark_targets(options)?,
     }
-    let effect = BookmarkEffect { target: .None, shown: std.BTreeSet.new<str>(), hidden: std.BTreeSet.new<str>() }
+    let effect = BookmarkEffect { target: .None, resets_data: false, reset_visuals: .None, shown: std.BTreeSet.new<str>(), hidden: std.BTreeSet.new<str>() }
     let changed: Vec<str> = []
     for i in 0..keys.len() {
         match keys.get(i) {
@@ -269,11 +376,25 @@ priv fn bookmark_effect(bookmark: std.json.Value, report: Report, page_id: str) 
     }
     if !is_bool(at(options, "suppressActiveSection"), true) {
         let target = at(state, "activeSection").as_str() ?? { fail state_error(MISSING_PAGE) }
+        if !report.sections.contains(target) {
+            return BookmarkEffect { target: .Some(target), resets_data: false, reset_visuals: .None, shown: std.BTreeSet.new<str>(), hidden: std.BTreeSet.new<str>() }
+        }
         if !is_visible_page(report, target) { fail state_error(MISSING_PAGE) }
         effect.target = .Some(target)
     }
     let opened = effect.target ?? page_id
     for page in changed { if page != opened { fail state_error(OTHER_PAGE) } }
+    let saved = along(state, ["sections", opened.clone()])
+    if scope.data && !saved.is_null() {
+        let authored = authored_visuals(report, opened)
+        for id in authored.keys_cloned() {
+            let single = at(authored.get_cloned(id) ?? std.json.Value.Null, "single")
+            let kept = along(saved, ["visualContainers", id.clone(), "singleVisual", "objects", "merge"])
+            if is_text(at(single, "visualType"), "slicer") && is_target(scope, id) && has_slicer_filter(at(single, "objects")) && !has_slicer_filter(kept) { fail state_error(DATA_STATE) }
+        }
+        effect.resets_data = true
+        if scope.targets is .Some(names) { effect.reset_visuals = .Some(names.to_vec_cloned()) }
+    }
     effect
 }
 
@@ -314,6 +435,8 @@ priv fn name_list(names: std.BTreeSet<str>) -> std.json.Value { array([text(name
 priv fn applied_bookmark(bookmark: std.json.Value, report: Report, page_id: str) -> std.json.Value fails { StateError } {
     let effect = bookmark_effect(bookmark, report, page_id)?
     let found = action("bookmark", effect.target, [], .None)
+    if effect.resets_data { found = with_member(found, "resets_data", flag(true)) }
+    if effect.reset_visuals is .Some(names) { found = with_member(found, "reset_visuals", array([text(name) for name in names])) }
     if effect.shown.is_empty() && effect.hidden.is_empty() { return found }
     with_member(found, "visibility", record([("shown", name_list(effect.shown)), ("hidden", name_list(effect.hidden))]))
 }
@@ -381,6 +504,8 @@ priv fn visual_action(single: std.json.Value, report: Report, page_id: str) -> O
     }
     .Some(match kind {
         "Back" => action("back", .None, [], .None),
+        "ClearAllSlicers" => action("clear_filters", .None, [], .None),
+        "ApplyAllSlicers" => action("apply_filters", .None, [], .None),
         "PageNavigation" => {
             let target = literal_text(link_property(entries, "navigationSection"))
             if target is .Some(name) && is_visible_page(report, name) {
@@ -396,7 +521,7 @@ priv fn visual_action(single: std.json.Value, report: Report, page_id: str) -> O
     })
 }
 
-priv fn page_interactions(page: std.json.Value) -> std.json.Value {
+priv fn page_payload(page: std.json.Value) -> std.json.Value {
     let .Some(config) = embedded(at(page, "config")) else { return .Null }
     let rules: Vec<std.json.Value> = []
     for rule in list_or_empty(at(config, "relationships")) {
@@ -408,5 +533,24 @@ priv fn page_interactions(page: std.json.Value) -> std.json.Value {
         }
         rules.push(record([("source", at(rule, "source")), ("target", at(rule, "target")), ("type", text(kind))]))
     }
-    if rules.is_empty() { .Null } else { record([("visualInteractions", array(rules))]) }
+    let out = std.json.object()
+    if !rules.is_empty() { out.push("visualInteractions", array(rules)) }
+    if as_i64(at(config, "visibility")) == .Some(HIDDEN_PAGE) { out.push("visibility", text("HiddenInViewMode")) }
+    if background_payload(at(head(along(config, ["objects", "background"])), "properties"), false) is .Some(bg) {
+        out.push("pbix_background", bg)
+    }
+    if background_payload(at(head(along(config, ["objects", "outspace"])), "properties"), false) is .Some(outspace) {
+        out.push("pbix_outspace", outspace)
+    }
+    let pictures = std.json.object()
+    let declared = false
+    for key in ["background", "outspace"] {
+        let picture = along(head(along(config, ["objects", key.clone()])), ["properties", "image"])
+        if !picture.is_object() { continue }
+        pictures.push(key, picture)
+        declared = true
+    }
+    if declared { out.push("pbix_page_images", pictures.finish()) }
+    let payload = out.finish()
+    if payload.len() == 0 { .Null } else { payload }
 }

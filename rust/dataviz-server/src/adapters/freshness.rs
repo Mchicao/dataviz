@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dataviz_service_core::{Job, Principal, ServiceResult, SharedObjects, Version};
+use dataviz_service_core::{Job, Principal, ServiceResult, SharedObjects};
 use dataviz_service_insight::{ArtifactSourceObservations, SourceObservation};
 use dataviz_service_migration::{DurableJobStore, VersionJobCompletion};
 use dataviz_service_sources::SourceFreshness;
@@ -72,17 +72,12 @@ impl SourceFreshness for SourceFreshnessAdapter {
         &self,
         tenant_id: &str,
         project_id: &str,
-        version: &Version,
+        version_id: &str,
+        checked_at: DateTime<Utc>,
         datasources: &[String],
     ) {
-        self.record(
-            tenant_id,
-            project_id,
-            &version.id,
-            datasources,
-            version.created_at,
-        )
-        .await;
+        self.record(tenant_id, project_id, version_id, datasources, checked_at)
+            .await;
     }
 }
 

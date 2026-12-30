@@ -14,19 +14,20 @@ priv struct PageCounts {
     visuals: u64
 }
 
-priv fn project_report(archive: PbixArchive, stem: str) -> ProjectedReport fails { PbixModelError } {
-    let members = validate_and_index_members(archive, true)?
+priv fn project_report(archive: PbixArchive, members: ArchiveMembers, stem: str) -> ProjectedReport fails { PbixModelError } {
     let model_present = members.model_present
     if members.layout is .Some(index) {
         if members.has_definition { fail invalid("Ambiguous PBIX report layouts") }
         let layout = decode_layout_bytes(read_archive_json(archive, index)?.view_of())?
         let root = project_legacy_layout(stem, layout.text)?
         attach_data_roles(archive, mut root)
+        attach_report_theme(archive, mut root, .Some(layout.text.clone()))
         let skipped = std.u64.saturating_sub(members.files, 1)
         return ProjectedReport { root, encoding: layout.encoding, source: "Report/Layout", scanned: 1, skipped, model_present }
     }
     let report = read_embedded_report(archive, stem)?
     attach_data_roles(archive, mut report.root)
+    attach_report_theme(archive, mut report.root, .None)
     let skipped = std.u64.saturating_sub(members.files, report.members)
     ProjectedReport { root: report.root, encoding: "utf-8", source: "Report/definition", scanned: report.members, skipped, model_present }
 }
@@ -65,7 +66,8 @@ priv fn layout_metadata(name: str, encoding: str, model_present: bool, counts: P
 priv fn import_layout_bytes(path: str, data: [u8], options: PbixImportOptions, allow_pending: bool) -> ImportedReport
     needs { std.sys.Fs } fails { PbixModelError } {
     let archive = open_bounded_archive(data, options.max_archive_files, options.max_expanded_bytes)?
-    let projected = project_report(archive, path_stem(path))?
+    let members = validate_and_index_members(archive, false)?
+    let projected = project_report(archive, members, path_stem(path))?
     let digest = hash_archive(data)?
     let safe = sanitize_json_value(projected.root.to_value(), projected.source)?
     let root = node_from_value(safe.value) ?? fail value_error()
@@ -81,4 +83,16 @@ pub fn import_pbix_report_layout_sync(path: str, options: PbixImportOptions, all
     needs { std.sys.Fs } fails { PbixModelError } {
     let data = load_archive(path)?
     import_layout_bytes(path, data.view_of(), options, allow_pending)?
+}
+
+pub fn import_template_report_sync(path: str, options: PbixImportOptions, model: Option<dv.service_migration.SourceNode>) -> Option<dv.service_migration.TemplateReport>
+    needs { std.sys.Fs } fails { PbixModelError } {
+    let data = load_archive(path)?
+    let archive = open_bounded_archive(data.view_of(), options.max_archive_files, options.max_expanded_bytes)?
+    let members = validate_and_index_members(archive, true)?
+    if members.layout.is_none() && !members.has_definition { return .None }
+    let projected = project_report(archive, members, path_stem(path))?
+    let visual_calculations = bind_embedded_report(mut projected.root, model)
+    if projected.root.children.is_empty() { fail invalid("Missing projected report layout") }
+    .Some(dv.service_migration.TemplateReport { report: projected.root.children[0].clone(), visual_calculations })
 }

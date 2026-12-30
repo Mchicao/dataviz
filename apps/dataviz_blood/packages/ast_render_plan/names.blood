@@ -13,7 +13,9 @@ priv fn metric_of(c: Compiler, name: str) -> str { c.request.metrics.get_cloned(
 priv fn resolve_measure(c: Compiler, clean: str, datasource: Option<str>) -> Option<str> {
     if datasource is .Some(source) && !source.is_empty() {
         let qualified = "$source.$clean"
-        if c.request.metrics.contains(qualified) { return .Some(qualified) }
+        let known = c.request.entities.get_cloned(qualified) ?? ""
+        let is_own = known.is_empty() || dv.pycompat.strip_brackets(known) == dv.pycompat.strip_brackets(source)
+        if is_own && c.request.metrics.contains(qualified) { return .Some(qualified) }
         let owner = c.request.entities.get_cloned(clean) ?? ""
         if !owner.is_empty() && owner != source && exact_field(c.lookups, datasource, clean).is_some() { return .None }
     }
@@ -27,7 +29,7 @@ priv fn worksheet_datasource(c: Compiler, attrs: Py) -> Option<str> fails { Fail
 
 priv fn neutral_ref(c: Compiler, clean: str, datasource: Option<str>) -> str {
     if resolve_measure(c, clean, datasource) is .Some(resolved) { return "measure:$resolved" }
-    if c.parameter_names.contains(clean) { "parameter:$clean" } else { "field:$clean" }
+    if c.parameter_names.contains(clean) && exact_field(c.lookups, datasource, clean).is_none() { "parameter:$clean" } else { "field:$clean" }
 }
 
 priv fn pill_reference(c: Compiler, pill: str, datasource: Option<str>) -> str {
@@ -35,9 +37,25 @@ priv fn pill_reference(c: Compiler, pill: str, datasource: Option<str>) -> str {
     neutral_ref(c, exact_field(c.lookups, datasource, name) ?? name, datasource)
 }
 
-priv fn formula_of(c: Compiler, metric: str) -> Option<str> {
+priv fn defines(c: Compiler, calculation: Calculation, name: str, datasource: Option<str>) -> bool {
+    let is_same = calculation.logical == name
+    if calculation.owner.is_empty() { return is_same }
+    if is_same {
+        let entity = c.request.entities.get_cloned(name) ?? ""
+        let source = dv.pycompat.strip_brackets(datasource.clone() ?? entity)
+        if source.is_empty() || source == calculation.owner { return true }
+    }
+    if !name.ends_with(".${calculation.logical}") { return false }
+    let prefix = name[0..name.len() - calculation.logical.len() - 1].clone()
+    dv.pycompat.strip_brackets(prefix) == calculation.owner
+}
+
+priv fn formula_of(c: Compiler, metric: str) -> Option<str> { formula_in(c, metric, .None) }
+
+priv fn formula_in(c: Compiler, metric: str, datasource: Option<str>) -> Option<str> {
     for calculation in c.request.calculations {
-        if metric == calculation.logical || metric.ends_with(".${calculation.logical}") { return maybe_text_at(calculation.attrs, "formula") }
+        let is_suffix = calculation.owner.is_empty() && metric.ends_with(".${calculation.logical}")
+        if is_suffix || defines(c, calculation, metric, datasource) { return maybe_text_at(calculation.attrs, "formula") }
     }
     .None
 }
@@ -54,7 +72,7 @@ priv fn constant_body(formula: str) -> str {
 priv fn is_constant_measure(c: Compiler, reference: str) -> bool {
     let .Some(name) = strip_prefix(reference, "measure:") else { return false }
     for calculation in c.request.calculations {
-        if calculation.logical != name { continue }
+        if !defines(c, calculation, name, .None) { continue }
         let .Some(formula) = maybe_text_at(calculation.attrs, "formula") else { continue }
         let body = dv.pycompat.strip(constant_body(dv.pycompat.strip(formula)))
         if is_float_syntax(body) || is_float_word(body) { return true }
@@ -70,7 +88,10 @@ priv fn read_metric_pill(c: Compiler, metric: str, reference: str, prefix: str) 
     let .Some(name) = operation else {
         return match prefix {
             "usr" => .Own,
-            "none" => .Rows,
+            "none" => {
+                let formula = formula_of(c, metric) ?? ""
+                if finite_float(dv.pycompat.strip(formula)).is_some() { .Aggregated("min") } else { .Rows }
+            }
             "attr" if is_constant_measure(c, reference) => .Aggregated("min"),
             _ => .Refused(PILL_AGGREGATION),
         }
@@ -114,7 +135,7 @@ priv fn source_field(c: Compiler, datasource: str, name: str) -> Option<Py> {
 
 priv fn has_plain_rows(c: Compiler, metric: str, datasource: Option<str>) -> bool {
     let .Some(source) = datasource else { return false }
-    source_field(c, source, metric).is_some() && !c.request.metrics.contains("$source.$metric") && formula_of(c, metric).is_none()
+    source_field(c, source, metric).is_some() && !c.request.metrics.contains("$source.$metric") && formula_in(c, metric, datasource).is_none()
 }
 
 priv fn is_aggregate_filter(filter: SourceFilter) -> bool fails { Fail } {
@@ -122,6 +143,7 @@ priv fn is_aggregate_filter(filter: SourceFilter) -> bool fails { Fail } {
     if !kind.is_empty() { return kind == "aggregate" }
     let prefixes = pill_prefixes(filter.name)
     if prefixes.is_empty() { return false }
+    if prefixes.len() > 1 && pill_operation(prefixes[1]).is_some() { return true }
     let prefix = prefixes[0].clone()
     prefix == "attr" || prefix == "usr" || pill_operation(prefix).is_some() || is_statistic(prefix)
 }
@@ -150,7 +172,7 @@ priv fn shows_measures_as_text(attrs: Py) -> bool fails { Fail } {
     if !has_values || has_virtual_encoding(attrs, "Measure Names")? { return false }
     let has_names = false
     for field in shelves {
-        if is_measure_values(field) || is_quantitative(lower(field)) { return false }
+        if is_measure_values(field) || is_quantitative(field) { return false }
         if logical(field) == "Measure Names" { has_names = true }
     }
     has_names

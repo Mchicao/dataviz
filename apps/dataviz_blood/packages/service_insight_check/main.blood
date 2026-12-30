@@ -37,6 +37,23 @@ priv fn registry_scenario() needs {
     expect(items_of(page, "items").len() == 1 && member(page, "has_more").as_bool() == .Some(true), "lists are filtered and paged, got ${page.encode()}")?
     let metric = dv.service_insight.get_knowledge_metric(reader, resource, metric_id, .Some(seed.project.clone()))?
     expect(text_of(member(metric, "metric"), "canonical_version_id") == seed.version, "the metric names its version, got ${metric.encode()}")?
+    let beside = Seed { tenant: seed.tenant.clone(), project: "${seed.project}-other", version: "${seed.version}-other", checksum: seed.checksum.clone() }
+    let _ = change(seed.tenant, "INSERT INTO projects(tenant_id,id,name) VALUES ($$1::text,$$2::text,'Other')", [sql.text(beside.tenant), sql.text(beside.project)])?
+    add_version(beside, beside.version, 1, beside.checksum)?
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO knowledge_assets(schema_version,asset_id,tenant_id,asset_kind,natural_key,display_name,content_fingerprint,origin_kind,canonical_version_id,first_seen_at,last_seen_at,created_by) SELECT schema_version,gen_random_uuid()::text,tenant_id,asset_kind,natural_key || '/other',display_name,content_fingerprint,origin_kind,$$2::text,first_seen_at,last_seen_at,created_by FROM knowledge_assets WHERE tenant_id=$$1::text AND asset_kind='column' AND display_name='Revenue'",
+        [sql.text(seed.tenant), sql.text(beside.version)],
+    )?
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO knowledge_lineage_edges(schema_version,edge_id,tenant_id,from_asset_id,to_asset_id,edge_kind,observed_at,evidence_ref) SELECT '1.0.0',gen_random_uuid()::text,a.tenant_id,a.asset_id,m.asset_id,'references',now(),repeat('a',64) FROM knowledge_assets a JOIN knowledge_metric_registry m ON m.tenant_id=a.tenant_id WHERE a.tenant_id=$$1::text AND m.metric_id=$$2::text AND a.asset_kind='column'",
+        [sql.text(seed.tenant), sql.text(metric_id)],
+    )?
+    let linked = dv.service_insight.get_knowledge_metric(reader, resource, metric_id, .Some(seed.project.clone()))?
+    expect(items_of(linked, "used_by").len() == 2, "lineage leaves out assets of another project, got ${linked.encode()}")?
+    let next_door = dv.service_http.ResourceRef.project(reader, beside.project)
+    expect(outcome(try dv.service_insight.get_knowledge_metric(reader, next_door, metric_id, .Some(beside.project.clone()))).starts_with("404"), "another project cannot read the metric")?
     let outsider = person(other, "reader")
     let elsewhere = dv.service_http.ResourceRef.project(outsider, other.project)
     expect(items_of(dv.service_insight.list_knowledge_assets(outsider, elsewhere, query, .Some(other.project.clone()))?, "items").is_empty(), "another tenant sees none of them")?
@@ -73,14 +90,13 @@ priv fn documents_scenario() needs {
     let expired = report("old", "CPU spike from last year", ["reader"])
     expired.expires_at = .Some(dv.service_insight.Instant.now().plus_seconds(-5))
     let documents: Vec<dv.service_insight.EnterpriseDocument> = [report("OPS-1", "CPU spike investigation: Café in Zürich", ["reader"]), report("OPS-2", "CPU spike, private 'quoted' notes", ["owner"]), expired]
-    dv.service_insight.synchronize(owner, resource, "jira", documents, true)?
+    dv.service_insight.DocumentRecords.replace_source(seed.tenant, seed.project, "jira", documents)?
     expect(found(seed, "reader", "cpu spike")? == ["OPS-1"], "a reader finds only the current documents shared with them")?
     expect(found(seed, "owner", "cpu spike")? == ["OPS-2"], "each document keeps its own readers")?
     expect(found(seed, "reader", "zurich")? == ["OPS-1"], "accents do not matter")?
     expect(found(other, "reader", "cpu spike")?.is_empty(), "another tenant finds nothing")?
     expect(outcome(try found(seed, "stranger", "cpu spike")).starts_with("403"), "a missing grant is refused")?
-    expect(outcome(try dv.service_insight.synchronize(person(seed, "reader"), resource, "jira", [], true)).starts_with("403"), "a reader cannot replace a source")?
-    dv.service_insight.synchronize(owner, resource, "jira", [report("OPS-3", "Disk report", ["reader"])], true)?
+    dv.service_insight.DocumentRecords.replace_source(seed.tenant, seed.project, "jira", [report("OPS-3", "Disk report", ["reader"])])?
     expect(found(seed, "reader", "cpu spike")?.is_empty() && found(seed, "reader", "disk")? == ["OPS-3"], "a new snapshot replaces the old one")?
     passed("documents are searched by their readers only")
 
@@ -97,7 +113,7 @@ priv fn documents_scenario() needs {
 
     let aged = report("aged", "Aged note", ["reader"])
     aged.expires_at = .Some(dv.service_insight.Instant.now().plus_seconds(-5))
-    dv.service_insight.synchronize(owner, resource, "jira", [aged, report("fresh", "Fresh note", ["reader"])], true)?
+    dv.service_insight.DocumentRecords.replace_source(seed.tenant, seed.project, "jira", [aged, report("fresh", "Fresh note", ["reader"])])?
     expect(dv.service_insight.purge_expired_documents(other.tenant, dv.service_insight.Instant.now())? == 0, "a purge stays in its tenant")?
     expect(dv.service_insight.purge_expired_documents(seed.tenant, dv.service_insight.Instant.now())? == 1, "only the expired document is purged")?
     dv.service_insight.revoke_source(owner, resource, "jira")?

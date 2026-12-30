@@ -8,6 +8,7 @@ priv enum Target {
     Text(str)
     Boolean(bool)
     Int(i64)
+    Exact(ExactNumber)
     Float(f64)
     Day(i64)
     Micros(i64)
@@ -26,6 +27,51 @@ priv fn order_floats(value: Option<f64>, expected: f64) -> Option<Ordering> {
     .Some(order_of(found < expected, found == expected))
 }
 
+priv struct ExactNumber {
+    negative: bool
+    digits: str
+    point: i64
+}
+
+priv fn exact_number(text: str) -> Option<ExactNumber> {
+    let negative = text.starts_with("-")
+    let body = if negative || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    let mark = body.find("e") ?? (body.find("E") ?? body.len())
+    let mantissa = body[0..mark].clone()
+    let whole = mantissa.find(".") ?? mantissa.len()
+    let digits = mantissa.replace(".", "")
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    let start: u64 = 0
+    while start < digits.len() && digits.byte(start) == '0' { start += 1 }
+    if start == digits.len() { return .Some(ExactNumber { negative: false, digits: "", point: 0 }) }
+    let end = digits.len()
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    let power: i64 = 0
+    if mark < body.len() {
+        let tail = body[mark + 1..].clone()
+        let parsed: Option<i64> = try std.num.parse_i64(tail.replace("+", ""))
+        power = parsed ?? (if tail.starts_with("-") { std.i64.MIN } else { std.i64.MAX })
+    }
+    let point = std.i64.saturating_add(power, whole.to_i64() - start.to_i64())
+    .Some(ExactNumber { negative, digits: digits[start..end].clone(), point })
+}
+
+priv fn order_sizes(left: ExactNumber, right: ExactNumber) -> Ordering {
+    let size = if left.digits.is_empty() || right.digits.is_empty() {
+        std.Ord.cmp(left.digits.len(), right.digits.len())
+    } else {
+        std.Ord.cmp(left.point, right.point)
+    }
+    if size is .Equal { std.text.cmp(left.digits, right.digits) } else { size }
+}
+
+priv fn order_exact(left: ExactNumber, right: ExactNumber) -> Ordering {
+    if left.negative != right.negative { return if right.negative { .Greater } else { .Less } }
+    if left.negative { order_sizes(right, left) } else { order_sizes(left, right) }
+}
+
+priv fn exact_target(text: str) -> Option<Target> { .Some(.Exact(exact_number(text)?)) }
+
 priv fn read_target(column: ColumnData, literal: dv.store_platform.SourceLiteral) -> Option<Target> fails { PackagedDataError } {
     match literal {
         .Null => .None
@@ -39,6 +85,10 @@ priv fn read_target(column: ColumnData, literal: dv.store_platform.SourceLiteral
             if column is .Int64 { .. } && whole is .Some(value) { return .Some(.Int(value)) }
             let real: Option<f64> = try std.num.parse_f64(expected)
             let .Some(value) = real else { fail invalid_filter() }
+            if column is .Int64 { .. } | .Decimal { .. } {
+                let exact = exact_target(expected)
+                if exact.is_some() { return exact }
+            }
             .Some(.Float(value))
         }
         .Date(expected) => {
@@ -61,6 +111,12 @@ priv fn order_row(column: ColumnData, row: u64, target: Target) -> Option<Orderi
         }
         .Boolean(expected) => order_ints(bool_of(column, row), if expected { 1 } else { 0 })
         .Int(expected) => order_ints(whole_of(column, row), expected)
+        .Exact(expected) => {
+            let found = text_of(column, row)?
+            let .Some(text) = found else { return .None }
+            let .Some(value) = exact_number(text) else { return .None }
+            .Some(order_exact(value, expected))
+        }
         .Float(expected) => order_floats(real_of(column, row), expected)
         .Day(expected) => order_ints(day_of(column, row), expected)
         .Micros(expected) => order_ints(micros_at(column, row), expected)

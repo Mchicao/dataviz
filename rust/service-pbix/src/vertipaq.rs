@@ -1,8 +1,7 @@
-use std::collections::HashMap;
-
 use crate::abf::AbfDataModel;
 use crate::error::{
-    DecodeBudget, MAX_DICTIONARY_STRINGS, MAX_IDF_SEGMENTS, PbixModelError, PbixResult,
+    DecodeBudget, MAX_DICTIONARY_STRINGS, MAX_IDF_SEGMENTS, MemoryReservation, PbixModelError,
+    PbixResult, Reserved,
 };
 use crate::schema::ScaledOffset;
 use crate::xmhuffman;
@@ -190,7 +189,8 @@ pub struct IdfSegment {
     pub sub_segment: Vec<u64>,
 }
 
-pub fn parse_idf(data: &[u8], budget: &DecodeBudget) -> PbixResult<Vec<IdfSegment>> {
+pub fn parse_idf(data: &[u8], budget: &DecodeBudget) -> PbixResult<Reserved<Vec<IdfSegment>>> {
+    let mut memory = budget.reserve_memory(0)?;
     let mut cursor = Cursor::new(data);
     let mut segments = Vec::new();
     while !cursor.is_eof() {
@@ -204,6 +204,7 @@ pub fn parse_idf(data: &[u8], budget: &DecodeBudget) -> PbixResult<Vec<IdfSegmen
             .checked_mul(8)
             .ok_or_else(|| PbixModelError::invalid("vertipaq_overflow"))?;
         let primary_raw = cursor.read_bytes(primary_bytes)?;
+        memory.grow(primary_bytes + size_of::<IdfSegment>(), budget)?;
         let mut primary = Vec::with_capacity(primary_count);
         for chunk in primary_raw.as_chunks::<8>().0 {
             primary.push(RleEntry {
@@ -217,6 +218,7 @@ pub fn parse_idf(data: &[u8], budget: &DecodeBudget) -> PbixResult<Vec<IdfSegmen
             .checked_mul(8)
             .ok_or_else(|| PbixModelError::invalid("vertipaq_overflow"))?;
         let sub_raw = cursor.read_bytes(sub_bytes)?;
+        memory.grow(sub_bytes, budget)?;
         let mut sub_segment = Vec::with_capacity(sub_count);
         for chunk in sub_raw.as_chunks::<8>().0 {
             sub_segment.push(u64::from_le_bytes([
@@ -228,7 +230,7 @@ pub fn parse_idf(data: &[u8], budget: &DecodeBudget) -> PbixResult<Vec<IdfSegmen
             sub_segment,
         });
     }
-    Ok(segments)
+    Ok(memory.hold(segments))
 }
 
 #[derive(Debug, Clone)]
@@ -238,38 +240,42 @@ pub enum DictionaryValues {
     Floats(Vec<f64>),
 }
 
-impl DictionaryValues {
-    pub fn len(&self) -> usize {
-        match self {
-            Self::Strings(v) => v.len(),
-            Self::Integers(v) => v.len(),
-            Self::Floats(v) => v.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
+enum RawPage<'a> {
+    Uncompressed(&'a [u8]),
+    Compressed {
+        store_total_bits: u32,
+        charset: Option<u8>,
+        encode_array: &'a [u8],
+        bitstream: &'a [u8],
+    },
 }
 
-fn decode_utf16le_strings(raw: &[u8]) -> PbixResult<Vec<String>> {
-    if !raw.len().is_multiple_of(2) {
+fn decode_utf16le_strings(
+    raw: &[u8],
+    texts: &mut Reserved<Vec<String>>,
+    budget: &DecodeBudget,
+) -> PbixResult<()> {
+    let (pairs, rest) = raw.as_chunks::<2>();
+    if !rest.is_empty() {
         return Err(PbixModelError::invalid("vertipaq_utf16_len"));
     }
-    let units: Vec<u16> = raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| u16::from_le_bytes([p[0], p[1]]))
-        .collect();
-    let full =
-        String::from_utf16(&units).map_err(|_| PbixModelError::invalid("vertipaq_utf16_decode"))?;
-    let mut parts: Vec<String> = full.split('\0').map(str::to_owned).collect();
-    let _ = parts.pop();
-    Ok(parts)
+    if xmhuffman::utf16_chars(pairs).any(|unit| unit.is_err()) {
+        return Err(PbixModelError::invalid("vertipaq_utf16_decode"));
+    }
+    for text in pairs
+        .split_inclusive(|pair| *pair == [0u8, 0])
+        .filter_map(|text| text.strip_suffix(&[[0u8, 0]]))
+    {
+        let chars = xmhuffman::utf16_chars(text).filter_map(Result::ok);
+        xmhuffman::push_text(texts, chars, budget)?;
+    }
+    Ok(())
 }
 
-pub fn parse_dictionary(data: &[u8], budget: &DecodeBudget) -> PbixResult<DictionaryValues> {
+pub fn parse_dictionary(
+    data: &[u8],
+    budget: &DecodeBudget,
+) -> PbixResult<Reserved<DictionaryValues>> {
     budget.check_deadline()?;
     let mut cursor = Cursor::new(data);
     let dict_type = cursor.read_i32_le()?;
@@ -288,7 +294,7 @@ pub fn parse_dictionary(data: &[u8], budget: &DecodeBudget) -> PbixResult<Dictio
                 _ => return Err(PbixModelError::invalid("vertipaq_dict_elem_size")),
             };
             let raw = cursor.read_bytes(bytes_needed)?;
-            let _res = budget.reserve_memory(count.saturating_mul(8))?;
+            let memory = budget.reserve_memory(count.saturating_mul(8))?;
             let mut values = Vec::with_capacity(count);
             if elem_size == 4 {
                 for c in raw.as_chunks::<4>().0 {
@@ -301,7 +307,7 @@ pub fn parse_dictionary(data: &[u8], budget: &DecodeBudget) -> PbixResult<Dictio
                     ]));
                 }
             }
-            Ok(DictionaryValues::Integers(values))
+            Ok(memory.hold(DictionaryValues::Integers(values)))
         }
         1 => {
             let count = usize::try_from(cursor.read_u64_le()?)
@@ -316,14 +322,14 @@ pub fn parse_dictionary(data: &[u8], budget: &DecodeBudget) -> PbixResult<Dictio
                 .checked_mul(8)
                 .ok_or_else(|| PbixModelError::invalid("vertipaq_overflow"))?;
             let raw = cursor.read_bytes(bytes_needed)?;
-            let _res = budget.reserve_memory(bytes_needed)?;
+            let memory = budget.reserve_memory(bytes_needed)?;
             let mut values = Vec::with_capacity(count);
             for c in raw.as_chunks::<8>().0 {
                 values.push(f64::from_bits(u64::from_le_bytes([
                     c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
                 ])));
             }
-            Ok(DictionaryValues::Floats(values))
+            Ok(memory.hold(DictionaryValues::Floats(values)))
         }
         2 => {
             let _store_string_count = cursor.read_i64_le()?;
@@ -337,17 +343,6 @@ pub fn parse_dictionary(data: &[u8], budget: &DecodeBudget) -> PbixResult<Dictio
                 .ok()
                 .filter(|&n| n <= MAX_IDF_SEGMENTS)
                 .ok_or_else(|| PbixModelError::budget("MemoryError"))?;
-
-            enum RawPage<'a> {
-                Uncompressed(&'a [u8]),
-                Compressed {
-                    store_total_bits: u32,
-                    is_general: bool,
-                    charset_byte: u8,
-                    encode_array: &'a [u8],
-                    bitstream: &'a [u8],
-                },
-            }
 
             let mut pages = Vec::with_capacity(page_count.min(64));
             for _ in 0..page_count {
@@ -395,8 +390,7 @@ pub fn parse_dictionary(data: &[u8], budget: &DecodeBudget) -> PbixResult<Dictio
                             string_count,
                             RawPage::Compressed {
                                 store_total_bits,
-                                is_general,
-                                charset_byte,
+                                charset: (!is_general).then_some(charset_byte),
                                 encode_array,
                                 bitstream,
                             },
@@ -416,163 +410,139 @@ pub fn parse_dictionary(data: &[u8], budget: &DecodeBudget) -> PbixResult<Dictio
                 .checked_mul(8)
                 .ok_or_else(|| PbixModelError::invalid("vertipaq_overflow"))?;
             let raw_handles = cursor.read_bytes(handle_bytes)?;
-            let mut offsets_by_page: HashMap<u32, Vec<u32>> = HashMap::new();
+            let _handles = budget.reserve_memory(
+                handle_bytes.saturating_add(pages.len().saturating_mul(size_of::<Vec<u32>>())),
+            )?;
+            let mut offsets_by_page: Vec<Vec<u32>> = vec![Vec::new(); pages.len()];
             for chunk in raw_handles.as_chunks::<8>().0 {
                 let offset = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 let page_id = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                offsets_by_page.entry(page_id).or_default().push(offset);
+                offsets_by_page
+                    .get_mut(page_id as usize)
+                    .ok_or_else(|| PbixModelError::invalid("vertipaq_page_strings"))?
+                    .push(offset);
             }
 
-            let mut values = Vec::new();
-            let mut total_str_bytes = 0usize;
-            for (page_id, (string_count, page)) in pages.into_iter().enumerate() {
-                budget.check_deadline()?;
-                let page_strings = match page {
-                    RawPage::Uncompressed(raw) => decode_utf16le_strings(raw)?,
-                    RawPage::Compressed {
-                        store_total_bits,
-                        is_general,
-                        charset_byte,
-                        encode_array,
-                        bitstream,
-                    } => {
-                        let pid = u32::try_from(page_id)
-                            .map_err(|_| PbixModelError::invalid("vertipaq_page_id"))?;
-                        let offsets = offsets_by_page.get(&pid).map_or(&[][..], Vec::as_slice);
-                        xmhuffman::decode_page_strings(
-                            bitstream,
-                            encode_array,
-                            offsets,
-                            store_total_bits,
-                            is_general,
-                            charset_byte,
-                            budget,
-                        )?
-                    }
+            let mut total = 0usize;
+            for ((string_count, page), offsets) in pages.iter().zip(&offsets_by_page) {
+                let held = match page {
+                    RawPage::Uncompressed(raw) => raw
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .filter(|pair| **pair == [0u8, 0])
+                        .count(),
+                    RawPage::Compressed { .. } => offsets.len(),
                 };
-                if page_strings.len() as u64 != string_count {
+                if held as u64 != *string_count {
                     return Err(PbixModelError::invalid("vertipaq_page_strings"));
                 }
-                if values.len().saturating_add(page_strings.len()) > MAX_DICTIONARY_STRINGS {
-                    return Err(PbixModelError::budget("MemoryError"));
-                }
-                for s in page_strings {
-                    total_str_bytes = total_str_bytes
-                        .checked_add(s.len())
-                        .filter(|&b| b <= budget.memory_cap())
-                        .ok_or_else(|| PbixModelError::budget("MemoryError"))?;
-                    values.push(s);
+                total = total.saturating_add(held);
+            }
+            if total > MAX_DICTIONARY_STRINGS {
+                return Err(PbixModelError::budget("MemoryError"));
+            }
+            let mut values = budget
+                .reserve_memory(total.saturating_mul(size_of::<String>()))?
+                .hold(Vec::with_capacity(total));
+            for ((_, page), offsets) in pages.into_iter().zip(&offsets_by_page) {
+                budget.check_deadline()?;
+                match page {
+                    RawPage::Uncompressed(raw) => decode_utf16le_strings(raw, &mut values, budget)?,
+                    RawPage::Compressed {
+                        store_total_bits,
+                        charset,
+                        encode_array,
+                        bitstream,
+                    } => xmhuffman::decode_page_strings(
+                        bitstream,
+                        encode_array,
+                        offsets,
+                        store_total_bits,
+                        charset,
+                        &mut values,
+                        budget,
+                    )?,
                 }
             }
-            Ok(DictionaryValues::Strings(values))
+            let (values, memory) = values.into_parts();
+            Ok(memory.hold(DictionaryValues::Strings(values)))
         }
         _ => Err(PbixModelError::invalid("vertipaq_dict_type")),
     }
 }
 
-pub fn parse_hidx_table(data: &[u8], budget: &DecodeBudget) -> PbixResult<HashMap<u32, u32>> {
-    budget.check_deadline()?;
-    let mut cursor = Cursor::new(data);
-    let _hash_algorithm = cursor.read_i32_le()?;
-    let _hash_entry_size = cursor.read_u32_le()?;
-    let hash_bin_size = cursor.read_u32_le()? as usize;
-    let local_entry_count = cursor.read_u32_le()? as usize;
-    let c_bins = usize::try_from(cursor.read_u64_le()?)
-        .map_err(|_| PbixModelError::budget("MemoryError"))?;
-    let _num_records = cursor.read_i64_le()?;
-    let _current_mask = cursor.read_i64_le()?;
-    let hash_stats = cursor.read_u8()?;
-    if hash_stats != 0 {
-        let _ = cursor.read_bytes(48)?;
-        let elem_count = usize::try_from(cursor.read_u64_le()?)
-            .map_err(|_| PbixModelError::budget("MemoryError"))?;
-        let elem_size = cursor.read_u32_le()? as usize;
-        if elem_size != 4 && elem_size != 8 {
-            return Err(PbixModelError::invalid("vertipaq_hidx_elem_size"));
-        }
-        let hist_bytes = elem_count
-            .checked_mul(elem_size)
-            .ok_or_else(|| PbixModelError::invalid("vertipaq_overflow"))?;
-        let _ = cursor.read_bytes(hist_bytes)?;
-    }
-    let min_bin_size = local_entry_count
-        .checked_mul(8)
-        .and_then(|v| v.checked_add(16))
-        .ok_or_else(|| PbixModelError::invalid("vertipaq_overflow"))?;
-    if hash_bin_size < min_bin_size {
-        return Err(PbixModelError::invalid("vertipaq_hidx_bin_size"));
-    }
-    let mut table = HashMap::new();
-    for _ in 0..c_bins {
-        let bin = cursor.read_bytes(hash_bin_size)?;
-        let mut bc = Cursor::new(bin);
-        let _chain = bc.read_u64_le()?;
-        let _count = bc.read_u32_le()?;
-        for _ in 0..local_entry_count {
-            let hash = bc.read_u32_le()?;
-            let key = bc.read_u32_le()?;
-            if hash != 0 {
-                table.insert(hash, key);
-            }
-        }
-    }
-    let overflow_count = usize::try_from(cursor.read_u64_le()?)
-        .map_err(|_| PbixModelError::budget("MemoryError"))?;
-    let overflow_bytes = overflow_count
-        .checked_mul(8)
-        .ok_or_else(|| PbixModelError::invalid("vertipaq_overflow"))?;
-    let overflow_raw = cursor.read_bytes(overflow_bytes)?;
-    for chunk in overflow_raw.as_chunks::<8>().0 {
-        let hash = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let key = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        if hash != 0 {
-            table.insert(hash, key);
-        }
-    }
-    Ok(table)
-}
-
-fn read_bitpacked(
-    sub_segment: &[u64],
-    entries: usize,
-    bit_width: u32,
-    min_data_id: u64,
-    budget: &DecodeBudget,
-) -> PbixResult<Vec<u64>> {
-    if entries == 0 || bit_width == 0 || bit_width > 64 {
-        return Ok(Vec::new());
-    }
-    let _res = budget.reserve_memory(entries.saturating_mul(8))?;
-    if sub_segment.is_empty() {
-        return Err(PbixModelError::invalid("vertipaq_bitpack_empty"));
-    }
-    if sub_segment.len() == 1 && sub_segment[0] == 0 {
-        return Ok(vec![min_data_id; entries]);
-    }
-    let values_per_word = (64 / bit_width) as usize;
+fn bitpack_params(bit_width: u32) -> (usize, u64) {
     let mask = if bit_width == 64 {
         u64::MAX
     } else {
         (1u64 << bit_width) - 1
     };
-    let mut out = Vec::with_capacity(entries);
-    for &word in sub_segment {
-        for slot in 0..values_per_word {
-            if out.len() >= entries {
-                return Ok(out);
-            }
-            let shift = (slot as u32) * bit_width;
-            let raw = (word >> shift) & mask;
-            let id = raw
-                .checked_add(min_data_id)
-                .ok_or_else(|| PbixModelError::invalid("vertipaq_id_overflow"))?;
-            out.push(id);
-        }
+    ((64 / bit_width) as usize, mask)
+}
+
+fn validate_bitpacked(
+    sub_segment: &[u64],
+    entries: usize,
+    bit_width: u32,
+    min_data_id: u64,
+) -> PbixResult<usize> {
+    if entries == 0 || bit_width == 0 || bit_width > 64 {
+        return Ok(0);
     }
-    if out.len() < entries {
+    if sub_segment.is_empty() {
+        return Err(PbixModelError::invalid("vertipaq_bitpack_empty"));
+    }
+    if sub_segment.len() == 1 && sub_segment[0] == 0 {
+        return Ok(entries);
+    }
+    let (values_per_word, mask) = bitpack_params(bit_width);
+    if (entries - 1) / values_per_word >= sub_segment.len() {
         return Err(PbixModelError::invalid("vertipaq_bitpack_truncated"));
     }
-    Ok(out)
+    if mask.checked_add(min_data_id).is_none() {
+        for index in 0..entries {
+            let word = sub_segment[index / values_per_word];
+            let raw = (word >> ((index % values_per_word) as u32 * bit_width)) & mask;
+            raw.checked_add(min_data_id)
+                .ok_or_else(|| PbixModelError::invalid("vertipaq_id_overflow"))?;
+        }
+    }
+    Ok(entries)
+}
+
+fn push_bitpacked(
+    sub_segment: &[u64],
+    start: usize,
+    count: usize,
+    bit_width: u32,
+    min_data_id: u64,
+    null_id: Option<u64>,
+    out: &mut Vec<Option<u64>>,
+) -> PbixResult<()> {
+    if sub_segment.len() == 1 && sub_segment[0] == 0 {
+        out.resize(
+            out.len() + count,
+            (null_id != Some(min_data_id)).then_some(min_data_id),
+        );
+        return Ok(());
+    }
+    let (values_per_word, mask) = bitpack_params(bit_width);
+    let mut word_idx = start / values_per_word;
+    let mut slot = start % values_per_word;
+    for _ in 0..count {
+        let raw = (sub_segment[word_idx] >> ((slot as u32) * bit_width)) & mask;
+        let id = raw
+            .checked_add(min_data_id)
+            .ok_or_else(|| PbixModelError::invalid("vertipaq_id_overflow"))?;
+        out.push((null_id != Some(id)).then_some(id));
+        slot += 1;
+        if slot == values_per_word {
+            slot = 0;
+            word_idx += 1;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -620,6 +590,24 @@ pub struct ColumnDecoder {
     pub data_type: i64,
     pub mode: ColumnDecodeMode,
     pub segments: Vec<DecodedSegmentPlan>,
+    pub(crate) _memory: MemoryReservation,
+}
+
+fn blank_plan(meta: SegmentMeta) -> PbixResult<DecodedSegmentPlan> {
+    if meta.records > 0 && meta.min_data_id != XM_DATA_ID_NULL {
+        return Err(PbixModelError::unsupported(
+            "column_values_without_encoding",
+        ));
+    }
+    let real_len =
+        usize::try_from(meta.records).map_err(|_| PbixModelError::budget("MemoryError"))?;
+    Ok(DecodedSegmentPlan {
+        segment: None,
+        meta,
+        per_entry: Vec::new(),
+        real_len,
+        null_id: None,
+    })
 }
 
 impl ColumnDecoder {
@@ -629,9 +617,11 @@ impl ColumnDecoder {
         scaled: Option<ScaledOffset>,
         budget: &DecodeBudget,
     ) -> PbixResult<Self> {
+        let mut memory = budget.reserve_memory(0)?;
         let mode = if let Some(dict_file) = schema.dictionary.as_deref() {
             let dict_bytes = data_model.get_slice(dict_file, budget)?;
-            let values = parse_dictionary(&dict_bytes, budget)?;
+            let (values, held) = parse_dictionary(&dict_bytes, budget)?.into_parts();
+            memory.merge(held);
             ColumnDecodeMode::Dictionary(values)
         } else if schema.is_value_encoded() {
             let base_id = if scaled.is_some() {
@@ -662,22 +652,19 @@ impl ColumnDecoder {
             let meta_name = format!("{idf_name}meta");
             let meta_bytes = data_model.get_slice(&meta_name, budget)?;
             let seg_metas = parse_idfmeta(&meta_bytes)?;
+            memory.grow(
+                seg_metas.len() * (size_of::<SegmentMeta>() + size_of::<DecodedSegmentPlan>()),
+                budget,
+            )?;
             if matches!(mode, ColumnDecodeMode::None) {
                 for seg_meta in seg_metas {
-                    let real_len = usize::try_from(seg_meta.records)
-                        .map_err(|_| PbixModelError::budget("MemoryError"))?;
-                    segments.push(DecodedSegmentPlan {
-                        segment: None,
-                        meta: seg_meta,
-                        per_entry: Vec::new(),
-                        real_len,
-                        null_id: None,
-                    });
+                    segments.push(blank_plan(seg_meta)?);
                 }
                 continue;
             }
             let idf_bytes = data_model.get_slice(idf_name, budget)?;
-            let parsed_idf = parse_idf(&idf_bytes, budget)?;
+            let (parsed_idf, held) = parse_idf(&idf_bytes, budget)?.into_parts();
+            memory.merge(held);
             if parsed_idf.len() < seg_metas.len() {
                 return Err(PbixModelError::invalid("vertipaq_segment_mismatch"));
             }
@@ -694,6 +681,7 @@ impl ColumnDecoder {
                 };
                 let cap = seg_meta.records;
                 let mut acc = 0u64;
+                memory.grow(seg_data.primary.len() * size_of::<usize>(), budget)?;
                 let mut per_entry = Vec::with_capacity(seg_data.primary.len());
                 for entry in &seg_data.primary {
                     if cap > 0 && acc >= cap {
@@ -730,6 +718,7 @@ impl ColumnDecoder {
             data_type: schema.data_type,
             mode,
             segments,
+            _memory: memory,
         })
     }
 
@@ -737,17 +726,21 @@ impl ColumnDecoder {
         self.segments.iter().map(|s| s.real_len).collect()
     }
 
-    pub fn decode_segment_ids(
-        &self,
-        seg_idx: usize,
-        budget: &DecodeBudget,
-    ) -> PbixResult<Vec<Option<u64>>> {
+    pub fn open_segment_ids(&self, seg_idx: usize) -> PbixResult<SegmentIdCursor<'_>> {
         let plan = self
             .segments
             .get(seg_idx)
             .ok_or_else(|| PbixModelError::invalid("vertipaq_segment_index"))?;
         if matches!(self.mode, ColumnDecodeMode::None) {
-            return Ok(vec![None; plan.real_len]);
+            return Ok(SegmentIdCursor {
+                plan,
+                segment: None,
+                run_index: 0,
+                run_used: 0,
+                packed_offset: 0,
+                in_packed: false,
+                remaining: plan.real_len,
+            });
         }
         let seg = plan
             .segment
@@ -755,47 +748,228 @@ impl ColumnDecoder {
             .ok_or_else(|| PbixModelError::invalid("vertipaq_segment_missing"))?;
         let entries = usize::try_from(plan.meta.count_bit_packed)
             .map_err(|_| PbixModelError::budget("MemoryError"))?;
-        let bitpacked = if entries > 0 && plan.meta.bit_width > 0 {
-            read_bitpacked(
-                &seg.sub_segment,
-                entries,
-                plan.meta.bit_width,
-                plan.meta.min_data_id,
-                budget,
-            )?
-        } else {
-            Vec::new()
-        };
-        let _res = budget.reserve_memory(plan.real_len.saturating_mul(16))?;
-        let mut out = Vec::with_capacity(plan.real_len);
+        let packed_len = validate_bitpacked(
+            &seg.sub_segment,
+            entries,
+            plan.meta.bit_width,
+            plan.meta.min_data_id,
+        )?;
         let mut bp_offset = 0usize;
+        let mut total_rows = 0usize;
         for (entry, &count) in seg.primary.iter().zip(plan.per_entry.iter()) {
             if count == 0 {
                 continue;
             }
+            total_rows = total_rows
+                .checked_add(count)
+                .ok_or_else(|| PbixModelError::invalid("row_count_mismatch"))?;
             if u64::from(entry.data_value).saturating_add(bp_offset as u64) == 0xffff_ffff {
-                let end = bp_offset
+                bp_offset = bp_offset
                     .checked_add(count)
-                    .filter(|&e| e <= bitpacked.len())
+                    .filter(|&e| e <= packed_len)
                     .ok_or_else(|| PbixModelError::invalid("vertipaq_bitpack_overrun"))?;
-                for &id in &bitpacked[bp_offset..end] {
-                    if plan.null_id == Some(id) {
-                        out.push(None);
-                    } else {
-                        out.push(Some(id));
-                    }
-                }
-                bp_offset = end;
-            } else {
-                let val = u64::from(entry.data_value);
-                let item = if plan.null_id == Some(val) {
-                    None
-                } else {
-                    Some(val)
-                };
-                out.resize(out.len() + count, item);
             }
         }
-        Ok(out)
+        if total_rows != plan.real_len {
+            return Err(PbixModelError::invalid("row_count_mismatch"));
+        }
+        Ok(SegmentIdCursor {
+            plan,
+            segment: Some(seg),
+            run_index: 0,
+            run_used: 0,
+            packed_offset: 0,
+            in_packed: false,
+            remaining: plan.real_len,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SegmentIdCursor<'a> {
+    plan: &'a DecodedSegmentPlan,
+    segment: Option<&'a IdfSegment>,
+    run_index: usize,
+    run_used: usize,
+    packed_offset: usize,
+    in_packed: bool,
+    remaining: usize,
+}
+
+impl SegmentIdCursor<'_> {
+    pub fn next_window(
+        &mut self,
+        limit: usize,
+        budget: &DecodeBudget,
+    ) -> PbixResult<Reserved<Vec<Option<u64>>>> {
+        let take = limit.min(self.remaining);
+        let memory = budget.reserve_memory(take.saturating_mul(size_of::<Option<u64>>()))?;
+        let Some(seg) = self.segment else {
+            self.remaining -= take;
+            return Ok(memory.hold(vec![None; take]));
+        };
+        let mut out = Vec::with_capacity(take);
+        while out.len() < take {
+            let count = self.plan.per_entry[self.run_index];
+            if self.run_used >= count {
+                self.run_index += 1;
+                self.run_used = 0;
+                continue;
+            }
+            let entry = seg.primary[self.run_index];
+            if self.run_used == 0 {
+                self.in_packed = u64::from(entry.data_value)
+                    .saturating_add(self.packed_offset as u64)
+                    == 0xffff_ffff;
+            }
+            let step = (count - self.run_used).min(take - out.len());
+            if self.in_packed {
+                push_bitpacked(
+                    &seg.sub_segment,
+                    self.packed_offset,
+                    step,
+                    self.plan.meta.bit_width,
+                    self.plan.meta.min_data_id,
+                    self.plan.null_id,
+                    &mut out,
+                )?;
+                self.packed_offset += step;
+            } else {
+                let val = u64::from(entry.data_value);
+                let item = (self.plan.null_id != Some(val)).then_some(val);
+                out.resize(out.len() + step, item);
+            }
+            self.run_used += step;
+            if self.run_used == count {
+                self.run_index += 1;
+                self.run_used = 0;
+            }
+        }
+        self.remaining -= take;
+        Ok(memory.hold(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{HydrationLimits, PbixRejectionCode};
+
+    #[test]
+    fn open_segment_ids_validates_bitpack_and_runs_up_front() {
+        let budget = DecodeBudget::new(&HydrationLimits::default()).expect("budget");
+        let check = |plan: DecodedSegmentPlan, expected: &str| {
+            let decoder = ColumnDecoder {
+                column_name: "A".to_owned(),
+                data_type: 6,
+                mode: ColumnDecodeMode::Hidx {
+                    base_id: 0.0,
+                    magnitude: 1.0,
+                    scaled: None,
+                },
+                segments: vec![plan],
+                _memory: budget.reserve_memory(0).expect("mem"),
+            };
+            let err = decoder.open_segment_ids(0).err().expect("must fail");
+            assert_eq!(err.code, PbixRejectionCode::Invalid);
+            assert_eq!(err.detail.as_deref(), Some(expected));
+        };
+        let make_plan = |primary: Vec<RleEntry>,
+                         sub_segment: Vec<u64>,
+                         per_entry: Vec<usize>,
+                         real_len: usize,
+                         count_bit_packed: u64,
+                         bit_width: u32,
+                         min_data_id: u64| DecodedSegmentPlan {
+            segment: Some(IdfSegment {
+                primary,
+                sub_segment,
+            }),
+            meta: SegmentMeta {
+                min_data_id,
+                has_nulls: false,
+                count_bit_packed,
+                bit_width,
+                records: real_len as u64,
+            },
+            per_entry,
+            real_len,
+            null_id: None,
+        };
+        check(
+            make_plan(
+                vec![RleEntry {
+                    data_value: u32::MAX,
+                    repeat_value: 2,
+                }],
+                vec![],
+                vec![2],
+                2,
+                2,
+                4,
+                3,
+            ),
+            "vertipaq_bitpack_empty",
+        );
+        check(
+            make_plan(
+                vec![RleEntry {
+                    data_value: u32::MAX,
+                    repeat_value: 17,
+                }],
+                vec![1],
+                vec![17],
+                17,
+                17,
+                4,
+                3,
+            ),
+            "vertipaq_bitpack_truncated",
+        );
+        check(
+            make_plan(
+                vec![RleEntry {
+                    data_value: u32::MAX,
+                    repeat_value: 5,
+                }],
+                vec![1],
+                vec![5],
+                5,
+                4,
+                4,
+                3,
+            ),
+            "vertipaq_bitpack_overrun",
+        );
+        check(
+            make_plan(
+                vec![RleEntry {
+                    data_value: u32::MAX,
+                    repeat_value: 1,
+                }],
+                vec![1],
+                vec![1],
+                1,
+                1,
+                4,
+                u64::MAX,
+            ),
+            "vertipaq_id_overflow",
+        );
+        check(
+            make_plan(
+                vec![RleEntry {
+                    data_value: 3,
+                    repeat_value: 2,
+                }],
+                vec![],
+                vec![2],
+                3,
+                0,
+                0,
+                3,
+            ),
+            "row_count_mismatch",
+        );
     }
 }

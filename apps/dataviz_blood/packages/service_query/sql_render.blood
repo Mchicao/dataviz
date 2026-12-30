@@ -4,7 +4,7 @@ priv const ISO_PATTERN: str = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ]([01][0-9]|2[0-3
 
 priv fn is_constant(e: Expression, index: u64) -> bool {
     if e.kind != "func" || e.children[index].kind != "literal" { return false }
-    if index == 1 { return e.name is "date_trunc" | "date_add" | "round" }
+    if index == 1 { return e.name is "parse_date" | "parse_datetime" | "date_trunc" | "date_add" | "round" }
     index == 2 && e.name is "split" | "regexp_extract"
 }
 
@@ -158,6 +158,18 @@ priv fn call_sql(sql: Sql, e: Expression, args: [str]) -> str fails { dv.service
         }
         return calculated(sql, e, args)?
     }
+    if n == 2 && (e.name is "parse_date" | "parse_datetime") && e.children[1].kind == "literal" {
+        let .Some(mode) = e.children[1].value.as_str() else { fail unsupported() }
+        let x = args[0]
+        let value = match kind_of(sql, e.children[0]) {
+            .Some(.Timestamp) if e.name == "parse_datetime" && (mode is "auto" | "auto_mdy" | "auto_dmy") => return x.clone(),
+            .Some(.Date) | .Some(.Timestamp) if mode is "auto" | "auto_mdy" | "auto_dmy" => x.clone(),
+            .Some(.String) => parsed_moment(x, mode)?,
+            _ => fail unsupported(),
+        }
+        let target = if e.name == "parse_date" { "DATE" } else { "TIMESTAMP" }
+        return "CAST($value AS $target)"
+    }
     if n == 2 && e.name == "date_trunc" && e.children[1].kind == "literal" {
         let .Some(unit) = e.children[1].value.as_str() else { fail unsupported() }
         return match unit {
@@ -193,6 +205,19 @@ priv fn joined(items: [str], separator: str) -> str {
 
 priv const WRITTEN_DATES: str = "['%d-%b-%Y','%d-%b, %Y','%d %b %Y','%d %b, %Y','%b %d, %Y','%b %d %Y','%d-%B-%Y','%d-%B, %Y','%d %B %Y','%d %B, %Y','%B %d, %Y','%B %d %Y']"
 priv const FULL_YEAR: str = "(^|[^0-9])[0-9]{4}([^0-9]|$$)"
+
+priv fn parsed_moment(x: str, mode: str) -> str fails { dv.service_core.ServiceError } {
+    let cases: Vec<str> = []
+    for p in dv.relative_date.patterns(mode) {
+        let input = p.format.replace("%-", "%")
+        let parsed = "try_strptime(v,'$input')"
+        let order = if mode == "auto" && p.separator == "/" { "(day($parsed)>12 OR day($parsed)=month($parsed)) AND " } else { "" }
+        cases.push("WHEN $order$parsed >= DATE '1900-03-01' AND year($parsed) <= 9999 AND lower(strftime($parsed,'${p.format}'))=lower(v) THEN $parsed")
+    }
+    if cases.is_empty() { fail unsupported() }
+    let value = if mode.starts_with("auto") { "trim($x,' ')" } else { x.clone() }
+    "list_extract(list_transform([$value],lambda v: CASE ${joined(cases, " ")} END),1)"
+}
 
 priv fn written_moment(x: str) -> str {
     let named = "CASE WHEN regexp_matches($x,'$FULL_YEAR') THEN try_strptime(trim($x),$WRITTEN_DATES) END"

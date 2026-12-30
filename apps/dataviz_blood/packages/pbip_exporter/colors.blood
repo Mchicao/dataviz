@@ -1,0 +1,188 @@
+namespace dv.pbip_exporter
+
+priv const COLOR_MEASURE: str = "color_measure"
+priv const SHADE_MEASURE: str = "shade_measure"
+pub const LOST_SCALE: str = "lost_scale"
+priv const CENTERED: str = "VAR __share = IF(__min < 0 && __max > 0, 0.5 + DIVIDE(__own, 2 * MAX(-__min, __max)), DIVIDE(__own - __min, __max - __min))\nRETURN IF(ISBLANK(__own) || __max <= __min, BLANK(), __share)"
+priv const DIVERGING: str = "VAR __share = IF(__min < 0, DIVIDE(ABS(__own), MAX(-__min, ABS(__max))), DIVIDE(__own - __min, __max - __min))\nVAR __red = ROUND(SWITCH(TRUE(), __min >= 0, 185 - 147 * __share, __own < 0, 217 - 33 * __share, 217 - 179 * __share), 0)\nVAR __green = ROUND(SWITCH(TRUE(), __min >= 0, 221 - 133 * __share, __own < 0, 217 - 127 * __share, 217 - 129 * __share), 0)\nVAR __blue = ROUND(SWITCH(TRUE(), __min >= 0, 241 - 98 * __share, __own < 0, 217 - 204 * __share, 217 - 74 * __share), 0)\nRETURN IF(ISBLANK(__own) || __max <= __min, BLANK(), \"rgb(\" & __red & \", \" & __green & \", \" & __blue & \")\")"
+
+priv struct Extra {
+    metric: Metric
+    dax: str
+    property: str
+    suffix: str
+    data_type: str
+}
+
+priv fn flag_literal(member: str) -> str {
+    match std.text.lower(member) {
+        "true" => "TRUE()",
+        "false" => "FALSE()",
+        _ => "",
+    }
+}
+
+priv fn color_cases(metric: Metric, visual: Visual) -> str {
+    if metric.data_type != "string" && metric.data_type != "boolean" { return "" }
+    let members = any_value(visual.properties, "series_colors")
+    if !members.is_object() { members = any_value(visual.properties, "category_colors") }
+    let .Object { keys, values: colors } = members else { return "" }
+    let cases: Vec<str> = []
+    for i in 0..keys.len() {
+        let .Some(parsed) = dv.powerbi_compiler.pbir_parse_hex_color(colors.get(i).as_str() ?? "") else { continue }
+        let member = if metric.data_type == "string" { quoted_text(keys.get(i)) } else { flag_literal(keys.get(i)) }
+        if !member.is_empty() { cases.push("__shown == $member, ${quoted_text(parsed.0)}") }
+    }
+    if cases.is_empty() { return "" }
+    "VAR __shown = ${bracket_column(metric.name)}\nRETURN SWITCH(TRUE(), ${std.text.join(cases, ", ")})"
+}
+
+priv fn is_blank_measure(metric: Metric) -> bool {
+    if !metric.written.is_empty() { return !metric.written[0].reason.is_empty() }
+    let translated: Option<Translation> = try formula_to_dax(metric.expression, metric.entity, "")
+    let .Some(found) = translated else { return true }
+    found.dax == "BLANK()"
+}
+
+priv fn Export.colored_metric(x: Export, visual: Visual) -> Option<Metric> {
+    for binding in visual.bindings {
+        if binding.role != "color" { continue }
+        return x.readable_metric(binding.field_name)
+    }
+    .None
+}
+
+priv fn Export.readable_metric(x: Export, name: str) -> Option<Metric> {
+    let .Some(metric) = x.metric_named(name) else { return .None }
+    if !x.owners(metric.name).is_empty() || is_blank_measure(metric) { .None } else { .Some(metric) }
+}
+
+priv fn Export.reads_neighbours(x: Export, name: str) -> bool {
+    let reached = Names.new()
+    reach_metric(name, x.model, mut reached)
+    x.model.metrics.any(|metric| {
+        reached.seen.contains(metric.name) && (!metric.written.is_empty() || contains_window(metric.expression))
+    })
+}
+
+priv fn is_below_zero(value: std.json.Value) -> bool {
+    if value.is_null() { return false }
+    if value.as_f64() is .Some(number) { return number < 0.0 }
+    let .Some(content) = value.as_str() else { return true }
+    std.text.trim(content).starts_with("-")
+}
+
+priv fn has_negative(dataset: Dataset, place: u64) -> bool needs { TableRows } {
+    if dataset.row_count() == 0 { return true }
+    let is_negative = false
+    dataset.each_row([place], { row, at =>
+        is_negative = is_below_zero(dataset.cell(row, place, at))
+        !is_negative
+    }) catch { ExportError { } => return true }
+    is_negative
+}
+
+priv fn Export.column_can_be_negative(x: Export, table: str, name: str) -> bool needs { TableRows } {
+    let .Some(slot) = dataset_slot(x.datasets, table) else { return true }
+    let .Some(place) = column_slots(x.datasets[slot].columns).get_cloned(name) else { return true }
+    has_negative(x.datasets[slot], place)
+}
+
+priv fn Export.can_be_negative(x: Export, expr: Expression, table: str, mut seen: Names) -> bool needs { TableRows } {
+    if expr.kind == "literal" { return is_below_zero(expr.value) }
+    if expr.kind == "field_ref" { return x.column_can_be_negative(if expr.entity.is_empty() { table } else { expr.entity }, expr.name) }
+    if expr.kind == "measure_ref" {
+        if !seen.claim(expr.name) { return false }
+        let .Some(metric) = x.metric_named(expr.name) else { return true }
+        return x.can_be_negative(metric.expression, metric.entity, mut seen)
+    }
+    if expr.kind == "agg" && (expr.name == "count" || expr.name == "count_distinct") { return false }
+    let is_total = expr.kind == "agg" && has_text(["sum", "avg", "min", "max", "median"], expr.name)
+    let is_joined = expr.kind == "binary" && has_text(["add", "mul", "div"], expr.op)
+    if (!is_total && !is_joined) || expr.children.is_empty() { return true }
+    for child in expr.children {
+        if x.can_be_negative(child, table, mut seen) { return true }
+    }
+    false
+}
+
+priv fn Export.shows_negatives(x: Export, found: Shaded) -> bool needs { TableRows } {
+    if !found.is_measure { return !found.aggregation.starts_with("count") && x.column_can_be_negative(found.table, found.name) }
+    let .Some(metric) = x.metric_named(found.name) else { return true }
+    let seen = Names.new()
+    x.can_be_negative(metric.expression, metric.entity, mut seen)
+}
+
+priv fn Export.scaled(x: Export, found: Shaded, is_centered: bool) -> Option<Extra> {
+    if !found.is_measure || found.columns.is_empty() || x.reads_neighbours(found.name) { return .None }
+    let table = found.columns[0].0.clone()
+    let keys: Vec<str> = []
+    for (owner, column) in found.columns {
+        if owner != table { return .None }
+        let key = "${quote_table(table)}${bracket_column(column)}"
+        if !has_text(keys, key) { keys.push(key.clone()) }
+    }
+    let .Some(metric) = x.readable_metric(found.name) else { return .None }
+    let own = bracket_column(found.name)
+    let lines: Vec<str> = [
+        "VAR __own = $own",
+        "VAR __rows = CALCULATETABLE(ADDCOLUMNS(SUMMARIZE(${quote_table(table)}, ${std.text.join(keys, ", ")}), \"@v\", $own), ALLSELECTED())",
+        "VAR __min = MINX(__rows, [@v])",
+        "VAR __max = MAXX(__rows, [@v])",
+    ]
+    if is_centered {
+        lines.push(CENTERED.clone())
+        return .Some(Extra { metric, dax: std.text.join(lines, "\n"), property: SHADE_MEASURE.clone(), suffix: "shade", data_type: "decimal" })
+    }
+    lines.push(DIVERGING.clone())
+    .Some(Extra { metric, dax: std.text.join(lines, "\n"), property: COLOR_MEASURE.clone(), suffix: "color", data_type: "string" })
+}
+
+priv struct Painted {
+    extra: Option<Extra>
+    is_lost: bool = false
+}
+
+priv fn Export.painted(mut x: Export, visual: Visual) -> Painted needs { TableRows } {
+    if x.colored_metric(visual) is .Some(metric) {
+        let cases = color_cases(metric, visual)
+        if !cases.is_empty() {
+            return Painted { extra: .Some(Extra { metric, dax: cases, property: COLOR_MEASURE.clone(), suffix: "color", data_type: "string" }) }
+        }
+    }
+    let is_default = !has_scale(visual)
+    let has_color = visual.bindings.any(|binding| role_family(binding.role) == "color")
+    if is_unreadable(visual) || !(has_middle_color(visual) || (is_default && has_color)) { return Painted { extra: .None } }
+    let notes = x.approximations.clone()
+    let bindings = x.resolve_bindings(visual)
+    x.approximations = notes
+    let .Some(found) = shaded(visual, bindings) else { return Painted { extra: .None } }
+    if !is_default { return Painted { extra: x.scaled(found, true) } }
+    if !x.shows_negatives(found) { return Painted { extra: .None } }
+    let extra = x.scaled(found, false)
+    Painted { extra: extra.clone(), is_lost: extra.is_none() }
+}
+
+pub fn Export.write_measure_colors(mut x: Export, mut view: Presentation) needs { TableRows } {
+    let taken = x.taken_names()
+    let known = std.BTreeMap.new<str, str>()
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            let visual = view.pages[p].visuals[v].clone()
+            let found = x.painted(visual)
+            if found.is_lost { view.pages[p].visuals[v].properties = with_entry(visual.properties, LOST_SCALE, string_value("default")) }
+            let .Some(extra) = found.extra else { continue }
+            let name = known.get_cloned(extra.dax) ?? ""
+            if name.is_empty() {
+                name = "${extra.metric.name} ${extra.suffix}"
+                if !taken.claim(dv.pycompat.casefold(name)) { name = unused_name(name, mut taken) }
+                known.insert(extra.dax.clone(), name.clone())
+                x.model.metrics.push(Metric {
+                    name: name.clone(), expression: extra.metric.expression.clone(), entity: extra.metric.entity.clone(), data_type: extra.data_type.clone(),
+                    format_string: "", hidden: true, written: [Written { dax: extra.dax.clone() }],
+                })
+            }
+            view.pages[p].visuals[v].properties = with_entry(visual.properties, extra.property, string_value(name))
+        }
+    }
+}

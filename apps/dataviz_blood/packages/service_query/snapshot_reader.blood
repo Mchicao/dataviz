@@ -146,6 +146,7 @@ priv fn cell_size(cell: Cell) -> u64 {
 
 priv struct Loading {
     keep: bool
+    peak_rows: u64
     count: u64
     rows: Vec<Vec<Cell>>
     size: u64
@@ -155,11 +156,19 @@ priv struct Loading {
 priv fn load_file(connection: dv.duckdb.Connection, path: str, m: DatasetManifest, limits: SnapshotLimits, end: u64, mut out: Loading) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
     let file = path_literal(path)?
     let sql = "SELECT ${stored_columns(m.schema)?} FROM read_parquet($file,hive_partitioning=false)"
-    let table = connection.query(sql, [], m.total_rows) catch { _ => fail broken() }
-    for i in 0..table.rows.len() {
+    let _ = connection.scan(sql, [], { chunk =>
+        load_chunk(chunk, m, limits, end, mut out)?
+        true
+    }) catch { dv.duckdb.Error { .. } => fail broken(), _ => ? }
+}
+
+priv fn load_chunk(chunk: dv.duckdb.Chunk, m: DatasetManifest, limits: SnapshotLimits, end: u64, mut out: Loading) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    if out.count + chunk.len() > m.total_rows { fail broken() }
+    out.peak_rows = std.num.max<u64>(out.peak_rows, out.rows.len() + chunk.len())
+    for i in 0..chunk.len() {
         if i % 256 == 0 { check_budget_time(end)? }
         let values = Vec.with_capacity<Datum>(m.schema.len())
-        for c in 0..m.schema.len() { values.push(datum_from(table.rows[i][c], m.schema[c])?) }
+        for c in 0..m.schema.len() { values.push(datum_from(chunk.cell(c, i), m.schema[c])?) }
         hash_row(mut out.hash, m.schema, values, limits.max_cell_bytes)?
         out.count += 1
         if !out.keep { continue }
@@ -175,7 +184,7 @@ priv fn load_file(connection: dv.duckdb.Connection, path: str, m: DatasetManifes
     }
 }
 
-priv fn load_rows(paths: Vec<str>, m: DatasetManifest, limits: SnapshotLimits, keep: bool) -> (Vec<Vec<Cell>>, u64) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+priv fn load_rows(paths: Vec<str>, m: DatasetManifest, limits: SnapshotLimits, keep: bool) -> (Vec<Vec<Cell>>, u64, u64) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
     let end = snapshot_end(limits)
     if m.schema.len() > limits.max_columns { fail too_large("Dataset exceeds column budget.") }
     if m.total_rows > limits.max_rows { fail too_large("Dataset exceeds row budget.") }
@@ -183,8 +192,8 @@ priv fn load_rows(paths: Vec<str>, m: DatasetManifest, limits: SnapshotLimits, k
     defer dv.duckdb.Connection.close(move connection)
     let total: u64 = 0
     for path in paths { check_groups(connection, path, limits, mut total)? }
-    let out = Loading { keep, count: 0, rows: [], size: 0, hash: new_hash(m.schema) }
+    let out = Loading { keep, peak_rows: 0, count: 0, rows: [], size: 0, hash: new_hash(m.schema) }
     for path in paths { load_file(connection, path, m, limits, end, mut out)? }
     if out.count != m.total_rows || finish_hash(mut out.hash) != m.logical_content_sha256 { fail broken() }
-    (out.rows, out.size)
+    (out.rows, out.size, out.peak_rows)
 }

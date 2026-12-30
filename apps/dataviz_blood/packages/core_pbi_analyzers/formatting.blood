@@ -1,0 +1,73 @@
+namespace dv.core_pbi_analyzers
+
+priv const COMPUTED_FORMATS: [str; 5] = ["FillRule", "Conditional", "Measure", "Aggregation", "Column"]
+priv const KEPT_CARDS: [str; 9] = [
+    "referenceLine", "xAxisReferenceLine", "y1AxisReferenceLine", "y2AxisReferenceLine", "trend", "ratioLine", "forecast", "error", "columnFormatting",
+]
+
+priv fn is_computed(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                for name in COMPUTED_FORMATS { if keys.get(i) == name { return true } }
+                if is_computed(values.get(i)) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if is_computed(items.get(i)) { return true } }
+            false
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => false,
+    }
+}
+
+priv fn alias_entity(value: std.json.Value, query: std.json.Value) -> Option<str> {
+    let alias = along(value, ["SourceRef", "Source"]).as_str()?
+    for source in list_or_empty(at(query, "From")) {
+        if at(source, "Name").as_str() == .Some(alias.clone()) { return at(source, "Entity").as_str() }
+    }
+    .None
+}
+
+priv fn with_entities(value: std.json.Value, query: std.json.Value) -> std.json.Value {
+    if alias_entity(value, query) is .Some(entity) { return record([("SourceRef", record([("Entity", text(entity))]))]) }
+    match value {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(keys.get(i), with_entities(values.get(i), query)) }
+            out.finish()
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(with_entities(items.get(i), query)) }
+            array(out)
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => value.clone(),
+    }
+}
+
+priv fn is_kept_card(name: str, card: std.json.Value) -> bool {
+    for kept in KEPT_CARDS { if name == kept { return true } }
+    name != "general" && is_computed(card)
+}
+
+priv fn native_format(single: std.json.Value) -> Option<std.json.Value> {
+    let objects = std.json.object()
+    if at(single, "objects") is .Object { keys, values } {
+        for i in 0..keys.len() { if is_kept_card(keys.get(i), values.get(i)) { objects.push(keys.get(i), values.get(i)) } }
+    }
+    if objects.keys.len() == 0 { return .None }
+    let query = at(single, "prototypeQuery")
+    let fields = std.json.object()
+    for item in list_or_empty(at(query, "Select")) {
+        let .Some(name) = at(item, "Name").as_str() else { continue }
+        let .Object { keys, values } = item else { continue }
+        for i in 0..keys.len() {
+            if !values.get(i).is_object() { continue }
+            fields.push(name, record([(keys.get(i).clone(), with_entities(values.get(i), query))]))
+            break
+        }
+    }
+    .Some(record([("objects", objects.finish()), ("fields", fields.finish())]))
+}

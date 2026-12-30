@@ -20,26 +20,34 @@ fn cases() -> Vec<(&'static str, Value, &'static str)> {
     let summed = json!({"kind": "agg", "name": "sum", "children": [twice]});
     vec![
         ("Plain", negated(&number), "-'T'[n]"),
-        ("Grouped", negated(&added(&number, &one)), "-('T'[n] + 1)"),
+        (
+            "Grouped",
+            negated(&added(&number, &one)),
+            "-IF(ISBLANK('T'[n]), BLANK(), 'T'[n] + 1)",
+        ),
         ("Nested", twice.clone(), "-(-'T'[n])"),
         ("Triple", negated(&twice), "-(-(-'T'[n]))"),
         ("Literal", negated(&below), "-(-2)"),
-        ("Trailing", added(&twice, &one), "(-(-'T'[n]) + 1)"),
+        (
+            "Trailing",
+            added(&twice, &one),
+            "(VAR __left0 = -(-'T'[n]) RETURN IF(ISBLANK(__left0), BLANK(), __left0 + 1))",
+        ),
         (
             "TrailingLiteral",
             added(&negated(&below), &number),
-            "(-(-2) + 'T'[n])",
+            "IF(ISBLANK('T'[n]), BLANK(), -(-2) + 'T'[n])",
         ),
         (
             "SummedTotal",
             added(&summed, &one),
-            "(SUMX('T', -(-'T'[n])) + 1)",
+            "(VAR __left0 = SUMX('T', -(-'T'[n])) RETURN IF(ISBLANK(__left0), BLANK(), __left0 + 1))",
         ),
         ("PlainTotal", negated(&total), "-SUM('T'[n])"),
         (
             "NestedTotal",
             added(&negated(&negated(&total)), &one),
-            "(-(-SUM('T'[n])) + 1)",
+            "(VAR __left0 = -(-SUM('T'[n])) RETURN IF(ISBLANK(__left0), BLANK(), __left0 + 1))",
         ),
     ]
 }
@@ -98,8 +106,12 @@ fn table_tmdl_keeps_nested_negation_and_what_follows_it() {
             "column"
         };
         let declaration = format!("\t{kind} '{name}' = {expected}");
+        let block = [
+            format!("\t{kind} '{name}' = ```"),
+            format!("\t\t{expected}"),
+        ];
         assert!(
-            lines.contains(&declaration.as_str()),
+            lines.contains(&declaration.as_str()) || lines.windows(2).any(|pair| pair == block),
             "missing {declaration:?} in\n{}",
             tables[0]
         );

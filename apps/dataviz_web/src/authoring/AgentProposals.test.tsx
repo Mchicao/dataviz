@@ -193,6 +193,15 @@ test('cancels an outstanding preview on close and never sends a decision', async
   expect(fetch.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
 });
 
+test('lists proposals applied through authoring, whose draft id is not derived from the proposal', async () => {
+  const approved = { ...item, status: 'approved', current: false, decided_at: item.created_at, draft_version_id: `author-${'d'.repeat(32)}` };
+  const rows = await readAgentProposals(async () => json({ items: [item, { ...approved, proposal_id: 'change 2' }] }), 'p 1', signal);
+  expect(rows.map((row) => row.draft_version_id)).toEqual([null, approved.draft_version_id]);
+  for (const invalid of [{ ...approved, draft_version_id: null }, { ...item, draft_version_id: approved.draft_version_id }]) {
+    await expect(readAgentProposals(async () => json({ items: [invalid] }), 'p 1', signal)).rejects.toMatchObject({ reason: 'invalid' });
+  }
+});
+
 test('rejects malformed rows, mismatched previews and responses for another decision', async () => {
   for (const items of [[item, item], [{ ...item, proposal_id: '..' }], [{ ...item, high_cost: 'true' }],
     [{ ...item, base_checksum: 'bad' }], [{ ...item, destructive: false }], [{ ...item, created_at: 'not a date' }]]) {

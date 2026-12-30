@@ -1,4 +1,6 @@
-use crate::error::{DecodeBudget, PbixModelError, PbixResult};
+use std::char::DecodeUtf16Error;
+
+use crate::error::{DecodeBudget, PbixModelError, PbixResult, Reserved};
 
 const ENCODE_ARRAY_BYTES: usize = 128;
 const SYMBOL_COUNT: usize = 256;
@@ -105,27 +107,23 @@ fn read_bits_msb(bytes: &[u8], bit_pos: u64, count: u8) -> u16 {
     value
 }
 
-fn decode_utf16le_lossy(raw: &[u8]) -> String {
-    let even_len = raw.len() & !1;
-    let units = raw[..even_len]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
-    char::decode_utf16(units).filter_map(Result::ok).collect()
+pub(crate) fn utf16_chars(
+    pairs: &[[u8; 2]],
+) -> impl Iterator<Item = Result<char, DecodeUtf16Error>> + Clone {
+    char::decode_utf16(pairs.iter().map(|pair| u16::from_le_bytes(*pair)))
 }
 
-fn decode_utf16le_strict(raw: &[u8]) -> PbixResult<String> {
-    if !raw.len().is_multiple_of(2) {
-        return Err(PbixModelError::invalid("huffman_utf16_len"));
-    }
-    let units: Vec<u16> = raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    String::from_utf16(&units).map_err(|_| PbixModelError::invalid("huffman_utf16_decode"))
+pub(crate) fn push_text(
+    texts: &mut Reserved<Vec<String>>,
+    chars: impl Iterator<Item = char> + Clone,
+    budget: &DecodeBudget,
+) -> PbixResult<()> {
+    let len: usize = chars.clone().map(char::len_utf8).sum();
+    texts.grow(len, budget)?;
+    let mut text = String::with_capacity(len);
+    text.extend(chars);
+    texts.push(text);
+    Ok(())
 }
 
 pub fn decode_page_raw(
@@ -136,10 +134,11 @@ pub fn decode_page_raw(
     swap: bool,
     single_charset: Option<u8>,
     budget: &DecodeBudget,
-) -> PbixResult<Vec<Vec<u8>>> {
+) -> PbixResult<Reserved<Vec<Vec<u8>>>> {
     budget.check_deadline()?;
+    let mut memory = budget.reserve_memory(offsets.len().saturating_mul(size_of::<Vec<u8>>()))?;
     if offsets.is_empty() {
-        return Ok(Vec::new());
+        return Ok(memory.hold(Vec::new()));
     }
     let total_bits = u64::from(store_total_bits);
     let max_stream_bits = (bitstream.len() as u64)
@@ -164,7 +163,6 @@ pub fn decode_page_raw(
 
     let max_len = table.max_len();
     let mut results = Vec::with_capacity(offsets.len());
-    let mut total_out_bytes = 0usize;
 
     for (idx, &start_u32) in offsets.iter().enumerate() {
         if idx & 0x3ff == 0 {
@@ -188,7 +186,8 @@ pub fn decode_page_raw(
         let bit_span = end - start;
         let max_syms =
             usize::try_from(bit_span).map_err(|_| PbixModelError::budget("MemoryError"))?;
-        let mut decoded = Vec::with_capacity(max_syms.min(64));
+        let first_step = max_syms.saturating_mul(2).min(64);
+        let mut decoded: Vec<u8> = Vec::new();
         let mut pos = start;
         while pos < end {
             let idx_bits = read_bits_msb(data, pos, max_len) as usize;
@@ -207,6 +206,11 @@ pub fn decode_page_raw(
                 .filter(|&p| p <= end)
                 .ok_or_else(|| PbixModelError::invalid("huffman_code_overrun"))?;
             pos = next_pos;
+            if decoded.capacity() - decoded.len() < 2 {
+                let step = decoded.capacity().max(first_step);
+                memory.grow(step, budget)?;
+                decoded.reserve_exact(step);
+            }
             if let Some(charset_byte) = single_charset {
                 decoded.push(sym);
                 decoded.push(charset_byte);
@@ -214,50 +218,72 @@ pub fn decode_page_raw(
                 decoded.push(sym);
             }
         }
-        total_out_bytes = total_out_bytes
-            .checked_add(decoded.len())
-            .ok_or_else(|| PbixModelError::budget("MemoryError"))?;
-        if total_out_bytes > budget.memory_cap() {
-            return Err(PbixModelError::budget("MemoryError"));
-        }
         results.push(decoded);
     }
-    Ok(results)
+    Ok(memory.hold(results))
 }
 
-pub fn decode_page_strings(
+pub(crate) fn decode_page_strings(
     bitstream: &[u8],
     encode_array: &[u8],
     offsets: &[u32],
     store_total_bits: u32,
-    is_general: bool,
-    charset_byte: u8,
+    charset: Option<u8>,
+    texts: &mut Reserved<Vec<String>>,
     budget: &DecodeBudget,
-) -> PbixResult<Vec<String>> {
-    let single_charset = if is_general || charset_byte == 0 {
-        None
-    } else {
-        Some(charset_byte)
-    };
+) -> PbixResult<()> {
     let raw_items = decode_page_raw(
         bitstream,
         encode_array,
         offsets,
         store_total_bits,
         true,
-        single_charset,
+        charset.filter(|&high| high != 0),
         budget,
     )?;
-    let mut strings = Vec::with_capacity(raw_items.len());
-    for raw in raw_items {
-        let text = if is_general {
-            decode_utf16le_lossy(&raw)
-        } else if charset_byte == 0 {
-            raw.into_iter().map(char::from).collect()
-        } else {
-            decode_utf16le_strict(&raw)?
-        };
-        strings.push(text);
+    for raw in raw_items.iter() {
+        if charset == Some(0) {
+            push_text(texts, raw.iter().copied().map(char::from), budget)?;
+            continue;
+        }
+        let (pairs, rest) = raw.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(PbixModelError::invalid("huffman_utf16_len"));
+        }
+        if utf16_chars(pairs).any(|unit| unit.is_err()) {
+            return Err(PbixModelError::invalid("huffman_utf16_decode"));
+        }
+        push_text(texts, utf16_chars(pairs).filter_map(Result::ok), budget)?;
     }
-    Ok(strings)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::HydrationLimits;
+
+    #[test]
+    fn a_general_page_with_broken_text_is_refused() {
+        let budget = DecodeBudget::new(&HydrationLimits::default()).expect("budget");
+        let mut lengths = [0_u8; ENCODE_ARRAY_BYTES];
+        lengths[b'A' as usize / 2] = 0x10;
+        lengths[0] = 0x02;
+        lengths[0xd8 / 2] = 0x02;
+        let decode = |bits: u8, count: u32| {
+            let mut texts = budget.reserve_memory(0).expect("memory").hold(Vec::new());
+            decode_page_strings(&[0, bits], &lengths, &[0], count, None, &mut texts, &budget)
+                .map(|()| texts.to_vec())
+                .map_err(|error| error.detail)
+        };
+        assert_eq!(decode(0b0100_0000, 3).expect("text"), ["A"]);
+        assert_eq!(
+            decode(0b0000_0000, 1).unwrap_err().as_deref(),
+            Some("huffman_utf16_len")
+        );
+        assert_eq!(
+            decode(0b1011_0000, 4).unwrap_err().as_deref(),
+            Some("huffman_utf16_decode")
+        );
+    }
 }

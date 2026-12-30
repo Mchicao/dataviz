@@ -106,6 +106,21 @@ describe('axisScale', () => {
     expect(axisScale(-5, -5, 5)).toEqual({ max: 0, min: -6, ticks: [-6, -4, -2, 0] });
   });
 
+  it('honors fixed start, end and include_zero axis range overrides', () => {
+    expect(axisScale(890, 0, 6, undefined, { end: 1200, start: 700 })).toEqual({
+      max: 1200, min: 700, ticks: [700, 800, 900, 1000, 1100, 1200],
+    });
+    expect(axisScale(920, 880, 5, undefined, { include_zero: false })).toEqual({
+      max: 920, min: 880, ticks: [880, 890, 900, 910, 920],
+    });
+    const startOnly = axisScale(950, 0, 5, undefined, { start: 700 });
+    expect(startOnly.min).toBe(700);
+    expect(startOnly.max).toBeGreaterThanOrEqual(950);
+    const endOnly = axisScale(950, 0, 5, undefined, { end: 1200 });
+    expect(endOnly.max).toBe(1200);
+    expect(endOnly.min).toBeLessThanOrEqual(0);
+  });
+
   it.each([
     [5000, -17747, 5],
     [55500, -17747, 6],

@@ -13,9 +13,9 @@ use dataviz_service_core::{
 };
 use dataviz_service_store::{
     APPLY_AUTHORING_PERMISSION, BeforeDelete, DatasetManifest, DatasetSnapshotStorage,
-    DeliveredRevision, HistoryAnchor, Materialization, PostgresStore, PreparedSnapshot,
-    PreparedSnapshots, Proposal, PublicationKind, RollbackRequest, SnapshotScan, StoreOptions,
-    VersionJobCompletion, VersionState, canonical_sha256, sha256_hex,
+    DatasetStatus, DeliveredRevision, HistoryAnchor, Materialization, NewExternalSecret,
+    PostgresStore, PreparedSnapshot, PreparedSnapshots, Proposal, PublicationKind, RollbackRequest,
+    SnapshotScan, StoreOptions, VersionJobCompletion, VersionState, canonical_sha256, sha256_hex,
 };
 use serde_json::{Value, json};
 
@@ -378,7 +378,7 @@ async fn job_leases_fence_completion_and_enqueue_is_idempotent() {
         (claimed.id.as_str(), claimed.status),
         (job.id.as_str(), JobStatus::Running)
     );
-    assert_eq!(token.len(), 43);
+    assert_eq!(token.len(), 64);
     let polled = seed.store.get_job(&seed.tenant, &job.id).await.unwrap();
     assert_eq!(json!(polled), json!(claimed));
     assert!(
@@ -545,6 +545,41 @@ async fn proposal_approval_is_atomic_and_replayable() {
     assert_eq!(created.id, format!("agent-{}", proposal.proposal_id));
     assert_eq!(replayed.id, created.id);
     assert_eq!(created.version_number, 2);
+    seed.store.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_proposal_is_not_current_after_a_version_with_the_same_content() {
+    let seed = seed().await;
+    seed.grant_editor("human-1").await;
+    let proposal = seed.proposal("agent-1");
+    seed.store
+        .save_agent_proposal(proposal.clone())
+        .await
+        .unwrap();
+    let current = async || {
+        let listed = seed
+            .store
+            .list_agent_proposals(&seed.tenant, &seed.project)
+            .await
+            .unwrap();
+        listed[0]["current"].clone()
+    };
+    assert_eq!(current().await, true);
+    let refreshed = format!("{}-v2", seed.project);
+    insert_version(
+        &seed.store,
+        (&seed.tenant, &seed.project, &refreshed),
+        2,
+        &canonical("v1"),
+    )
+    .await;
+    assert_eq!(current().await, false);
+    assert_conflict(
+        seed.approve(&proposal, "human-1").await,
+        "base version is stale",
+    );
     seed.store.close().await;
 }
 
@@ -1078,6 +1113,92 @@ async fn data_roles_belong_to_members_and_say_which_roles_are_in_use() {
     seed.store.close().await;
 }
 
+async fn refused_after_revocation<T: std::fmt::Debug>(
+    seed: &Seed,
+    change: impl Future<Output = ServiceResult<T>>,
+) {
+    seed.store
+        .upsert_role_assignment(&seed.tenant, "owner", "project", &seed.project, "owner")
+        .await
+        .unwrap();
+    let digest = sha256_hex(format!("dataviz:workspace-membership:{}", seed.tenant).as_bytes());
+    let key = u64::from_str_radix(&digest[..16], 16).unwrap() as i64;
+    let holder = seed.store.transaction(&seed.tenant).await.unwrap();
+    holder
+        .execute("SELECT pg_advisory_xact_lock($1::bigint)", &[&key])
+        .await
+        .unwrap();
+    let revoke = async {
+        for _ in 0..200 {
+            let waiting: i64 = holder
+                .query_one(
+                    "SELECT count(*) FROM pg_locks
+                       WHERE locktype='advisory' AND NOT granted
+                         AND ((classid::bigint << 32) | objid::bigint) = $1::bigint",
+                    &[&key],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        holder
+            .execute(
+                "DELETE FROM role_assignments WHERE tenant_id=$1 AND principal_id='owner'",
+                &[&seed.tenant],
+            )
+            .await
+            .unwrap();
+        holder.commit().await.unwrap();
+    };
+    let (changed, ()) = tokio::join!(change, revoke);
+    assert_eq!(changed.unwrap_err().status, 403);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_revocation_that_commits_first_stops_a_waiting_change() {
+    let seed = seed().await;
+    let (add, none) = (BTreeSet::from(["ana".to_owned()]), BTreeSet::new());
+    refused_after_revocation(
+        &seed,
+        seed.store.change_data_role_members(
+            &seed.tenant,
+            "owner",
+            &seed.project,
+            "West",
+            &add,
+            &none,
+        ),
+    )
+    .await;
+    refused_after_revocation(
+        &seed,
+        seed.store.save_external_secret(
+            &seed.tenant,
+            "owner",
+            &seed.project,
+            NewExternalSecret {
+                server_key: "server",
+                username: "reader",
+                key_id: "key",
+                secret: b"sealed",
+            },
+        ),
+    )
+    .await;
+    refused_after_revocation(
+        &seed,
+        seed.store
+            .delete_external_secret(&seed.tenant, "owner", &seed.project, "server"),
+    )
+    .await;
+    seed.store.close().await;
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn row_level_security_isolates_tenants_for_restricted_roles() {
@@ -1174,6 +1295,11 @@ async fn readers_only_reach_versions_that_were_published() {
         .get_authoring_state_summary(&seed.tenant, &seed.project, true)
         .await;
     assert_eq!(unpublished.unwrap_err().status, 404);
+    let nothing = seed
+        .store
+        .published_version_id(&seed.tenant, &seed.project)
+        .await;
+    assert_eq!(nothing.unwrap(), None);
 
     let candidate = seed.candidate(2, PublicationKind::Publish).await;
     let approval = seed.approval(&candidate, "approver").await.unwrap();
@@ -1181,6 +1307,14 @@ async fn readers_only_reach_versions_that_were_published() {
     seed.activate(&candidate, &approval).await.unwrap();
 
     assert_eq!(readable("reader").await, [false, true, false]);
+    let published = async |tenant: &str| {
+        seed.store
+            .published_version_id(tenant, &seed.project)
+            .await
+            .unwrap()
+    };
+    assert_eq!(published(&seed.tenant).await, Some(version(2)));
+    assert_eq!(published("foreign-tenant").await, None);
     assert_eq!(readable("author").await, [true; 3]);
     assert_eq!(readable("reviewer").await, [true; 3]);
     assert!(!drafts("reader").await);
@@ -1350,16 +1484,28 @@ async fn version_images_stay_scoped_and_a_missing_one_keeps_its_connection() {
     let other = seed_project(&seed.store).await;
     let bytes = b"image";
     let digest = sha256_hex(bytes);
+    let behind = sha256_hex(b"page");
     let objects = Arc::new(MemoryObjects::default());
+    let page_key = format!("{}/images/{}/{behind}", seed.tenant, seed.project);
+    assert!(objects.put_if_absent(&page_key, b"page").await.unwrap());
     let key = format!("{}/images/{}/{digest}", seed.tenant, seed.project);
     assert!(objects.put_if_absent(&key, bytes).await.unwrap());
     let plan = json!({"visuals": [{"kind": "image", "image": {"sha256": digest}}]});
+    let presentation = json!({"pages": [{"properties": {"image": {"sha256": behind}}}]});
     let transaction = seed.store.transaction(&seed.tenant).await.unwrap();
     transaction
+        .batch_execute("ALTER TABLE versions DISABLE TRIGGER versions_write_once_fence")
+        .await
+        .unwrap();
+    transaction
         .execute(
-            "UPDATE versions SET render_plan=$3 WHERE tenant_id=$1 AND id=$2",
-            &[&seed.tenant, &seed.version, &plan],
+            "UPDATE versions SET render_plan=$3, semantic_model='{}'::jsonb, presentation_ir=$4, interaction_ir='{}'::jsonb WHERE tenant_id=$1 AND id=$2",
+            &[&seed.tenant, &seed.version, &plan, &presentation],
         )
+        .await
+        .unwrap();
+    transaction
+        .batch_execute("ALTER TABLE versions ENABLE TRIGGER versions_write_once_fence")
         .await
         .unwrap();
     transaction.commit().await.unwrap();
@@ -1387,6 +1533,10 @@ async fn version_images_stay_scoped_and_a_missing_one_keeps_its_connection() {
         .version_image(&seed.tenant, &seed.version, &digest)
         .await;
     assert_eq!(found.unwrap(), bytes);
+    let page = store
+        .version_image(&seed.tenant, &seed.version, &behind)
+        .await;
+    assert_eq!(page.unwrap(), b"page");
     assert_eq!(backend(&database).await, before);
     store.close().await;
     seed.store.close().await;
@@ -1632,8 +1782,12 @@ async fn cached_reads_follow_the_stored_row_and_never_grant_access() {
     seed.grant_editor(EDITOR).await;
     for _ in 0..2 {
         assert_eq!(head().await.unwrap().presentation["title"], "v1");
-        assert!(page(&seed.tenant).await.unwrap().render_plan.is_none());
+        assert!(page(&seed.tenant).await.unwrap().0.render_plan.is_none());
     }
+    let (first, again) = (page(&seed.tenant).await, page(&seed.tenant).await);
+    let (first, again) = (first.unwrap(), again.unwrap());
+    assert!(std::sync::Arc::ptr_eq(&first.0, &again.0));
+    assert!(std::sync::Arc::ptr_eq(&first.1, &again.1));
     assert!(readable().await && drafts().await);
 
     assert_eq!(page(&other.0).await.unwrap_err().status, 404);
@@ -1654,7 +1808,7 @@ async fn cached_reads_follow_the_stored_row_and_never_grant_access() {
 
     change("UPDATE versions SET render_plan='{\"visuals\":[]}' WHERE tenant_id=$1 AND id=$2").await;
     let row = page(&seed.tenant).await.unwrap();
-    assert_eq!(row.render_plan, Some(json!({"visuals": []})));
+    assert_eq!(row.0.render_plan, Some(json!({"visuals": []})));
 
     change(
         "INSERT INTO versions(tenant_id, project_id, id, version_number, checksum, semantic_model, presentation_ir, interaction_ir)
@@ -1670,6 +1824,52 @@ async fn cached_reads_follow_the_stored_row_and_never_grant_access() {
     change("DELETE FROM versions WHERE tenant_id=$1 AND id=$2").await;
     assert_eq!(head().await.unwrap_err().status, 404);
     assert_eq!(page(&seed.tenant).await.unwrap_err().status, 404);
+    seed.store.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_viewer_opens_on_the_first_visible_page() {
+    let seed = seed().await;
+    let store = &seed.store;
+    let names = ["one", "two", "Overview"];
+    for (number, hidden, expected, results) in [
+        (2_i64, 0, "one", json!({"a": 1})),
+        (3, 1, "two", json!({"b": 2})),
+        (4, 2, "Overview", json!({"c": 3})),
+        (5, 3, "one", json!({"a": 1})),
+    ] {
+        let version = format!("{}-{number}", seed.version);
+        let pages: Vec<Value> = names
+            .iter()
+            .enumerate()
+            .map(|(index, page)| json!({"page_id": page, "is_hidden": index < hidden}))
+            .collect();
+        let transaction = store.transaction(&seed.tenant).await.unwrap();
+        transaction
+            .execute(
+                "INSERT INTO versions(tenant_id, project_id, id, version_number, checksum, semantic_model, presentation_ir, interaction_ir, render_plan, runtime_results)
+                 SELECT tenant_id, project_id, $3::text, $4::bigint, checksum, semantic_model, $5::jsonb, interaction_ir,
+                        '{\"visuals\":[{\"name\":\"a\",\"page\":\"one\"},{\"name\":\"b\",\"page\":\"two\"},{\"name\":\"c\"}]}'::jsonb,
+                        '{\"visuals\":{\"a\":1,\"b\":2,\"c\":3}}'::jsonb
+                 FROM versions WHERE tenant_id=$1 AND id=$2",
+                &[&seed.tenant, &seed.version, &version, &number, &json!({"pages": pages})],
+            )
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        for (asked, page, visuals) in [
+            (None, expected, results),
+            (Some("one"), "one", json!({"a": 1})),
+        ] {
+            let row = store
+                .runtime_page_row(&seed.tenant, &version, asked, None)
+                .await
+                .unwrap();
+            assert_eq!(row.1.selected_page.as_deref(), Some(page));
+            assert_eq!(row.1.runtime_results.as_ref().unwrap()["visuals"], visuals);
+        }
+    }
     seed.store.close().await;
 }
 
@@ -1740,6 +1940,29 @@ async fn assert_wide_head(seed: &Seed, version_number: i64) -> String {
     state.head.checksum
 }
 
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_version_without_datasets_reads_as_missing() {
+    let seed = seed().await;
+    let transaction = seed.store.transaction(&seed.tenant).await.unwrap();
+    let changed = transaction
+        .execute(
+            "UPDATE versions SET datasets=NULL WHERE tenant_id=$1 AND id=$2",
+            &[&seed.tenant, &seed.version],
+        )
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    assert_eq!(changed, 1);
+    let row = seed
+        .store
+        .query_dataset_row(&seed.tenant, &seed.version, "sales")
+        .await
+        .unwrap();
+    assert_eq!(row.status, DatasetStatus::Missing);
+    assert!(row.dataset.is_none());
+}
+
 struct MetadataOnly;
 
 fn unused<T>() -> ServiceResult<T> {
@@ -1749,12 +1972,6 @@ fn unused<T>() -> ServiceResult<T> {
 #[async_trait]
 impl DatasetSnapshotStorage for MetadataOnly {
     async fn prepare(&self, _: &str, _: &str, _: &Value) -> ServiceResult<PreparedSnapshot> {
-        unused()
-    }
-    async fn load(&self, _: &str, _: &DatasetManifest, _: &str, _: &str) -> ServiceResult<Value> {
-        unused()
-    }
-    async fn normalize_dataset(&self, _: &str, _: &Value) -> ServiceResult<Value> {
         unused()
     }
     async fn assert_publication_unfenced(&self, _: &str) -> ServiceResult<()> {
@@ -1968,6 +2185,131 @@ async fn related_snapshots_are_read_together() {
         .await
         .unwrap();
     assert!(absent.into_iter().all(|row| row.unwrap().is_none()));
+    store.close().await;
+    seed.store.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_rollback_leaves_no_external_source_loaded_without_its_data() {
+    let seed = seed().await;
+    let dsn = std::env::var("DATAVIZ_TEST_DATABASE_URL").unwrap();
+    let options = StoreOptions {
+        snapshot_storage: Some(Arc::new(MetadataOnly)),
+        ..StoreOptions::default()
+    };
+    let store = PostgresStore::new(&dsn, options).await.unwrap();
+    store
+        .upsert_role_assignment(&seed.tenant, "owner", "project", &seed.project, "owner")
+        .await
+        .unwrap();
+    let loaded_version = format!("{}-v2", seed.project);
+    let loaded = canonical("v2");
+    insert_version(
+        &store,
+        (&seed.tenant, &seed.project, &loaded_version),
+        2,
+        &loaded,
+    )
+    .await;
+
+    let sum = "a".repeat(64);
+    let manifest = DatasetManifest::from_value(&json!({
+        "tenant_id": seed.tenant, "datasource": "Sales",
+        "schema": [{"name": "id", "physical_type": "int64", "nullable": false}],
+        "logical_content_sha256": sum,
+        "files": [{"reference": "objects/file", "sha256": sum, "bytes": 10, "rows": 2}],
+        "total_rows": 2, "provenance_references": [],
+    }))
+    .unwrap();
+    let manifest_sha256 = manifest.sha256().unwrap();
+    let mut prepared = PreparedSnapshots::new();
+    prepared.insert(
+        "Sales".to_owned(),
+        PreparedSnapshot {
+            manifest,
+            manifest_key: format!("manifests/{manifest_sha256}.json"),
+            manifest_sha256,
+            dataset_name: "Data Sales".to_owned(),
+        },
+    );
+    let definition = json!({
+        "entity": "Sales", "status": "ready",
+        "source": {
+            "server": {
+                "connector": "postgres", "host": "db.example.com",
+                "port": 5432, "database": "shop",
+            },
+            "relation": {"kind": "table", "schema": "public", "name": "orders", "alias": "o"},
+            "columns": [],
+        },
+    });
+    let transaction = store.transaction(&seed.tenant).await.unwrap();
+    store
+        .bind_prepared_snapshots(&transaction, &seed.tenant, &loaded_version, &prepared)
+        .await
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO external_sources(
+                 tenant_id, project_id, entity, definition, server_key, loaded_at
+             ) VALUES ($1,$2,'Sales',$3,'postgres://db.example.com:5432/shop',now())",
+            &[&seed.tenant, &seed.project, &definition],
+        )
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+
+    let state = async || {
+        let sources = store
+            .external_sources(&seed.tenant, "owner", &seed.project)
+            .await
+            .unwrap();
+        (sources[0].loaded_at.is_some(), sources[0].loaded_rows)
+    };
+    assert_eq!(state().await, (true, Some(2)));
+    let review = async |actor: &str| {
+        store
+            .migration_review_count(&seed.tenant, actor, &seed.project)
+            .await
+    };
+    assert_eq!(review("owner").await.unwrap(), 0);
+    let transaction = store.transaction(&seed.tenant).await.unwrap();
+    transaction
+        .execute(
+            "INSERT INTO external_sources(tenant_id, project_id, entity, definition, server_key)
+             VALUES ($1,$2,'Waiting',$3,'postgres://db.example.com:5432/shop')",
+            &[&seed.tenant, &seed.project, &definition],
+        )
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    assert_eq!(review("owner").await.unwrap(), 1);
+    assert_eq!(review("stranger").await.unwrap_err().status, 403);
+    let transaction = store.transaction(&seed.tenant).await.unwrap();
+    transaction
+        .execute(
+            "DELETE FROM external_sources
+              WHERE tenant_id=$1 AND project_id=$2 AND entity='Waiting'",
+            &[&seed.tenant, &seed.project],
+        )
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    let rollback = RollbackRequest {
+        principal_id: "owner".to_owned(),
+        idempotency_key: "undo-load".to_owned(),
+        base_version: 2,
+        base_checksum: loaded.checksum.clone(),
+        target_version: 1,
+        message: String::new(),
+        can_manage_rls: false,
+    };
+    store
+        .rollback_authoring_to_draft(&seed.tenant, &seed.project, &rollback)
+        .await
+        .unwrap();
+    assert_eq!(state().await, (false, None));
     store.close().await;
     seed.store.close().await;
 }

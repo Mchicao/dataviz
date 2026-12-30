@@ -68,6 +68,27 @@ describe('rows that share a mark', () => {
     expect(container.querySelectorAll('polyline')).toHaveLength(2);
   });
 
+  it('groups nested marks by the full tuple even when their captions coincide', () => {
+    const container = draw('line', {
+      x_axis: ['field:Department', ['A / B', 'A', 'A / B']],
+      x_axis_2: ['field:Category', ['C', 'B / C', 'C']],
+      y_axis: ['measure:Sales', [2, 8, 3]],
+    });
+    expect(container.querySelector('polyline')?.getAttribute('points')?.trim().split(/\s+/)).toHaveLength(2);
+    expect(tips(container, 'circle')).toEqual(['"A / B" / "C": $5', '"A" / "B / C": $8']);
+  });
+
+  it('draws one running line across nested categories with a measure on color', () => {
+    const container = draw('line', {
+      x_axis: ['field:Department', ['Home', 'Home', 'Office']],
+      x_axis_2: ['field:Category', ['Tables', 'Chairs', 'Tables']],
+      y_axis: ['measure:Running', [2, 8, 11]], color: ['measure:Profit', [2, 6, 3]],
+    });
+    expect(container.querySelectorAll('polyline')).toHaveLength(1);
+    expect(container.textContent).toContain('Home / Tables');
+    expect(container.textContent).toContain('Office / Tables');
+  });
+
   it('selects the shared value of joined rows without pointing at one of them', () => {
     const select = vi.fn();
     const container = draw('stacked_bar', stay, {}, select);
@@ -79,6 +100,43 @@ describe('rows that share a mark', () => {
     const container = draw('treemap', { color: ['field:Type', ['General', 'General', 'ICU', 'Labs']], size: ['measure:Days', [100, -7, 50, -3]] });
     expect([...container.querySelectorAll('.dv-treemap__tile')].map((tile) => tile.getAttribute('title'))).toEqual(['General: 93', 'ICU: 50']);
     expect(note(container)).toBe('negative rows subtracted in their group: 2 · not drawn, negative total: 1');
+  });
+});
+
+describe('treemap with a group and a detail', () => {
+  const roles = {
+    detail: ['field:City', ['Lima', 'Quito', 'Rome', 'Lima']], label: ['field:Region', ['South', 'South', 'North', 'South']], size: ['measure:Days', [30, 20, 40, 10]],
+  } satisfies Record<string, [string, Scalar[]]>;
+  const details = (container: Element) => [...container.querySelectorAll<HTMLElement>('[data-treemap-detail]')];
+
+  it('draws every detail inside its group', () => {
+    const container = draw('treemap', roles);
+    const groups = [...container.querySelectorAll('.dv-treemap__tile')];
+    expect(groups.map((group) => group.querySelector('strong')?.textContent)).toEqual(['South', 'North']);
+    expect(groups.map((group) => details(group).map(({ title }) => title))).toEqual([['South · Lima: 40', 'South · Quito: 20'], ['North · Rome: 40']]);
+    const [lima, quito] = details(container).map(({ style }) => Number(style.width.replace('%', '')) * Number(style.height.replace('%', '')));
+    expect(lima / quito).toBeCloseTo(2);
+  });
+
+  it('keeps one tile per group when each has a single detail', () => {
+    const container = draw('treemap', { detail: ['field:Code', ['s', 'n']], label: ['field:Region', ['South', 'North']], size: ['measure:Days', [3, 1]] });
+    expect(details(container)).toHaveLength(0);
+    expect([...container.querySelectorAll('.dv-treemap__tile')].map((tile) => tile.getAttribute('title'))).toEqual(['South: 3', 'North: 1']);
+  });
+
+  it('joins the details beyond the first hundred of a group', () => {
+    const rows = Array.from({ length: 103 }, (_, index) => index);
+    const drawn = details(draw('treemap', { detail: ['field:Code', rows.map((row) => `c${row}`)], label: ['field:Region', rows.map(() => 'South')], size: ['measure:Days', rows.map((row) => 200 - row)] }));
+    expect(drawn).toHaveLength(101);
+    expect(drawn.at(-1)?.title).toBe(`South · Other 3: ${100 + 99 + 98}`);
+  });
+
+  it('selects the group from its name and the detail from its tile', () => {
+    const select = vi.fn();
+    const container = draw('treemap', roles, {}, select);
+    fireEvent.click(details(container)[1]);
+    fireEvent.click(container.querySelector('.dv-treemap__tile [role="button"]') as Element);
+    expect(select.mock.calls.map(([, ref, value]) => [ref, value])).toEqual([['field:City', 'Quito'], ['field:Region', 'South']]);
   });
 });
 
@@ -131,7 +189,10 @@ describe('order, axes and labels', () => {
   it('shows a measure used for color and text once, with the color on its cell', () => {
     const container = draw('table', { color: ['measure:Medals', [1, 9]], label: ['measure:Medals', [1, 9]], y_axis: ['field:Team', ['A', 'B']] });
     expect([...container.querySelectorAll('th')].map((head) => head.textContent)).toEqual(['Medals', 'Team']);
-    expect((container.querySelector('tbody td') as HTMLElement).style.background).not.toBe('');
+    const shades = [...container.querySelectorAll<HTMLTableCellElement>('tbody td:first-child')].map((cell) => cell.style.backgroundColor);
+    expect(shades).toHaveLength(2);
+    expect(shades).not.toContain('');
+    expect(shades[0]).not.toBe(shades[1]);
   });
 
   it('writes the value of a bar with one segment once', () => {

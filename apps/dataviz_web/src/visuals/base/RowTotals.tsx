@@ -41,7 +41,7 @@ const measuresOf = (values: Grouping['values']): InterpretedRole[] => values.fil
 export function rowTotals(visual: InterpretedVisual, { keys, values }: Grouping): RowTotals | null {
   const measures = measuresOf(values);
   if (measures.length === 0) {return null;}
-  const columns = keys.map(roleColumn);
+  const columns = keys.map((role) => role?.tupleKeys ?? roleColumn(role));
   const count = roleColumn(measures[0]).length;
   const groups = new Map<string, number[]>();
   for (let row = 0; row < count; row += 1) {
@@ -65,7 +65,10 @@ export function rowTotals(visual: InterpretedVisual, { keys, values }: Grouping)
     merged: count,
     refused: measures.some(({ ref }) => addition(visual, ref) === 'no'),
     rows,
-    visual: { ...visual, roles: Object.fromEntries(Object.entries(visual.roles).map(([name, role]) => [name, { ...role, data: combine(role) }])) },
+    visual: { ...visual, roles: Object.fromEntries(Object.entries(visual.roles).map(([name, role]) => {
+      const tuples = role.tupleKeys;
+      return [name, { ...role, data: combine(role), ...(tuples && { tupleKeys: rows.map(([row]) => tuples[row]) }) }];
+    })) },
   };
 }
 
@@ -93,9 +96,9 @@ export function RowTotalsChart<P extends VisualProps>({ chart: Chart, chartProps
     const hidden = drawn.filter((number) => isNumber(number) && number < 0).length;
     if (hidden > 0) {notes.push(tr(`sin dibujar por tener total negativo: ${hidden}`, `not drawn, negative total: ${hidden}`));}
   }
-  const selectRow: VisualProps['onDataSelect'] = onDataSelect && ((_, ref, chosen, row) => {
+  const selectRow: VisualProps['onDataSelect'] = onDataSelect && ((_, ref, chosen, row, ...extra) => {
     const group = row === undefined ? undefined : totals?.rows[row];
-    onDataSelect(visual, ref, chosen, group?.length === 1 ? group[0] : undefined);
+    onDataSelect(visual, ref, chosen, group?.length === 1 ? group[0] : undefined, ...extra);
   });
   const chart = <Chart {...chartProps} {...(totals && { onDataSelect: selectRow, visual: totals.visual })} />;
   if (notes.length === 0) {return chart;}

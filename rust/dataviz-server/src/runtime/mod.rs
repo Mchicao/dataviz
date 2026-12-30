@@ -1,6 +1,7 @@
 mod forecast;
 mod http;
 mod migration;
+mod power_bi;
 mod publication;
 mod reads;
 mod snapshots;
@@ -28,7 +29,8 @@ pub struct Runtime {
     pub executor: Arc<q::DuckDBQueryExecutor>,
     pub storage: Arc<q::DatasetSnapshotStorage>,
     bridge: Arc<Storage>,
-    models: Arc<versions::VersionCache<versions::VersionModel>>,
+    versions: Arc<versions::VersionCache>,
+    recomputed: Arc<st::RecomputedResults>,
     issuer_scoped: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -110,9 +112,10 @@ pub async fn build_runtime(
         )
         .await?,
     );
+    let versions = Arc::<versions::VersionCache>::default();
     let queries = Arc::new(
         q::QueryService::new(
-            Arc::new(reads::Reads::new(store.clone())),
+            Arc::new(reads::Reads::new(store.clone(), versions.clone())),
             Some((*storage).clone()),
             executor.clone(),
             store.max_query_rows() as usize,
@@ -125,7 +128,8 @@ pub async fn build_runtime(
         executor,
         storage,
         bridge,
-        models: Arc::default(),
+        versions,
+        recomputed: Default::default(),
         issuer_scoped: Default::default(),
     }))
 }

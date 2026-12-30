@@ -1,15 +1,37 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+mod along;
+mod axis_numbers;
+mod axis_start;
+mod blanks;
+mod bookmarks;
+mod colors;
+mod conversions;
 pub mod dax;
+mod formatting;
+mod kept_rows;
+mod labels;
+mod layout;
 pub mod model;
+mod months;
+mod page_details;
+mod panels;
 pub mod pbir;
+mod references;
+mod row_values;
+pub mod rows;
+mod sharing;
+mod sheets;
+mod small_rows;
+mod sorting;
 pub mod tmdl;
 
 use crate::model::{
-    Dataset, ErrorCode, ExportError, ExportRequest, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, PBIPFile,
-    PBIPProject, PROTOCOL, py_repr_str,
+    Dataset, ErrorCode, ExportError, ExportRequest, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, PBIPProject,
+    PROTOCOL, py_repr_str,
 };
+use crate::rows::TableFiles;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -78,32 +100,14 @@ fn parse_request(input: &[u8]) -> Result<ExportRequest, ExportError> {
     Ok(req)
 }
 
-fn build(req: ExportRequest) -> Result<PBIPProject, ExportError> {
-    let model = req
-        .model
-        .as_ref()
-        .ok_or_else(|| ExportError::invalid("missing model for build_project"))?;
-    adapter::build_project(
-        &req.origin,
-        req.display_name.as_deref(),
-        &req.relationship_strategy,
-        model,
-        req.datasets,
-        req.presentation.as_ref(),
-        req.interaction.as_ref(),
-    )
-}
-
 pub fn build_project(
     input: &[u8],
     datasets: HashMap<String, Dataset>,
-) -> Result<Vec<PBIPFile>, Value> {
+    tables: Option<&mut dyn TableFiles>,
+) -> Result<PBIPProject, Value> {
     let built = parse_request(input).and_then(|mut req| {
-        if input.len().saturating_add(json_size(&datasets)?) > MAX_INPUT_BYTES {
-            return Err(input_limit());
-        }
         req.datasets = datasets;
-        let project = build(req)?;
+        let project = adapter::build_project(req, tables)?;
         if json_size(&project)? > MAX_OUTPUT_BYTES {
             return Err(ExportError {
                 code: ErrorCode::OutputLimit,
@@ -111,7 +115,7 @@ pub fn build_project(
                 is_value_error: false,
             });
         }
-        Ok(project.files)
+        Ok(project)
     });
     built.map_err(|err| error_value(err.code.as_str(), &err.message, err.is_value_error))
 }
@@ -120,7 +124,7 @@ pub fn process_request(input: &[u8]) -> Result<Value, ExportError> {
     let req = parse_request(input)?;
     match req.operation.as_str() {
         "build_project" => {
-            let project = build(req)?;
+            let project = adapter::build_project(req, None)?;
             Ok(json!({
                 "protocol": PROTOCOL,
                 "status": "ok",

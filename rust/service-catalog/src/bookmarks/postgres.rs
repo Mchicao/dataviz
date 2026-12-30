@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -39,6 +39,7 @@ fn decode_bookmark_row(row: &Row) -> ServiceResult<BookmarkRecord> {
         _ => Map::new(),
     };
     let shared_with: Option<Vec<String>> = row.try_get("shared_with")?;
+    let version_has_row_security: Option<bool> = row.try_get("version_has_row_security")?;
     Ok(BookmarkRecord {
         id: row.try_get("id")?,
         tenant_id: row.try_get("tenant_id")?,
@@ -50,6 +51,7 @@ fn decode_bookmark_row(row: &Row) -> ServiceResult<BookmarkRecord> {
         visibility,
         shared_with: shared_with.unwrap_or_default(),
         state,
+        version_has_row_security,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
@@ -77,12 +79,12 @@ impl PostgresBookmarkRepository {
         Ok(())
     }
 
-    async fn readable_project_id(
+    async fn readable_projects(
         tx: &TenantTransaction,
         tenant_id: &str,
-        principal_id: &str,
+        principal_ids: &[String],
         version_id: &str,
-    ) -> ServiceResult<Option<String>> {
+    ) -> ServiceResult<BTreeMap<String, String>> {
         let roles = roles_with_read();
         let read_perm = Permission::Read.as_str();
         let draft_permissions = DRAFT_PERMISSIONS.map(Permission::as_str);
@@ -92,20 +94,21 @@ impl PostgresBookmarkRepository {
             .collect();
         draft_roles.sort_unstable();
         draft_roles.dedup();
-        let row = tx
-            .query_opt(
-                "SELECT v.project_id \
+        let rows = tx
+            .query(
+                "SELECT p.principal_id, v.project_id \
                  FROM versions v \
                  JOIN tenants t ON t.id = v.tenant_id \
+                 CROSS JOIN unnest($3::text[]) AS p(principal_id) \
                  WHERE v.tenant_id = $1::text AND v.id = $2::text AND t.status = 'active' \
                    AND (EXISTS (SELECT 1 FROM role_assignments \
-                                WHERE tenant_id = v.tenant_id AND principal_id = $3::text \
+                                WHERE tenant_id = v.tenant_id AND principal_id = p.principal_id \
                                   AND ((scope = 'organization' AND resource_id = v.tenant_id) \
                                        OR (scope = 'project' AND resource_id = v.project_id) \
                                        OR (scope = 'version' AND resource_id = v.id)) \
                                   AND role = ANY($4::text[])) \
                         OR EXISTS (SELECT 1 FROM permission_assignments \
-                                   WHERE tenant_id = v.tenant_id AND principal_id = $3::text \
+                                   WHERE tenant_id = v.tenant_id AND principal_id = p.principal_id \
                                      AND ((scope = 'organization' AND resource_id = v.tenant_id) \
                                           OR (scope = 'project' AND resource_id = v.project_id) \
                                           OR (scope = 'version' AND resource_id = v.id)) \
@@ -114,7 +117,7 @@ impl PostgresBookmarkRepository {
                                 WHERE r.tenant_id = v.tenant_id AND r.project_id = v.project_id \
                                   AND r.target_version = v.version_number) \
                         OR EXISTS (SELECT 1 FROM role_assignments \
-                                   WHERE tenant_id = v.tenant_id AND principal_id = $3::text \
+                                   WHERE tenant_id = v.tenant_id AND principal_id = p.principal_id \
                                      AND ((scope = 'version' AND resource_id = v.id \
                                            AND role = ANY($4::text[])) \
                                           OR (((scope = 'organization' AND resource_id = v.tenant_id) \
@@ -122,7 +125,7 @@ impl PostgresBookmarkRepository {
                                                OR (scope = 'version' AND resource_id = v.id)) \
                                               AND role = ANY($6::text[])))) \
                         OR EXISTS (SELECT 1 FROM permission_assignments \
-                                   WHERE tenant_id = v.tenant_id AND principal_id = $3::text \
+                                   WHERE tenant_id = v.tenant_id AND principal_id = p.principal_id \
                                      AND ((scope = 'version' AND resource_id = v.id \
                                            AND permission = $5::text) \
                                           OR (((scope = 'organization' AND resource_id = v.tenant_id) \
@@ -132,7 +135,7 @@ impl PostgresBookmarkRepository {
                 &[
                     &tenant_id,
                     &version_id,
-                    &principal_id,
+                    &principal_ids,
                     &roles,
                     &read_perm,
                     &draft_roles,
@@ -140,61 +143,35 @@ impl PostgresBookmarkRepository {
                 ],
             )
             .await?;
-        match row {
-            Some(row) => Ok(Some(row.try_get::<_, String>("project_id")?)),
-            None => Ok(None),
-        }
+        rows.iter()
+            .map(|row| -> ServiceResult<(String, String)> {
+                Ok((row.try_get("principal_id")?, row.try_get("project_id")?))
+            })
+            .collect()
+    }
+
+    async fn readable_project_id(
+        tx: &TenantTransaction,
+        tenant_id: &str,
+        principal_id: &str,
+        version_id: &str,
+    ) -> ServiceResult<Option<String>> {
+        let principals = [principal_id.to_owned()];
+        let mut projects = Self::readable_projects(tx, tenant_id, &principals, version_id).await?;
+        Ok(projects.remove(principal_id))
     }
 
     async fn require_readable_recipients(
         tx: &TenantTransaction,
         tenant_id: &str,
-        project_id: &str,
         version_id: &str,
         recipients: &[String],
     ) -> ServiceResult<()> {
         if recipients.is_empty() {
             return Ok(());
         }
-        let roles = roles_with_read();
-        let read_perm = Permission::Read.as_str();
-        let recipient_vec = recipients.to_vec();
-        let rows = tx
-            .query(
-                "SELECT r.principal_id \
-                 FROM unnest($1::text[]) AS r(principal_id) \
-                 WHERE EXISTS ( \
-                     SELECT 1 FROM role_assignments ra \
-                     WHERE ra.tenant_id = $2::text AND ra.principal_id = r.principal_id \
-                       AND ((ra.scope = 'organization' AND ra.resource_id = $2::text) \
-                            OR (ra.scope = 'project' AND ra.resource_id = $3::text) \
-                            OR (ra.scope = 'version' AND ra.resource_id = $4::text)) \
-                       AND ra.role = ANY($5::text[]) \
-                 ) \
-                 OR EXISTS ( \
-                     SELECT 1 FROM permission_assignments pa \
-                     WHERE pa.tenant_id = $2::text AND pa.principal_id = r.principal_id \
-                       AND ((pa.scope = 'organization' AND pa.resource_id = $2::text) \
-                            OR (pa.scope = 'project' AND pa.resource_id = $3::text) \
-                            OR (pa.scope = 'version' AND pa.resource_id = $4::text)) \
-                       AND pa.permission = $6::text \
-                 )",
-                &[
-                    &recipient_vec,
-                    &tenant_id,
-                    &project_id,
-                    &version_id,
-                    &roles,
-                    &read_perm,
-                ],
-            )
-            .await?;
-        let mut authorized = BTreeSet::new();
-        for row in rows {
-            authorized.insert(row.try_get::<_, String>("principal_id")?);
-        }
-        let expected: BTreeSet<&str> = recipients.iter().map(String::as_str).collect();
-        if authorized.len() != expected.len() {
+        let readable = Self::readable_projects(tx, tenant_id, recipients, version_id).await?;
+        if recipients.iter().any(|id| !readable.contains_key(id)) {
             return Err(bookmark_validation_error("Invalid shared_with recipient."));
         }
         Ok(())
@@ -221,7 +198,9 @@ impl BookmarkRepository for PostgresBookmarkRepository {
         let rows = if include_shared {
             tx.query(
                 "SELECT id, tenant_id, project_id, version_id, owner_principal_id, \
-                 name, description, visibility, shared_with, state, created_at, updated_at \
+                 name, description, visibility, shared_with, state, created_at, updated_at, \
+                 (SELECT v.semantic_model -> 'rls_intents' IS DISTINCT FROM '[]'::jsonb FROM versions v \
+                  WHERE v.tenant_id = $1::text AND v.id = $3::text) AS version_has_row_security \
                  FROM version_bookmarks \
                  WHERE tenant_id = $1::text AND project_id = $2::text AND version_id = $3::text \
                    AND (owner_principal_id = $4::text \
@@ -241,7 +220,9 @@ impl BookmarkRepository for PostgresBookmarkRepository {
         } else {
             tx.query(
                 "SELECT id, tenant_id, project_id, version_id, owner_principal_id, \
-                 name, description, visibility, shared_with, state, created_at, updated_at \
+                 name, description, visibility, shared_with, state, created_at, updated_at, \
+                 (SELECT v.semantic_model -> 'rls_intents' IS DISTINCT FROM '[]'::jsonb FROM versions v \
+                  WHERE v.tenant_id = $1::text AND v.id = $3::text) AS version_has_row_security \
                  FROM version_bookmarks \
                  WHERE tenant_id = $1::text AND project_id = $2::text AND version_id = $3::text \
                    AND owner_principal_id = $4::text \
@@ -277,7 +258,9 @@ impl BookmarkRepository for PostgresBookmarkRepository {
         let row = tx
             .query_opt(
                 "SELECT id, tenant_id, project_id, version_id, owner_principal_id, \
-                 name, description, visibility, shared_with, state, created_at, updated_at \
+                 name, description, visibility, shared_with, state, created_at, updated_at, \
+                 (SELECT v.semantic_model -> 'rls_intents' IS DISTINCT FROM '[]'::jsonb FROM versions v \
+                  WHERE v.tenant_id = $1::text AND v.id = $3::text) AS version_has_row_security \
                  FROM version_bookmarks \
                  WHERE tenant_id = $1::text AND project_id = $2::text AND version_id = $3::text \
                    AND id = $4::text \
@@ -332,7 +315,6 @@ impl BookmarkRepository for PostgresBookmarkRepository {
             Self::require_readable_recipients(
                 &tx,
                 tenant_id,
-                &resolved_project_id,
                 &params.version_id,
                 &clean_recipients,
             )
@@ -372,7 +354,8 @@ impl BookmarkRepository for PostgresBookmarkRepository {
                  VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::text, \
                          $7::text, $8::text, $9::text[], $10::jsonb, $11::timestamptz, $12::timestamptz) \
                  RETURNING id, tenant_id, project_id, version_id, owner_principal_id, \
-                           name, description, visibility, shared_with, state, created_at, updated_at",
+                           name, description, visibility, shared_with, state, created_at, updated_at, \
+                           NULL::boolean AS version_has_row_security",
                 &[
                     &tenant_id,
                     &params.bookmark_id,
@@ -423,7 +406,8 @@ impl BookmarkRepository for PostgresBookmarkRepository {
         let existing_row = tx
             .query_opt(
                 "SELECT id, tenant_id, project_id, version_id, owner_principal_id, \
-                 name, description, visibility, shared_with, state, created_at, updated_at \
+                 name, description, visibility, shared_with, state, created_at, updated_at, \
+                 NULL::boolean AS version_has_row_security \
                  FROM version_bookmarks \
                  WHERE tenant_id = $1::text AND project_id = $2::text AND version_id = $3::text \
                    AND id = $4::text AND owner_principal_id = $5::text \
@@ -475,14 +459,8 @@ impl BookmarkRepository for PostgresBookmarkRepository {
             &params.owner_principal_id,
         )?;
         if (visibility_changed || shared_changed) && next_visibility == BookmarkVisibility::Shared {
-            Self::require_readable_recipients(
-                &tx,
-                tenant_id,
-                &resolved_project_id,
-                &params.version_id,
-                &next_recipients,
-            )
-            .await?;
+            Self::require_readable_recipients(&tx, tenant_id, &params.version_id, &next_recipients)
+                .await?;
         }
         let effective_now = params.now.max(existing.created_at).max(existing.updated_at);
         let state_json = Value::Object(next_state);
@@ -495,7 +473,8 @@ impl BookmarkRepository for PostgresBookmarkRepository {
                  WHERE tenant_id = $7::text AND project_id = $8::text AND version_id = $9::text \
                    AND id = $10::text AND owner_principal_id = $11::text \
                  RETURNING id, tenant_id, project_id, version_id, owner_principal_id, \
-                           name, description, visibility, shared_with, state, created_at, updated_at",
+                           name, description, visibility, shared_with, state, created_at, updated_at, \
+                           NULL::boolean AS version_has_row_security",
                 &[
                     &next_name,
                     &next_description,

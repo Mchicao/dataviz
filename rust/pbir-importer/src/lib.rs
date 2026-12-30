@@ -3,6 +3,7 @@ mod presentation;
 mod sources;
 mod tmdl;
 
+pub use presentation::hierarchy_level;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -453,8 +454,20 @@ fn column(table: &str, b: &Block, index: &str) -> Result<Value> {
     )
 }
 
+fn property_text(value: &str) -> String {
+    value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .map(|value| (value.replace("\"\"", ""), value))
+        .filter(|(rest, _)| !rest.contains('"'))
+        .map_or_else(
+            || value.to_owned(),
+            |(_, value)| value.replace("\"\"", "\""),
+        )
+}
+
 fn measure(table: &str, b: &Block, index: &str) -> Result<Value> {
-    let mut attrs = json!({"expression":b.expression,"format_string":b.prop("formatString"),
+    let mut attrs = json!({"expression":b.expression,"format_string":property_text(b.prop("formatString")),
         "display_folder":b.prop("displayFolder")});
     if flag(b, "isHidden") {
         attrs["is_hidden"] = json!(true);
@@ -1503,14 +1516,7 @@ fn import_with(source: &Path, workspace: &Path, limits: InputLimits) -> Result<V
         let pbip_entries: Vec<PathBuf> = listing
             .iter()
             .filter(|p| {
-                p.is_file()
-                    && name(p).is_ok_and(|n| {
-                        if cfg!(windows) {
-                            n.to_lowercase().ends_with(".pbip")
-                        } else {
-                            n.ends_with(".pbip")
-                        }
-                    })
+                p.is_file() && name(p).is_ok_and(|n| py_suffix(n).eq_ignore_ascii_case(".pbip"))
             })
             .cloned()
             .collect();

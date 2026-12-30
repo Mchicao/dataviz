@@ -5,7 +5,7 @@ import { formatScalar, roleFormat } from '../base/data';
 import { MeasureColorLegend, measureColorText } from '../base/measureColor';
 import { planLegend, renderSeriesLegend } from '../base/seriesLegend';
 import {
-  AXIS_TEXT, ChartFrame, EmptyVisual, GRID_COLOR, chartSummary, formatAxis, formatDetail, maxOf, minOf, roleColumn, roleLabel, seriesColor, tr, useVisualMeta,
+  AXIS_TEXT, ChartFrame, EmptyVisual, GRID_COLOR, chartSummary, formatAxis, formatDetail, maxOf, minOf, roleColumn, roleLabel, seriesColor, tr, useChartMarks, useVisualMeta, visualSid,
 } from '../base/chartPrimitives';
 import { MUTED_OPACITY, familyRole, familyRoles, inkOn, isBlank, isField, isMeasure, isNumber, markColors, markSelection, rangeScale, textOf } from '../base/markPrimitives';
 import type { MarkSelection } from '../base/markPrimitives';
@@ -86,7 +86,7 @@ export const RadarVisual: React.FC<VisualProps> = (props) => {
         const color = seriesColor(order);
         const marks = axes.flatMap((axis, index) => {
           const spoke = spokes.get(axis);
-          return spoke ? [{ axis, ...spoke, position: at(index, spoke.value) }] : [];
+          return spoke ? [{ axis, axisIndex: index, ...spoke, position: at(index, spoke.value) }] : [];
         });
         return (
           <g data-radar-series={name} key={name}>
@@ -94,7 +94,7 @@ export const RadarVisual: React.FC<VisualProps> = (props) => {
               <title>{name}</title>
             </polygon>
             {marks.map((mark) => (
-              <circle cx={mark.position[0]} cy={mark.position[1]} fill={color} fillOpacity={selection.muted(mark.row) ? MUTED_OPACITY : 1} key={mark.axis} r="3.5" {...selection.attrs(axisRole, mark.row, mark.axis)}>
+              <circle cx={mark.position[0]} cy={mark.position[1]} fill={color} fillOpacity={selection.muted(mark.row) ? MUTED_OPACITY : 1} key={mark.axis} r="3.5" {...selection.attrs(axisRole, mark.row, mark.axis, true, { x: mark.axisIndex, y: order })}>
                 <title>{`${mark.axis} / ${name}: ${formatDetail(mark.value, measures[measure].ref, formatOf(measure))}`}</title>
               </circle>
             ))}
@@ -188,7 +188,7 @@ export const WordCloudVisual: React.FC<VisualProps> = (props) => {
           {word.text}
         </text>
       ))}
-      {colors.tint ? <MeasureColorLegend color={colors.tint} fontSize={legendFont} left={8} y={height - 3} /> : renderSeriesLegend(colors.legend, height, legendFont)}
+      {colors.tint ? <MeasureColorLegend color={colors.tint} fontSize={legendFont} left={8} y={height - 3} /> : renderSeriesLegend(colors.legend, height, legendFont, colors.paint)}
     </ChartFrame>
   );
 };
@@ -209,29 +209,35 @@ export const MultiRowCardVisual: React.FC<VisualProps> = (props) => {
   const columns = valueRoles.map(roleColumn);
   const count = maxOf([...names, ...columns].map((column) => column.length), 0);
   const selection = markSelection(props);
+  const listRef = React.useRef<HTMLDivElement>(null);
+  const sid = visualSid(visual.name);
+  const interactive = Boolean(props.onDataSelect && nameRoles[0]?.ref.startsWith('field:') && count > 0);
+  useChartMarks(listRef, { hintId: `${sid}-hint`, label: title });
   return (
-    <section aria-label={title} className="dv-multi-row-card" style={cardFrame} tabIndex={count > 1 ? 0 : undefined}>
+    <section aria-label={title} className="dv-multi-row-card" style={cardFrame} tabIndex={count > 1 && !interactive ? 0 : undefined}>
       {title && <h3 style={{ fontSize: 13, fontWeight: 600, margin: '0 0 6px' }}>{title}</h3>}
       {count === 0 && <p style={{ margin: 0 }}>{tr('La consulta no devolvió valores.', 'The query returned no values.')}</p>}
-      {Array.from({ length: Math.min(count, MAX_CARDS) }, (_, row) => {
-        const name = names.map((column) => textOf(column[row])).join(' · ');
-        const { attrs, style } = selectableCard(selection, nameRoles[0], row, name);
-        return (
-          <div data-card-row={row} key={row} style={{ ...cardRow, ...style, borderTop: row > 0 ? '1px solid var(--dv-card-border, #d8e0e7)' : undefined, opacity: selection.muted(row) ? 0.4 : undefined }} {...attrs}>
-            {name && <strong style={{ display: 'block', fontSize: 13, marginBottom: 4 }}>{name}</strong>}
-            <dl style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 24px', margin: 0 }}>
-              {valueRoles.map((role, index) => (
-                <div key={role.ref} style={{ display: 'flex', flex: '0 1 auto', flexDirection: 'column-reverse', minWidth: 72 }}>
-                  <dt style={{ color: 'var(--dv-card-title, #56687a)', fontSize: 12 }}>{roleLabel(visual, role.ref)}</dt>
-                  <dd style={{ fontSize: 18, fontVariantNumeric: 'tabular-nums', fontWeight: 600, margin: 0, overflowWrap: 'anywhere' }}>
-                    {linkFor(columns[index][row]) ?? formatScalar(columns[index][row] ?? null, role.ref, roleFormat(visual, role.ref))}
-                  </dd>
-                </div>
-              ))}
-            </dl>
-          </div>
-        );
-      })}
+      <div ref={listRef}>
+        {Array.from({ length: Math.min(count, MAX_CARDS) }, (_, row) => {
+          const name = names.map((column) => textOf(column[row])).join(' · ');
+          const { attrs, style } = selectableCard(selection, nameRoles[0], row, name);
+          return (
+            <div data-card-row={row} key={row} style={{ ...cardRow, ...style, borderTop: row > 0 ? '1px solid var(--dv-card-border, #d8e0e7)' : undefined, opacity: selection.muted(row) ? 0.4 : undefined }} {...attrs}>
+              {name && <strong style={{ display: 'block', fontSize: 13, marginBottom: 4 }}>{name}</strong>}
+              <dl style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 24px', margin: 0 }}>
+                {valueRoles.map((role, index) => (
+                  <div key={role.ref} style={{ display: 'flex', flex: '0 1 auto', flexDirection: 'column-reverse', minWidth: 72 }}>
+                    <dt style={{ color: 'var(--dv-card-title, #56687a)', fontSize: 12 }}>{roleLabel(visual, role.ref)}</dt>
+                    <dd style={{ fontSize: 18, fontVariantNumeric: 'tabular-nums', fontWeight: 600, margin: 0, overflowWrap: 'anywhere' }}>
+                      {linkFor(columns[index][row]) ?? formatScalar(columns[index][row] ?? null, role.ref, roleFormat(visual, role.ref))}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          );
+        })}
+      </div>
       {count > MAX_CARDS && <small role="note">{tr(`Mostrando ${MAX_CARDS} de ${count} tarjetas`, `Showing ${MAX_CARDS} of ${count} cards`)}</small>}
     </section>
   );

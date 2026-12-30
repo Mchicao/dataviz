@@ -1,0 +1,311 @@
+namespace dv.pbip_exporter
+
+pub const EVERY_CATEGORY: str = "every_category"
+priv const TITLE_HEIGHT: f64 = 26.0
+
+priv struct AxisGroup {
+    is_shared: bool
+    measures: Vec<str>
+}
+
+pub struct PanelSplit {
+    page_id: str
+    source: str
+    added: Vec<str>
+}
+
+priv fn source_role(visual: Visual, binding: Binding) -> str {
+    let prefix = "${visual.visual_id}::"
+    if !binding.binding_id.starts_with(prefix) { return "" }
+    let rest = binding.binding_id[prefix.len()..].clone()
+    let at = rest.len()
+    while at > 0 {
+        at -= 1
+        if rest.byte(at) == '_' { return rest[0..at].clone() }
+    }
+    ""
+}
+
+pub fn Export.is_measure(x: Export, binding: Binding) -> bool {
+    !(binding.aggregation ?? "").is_empty() || x.metric_named(binding.field_name).is_some()
+}
+
+priv fn measure_key(binding: Binding) -> str { pair_key(binding.field_name, binding.aggregation ?? "") }
+
+priv fn Export.value_family(x: Export, visual: Visual) -> str {
+    let has_vertical = visual.bindings.any(|binding| role_family(binding.role) == "y_axis" && x.is_measure(binding))
+    if visual.intent == "bar" && !has_vertical { "x_axis" } else { "y_axis" }
+}
+
+priv fn group_of(groups: Vec<AxisGroup>, key: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if has_text(groups[i].measures, key) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Export.axis_groups(x: Export, visual: Visual) -> Vec<AxisGroup> {
+    let groups: Vec<AxisGroup> = []
+    if is_unreadable(visual) || !has_text(["area", "bar", "column", "line"], visual.intent) { return groups }
+    let family = x.value_family(visual)
+    let shared = [role.as_str() ?? "" for role in values(visual.properties, "shared_axis")]
+    for binding in visual.bindings {
+        let key = measure_key(binding)
+        if role_family(binding.role) != family || !x.is_measure(binding) || group_of(groups, key).is_some() { continue }
+        let is_shared = has_text(shared, source_role(visual, binding))
+        let slot = groups.len()
+        if is_shared {
+            for i in 0..groups.len() { if groups[i].is_shared { slot = i } }
+        }
+        if slot == groups.len() {
+            groups.push(AxisGroup { is_shared, measures: [key] })
+        } else {
+            groups[slot].measures.push(key)
+        }
+    }
+    if groups.len() < 2 { [] } else { groups }
+}
+
+priv fn placed_panel(visual: Visual, index: u64, count: u64, is_across: bool) -> Geometry {
+    let shown = visual.geometry
+    let has_title = !visual.title.is_empty() && !has_hidden_title(visual) && shown.height > 2.0 * TITLE_HEIGHT
+    let title = if has_title { TITLE_HEIGHT } else { 0.0 }
+    let parts = count.to_f64()
+    let before = index.to_f64()
+    if is_across {
+        shown.width = shown.width / parts
+        shown.x += shown.width * before
+        if index > 0 { shown.height -= title }
+    } else {
+        let share = (shown.height - title) / parts
+        shown.height = if index == 0 { share + title } else { share }
+        shown.y += share * before
+    }
+    if index > 0 { shown.y += title }
+    let is_last = index + 1 == count
+    if is_across {
+        if index > 0 { shown.pad_left = 0.0 }
+        if !is_last { shown.pad_right = 0.0 }
+    } else {
+        if index > 0 { shown.pad_top = 0.0 }
+        if !is_last { shown.pad_bottom = 0.0 }
+    }
+    shown
+}
+
+priv fn without_entry(value: std.json.Value, name: str) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = []
+    if value is .Object { keys, values: items } {
+        for i in 0..keys.len() {
+            if keys.get(i) != name { members.push((keys.get(i).clone(), items.get(i).clone())) }
+        }
+    }
+    object_value(members)
+}
+
+priv fn panel_axes(axes: std.json.Value, index: u64, name: str) -> std.json.Value {
+    let value = any_value(axes, "value")
+    if index > 0 {
+        let reversed = any_value(any_value(axes, "second"), "reversed")
+        if reversed.is_null() { reversed = any_value(value, "reversed") }
+        value = if reversed.is_null() { object_value([]) } else { object_value([("reversed", reversed)]) }
+    }
+    if !name.is_empty() && any_value(value, "show_title").is_null() && any_value(value, "title").is_null() {
+        value = with_entry(value, "title", string_value(name))
+    }
+    with_entry(without_entry(axes, "second"), "value", value)
+}
+
+priv fn line_role(visual: Visual, line: std.json.Value) -> str {
+    let name = text(line, "axis_measure", "")
+    for binding in visual.bindings {
+        let family = role_family(binding.role)
+        if (family == "x_axis" || family == "y_axis") && name == "measure:${binding.field_name}" { return binding.role.clone() }
+    }
+    ""
+}
+
+pub fn place_lines(mut view: Presentation) {
+    for p in 0..view.pages.len() {
+        for v in 0..view.pages[p].visuals.len() {
+            let visual = view.pages[p].visuals[v].clone()
+            let lines: Vec<std.json.Value> = []
+            for line in values(visual.properties, "reference_lines") {
+                let role = line_role(visual, line)
+                lines.push(if role.is_empty() { line.clone() } else { with_entry(line, "axis_role", string_value(role)) })
+            }
+            if !lines.is_empty() { view.pages[p].visuals[v].properties = with_entry(visual.properties, "reference_lines", list_value(lines)) }
+        }
+    }
+}
+
+priv fn kept_lines(properties: std.json.Value, roles: Vec<str>, is_first: bool) -> std.json.Value {
+    if !any_value(properties, "reference_lines").is_array() { return properties.clone() }
+    let lines: Vec<std.json.Value> = []
+    for line in values(properties, "reference_lines") {
+        let role = text(line, "axis_role", "")
+        if (if role.is_empty() { is_first } else { has_text(roles, role) }) { lines.push(line.clone()) }
+    }
+    with_entry(properties, "reference_lines", list_value(lines))
+}
+
+priv fn Export.panel(x: Export, source: Visual, groups: Vec<AxisGroup>, index: u64, id: str) -> Visual {
+    let family = x.value_family(source)
+    let own = groups[index].measures.clone()
+    let out = source.clone()
+    out.geometry = placed_panel(source, index, groups.len(), family == "x_axis")
+    let name = ""
+    for binding in source.bindings {
+        if role_family(binding.role) != family || !has_text(own, measure_key(binding)) { continue }
+        let mark = text(any_value(source.properties, "panel_marks"), source_role(source, binding), "")
+        if !mark.is_empty() { out.intent = mark }
+        if own.len() == 1 { name = if binding.display_name.is_empty() { binding.field_name.clone() } else { binding.display_name.clone() } }
+        break
+    }
+    out.properties = with_entry(source.properties, "axes", panel_axes(any_value(source.properties, "axes"), index, name))
+    let roles = [binding.role.clone() for binding in source.bindings if role_family(binding.role) == family && has_text(own, measure_key(binding))]
+    out.properties = kept_lines(out.properties, roles, index == 0)
+    out.bindings = []
+    for binding in source.bindings {
+        let kept = binding.clone()
+        let shown = role_family(binding.role)
+        let key = measure_key(binding)
+        if (shown == family || shown == "label") && !has_text(own, key) && group_of(groups, key).is_some() {
+            if binding.sort_order.is_empty() { continue }
+            kept.role = "tooltip"
+        }
+        if roles.len() == 1 && kept.role == roles[0] { kept.role = family.clone() }
+        if index > 0 && kept.binding_id.starts_with(source.visual_id) {
+            kept.binding_id = "$id${binding.binding_id[source.visual_id.len()..]}"
+        }
+        out.bindings.push(kept)
+    }
+    if index == 0 { return out }
+    out.visual_id = id.clone()
+    out.subtitle = ""
+    out.properties = with_entry(out.properties, "display_style", with_entry(display_style_of(source), "show_title", bool_value(false)))
+    out
+}
+
+priv fn Export.can_be_blank(x: Export, visual: Visual) -> bool {
+    let family = x.value_family(visual)
+    for binding in visual.bindings {
+        if role_family(binding.role) != family { continue }
+        if x.metric_named(binding.field_name) is .Some(metric) {
+            if reads_along(metric, x.model.metrics) { return true }
+        }
+    }
+    false
+}
+
+pub fn Export.split_panels(mut x: Export, mut view: Presentation) -> Vec<PanelSplit> {
+    let splits: Vec<PanelSplit> = []
+    let taken = Names.new()
+    for page in view.pages {
+        for visual in page.visuals { let _ = taken.claim(dv.pycompat.casefold(visual.visual_id)) }
+    }
+    for p in 0..view.pages.len() {
+        let page = view.pages[p].clone()
+        let visuals: Vec<Visual> = []
+        let is_split = false
+        for visual in page.visuals {
+            let groups = x.axis_groups(visual)
+            if groups.is_empty() {
+                visuals.push(visual.clone())
+                continue
+            }
+            is_split = true
+            let can_be_blank = !has_flag(visual.properties, HIDDEN_ROWS) && x.can_be_blank(visual)
+            let added: Vec<str> = []
+            for index in 0..groups.len() {
+                let id = visual.visual_id.clone()
+                if index > 0 {
+                    id = "$id::panel_${index + 1}"
+                    while !taken.claim(dv.pycompat.casefold(id)) { id = "${id}_" }
+                    added.push(id.clone())
+                }
+                let panel = x.panel(visual, groups, index, id)
+                if can_be_blank { panel.properties = with_entry(panel.properties, EVERY_CATEGORY, bool_value(true)) }
+                visuals.push(panel)
+            }
+            splits.push(PanelSplit { page_id: page.page_id.clone(), source: visual.visual_id.clone(), added })
+        }
+        if is_split { view.pages[p].visuals = visuals }
+    }
+    for f in 0..x.model.filters.len() {
+        for split in splits {
+            let scopes = x.model.filters[f].applies_to.clone()
+            if !scopes.any(|scope| visual_matches(trim_text(scope), split.source)) { continue }
+            for id in split.added { x.model.filters[f].applies_to.push("visual:$id") }
+        }
+    }
+    splits
+}
+
+priv fn with_panels(ids: Vec<str>, split: PanelSplit) -> Vec<str> {
+    let out = ids.clone()
+    if has_text(ids, split.source) {
+        for id in split.added { out.push(id.clone()) }
+    }
+    out
+}
+
+priv fn followed_navigation(action: std.json.Value, split: PanelSplit) -> std.json.Value {
+    let parameters = any_value(action, "parameters")
+    let is_changed = false
+    for key in ["show", "hide", "reset_visuals"] {
+        let ids = values(parameters, key)
+        if !ids.any(|id| (id.as_str() ?? "") == split.source) { continue }
+        for id in split.added { ids.push(string_value(id)) }
+        parameters = with_entry(parameters, key, list_value(ids))
+        is_changed = true
+    }
+    if is_changed { with_entry(action, "parameters", parameters) } else { action.clone() }
+}
+
+priv fn followed_page(page: PageInteraction, split: PanelSplit) -> PageInteraction {
+    let out = page.clone()
+    out.navigations = [followed_navigation(action, split) for action in page.navigations]
+    if page.page_id != split.page_id { return out }
+    for i in 0..out.filters.len() { out.filters[i].target_visual_ids = with_panels(page.filters[i].target_visual_ids, split) }
+    for i in 0..page.cross_filters.len() {
+        let rule = page.cross_filters[i].clone()
+        rule.target_visual_ids = with_panels(rule.target_visual_ids, split)
+        out.cross_filters[i] = rule.clone()
+        if rule.source_visual_id != split.source { continue }
+        for id in split.added {
+            let copy = rule.clone()
+            copy.rule_id = "${rule.rule_id}::$id"
+            copy.source_visual_id = id.clone()
+            out.cross_filters.push(copy)
+        }
+    }
+    out
+}
+
+pub fn follow_panels(mut interaction: Vec<Interaction>, splits: Vec<PanelSplit>) {
+    for split in splits {
+        for s in 0..interaction.len() {
+            for i in 0..interaction[s].global_filters.len() {
+                let ids = interaction[s].global_filters[i].target_visual_ids.clone()
+                interaction[s].global_filters[i].target_visual_ids = with_panels(ids, split)
+            }
+            for i in 0..interaction[s].pages.len() {
+                let earlier = interaction[s].pages[i].clone()
+                interaction[s].pages[i] = followed_page(earlier, split)
+            }
+        }
+    }
+}
+
+pub fn name_panel_sources(mut notes: Vec<Approximation>, splits: Vec<PanelSplit>) {
+    for i in 0..notes.len() {
+        let source = notes[i].source.clone()
+        for split in splits {
+            for id in split.added {
+                if source != id && !source.starts_with("$id::") { continue }
+                notes[i].source = "${split.source}${source[id.len()..]}"
+            }
+        }
+    }
+}

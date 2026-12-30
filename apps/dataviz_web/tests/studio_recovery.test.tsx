@@ -1,8 +1,10 @@
 import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createAuthoringDocument, getHeadVersion, VisualAuthoringEditor } from '../src/authoring';
-import type { AuthoringPermission } from '../src/authoring';
+import { createAuthoringDocument } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import type { AuthoringPermission } from '../src/authoring/permissions';
 import type { Document } from '../src/authoring/types';
 import { renderPlanForPresentation } from '../src/authoring/presentationPlan';
 import { createVisual } from '../src/authoring/seed';

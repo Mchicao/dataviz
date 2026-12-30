@@ -238,51 +238,114 @@ priv struct Cost {
     depth: u64
 }
 
+priv struct CostFrame {
+    name: str
+    owner: str
+    visits: u64
+    depth: u64
+    pending: Vec<std.json.Value>
+}
+
 priv struct ContextCheck {
     measures: std.BTreeMap<str, Measured>
     fields: std.BTreeMap<(str, str), bool>
     costs: std.BTreeMap<str, Option<Cost>>
 }
 
-priv fn ContextCheck.cost(mut check: ContextCheck, name: str, mut visiting: Vec<str>) -> Option<Cost> {
-    if visiting.contains(name) || visiting.len() >= MAX_CONTEXT_DEPTH { return .None }
-    if check.costs.get_cloned(name) is .Some(known) { return known }
-    visiting.push(name.clone())
-    let cost = check.measured(name, mut visiting)
-    let _ = try visiting.pop()
-    check.costs.insert(name.clone(), cost)
-    cost
+priv fn ContextCheck.fail_frames(mut check: ContextCheck, mut stack: Vec<CostFrame>) -> Option<Cost> {
+    while (try stack.pop()) is .Ok(frame) { check.costs.insert(frame.name.clone(), .None) }
+    .None
 }
 
-priv fn ContextCheck.measured(mut check: ContextCheck, name: str, mut visiting: Vec<str>) -> Option<Cost> {
-    let .Some(root) = check.measures.get_cloned(name) else { return .None }
-    let visits: u64 = 0
-    let depth: u64 = 1
-    let pending: Vec<std.json.Value> = [root.body.clone()]
-    while (try pending.pop()) is .Ok(node) {
-        visits += 1
+priv fn ContextCheck.cost(mut check: ContextCheck, root_name: str) -> Option<Cost> {
+    if check.costs.get_cloned(root_name) is .Some(known) { return known }
+    let .Some(root) = check.measures.get_cloned(root_name) else {
+        check.costs.insert(root_name.clone(), .None)
+        return .None
+    }
+    let stack: Vec<CostFrame> = [CostFrame {
+        name: root_name.clone(),
+        owner: root.owner.clone(),
+        visits: 0,
+        depth: 1,
+        pending: [root.body.clone()],
+    }]
+    let active = std.BTreeMap.new<str, bool>()
+    active.insert(root_name.clone(), true)
+    loop {
+        let top = stack.len() - 1
+        let next_node: Option<std.json.Value> = match (try stack[top].pending.pop()) {
+            .Ok(found) => .Some(found),
+            .Err(_) => .None,
+        }
+        let .Some(node) = next_node else {
+            let .Ok(done) = try stack.pop() else { return .None }
+            let _ = active.remove(done.name)
+            let result: Option<Cost> = .Some(Cost { visits: done.visits, depth: done.depth })
+            check.costs.insert(done.name.clone(), result)
+            if stack.is_empty() { return result }
+            let parent = stack.len() - 1
+            stack[parent].visits += done.visits
+            stack[parent].depth = std.num.max(stack[parent].depth, done.depth + 1)
+            if stack[parent].visits > MAX_CONTEXT_VISITS || stack[parent].depth > MAX_CONTEXT_DEPTH {
+                return check.fail_frames(mut stack)
+            }
+            continue
+        }
+        let owner = stack[top].owner.clone()
         let children = items(node, "children")
         let node_name = text(node, "name")
-        let .Some(kind) = field(node, "kind").as_str() else { return .None }
+        let failed = false
+        let callee_name: Option<str> = .None
+        let callee_measured: Option<Measured> = .None
+        let added: Option<Cost> = .None
+        let .Some(kind) = field(node, "kind").as_str() else { return check.fail_frames(mut stack) }
         match kind {
-            "opaque" => return .None,
+            "opaque" => failed = true,
             "field_ref" => {
                 let named = text(node, "entity")
-                let entity = if named.is_empty() { root.owner.clone() } else { named }
-                if !check.fields.contains((entity, node_name)) { return .None }
+                let entity = if named.is_empty() { owner.clone() } else { named }
+                if !check.fields.contains((entity, node_name.clone())) { failed = true }
             }
-            "modify" => if !check.modifies(node, node_name, children) { return .None },
+            "modify" => if !check.modifies(node, node_name.clone(), children.clone()) { failed = true },
             "measure_ref" => {
-                let .Some(inner) = check.cost(node_name, mut visiting) else { return .None }
-                visits += inner.visits
-                depth = std.num.max(depth, inner.depth + 1)
+                if check.costs.get_cloned(node_name) is .Some(known) {
+                    if known is .Some(inner) {
+                        added = .Some(inner)
+                    } else {
+                        failed = true
+                    }
+                } else if active.contains(node_name) {
+                    failed = true
+                } else if check.measures.get_cloned(node_name) is .Some(found) {
+                    callee_name = .Some(node_name.clone())
+                    callee_measured = .Some(found.clone())
+                } else {
+                    failed = true
+                }
             }
             _ => {}
         }
-        if visits > MAX_CONTEXT_VISITS || depth > MAX_CONTEXT_DEPTH { return .None }
-        for child in children { pending.push(child.clone()) }
+        stack[top].visits += 1
+        if added is .Some(inner) {
+            stack[top].visits += inner.visits
+            stack[top].depth = std.num.max(stack[top].depth, inner.depth + 1)
+        }
+        if failed || stack[top].visits > MAX_CONTEXT_VISITS || stack[top].depth > MAX_CONTEXT_DEPTH {
+            return check.fail_frames(mut stack)
+        }
+        for child in children { stack[top].pending.push(child.clone()) }
+        if callee_name is .Some(next_name) && callee_measured is .Some(next_measured) {
+            active.insert(next_name.clone(), true)
+            stack.push(CostFrame {
+                name: next_name.clone(),
+                owner: next_measured.owner.clone(),
+                visits: 0,
+                depth: 1,
+                pending: [next_measured.body.clone()],
+            })
+        }
     }
-    .Some(Cost { visits, depth })
 }
 
 priv fn ContextCheck.averages_rows(check: ContextCheck, node: std.json.Value, children: Vec<std.json.Value>) -> bool {
@@ -302,7 +365,7 @@ priv fn ContextCheck.modifies(check: ContextCheck, node: std.json.Value, name: s
     let count = children.len()
     match name {
         "year_to_date" | "replace_filter" | "selected_value" | "multiple_round" | "add_filter" | "reset_filter" | "selected_filter"
-        | "avg_values" | "sum_values" | "min_values" | "max_values" | "filter_values" => count == 2,
+        | "avg_values" | "sum_values" | "min_values" | "max_values" | "filter_values" | "among_values" => count == 2,
         "in_scope" | "all_selected" | "is_filtered" | "is_cross_filtered" | "row_value" | "outer_context" | "descending"
         | "unavailable" => count == 1,
         "table_values" | "total" | "largest" | "smallest" | "mean" | "remove_filter" => count > 0,
@@ -393,8 +456,7 @@ priv fn lowered_measures(model: std.json.Value, culture: Option<str>) -> std.BTr
     }
     for column in typed { check.fields.insert((column.entity.clone(), column.name.clone()), true) }
     for (name, expression) in candidates.entries_cloned() {
-        let visiting: Vec<str> = []
-        if check.cost(name, mut visiting).is_some() { lowered.insert(name.clone(), expression.clone()) }
+        if check.cost(name).is_some() { lowered.insert(name.clone(), expression.clone()) }
     }
     lowered
 }
@@ -410,7 +472,7 @@ pub fn lower_context(semantic_model: std.json.Value, notes: Vec<str>, culture: O
         }
     })
     let resolved = [
-        "measure ${dv.pycompat.repr(name)}: DAX not representable in neutral grammar; preserved as opaque DAX" for name in lowered.keys_cloned()
+        "measure ${dv.pycompat.repr(name)}: its DAX formula could not be converted, so visuals that use it show no data" for name in lowered.keys_cloned()
     ]
     LoweredContext { semantic_model: model, notes: [note.clone() for note in notes if !resolved.contains(note)] }
 }

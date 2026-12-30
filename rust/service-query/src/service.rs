@@ -14,19 +14,20 @@ use chrono::{NaiveDate, Utc};
 use dataviz_service_core::{Principal, ServiceError, ServiceResult, Version};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex, PoisonError},
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock},
     time::Instant,
 };
 
 pub const QUERY_BATCH_LIMIT: usize = 32;
-const MAX_PARSED_MODELS: usize = 4;
 
+#[derive(Clone)]
 pub struct BoundSnapshot {
     pub manifest: Value,
     pub manifest_sha256: String,
     pub dataset_name: String,
 }
+#[derive(Clone)]
 pub struct SnapshotBinding {
     pub runtime_revision: String,
     pub checksum: Option<String>,
@@ -38,6 +39,37 @@ pub struct SnapshotBinding {
 pub struct VersionState {
     pub revision: Option<String>,
     pub readable: bool,
+}
+pub struct LoadedVersion {
+    pub row: Value,
+    model: OnceLock<ServiceResult<Arc<SemanticModel>>>,
+}
+impl LoadedVersion {
+    pub fn new(row: Value) -> Self {
+        Self {
+            row,
+            model: OnceLock::new(),
+        }
+    }
+    async fn semantic(
+        self: &Arc<Self>,
+        p: Option<&Principal>,
+    ) -> ServiceResult<Arc<SemanticModel>> {
+        let model = match self.model.get() {
+            Some(known) => known.clone()?,
+            None => {
+                let held = self.clone();
+                blocking(move || {
+                    held.model
+                        .get_or_init(|| parse_model(&held.row).map(Arc::new))
+                        .clone()
+                })
+                .await?
+            }
+        };
+        check_model_access(&model, p)?;
+        Ok(model)
+    }
 }
 #[async_trait]
 pub trait QueryReads: Send + Sync {
@@ -53,18 +85,20 @@ pub trait QueryReads: Send + Sync {
         tenant_id: &str,
         version_id: &str,
         known_revision: Option<&str>,
-    ) -> ServiceResult<Arc<Value>>;
+    ) -> ServiceResult<Arc<LoadedVersion>>;
     async fn snapshot_query_metadata(
         &self,
         tenant_id: &str,
         version_id: &str,
         datasource: &str,
+        known_revision: Option<&str>,
     ) -> ServiceResult<Option<SnapshotBinding>>;
     async fn snapshot_query_metadata_batch(
         &self,
         tenant_id: &str,
         version_id: &str,
         datasources: &[String],
+        known_revision: Option<&str>,
     ) -> ServiceResult<Vec<ServiceResult<Option<SnapshotBinding>>>>;
     async fn query_dataset(
         &self,
@@ -279,13 +313,11 @@ fn metadata(tenant: &str, owner: &str, found: SnapshotBinding) -> ServiceResult<
         dataset_name,
     })
 }
-type ParsedModel = (Arc<Value>, Arc<SemanticModel>);
 pub struct QueryService {
     reads: Arc<dyn QueryReads>,
     storage: Option<DatasetSnapshotStorage>,
     pub(crate) duck: Arc<DuckDBQueryExecutor>,
     max_query_rows: usize,
-    models: Mutex<VecDeque<ParsedModel>>,
 }
 struct Request<'a> {
     service: &'a QueryService,
@@ -294,7 +326,7 @@ struct Request<'a> {
     tenant: &'a str,
     version: &'a str,
     principal: Option<&'a Principal>,
-    row: Arc<Value>,
+    version_row: &'a Value,
     model: Arc<SemanticModel>,
     roles: BTreeSet<String>,
     snapshots: BTreeMap<String, PreparedSnapshot>,
@@ -317,34 +349,7 @@ impl QueryService {
             storage,
             duck,
             max_query_rows,
-            models: Mutex::default(),
         })
-    }
-    async fn semantic(
-        &self,
-        row: &Arc<Value>,
-        p: Option<&Principal>,
-    ) -> ServiceResult<Arc<SemanticModel>> {
-        let models = || self.models.lock().unwrap_or_else(PoisonError::into_inner);
-        let known = models()
-            .iter()
-            .find(|(source, _)| Arc::ptr_eq(source, row))
-            .map(|(_, model)| model.clone());
-        let model = match known {
-            Some(model) => model,
-            None => {
-                let source = row.clone();
-                let model = blocking(move || parse_model(&source).map(Arc::new)).await?;
-                let mut models = models();
-                if models.len() >= MAX_PARSED_MODELS {
-                    models.pop_front();
-                }
-                models.push_back((row.clone(), model.clone()));
-                model
-            }
-        };
-        check_model_access(&model, p)?;
-        Ok(model)
     }
     pub async fn get_query_semantic_model(
         &self,
@@ -360,12 +365,12 @@ impl QueryService {
         if !state.readable {
             return Err(refused());
         }
-        let row = self
+        let loaded = self
             .reads
             .query_version_row(tenant, version, state.revision.as_deref())
             .await?;
-        let m = self.semantic(&row, Some(p)).await?;
-        Ok((!row["semantic_model"].is_null()).then_some(m))
+        let m = loaded.semantic(Some(p)).await?;
+        Ok((!loaded.row["semantic_model"].is_null()).then_some(m))
     }
     async fn query_rls_roles(
         &self,
@@ -429,11 +434,11 @@ impl QueryService {
                 }
                 None => None,
             };
-            let row = self
+            let loaded = self
                 .reads
                 .query_version_row(tenant, version, known.as_deref())
                 .await?;
-            let revision = row["runtime_revision"]
+            let revision = loaded.row["runtime_revision"]
                 .as_str()
                 .ok_or_else(invalid)?
                 .to_owned();
@@ -442,7 +447,7 @@ impl QueryService {
             {
                 return Err(changed("Dashboard materialization is no longer current."));
             }
-            let source = self.semantic(&row, p).await?;
+            let source = loaded.semantic(p).await?;
             let roles = self.query_rls_roles(tenant, version, &source, p).await?;
             let model = if source.rls_intents.is_empty() {
                 source.clone()
@@ -457,7 +462,7 @@ impl QueryService {
                 tenant,
                 version,
                 principal: p,
-                row,
+                version_row: &loaded.row,
                 model,
                 roles,
                 snapshots: BTreeMap::new(),
@@ -515,7 +520,12 @@ impl Request<'_> {
         let found = self
             .service
             .reads
-            .snapshot_query_metadata(self.tenant, self.version, owner)
+            .snapshot_query_metadata(
+                self.tenant,
+                self.version,
+                owner,
+                self.version_row["runtime_revision"].as_str(),
+            )
             .await?;
         self.keep_snapshot(owner, found)
     }
@@ -525,7 +535,7 @@ impl Request<'_> {
         found: Option<SnapshotBinding>,
     ) -> ServiceResult<PreparedSnapshot> {
         let found = found.ok_or_else(revision_changed)?;
-        verify_binding(&self.row, &found)?;
+        verify_binding(self.version_row, &found)?;
         let data = metadata(self.tenant, owner, found)?;
         self.snapshots.insert(owner.into(), data.clone());
         Ok(data)
@@ -541,7 +551,12 @@ impl Request<'_> {
             let found = self
                 .service
                 .reads
-                .snapshot_query_metadata_batch(self.tenant, self.version, &missing)
+                .snapshot_query_metadata_batch(
+                    self.tenant,
+                    self.version,
+                    &missing,
+                    self.version_row["runtime_revision"].as_str(),
+                )
                 .await?;
             if found.len() != missing.len() {
                 return Err(invalid());
@@ -560,7 +575,7 @@ impl Request<'_> {
     }
     async fn execute(&mut self, mut q: QuerySpec) -> ServiceResult<Dataset> {
         let asked = q.clone();
-        let hidden = q.project_sort_keys();
+        let hidden = q.project_sort_keys(&self.model);
         self.needs_role = false;
         let result = self
             .run(q)
@@ -586,6 +601,7 @@ impl Request<'_> {
         let service = self.service;
         q.validate()?;
         q.expand_relative_dates(&self.model, self.anchor)?;
+        relationships::ignore_one_way_filters(&self.model, &mut q);
         let model = self.model.clone();
         let candidate = q.clone();
         let plan = blocking(move || relationships::plan(&model, candidate)).await?;
@@ -599,17 +615,18 @@ impl Request<'_> {
                 "Dataset '{owner}' exceeds the max_query_rows cap ({max})."
             ))
         };
-        let data = if !self.row["dataset_binding_sha256"].is_null() {
+        let data = if !self.version_row["dataset_binding_sha256"].is_null() {
             let storage = service
                 .storage
                 .as_ref()
                 .ok_or_else(|| material("Relationships require immutable snapshot bindings."))?;
             let snapshots = self.snapshots(&plan.owners).await?;
             let first = snapshots.first().ok_or_else(invalid)?.clone();
-            let single = snapshots.len() == 1 && !plan.context;
+            let is_plain = !plan.context && plan.along.is_none();
+            let single = snapshots.len() == 1 && is_plain;
             let shadow =
                 single && relationships::references_shadow(&q, &self.model, &first.manifest);
-            let lookup = (snapshots.len() > 1 && !plan.context && plan.blends.is_empty())
+            let lookup = (snapshots.len() > 1 && is_plain && plan.blends.is_empty())
                 .then(|| (plan.clone(), snapshots.clone()));
             let work = Work {
                 tenant: self.tenant.into(),
@@ -654,7 +671,7 @@ impl Request<'_> {
                 other => return other,
             }
         } else {
-            if plan.owners.len() > 1 || plan.context {
+            if plan.owners.len() > 1 || plan.context || plan.along.is_some() {
                 return Err(material(
                     "Relationships require immutable snapshot bindings.",
                 ));
@@ -666,7 +683,7 @@ impl Request<'_> {
                     .reads
                     .query_dataset(self.tenant, self.version, &owner, max)
                     .await?;
-                verify_version(&self.row, &row)?;
+                verify_version(self.version_row, &row)?;
                 match row["status"].as_str() {
                     Some("missing") => return Err(missing()),
                     Some("oversized") => return Err(oversized()),

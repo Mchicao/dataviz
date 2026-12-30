@@ -36,6 +36,8 @@ fn model(policies: Value) -> Value {
             link("Stores", "region_id", "Region"),
             link("Online", "product_id", "Product")],
         "metrics":[metric("Online Sales", "Online"), metric("Store Sales", "Stores"),
+            {"name":"Every Product","entity":"Online","expression":{"kind":"modify","name":"remove_filter",
+                "children":[measure("Online Sales"), field("Product", "name")]}},
             {"name":"Total Sales","entity":"Online","expression":{"kind":"modify","name":"total",
                 "children":[measure("Online Sales"), measure("Store Sales")]}}],
         "rls_intents":policies
@@ -86,15 +88,6 @@ async fn run(
     measures: Vec<(&str, Value)>,
     rest: Value,
 ) -> dataviz_service_core::ServiceResult<Value> {
-    let root = tempfile::tempdir().unwrap();
-    let store = storage(&root);
-    let mut snapshots = Vec::new();
-    for data in sources() {
-        let name = data.name.clone();
-        snapshots.push(store.prepare("tenant", &name, data, None).await.unwrap());
-    }
-    let reads = Arc::new(Reads::new(snapshots, model(policies), false));
-    let service = QueryService::new(reads, Some(store), engine(&root, 50), 100).unwrap();
     let select: Vec<Value> = group
         .iter()
         .map(|key| ("key", key.clone()))
@@ -106,6 +99,23 @@ async fn run(
     for (name, value) in rest.as_object().unwrap() {
         raw[name.as_str()] = value.clone();
     }
+    answer(model(policies), sources(), raw).await
+}
+
+async fn answer(
+    model: Value,
+    sources: Vec<Dataset>,
+    raw: Value,
+) -> dataviz_service_core::ServiceResult<Value> {
+    let root = tempfile::tempdir().unwrap();
+    let store = storage(&root);
+    let mut snapshots = Vec::new();
+    for data in sources {
+        let name = data.name.clone();
+        snapshots.push(store.prepare("tenant", &name, data, None).await.unwrap());
+    }
+    let reads = Arc::new(Reads::new(snapshots, model, false));
+    let service = QueryService::new(reads, Some(store), engine(&root, 50), 100).unwrap();
     let result = service
         .execute_query("tenant", "v1", query(raw), Some(&principal("u")), None)
         .await?;
@@ -153,6 +163,299 @@ async fn filters_apply_to_the_facts_they_reach() {
             {"key":"East","online":null,"stores":40}, {"key":"North","online":5,"stores":100},
             {"key":"South","online":null,"stores":50}, {"key":null,"online":null,"stores":21}])
     );
+}
+
+#[tokio::test]
+async fn a_fact_without_the_group_table_repeats_its_measure() {
+    let product = || Some(field("Product", "name"));
+    let required = |expression: Value| json!({"filters":[{"op":"is_not_null","expression":expression,"values":[]}]});
+    let online = required(measure("Online Sales"));
+    assert_eq!(
+        run(json!([]), product(), both(), online.clone())
+            .await
+            .unwrap(),
+        json!([{"key":"A","online":22,"stores":211}, {"key":"B","online":5,"stores":211}])
+    );
+    let policy = json!([{"entity":"Region","roles":["owners"],
+        "expression":binary("eq", json!({"kind":"field_ref","name":"area"}), text("EU"))}]);
+    assert_eq!(
+        run(policy, product(), both(), online).await.unwrap(),
+        json!([{"key":"A","online":17,"stores":150}, {"key":"B","online":5,"stores":150}])
+    );
+    let counted = json!({"kind":"agg","name":"count","children":[field("Stores", "amount")]});
+    for rest in [
+        json!({}),
+        required(measure("Store Sales")),
+        required(counted),
+        required(measure("Every Product")),
+    ] {
+        let refused = run(json!([]), product(), both(), rest).await.unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("needs one active many-to-one path from 'Stores'")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_table_without_relationships_groups_a_measure() {
+    let pick = field("Pick", "id");
+    let near = json!({"kind":"modify","name":"among_values","children":[
+        field("Online", "region_id"), pick]});
+    let ask = |policies: Value, groups: Vec<Value>, omit: bool| {
+        let mut model = model(policies);
+        let entities = model["entities"].as_array_mut().unwrap();
+        entities.push(json!({"name":"Pick","fields":[{"name":"id"}]}));
+        let mut tables = sources();
+        let rows = json!([{"id":1}, {"id":2}, {"id":3}, {"id":9}]);
+        let picks = json!({"name":"Pick","columns":["id"],"rows":rows});
+        tables.push(decode_dataset(&picks, "Pick").unwrap());
+        let amount = json!({"kind":"modify","name":"replace_filter","children":[measure("Online Sales"), near]});
+        let mut select: Vec<Value> = groups
+            .iter()
+            .map(|key| json!({"alias":key["entity"],"expression":key}))
+            .collect();
+        select.push(json!({"alias":"online","expression":amount}));
+        let filters = json!([{"op":"in","expression":pick,"values":[1, 2, 9]}]);
+        answer(
+            model,
+            tables,
+            json!({"from_datasource":"Online","select":select,"group_by":groups,
+                "filters":filters,"omit_blank_rows":omit}),
+        )
+    };
+    let picked = json!([{"Pick":1,"online":15}, {"Pick":2,"online":7}]);
+    assert_eq!(
+        ask(json!([]), vec![pick.clone()], true).await.unwrap(),
+        picked
+    );
+    let policy = json!([{"entity":"Region","roles":["owners"],
+        "expression":binary("eq", json!({"kind":"field_ref","name":"name"}), text("North"))}]);
+    assert_eq!(
+        ask(policy, vec![pick.clone()], true).await.unwrap(),
+        json!([{"Pick":1,"online":15}])
+    );
+    let both = vec![field("Product", "name"), pick.clone()];
+    assert_eq!(
+        ask(json!([]), both, true).await.unwrap(),
+        json!([{"Product":"A","Pick":1,"online":10}, {"Product":"A","Pick":2,"online":7},
+            {"Product":"B","Pick":1,"online":5}])
+    );
+    assert_eq!(
+        ask(json!([]), vec![pick.clone()], false).await.unwrap(),
+        json!([{"Pick":1,"online":15}, {"Pick":2,"online":7}, {"Pick":9,"online":null}])
+    );
+}
+
+async fn by_district(
+    policies: Value,
+    measures: Vec<(&str, Value)>,
+    filters: Value,
+) -> dataviz_service_core::ServiceResult<Value> {
+    let link = |from: &str, key: &str, to: &str| json!({"from_entity":from,"to_entity":to,"from_fields":[key],"to_fields":["id"],"cardinality":"many_to_one","cross_filter":"single"});
+    let sales = json!({"name":"Sales","entity":"Sales","expression":aggregate("sum", field("Sales", "amount"))});
+    let density = json!({"name":"Per Area","entity":"Sales","expression":
+        binary("div", measure("Sales"), aggregate("sum", field("Store", "size")))});
+    let model = json!({
+        "entities":[
+            {"name":"Sales","fields":[{"name":"store_id"},{"name":"month"},{"name":"amount"}]},
+            {"name":"Store","fields":[{"name":"id"},{"name":"district_id"},{"name":"type"},{"name":"size"}]},
+            {"name":"District","fields":[{"name":"id"},{"name":"name"}]}],
+        "relationships":[link("Sales", "store_id", "Store"), link("Store", "district_id", "District")],
+        "metrics":[sales, density],
+        "rls_intents":policies
+    });
+    let tables = [
+        (
+            "Sales",
+            json!(["store_id", "month", "amount"]),
+            json!([{"store_id":1,"month":1,"amount":60}, {"store_id":1,"month":2,"amount":40},
+                {"store_id":2,"month":1,"amount":50}, {"store_id":4,"month":1,"amount":30}]),
+        ),
+        (
+            "Store",
+            json!(["id", "district_id", "type", "size"]),
+            json!([{"id":1,"district_id":1,"type":"Same","size":10}, {"id":2,"district_id":1,"type":"New","size":5},
+                {"id":3,"district_id":1,"type":"Same","size":10}, {"id":4,"district_id":2,"type":"Same","size":6}]),
+        ),
+        (
+            "District",
+            json!(["id", "name"]),
+            json!([{"id":1,"name":"North"}, {"id":2,"name":"South"}, {"id":3,"name":"Empty"}]),
+        ),
+    ]
+    .map(|(name, columns, rows)| {
+        decode_dataset(&json!({"name":name,"columns":columns,"rows":rows}), name).unwrap()
+    });
+    let key = field("District", "name");
+    let select: Vec<Value> = [("key", key.clone())]
+        .into_iter()
+        .chain(measures)
+        .map(|(alias, expression)| json!({"alias":alias,"expression":expression}))
+        .collect();
+    let raw = json!({"from_datasource":"Sales","select":select,"group_by":[key],"filters":filters});
+    answer(model, tables.into(), raw).await
+}
+
+#[tokio::test]
+async fn a_measure_sums_a_lookup_that_has_its_own_lookup() {
+    let measures = || {
+        vec![
+            ("sales", measure("Sales")),
+            ("density", measure("Per Area")),
+        ]
+    };
+    assert_eq!(
+        by_district(json!([]), measures(), json!([])).await.unwrap(),
+        json!([{"key":"North","sales":150,"density":6.0}, {"key":"South","sales":30,"density":5.0}])
+    );
+    let same = json!([filter("eq", field("Store", "type"), json!("Same"))]);
+    assert_eq!(
+        by_district(json!([]), measures(), same).await.unwrap(),
+        json!([{"key":"North","sales":100,"density":5.0}, {"key":"South","sales":30,"density":5.0}])
+    );
+    let month = json!([filter("eq", field("Sales", "month"), json!(2))]);
+    assert_eq!(
+        by_district(json!([]), measures(), month).await.unwrap(),
+        json!([{"key":"North","sales":40,"density":1.6}])
+    );
+    let policy = json!([{"entity":"Store","roles":["owners"],
+        "expression":binary("eq", json!({"kind":"field_ref","name":"type"}), text("New"))}]);
+    assert_eq!(
+        by_district(policy, measures(), json!([])).await.unwrap(),
+        json!([{"key":"North","sales":50,"density":10.0}])
+    );
+}
+
+#[tokio::test]
+async fn a_filter_by_a_measure_counts_every_lookup_row_once() {
+    let sales = || vec![("sales", measure("Sales"))];
+    for limit in [24, 25] {
+        let area = aggregate("sum", field("Store", "size"));
+        let filters = json!([filter("gt", area, json!(limit))]);
+        let expected = if limit == 24 {
+            json!([{"key":"North","sales":150}])
+        } else {
+            json!([])
+        };
+        assert_eq!(
+            by_district(json!([]), sales(), filters).await.unwrap(),
+            expected
+        );
+    }
+}
+
+fn axis_metric(name: &str, table: &str) -> Value {
+    let reached = binary(
+        "le",
+        field(table, "region_id"),
+        aggregate("max", field("Axis", "level")),
+    );
+    json!({"kind":"modify","name":"replace_filter","children":[measure(name), reached]})
+}
+
+async fn by_axis(policies: Value, rest: Value) -> dataviz_service_core::ServiceResult<Value> {
+    let mut model = model(policies);
+    let entities = model["entities"].as_array_mut().unwrap();
+    entities.push(json!({"name":"Axis","fields":[{"name":"name"},{"name":"level"}]}));
+    let mut tables = sources();
+    let rows =
+        json!([{"name":"one","level":1}, {"name":"two","level":2}, {"name":"none","level":0}]);
+    let axis = json!({"name":"Axis","columns":["name","level"],"rows":rows});
+    tables.push(decode_dataset(&axis, "Axis").unwrap());
+    let key = field("Axis", "name");
+    let mut raw = json!({"from_datasource":"Online","group_by":[key],
+        "select":[{"alias":"key","expression":key}]});
+    for (name, value) in rest.as_object().unwrap() {
+        raw[name.as_str()] = value.clone();
+    }
+    let measures = raw["measures"].take();
+    raw.as_object_mut().unwrap().remove("measures");
+    let select = raw["select"].as_array_mut().unwrap();
+    for (alias, expression) in measures.as_object().into_iter().flatten() {
+        select.push(json!({"alias":alias,"expression":expression}));
+    }
+    answer(model, tables, raw).await
+}
+
+#[tokio::test]
+async fn a_measure_reads_the_value_of_a_disconnected_axis() {
+    let online = || axis_metric("Online Sales", "Online");
+    let one = json!({"measures":{"level":aggregate("max", field("Axis", "level")),
+        "online":online(),"whole":measure("Online Sales")}});
+    assert_eq!(
+        by_axis(json!([]), one.clone()).await.unwrap(),
+        json!([{"key":"none","level":0,"online":null,"whole":27},
+            {"key":"one","level":1,"online":15,"whole":27},
+            {"key":"two","level":2,"online":22,"whole":27}])
+    );
+    let only = |entity: &str, name: &str, value: &str| {
+        json!([{"entity":entity,"roles":["owners"],
+        "expression":binary("eq", json!({"kind":"field_ref","name":name}), text(value))}])
+    };
+    assert_eq!(
+        by_axis(only("Axis", "name", "two"), one.clone())
+            .await
+            .unwrap(),
+        json!([{"key":"two","level":2,"online":22,"whole":27}])
+    );
+    assert_eq!(
+        by_axis(only("Region", "name", "South"), one).await.unwrap(),
+        json!([{"key":"none","level":0,"online":null,"whole":7},
+            {"key":"one","level":1,"online":null,"whole":7},
+            {"key":"two","level":2,"online":7,"whole":7}])
+    );
+    let refused = by_axis(json!([]), json!({})).await.unwrap_err();
+    assert!(refused.message.contains("needs a measure"));
+}
+
+#[tokio::test]
+async fn a_disconnected_axis_chooses_between_measures_of_several_facts() {
+    let chosen = json!({"kind":"modify","name":"selected_value","children":[
+        field("Axis", "name"), {"kind":"literal","value":null}]});
+    let choice = json!({"kind":"conditional","children":[
+        binary("eq", chosen, text("one")), measure("Online Sales"), measure("Store Sales")]});
+    let rest = |filters: Value| {
+        json!({"facts":["Online","Stores"],"filters":filters,
+            "measures":{"chosen":choice,"stores":axis_metric("Store Sales", "Stores")}})
+    };
+    assert_eq!(
+        by_axis(json!([]), rest(json!([]))).await.unwrap(),
+        json!([{"key":"none","chosen":211,"stores":null},{"key":"one","chosen":27,"stores":100},
+            {"key":"two","chosen":211,"stores":150}])
+    );
+    let one = filter("eq", field("Axis", "name"), json!("one"));
+    assert_eq!(
+        by_axis(json!([]), rest(json!([one]))).await.unwrap(),
+        json!([{"key":"one","chosen":27,"stores":100}])
+    );
+}
+
+#[tokio::test]
+async fn the_combinations_of_disconnected_tables_are_bounded() {
+    let names = ["Fact", "Left", "Right"];
+    let entities: Vec<_> = names
+        .iter()
+        .map(|name| json!({"name":name,"fields":[{"name":"id"}]}))
+        .collect();
+    let tables = names
+        .iter()
+        .map(|name| {
+            let count = if *name == "Fact" { 1 } else { 400 };
+            let rows: Vec<_> = (0..count).map(|id| json!({"id":id})).collect();
+            decode_dataset(&json!({"name":name,"columns":["id"],"rows":rows}), name).unwrap()
+        })
+        .collect();
+    let groups = [field("Left", "id"), field("Right", "id")];
+    let raw = json!({"from_datasource":"Fact","group_by":groups,"limit":5,"select":[
+        {"alias":"left","expression":groups[0]},{"alias":"right","expression":groups[1]},
+        {"alias":"rows","expression":aggregate("sum", field("Fact", "id"))}]});
+    let refused = answer(json!({"entities":entities}), tables, raw)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "QUERY_INPUT_TOO_LARGE");
+    assert!(refused.message.contains("combinations of groups"));
 }
 
 #[tokio::test]
@@ -313,6 +616,123 @@ async fn facts_that_cannot_be_merged_say_why() {
     }
 }
 
+async fn bridged(
+    policies: Value,
+    group: &str,
+    plan: Value,
+    filters: Value,
+    extra: [Value; 2],
+) -> dataviz_service_core::ServiceResult<Value> {
+    let link = |from: &str, key: &str, to: &str, cross_filter: &str| {
+        json!({"from_entity":from,"to_entity":to,
+        "from_fields":[key],"to_fields":["id"],"cardinality":"many_to_one","cross_filter":cross_filter})
+    };
+    let model = json!({
+        "entities":[
+            {"name":"Sales","fields":[{"name":"date_id"},{"name":"amount"}]},
+            {"name":"Budget","fields":[{"name":"month_id"},{"name":"goal"}]},
+            {"name":"Date","fields":[{"name":"id"},{"name":"month_id"},{"name":"year"},{"name":"day"}]},
+            {"name":"Month","fields":[{"name":"id"}]}],
+        "relationships":[
+            link("Sales", "date_id", "Date", "single"),
+            link("Budget", "month_id", "Month", "single"),
+            link("Date", "month_id", "Month", "both")],
+        "rls_intents":policies
+    });
+    let [month, date] = extra;
+    let mut budget =
+        json!([{"month_id":1,"goal":100}, {"month_id":2,"goal":50}, {"month_id":3,"goal":40}]);
+    budget
+        .as_array_mut()
+        .unwrap()
+        .extend(month.as_array().unwrap().clone());
+    let mut dates = json!([
+        {"id":1,"month_id":1,"year":2024,"day":"Mon"}, {"id":2,"month_id":1,"year":2024,"day":"Tue"},
+        {"id":3,"month_id":2,"year":2024,"day":"Mon"}, {"id":4,"month_id":3,"year":2025,"day":"Mon"}]);
+    dates
+        .as_array_mut()
+        .unwrap()
+        .extend(date.as_array().unwrap().clone());
+    let sources = [
+        (
+            "Sales",
+            json!(["date_id", "amount"]),
+            json!([{"date_id":1,"amount":10}, {"date_id":2,"amount":5}, {"date_id":3,"amount":7}]),
+        ),
+        ("Budget", json!(["month_id", "goal"]), budget),
+        ("Date", json!(["id", "month_id", "year", "day"]), dates),
+        (
+            "Month",
+            json!(["id"]),
+            json!([{"id":1}, {"id":2}, {"id":3}]),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, columns, rows)| {
+        decode_dataset(&json!({"name":name,"columns":columns,"rows":rows}), name).unwrap()
+    })
+    .collect();
+    let key = field("Date", group);
+    answer(
+        model,
+        sources,
+        json!({"from_datasource":"Sales","facts":["Sales","Budget"],"group_by":[key],"filters":filters,
+            "select":[{"alias":"key","expression":key},{"alias":"plan","expression":plan},
+                {"alias":"sales","expression":aggregate("sum", field("Sales", "amount"))}]}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_shared_table_carries_the_groups_of_a_two_way_table() {
+    let goal = || aggregate("sum", field("Budget", "goal"));
+    let none = || [json!([]), json!([])];
+    let years = json!([{"key":2024,"plan":150,"sales":22},{"key":2025,"plan":40,"sales":null}]);
+    let ask =
+        |group: &'static str, filters: Value| bridged(json!([]), group, goal(), filters, none());
+    assert_eq!(ask("year", json!([])).await.unwrap(), years);
+    assert_eq!(
+        ask("day", json!([])).await.unwrap(),
+        json!([{"key":"Mon","plan":190,"sales":17},{"key":"Tue","plan":100,"sales":5}])
+    );
+    let january = json!([{"op":"in","expression":field("Date", "id"),"values":[1, 2]}]);
+    assert_eq!(
+        ask("year", january).await.unwrap(),
+        json!([{"key":2024,"plan":100,"sales":15}])
+    );
+    let policies = json!([{"entity":"Date","roles":["owners"],
+        "expression":binary("eq", json!({"kind":"field_ref","name":"day"}), text("Tue"))}]);
+    assert_eq!(
+        bridged(policies, "year", goal(), json!([]), none())
+            .await
+            .unwrap(),
+        json!([{"key":2024,"plan":100,"sales":5}])
+    );
+    let month = json!([{"month_id":9,"goal":1000}]);
+    let date = json!([{"id":5,"month_id":8,"year":2026,"day":"Wed"}]);
+    let ask = |extra: [Value; 2]| bridged(json!([]), "year", goal(), json!([]), extra);
+    assert_eq!(ask([month.clone(), json!([])]).await.unwrap(), years);
+    assert_eq!(ask([json!([]), date.clone()]).await.unwrap(), years);
+    let error = ask([month, date]).await.unwrap_err();
+    assert_eq!(error.code, "RUNTIME_MATERIALIZATION_ERROR");
+    assert!(
+        error
+            .message
+            .contains("Rows without a key in the shared table")
+    );
+    let every = json!({"kind":"modify","name":"remove_filter",
+        "children":[goal(), field("Month", "id")]});
+    let error = bridged(json!([]), "year", every, json!([]), none())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "UNSUPPORTED_QUERY");
+    assert!(
+        error.message.contains("changes filters"),
+        "{}",
+        error.message
+    );
+}
+
 #[tokio::test]
 async fn decimal_keys_meet_whole_keys() {
     let root = tempfile::tempdir().unwrap();
@@ -351,4 +771,25 @@ async fn decimal_keys_meet_whole_keys() {
         result.encode().unwrap()["rows"],
         json!([{"key":"North","goal":10},{"key":"South","goal":20},{"key":null,"goal":40}])
     );
+}
+
+#[tokio::test]
+async fn disconnected_combinations_are_bounded_across_facts() {
+    let mut model = model(json!([]));
+    model["entities"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"Axis","fields":[{"name":"id"}]}));
+    let mut tables = sources();
+    let rows: Vec<_> = (0..20001).map(|id| json!({"id":id})).collect();
+    tables.push(
+        decode_dataset(&json!({"name":"Axis","columns":["id"],"rows":rows}), "Axis").unwrap(),
+    );
+    let groups = [field("Region", "id"), field("Axis", "id")];
+    let raw = json!({"from_datasource":"Online","facts":["Online","Stores"],"group_by":groups,"limit":5,"select":[
+        {"alias":"region","expression":groups[0]},{"alias":"axis","expression":groups[1]},
+        {"alias":"online","expression":measure("Online Sales")},{"alias":"stores","expression":measure("Store Sales")}]});
+    let refused = answer(model, tables, raw).await.unwrap_err();
+    assert_eq!(refused.code, "QUERY_INPUT_TOO_LARGE");
+    assert!(refused.message.contains("combinations of groups"));
 }

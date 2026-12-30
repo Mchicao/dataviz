@@ -51,6 +51,11 @@ priv fn memory_visuals() needs { Report, std.Log, std.sys.Clock } fails { dv.ser
     options.parameters.insert("label", j("'Orders'"))
     provide { dv.service_query.VisualQueryRunner.Memory(empty, held("fact", FACT)?, no_parameters(), limits(2)), dv.service_query.ForecastRunner.Unavailable } {
         expect_value("a card shows one value", try dv.service_query.materialize_runtime_results(plan_of("{'visuals':[$card]}")?, empty, .None, options), "{'schema_version':'2.0.0','visuals':{'total':{'measure:total':611,'parameter:label':'Orders'}},'forecast_models':{}}")
+        let amount = col("amount")
+        let domain = "{'from_datasource':'fact','select':[{'expression':$amount}],'group_by':[$amount],'sort_by':[{'expression':$amount}],'limit':2,'offset':0,'filters':[{'expression':${col("owner")},'op':'eq','values':['u']}]}"
+        let slicer = "'kind':'slicer','data_roles':{'filter_target':'field:amount'},'query':$domain"
+        let controls = plan_of("{'visuals':[{'name':'bounds','slicer_style':'range',$slicer},{'name':'choices',$slicer}]}")?
+        expect_value("slicer bounds and list windows keep page filters", try dv.service_query.materialize_runtime_results(controls, empty, .None, options), "{'schema_version':'2.0.0','visuals':{'bounds':{'field:amount':[2,5],'slicer_mode':'range'},'choices':{'field:amount':[2,3]}},'forecast_models':{},'row_limited':['choices']}")
         let unbound = plan_of("{'visuals':[{'name':'bar','kind':'bar','data_roles':{'x_axis':'field:k'},'query':null}]}")?
         expect_value("a visual without a query", try dv.service_query.materialize_runtime_results(unbound, empty, .None, dv.service_query.MaterializationOptions.new()), "{'schema_version':'2.0.0','visuals':{'bar':{'status':'data_unavailable','reason':'query_unavailable'}},'forecast_models':{}}")
         let mixed = plan_of("{'visuals':[$broken,$bars]}")?
@@ -90,26 +95,8 @@ priv fn published_visuals(root: str) needs { Report, std.Log, dv.service_query.O
     }
 }
 
-priv fn artifacts() needs { Report, dv.service_query.ObjectBackend, std.sys.Clock, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
-    let p = person("u")
-    let r = dv.service_query.ArtifactRef { resource: dv.service_query.ResourceRef { tenant_id: "tenant", organization_id: "org", project_id: .Some("p"), version_id: .Some("v1") }, name: "data" }
-    let kept = dv.service_query.put_artifact(p, r, std.bytes.of_str("abc"))?
-    expect("artifact key and size", kept.object_key == "tenant/org/p/v1/data" && kept.size_bytes == 3)
-    expect_error("artifacts are immutable", try dv.service_query.put_artifact(p, r, std.bytes.of_str("def")), 409, "ARTIFACT_IMMUTABLE", "")
-    expect_error("artifacts cannot be deleted", try dv.service_query.delete_artifact(p, r), 409, "ARTIFACT_IMMUTABLE", "")
-    expect("artifact bytes", std.text.from_utf8_lossy(dv.service_query.get_artifact(p, r)?) == "abc")
-    expect("artifact list", dv.service_query.list_artifacts(p, r.resource)?.len() == 1)
-    expect("latest artifact", dv.service_query.latest_artifact(p, r)? is .Some(found) && found.name == "data")
-    let foreign = r.clone()
-    foreign.resource.tenant_id = "other"
-    expect_error("another tenant's artifact", try dv.service_query.get_artifact(p, foreign), 403, "ACCESS_DENIED", "")
-    foreign.name = "../escape"
-    expect("artifact names cannot leave their folder", (try foreign.object_key()).is_err())
-}
-
 pub fn visual_checks(root: str) needs { Report, std.Log, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
     guard("date_part_keys", try date_part_keys())
     guard("memory_visuals", try memory_visuals())
     guard("published_visuals", try published_visuals(root))
-    guard("artifacts", try artifacts())
 }

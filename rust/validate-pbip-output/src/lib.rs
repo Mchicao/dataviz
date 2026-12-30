@@ -12,9 +12,22 @@ pub const MAX_NODES: usize = 200_000;
 pub const MAX_DEPTH: usize = 32;
 pub const MAX_ITEMS: usize = 8_192;
 pub const MAX_PATH_BYTES: usize = 16_384;
+const DECORATIVE_VISUALS: [&str; 5] = [
+    "actionButton",
+    "bookmarkNavigator",
+    "pageNavigator",
+    "shape",
+    "textbox",
+];
+const MAX_LISTED_RESIDUALS: usize = 50;
 
-static RE_DQ_STRING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""(?:[^"]|"")*""#).unwrap());
-static RE_BRACKET_ANY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\]]+\]").unwrap());
+static RE_LITERAL_OR_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""(?:[^"]|"")*"|'(?:[^']|'')*'|\[[^\]]+\]"#).unwrap());
+static RE_TEXT_PROPERTY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][A-Za-z]*:(?:\s|$)").unwrap());
+static RE_BARE_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^(?:table|column|measure|partition|hierarchy|level)\s+[^\s='"]+"#).unwrap()
+});
 static RE_RESIDUAL_SIMPLE: LazyLock<[Regex; 6]> = LazyLock::new(|| {
     [
         Regex::new(r"(?i)\bELSEIF\b").unwrap(),
@@ -29,7 +42,7 @@ static RE_RESIDUAL_TABLE_CALC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:RUNNING_\w*|WINDOW_\w*|LOOKUP|INDEX|FIRST|LAST)\s*\(").unwrap()
 });
 static RE_TMDL_OBJ: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?m)^\s*(?:column|measure)\s+(?:'([^']+)'|"([^"]+)"|([^\s=]+))"#).unwrap()
+    Regex::new(r#"(?m)^\s*(?:column|measure)\s+(?:'((?:[^']|'')+)'|"([^"]+)"|([^\s=]+))"#).unwrap()
 });
 
 struct ParseState {
@@ -299,17 +312,18 @@ fn is_json_truthy(value: &Value) -> bool {
 }
 
 pub fn contains_tableau_residual_syntax(expression: &str) -> bool {
-    let without_strings = RE_DQ_STRING.replace_all(expression, r#""""#);
-    let without_identifiers = RE_BRACKET_ANY.replace_all(&without_strings, "[]");
-    if RE_RESIDUAL_SIMPLE
-        .iter()
-        .any(|re| re.is_match(&without_identifiers))
-    {
+    let code = RE_LITERAL_OR_NAME.replace_all(expression, "[]");
+    if RE_RESIDUAL_SIMPLE.iter().any(|re| re.is_match(&code)) {
         return true;
     }
     RE_RESIDUAL_TABLE_CALC
-        .find_iter(&without_identifiers)
-        .any(|m| !without_identifiers[..m.start()].ends_with('.'))
+        .find_iter(&code)
+        .any(|m| !code[..m.start()].ends_with('.'))
+}
+
+fn is_residual_line(line: &str) -> bool {
+    !RE_TEXT_PROPERTY.is_match(line)
+        && contains_tableau_residual_syntax(&RE_BARE_DECLARATION.replace(line, ""))
 }
 
 #[derive(Clone)]
@@ -364,13 +378,98 @@ struct ExpectedPage {
     normalized: String,
 }
 
+fn strip_tmdl_comments_line(raw_line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = raw_line.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+
+    while i < len {
+        if *in_block_comment {
+            if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+                out.push(' ');
+                seg_start = i;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_dq {
+            if bytes[i] == b'"' {
+                if i + 1 < len && bytes[i + 1] == b'"' {
+                    i += 2;
+                } else {
+                    in_dq = false;
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_sq {
+            if bytes[i] == b'\'' {
+                if i + 1 < len && bytes[i + 1] == b'\'' {
+                    i += 2;
+                } else {
+                    in_sq = false;
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'[' {
+            i += 1;
+            while i < len {
+                i += 1;
+                if bytes[i - 1] == b']' {
+                    if bytes.get(i) != Some(&b']') {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+        } else if bytes[i] == b'"' {
+            in_dq = true;
+            i += 1;
+        } else if bytes[i] == b'\'' {
+            in_sq = true;
+            i += 1;
+        } else if matches!(bytes.get(i..i + 2), Some(b"//" | b"--")) {
+            out.push_str(&raw_line[seg_start..i]);
+            seg_start = len;
+            break;
+        } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            out.push_str(&raw_line[seg_start..i]);
+            out.push(' ');
+            *in_block_comment = true;
+            i += 2;
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if !*in_block_comment && seg_start < len {
+        out.push_str(&raw_line[seg_start..]);
+    }
+    py_trim(&out).to_owned()
+}
+
 fn check_tmdl_residual_syntax_impl(
     tables_dir_exists: bool,
     tmdl_files: &[TmdlFile],
-) -> Vec<String> {
+) -> (Vec<String>, usize) {
     let mut residuals = Vec::new();
+    let mut total_count = 0usize;
     if !tables_dir_exists {
-        return residuals;
+        return (residuals, total_count);
     }
     let mut sorted_files: Vec<&TmdlFile> = tmdl_files.iter().collect();
     sorted_files.sort_by(|a, b| a.filename.cmp(&b.filename));
@@ -382,41 +481,153 @@ fn check_tmdl_residual_syntax_impl(
         let mut in_block_comment = false;
         for (idx, raw_line) in normalized.split_terminator('\n').enumerate() {
             let line_number = idx + 1;
-            let mut line = py_trim(raw_line);
-            if in_block_comment {
-                let Some((_, after)) = line.split_once("*/") else {
-                    continue;
-                };
-                line = py_trim(after);
-                in_block_comment = false;
-            }
-            if line.is_empty() || line.starts_with("///") || line.starts_with("//") {
-                continue;
-            }
-            if let Some((before, after)) = line.split_once("/*") {
-                line = py_trim(before);
-                if !after.contains("*/") {
-                    in_block_comment = true;
+            let line = strip_tmdl_comments_line(raw_line, &mut in_block_comment);
+            if is_residual_line(&line) {
+                total_count += 1;
+                if residuals.len() < MAX_LISTED_RESIDUALS {
+                    residuals.push(format!("{}:{line_number}", file.filename));
                 }
-            }
-            if let Some((before_sl, _)) = line.split_once("//") {
-                line = py_trim(before_sl);
-            }
-            if !line.is_empty() && contains_tableau_residual_syntax(line) {
-                residuals.push(format!("{}:{line_number}", file.filename));
             }
         }
     }
-    residuals
+    (residuals, total_count)
+}
+
+fn parse_tmdl_table_name(normalized: &str) -> Option<String> {
+    let header = normalized
+        .split('\n')
+        .map(py_trim)
+        .find(|line| !line.is_empty() && !line.starts_with("//"))?;
+    let after = header.strip_prefix("table")?;
+    let first_ch = after.chars().next()?;
+    if !is_py_whitespace(first_ch) {
+        return None;
+    }
+    let rest = py_trim(after);
+    if rest.is_empty() {
+        return None;
+    }
+    let unquoted = if rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2 {
+        rest[1..rest.len() - 1].replace("''", "'")
+    } else if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
+        rest[1..rest.len() - 1].to_owned()
+    } else {
+        rest.to_owned()
+    };
+    let cleaned = py_trim(&unquoted);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_owned())
+    }
+}
+
+fn field_target(field: &Value) -> Option<(&str, &str)> {
+    let mut node = field;
+    loop {
+        if let Some(reference) = node.get("Measure").or_else(|| node.get("Column")) {
+            let entity = reference
+                .pointer("/Expression/SourceRef/Entity")?
+                .as_str()?;
+            let property = reference.get("Property")?.as_str()?;
+            return (!entity.trim().is_empty() && !property.trim().is_empty())
+                .then_some((entity, property));
+        }
+        if let Some(level) = node.get("HierarchyLevel") {
+            let name = level.get("Level")?.as_str()?;
+            let source = level.pointer("/Expression/Hierarchy/Expression")?;
+            if name.trim().is_empty() {
+                return None;
+            }
+            if let Some(variation) = source.get("PropertyVariationSource") {
+                let entity = variation
+                    .pointer("/Expression/SourceRef/Entity")?
+                    .as_str()?;
+                let property = variation.get("Property")?.as_str()?;
+                return (!entity.trim().is_empty() && !property.trim().is_empty())
+                    .then_some((entity, property));
+            }
+            if let Some(entity) = source.pointer("/SourceRef/Entity").and_then(Value::as_str) {
+                return (!entity.trim().is_empty()).then_some((entity, name));
+            }
+            node = source;
+            continue;
+        }
+        node = if let Some(expression) = node.get("Expression") {
+            expression
+        } else {
+            node.as_object()
+                .filter(|obj| obj.len() == 1)?
+                .values()
+                .next()?
+        };
+    }
+}
+
+fn missing_references(
+    node: &Value,
+    sources: &Value,
+    valid_objects: &HashSet<String>,
+    missing: &mut HashSet<String>,
+) {
+    if let Value::Array(items) = node {
+        for item in items {
+            missing_references(item, sources, valid_objects, missing);
+        }
+    }
+    let Value::Object(members) = node else {
+        return;
+    };
+    let sources = members.get("From").unwrap_or(sources);
+    for (key, child) in members {
+        if matches!(key.as_str(), "Column" | "Measure")
+            && let Some(target) = reference_key(child, sources)
+            && !valid_objects.contains(&target)
+        {
+            missing.insert(target);
+        }
+        missing_references(child, sources, valid_objects, missing);
+    }
+}
+
+fn reference_key(reference: &Value, sources: &Value) -> Option<String> {
+    let source = reference.pointer("/Expression/SourceRef")?;
+    let property = dataviz_pycompat::py_lower(reference.get("Property")?.as_str()?);
+    if source.get("Schema").is_some() {
+        return None;
+    }
+    let entity = source.get("Entity").or_else(|| {
+        let alias = source.get("Source")?;
+        sources
+            .as_array()?
+            .iter()
+            .find(|item| item.get("Name") == Some(alias))?
+            .get("Entity")
+    })?;
+    Some(format!("{}.{property}", entity.as_str()?))
+}
+
+fn missing_outside_projections(document: &Value, valid_objects: &HashSet<String>) -> usize {
+    let mut missing = HashSet::new();
+    let sort = document.pointer("/visual/query/sortDefinition");
+    let settings = document["visual"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| *key != "query")
+        .map(|(_, value)| value);
+    for part in settings.chain(sort).chain(document.get("filterConfig")) {
+        missing_references(part, &Value::Null, valid_objects, &mut missing);
+    }
+    missing.len()
 }
 
 fn check_semantic_bindings_impl(
     tables_dir_exists: bool,
     tmdl_files: &[TmdlFile],
-    pages_dir_exists: bool,
     pages: &[PageSnapshot],
     expected_empty_pages: Option<&[String]>,
-) -> Result<(Vec<String>, Vec<String>), &'static str> {
+) -> (Vec<String>, Vec<String>, bool) {
     let mut valid_objects: HashSet<String> = HashSet::new();
     if tables_dir_exists {
         for file in tmdl_files {
@@ -424,21 +635,18 @@ fn check_semantic_bindings_impl(
                 continue;
             }
             let normalized = file.content.replace("\r\n", "\n").replace('\r', "\n");
-            let first_line = py_trim(normalized.split('\n').next().unwrap_or(""));
-            if !first_line.starts_with("table ") {
+            let Some(table_name) = parse_tmdl_table_name(&normalized) else {
                 continue;
-            }
-            let table_name = py_trim(&first_line.replace("table ", ""))
-                .trim_matches('\'')
-                .trim_matches('"')
-                .to_owned();
+            };
             for caps in RE_TMDL_OBJ.captures_iter(&normalized) {
-                let raw_obj = caps
-                    .get(1)
-                    .or_else(|| caps.get(2))
-                    .or_else(|| caps.get(3))
-                    .map_or("", |m| m.as_str());
-                let obj_name = py_trim(raw_obj);
+                let raw_obj = if let Some(single) = caps.get(1) {
+                    single.as_str().replace("''", "'")
+                } else if let Some(other) = caps.get(2).or_else(|| caps.get(3)) {
+                    other.as_str().to_owned()
+                } else {
+                    continue;
+                };
+                let obj_name = py_trim(&raw_obj);
                 if !obj_name.is_empty() {
                     valid_objects.insert(format!("{table_name}.{obj_name}"));
                     valid_objects.insert(format!(
@@ -450,13 +658,7 @@ fn check_semantic_bindings_impl(
         }
     }
 
-    if valid_objects.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    if !pages_dir_exists {
-        return Err("pages_dir_missing");
-    }
-
+    let has_inventory = !valid_objects.is_empty();
     let expected_empty_set: Option<HashSet<&str>> = expected_empty_pages
         .filter(|items| !items.is_empty())
         .map(|items| items.iter().map(String::as_str).collect());
@@ -484,7 +686,7 @@ fn check_semantic_bindings_impl(
             let visual_type = visual_obj
                 .and_then(|v| v.get("visualType"))
                 .and_then(Value::as_str);
-            if visual_type == Some("textbox") {
+            if visual_type.is_some_and(|kind| DECORATIVE_VISUALS.contains(&kind)) {
                 continue;
             }
             let query_state = visual_obj
@@ -504,7 +706,6 @@ fn check_semantic_bindings_impl(
                         continue;
                     };
                     for proj in projections {
-                        total_projections += 1;
                         let field_obj = proj
                             .as_object()
                             .and_then(|p| p.get("field"))
@@ -514,56 +715,12 @@ fn check_semantic_bindings_impl(
                             invalid_series_count += 1;
                         }
 
-                        let mut entity: Option<&str> = None;
-                        let mut property_name: Option<&str> = None;
-                        if let Some(field) = field_obj {
-                            if let Some(measure_ref) =
-                                field.get("Measure").and_then(Value::as_object)
-                            {
-                                entity = measure_ref
-                                    .get("Expression")
-                                    .and_then(Value::as_object)
-                                    .and_then(|e| e.get("SourceRef"))
-                                    .and_then(Value::as_object)
-                                    .and_then(|s| s.get("Entity"))
-                                    .and_then(Value::as_str);
-                                property_name = measure_ref.get("Property").and_then(Value::as_str);
-                            } else if let Some(agg_ref) =
-                                field.get("Aggregation").and_then(Value::as_object)
-                            {
-                                let col_ref = agg_ref
-                                    .get("Expression")
-                                    .and_then(Value::as_object)
-                                    .and_then(|e| e.get("Column"))
-                                    .and_then(Value::as_object);
-                                entity = col_ref
-                                    .and_then(|c| c.get("Expression"))
-                                    .and_then(Value::as_object)
-                                    .and_then(|e| e.get("SourceRef"))
-                                    .and_then(Value::as_object)
-                                    .and_then(|s| s.get("Entity"))
-                                    .and_then(Value::as_str);
-                                property_name = col_ref
-                                    .and_then(|c| c.get("Property"))
-                                    .and_then(Value::as_str);
-                            } else if let Some(col_ref) =
-                                field.get("Column").and_then(Value::as_object)
-                            {
-                                entity = col_ref
-                                    .get("Expression")
-                                    .and_then(Value::as_object)
-                                    .and_then(|e| e.get("SourceRef"))
-                                    .and_then(Value::as_object)
-                                    .and_then(|s| s.get("Entity"))
-                                    .and_then(Value::as_str);
-                                property_name = col_ref.get("Property").and_then(Value::as_str);
-                            }
-                        }
-
-                        if let (Some(e), Some(p)) = (entity, property_name)
-                            && !e.is_empty()
-                            && !p.is_empty()
-                        {
+                        let Some((e, p)) = proj.get("field").and_then(field_target) else {
+                            broken_count += 1;
+                            continue;
+                        };
+                        total_projections += 1;
+                        if has_inventory {
                             let key = format!("{e}.{}", dataviz_pycompat::py_lower(p));
                             if !valid_objects.contains(&key) {
                                 broken_count += 1;
@@ -573,7 +730,21 @@ fn check_semantic_bindings_impl(
                 }
             }
 
-            if total_projections == 0 && visual_type != Some("textbox") {
+            if has_inventory {
+                broken_count += missing_outside_projections(&vdata, &valid_objects);
+            }
+
+            let has_picture = visual_type == Some("image")
+                && [
+                    ("general", "imageUrl"),
+                    ("image", "imageUrl"),
+                    ("image", "sourceFile"),
+                ]
+                .iter()
+                .any(|(object, property)| {
+                    !vdata["visual"]["objects"][object][0]["properties"][property].is_null()
+                });
+            if total_projections == 0 && !has_picture {
                 let is_expected_empty = expected_empty_set.as_ref().is_some_and(|set| {
                     !page.display_name.is_empty()
                         && set.contains(page.normalized_display_name.as_str())
@@ -602,7 +773,7 @@ fn check_semantic_bindings_impl(
         errors.push(format!("ROL_INVALIDO_SERIES_{invalid_series_count}"));
     }
 
-    Ok((errors, paginas_esperadas_vacias))
+    (errors, paginas_esperadas_vacias, has_inventory)
 }
 
 #[derive(Default)]
@@ -816,14 +987,14 @@ fn validar_proyecto_impl(input: &ProjectInput) -> Result<Value, &'static str> {
         res.errores.push("SIN_TABLAS_SEMANTIC".to_owned());
     }
 
-    let dax_residuals = check_tmdl_residual_syntax_impl(
+    let (dax_residuals, dax_residual_total) = check_tmdl_residual_syntax_impl(
         input.semantic_model.tables_dir_exists,
         &input.semantic_model.tmdl_files,
     );
-    if !dax_residuals.is_empty() {
-        res.dax_residuals = dax_residuals.iter().take(50).cloned().collect();
+    if dax_residual_total > 0 {
+        res.dax_residuals = dax_residuals;
         res.errores
-            .push(format!("DAX_TABLEAU_RESIDUAL_{}", dax_residuals.len()));
+            .push(format!("DAX_TABLEAU_RESIDUAL_{dax_residual_total}"));
     }
 
     let mut nombres_hojas: Vec<(&str, &str)> = Vec::new();
@@ -871,13 +1042,20 @@ fn validar_proyecto_impl(input: &ProjectInput) -> Result<Value, &'static str> {
         }
     }
 
-    let (binding_errors, empty_pages_found) = check_semantic_bindings_impl(
+    let (binding_errors, empty_pages_found, has_inventory) = check_semantic_bindings_impl(
         input.semantic_model.tables_dir_exists,
         &input.semantic_model.tmdl_files,
-        true,
         &report.pages,
         input.expected_empty_pages.as_deref(),
-    )?;
+    );
+    if has_tables && !has_inventory {
+        if !input.semantic_model.tables_dir_exists && input.semantic_model.model_bim_exists {
+            res.errores
+                .push("VALIDACION_SEMANTICA_NO_DISPONIBLE_BIM".to_owned());
+        } else {
+            res.errores.push("SIN_INVENTARIO_SEMANTICO".to_owned());
+        }
+    }
     res.paginas_vacias_esperadas = empty_pages_found;
     res.errores.extend(binding_errors);
 
@@ -890,6 +1068,8 @@ fn validar_proyecto_impl(input: &ProjectInput) -> Result<Value, &'static str> {
     } else {
         let has_critical_failure = res.errores.iter().any(|error| {
             error == "SIN_TABLAS_SEMANTIC"
+                || error == "SIN_INVENTARIO_SEMANTICO"
+                || error == "VALIDACION_SEMANTICA_NO_DISPONIBLE_BIM"
                 || error.starts_with("BINDING_ROTO_")
                 || error.starts_with("VISUAL_VACIO_")
                 || error.starts_with("ROL_INVALIDO_SERIES_")
@@ -1253,5 +1433,350 @@ pub fn execute_bytes(input: &[u8]) -> Vec<u8> {
     match serde_json::to_vec(&response) {
         Ok(bytes) if bytes.len() <= MAX_BYTES => bytes,
         _ => rejected_envelope("response_budget_exceeded"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_project(semantic_model: Value, visuals: Vec<Value>) -> Value {
+        let payload = json!({
+            "protocol": PROTOCOL,
+            "op": "validar_proyecto",
+            "project_exists": true,
+            "root_entries": ["a.pbip", "a.Report"],
+            "selected_pbip": Value::Null,
+            "pbip_files": [],
+            "report_candidates": [{
+                "key": "a.Report",
+                "is_pbip_ref": false,
+                "is_dir": true,
+                "pages_path": "r/pages",
+                "pages_dir_exists": true,
+                "pages_json_exists": true,
+                "pages": [{
+                    "folder": "p1",
+                    "page_json_exists": true,
+                    "display_name": "Home",
+                    "normalized_display_name": "home",
+                    "visuals_dir_exists": true,
+                    "visuals": visuals,
+                }],
+            }],
+            "semantic_model": semantic_model,
+            "expected_pages": Value::Null,
+            "expected_empty_pages": Value::Null,
+        });
+        let raw = execute_bytes(&serde_json::to_vec(&payload).unwrap());
+        let resp: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(resp["status"], "ok");
+        resp["resultado"].clone()
+    }
+
+    fn visual_entry(content: Value) -> Value {
+        json!({
+            "folder": "v1",
+            "is_dir": true,
+            "visual_json_exists": true,
+            "readable": true,
+            "content": content.to_string(),
+        })
+    }
+
+    fn sales_table() -> Value {
+        json!({
+            "found": true, "tables_dir_exists": true, "tables_entries": ["Sales.tmdl"],
+            "tmdl_files": [{"filename": "Sales.tmdl", "readable": true, "content": "table Sales\n\tcolumn Amount\n\tmeasure Total = 1\n"}],
+            "model_bim_exists": false,
+        })
+    }
+
+    #[test]
+    fn pictures_are_not_blank_visuals() {
+        let picture = |objects: Value| {
+            visual_entry(json!({"visual": {"visualType": "image", "objects": objects}}))
+        };
+        for objects in [
+            json!({"general": [{"properties": {"imageUrl": {"expr": {}}}}]}),
+            json!({"image": [{"properties": {"sourceFile": {"image": {}}}}]}),
+        ] {
+            let result = run_project(sales_table(), vec![picture(objects)]);
+            assert_eq!(result["errores"], json!([]));
+        }
+        let shape = visual_entry(json!({"visual": {"visualType": "shape", "objects": {}}}));
+        assert_eq!(
+            run_project(sales_table(), vec![shape])["errores"],
+            json!([])
+        );
+        let result = run_project(sales_table(), vec![picture(json!({}))]);
+        assert_eq!(result["errores"], json!(["VISUAL_VACIO_1"]));
+    }
+
+    #[test]
+    fn projections_require_resolved_targets() {
+        let semantic = sales_table();
+        let card = |projection: Value| {
+            visual_entry(
+                json!({"visual": {"visualType":"card", "query":{"queryState":{"Y":{"projections":[projection]}}}}}),
+            )
+        };
+        for invalid in [
+            json!({}),
+            json!({"field":{"Measure":{"Property":"Total"}}}),
+            json!({"field":{"Column":{"Expression":{"SourceRef":{"Entity":"Sales"}}}}}),
+        ] {
+            let result = run_project(semantic.clone(), vec![card(invalid)]);
+            assert_eq!(result["exito"], false);
+            assert_eq!(
+                result["errores"],
+                json!(["BINDING_ROTO_1", "VISUAL_VACIO_1"])
+            );
+        }
+        let source = json!({"SourceRef":{"Entity":"Sales"}});
+        let col = json!({"Column":{"Expression":source,"Property":"Amount"}});
+        let measure = json!({"Measure":{"Expression":source,"Property":"Total"}});
+        for field in [
+            json!({"Aggregation":{"Function":0,"Expression":col}}),
+            json!({"HierarchyLevel":{"Expression":{"Hierarchy":{"Expression":source,"Hierarchy":"Sales"}},"Level":"Amount"}}),
+            json!({"Expression":measure}),
+            json!({"Expression":col}),
+            measure,
+        ] {
+            assert_eq!(
+                run_project(semantic.clone(), vec![card(json!({"field":field}))])["errores"],
+                json!([])
+            );
+        }
+    }
+
+    #[test]
+    fn references_outside_the_projections_need_a_model_object() {
+        let column = |source: Value, name: &str| json!({"Column": {"Expression": {"SourceRef": source}, "Property": name}});
+        let sales = |name: &str| column(json!({"Entity": "Sales"}), name);
+        let card = |name: &str| {
+            let filtered = column(json!({"Source": "s"}), name);
+            let filter = json!({"From": [{"Name": "s", "Entity": "Sales"}], "Where": [{"Condition": filtered}]});
+            [
+                json!({"visual": {"query": {"sortDefinition": {"sort": [{"field": sales(name)}]}}}}),
+                json!({"visual": {"objects": {"dataPoint": [{"properties": {"fill": {"FillRule": {"Input": sales(name)}}}}]}}}),
+                json!({"filterConfig": {"filters": [{"field": sales(name), "filter": filter}]}}),
+            ]
+        };
+        let errors = |extra: &Value| {
+            let mut document = json!({"visual": {"visualType": "card", "query": {"queryState": {
+                "Y": {"projections": [{"field": sales("Amount")}]}
+            }}}});
+            if let Some(filters) = extra.get("filterConfig") {
+                document["filterConfig"] = filters.clone();
+            }
+            if let Some(objects) = extra.pointer("/visual/objects") {
+                document["visual"]["objects"] = objects.clone();
+            }
+            if let Some(sort) = extra.pointer("/visual/query/sortDefinition") {
+                document["visual"]["query"]["sortDefinition"] = sort.clone();
+            }
+            run_project(sales_table(), vec![visual_entry(document)])["errores"].clone()
+        };
+        for extra in card("Gone") {
+            assert_eq!(errors(&extra), json!(["BINDING_ROTO_1"]));
+        }
+        for extra in card("AMOUNT") {
+            assert_eq!(errors(&extra), json!([]));
+        }
+        let unknown = json!([{"field": column(json!({"Source": "x"}), "Gone")}, {"field": column(json!({"Entity": "Sales", "Schema": "extension"}), "Gone")}]);
+        assert_eq!(
+            errors(&json!({"filterConfig": {"filters": unknown}})),
+            json!([])
+        );
+    }
+
+    #[test]
+    fn dax_line_comments_do_not_hide_code_or_turn_prose_into_tableau_syntax() {
+        for (raw, residual) in [
+            ("  -- End color by region", false),
+            ("VAR x = 1 -- just in CASE", false),
+            ("IF [a] THEN 1 -- end", true),
+            ("[a--b] THEN 1", true),
+            ("\"--\" & ELSEIF", true),
+        ] {
+            let code = strip_tmdl_comments_line(raw, &mut false);
+            assert_eq!(is_residual_line(&code), residual, "{raw}");
+        }
+    }
+
+    #[test]
+    fn names_with_tableau_words_are_not_residual_syntax() {
+        for line in [
+            "column 'End'",
+            "column End",
+            "sourceColumn: End",
+            "measure 'Case Exclude 1 (copy)' = SUM(Sales[Amount])",
+            "table '_Parameter_Choose Fixed Dims (copy)'",
+            "partition Case = calculated",
+            "measure Pick = SELECTEDVALUE('_Parameter_Choose Fixed Dims (copy)'[Value], 2)",
+            "VAR x = 'It''s the END'[Then]",
+        ] {
+            assert!(!is_residual_line(line), "{line}");
+        }
+        for line in [
+            "measure Case = IF [a] THEN 1",
+            "measure 'Case' = {FIXED [a] : SUM([b])}",
+            "'Sales'[a] THEN 'Sales'[b]",
+            "column End = ELSEIF",
+            "END",
+            "CASE: x",
+        ] {
+            assert!(is_residual_line(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn empty_or_unparsed_tmdl_inventory_does_not_false_pass_or_skip_visual_checks() {
+        let semantic = json!({
+            "found": true,
+            "tables_dir_exists": true,
+            "tables_entries": ["Sales.tmdl"],
+            "tmdl_files": [{"filename": "Sales.tmdl", "readable": false, "content": ""}],
+            "model_bim_exists": false,
+        });
+        let empty_card = visual_entry(json!({
+            "visual": {"visualType": "card", "query": {"queryState": {}}}
+        }));
+        let bad_series = visual_entry(json!({
+            "visual": {
+                "visualType": "lineChart",
+                "query": {
+                    "queryState": {
+                        "Series": {
+                            "projections": [{
+                                "field": {
+                                    "Measure": {
+                                        "Expression": {"SourceRef": {"Entity": "Sales"}},
+                                        "Property": "Total"
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }));
+        let result = run_project(semantic, vec![empty_card, bad_series]);
+        assert_eq!(result["exito"], false);
+        assert_eq!(
+            result["errores"],
+            json!([
+                "SIN_INVENTARIO_SEMANTICO",
+                "VISUAL_VACIO_1",
+                "ROL_INVALIDO_SERIES_1"
+            ])
+        );
+    }
+
+    #[test]
+    fn bim_fallback_distinguishes_unavailable_semantic_validation_from_success() {
+        let semantic = json!({
+            "found": true,
+            "tables_dir_exists": false,
+            "tables_entries": [],
+            "tmdl_files": [],
+            "model_bim_exists": true,
+        });
+        let empty_card = visual_entry(json!({
+            "visual": {"visualType": "card", "query": {"queryState": {}}}
+        }));
+        let result = run_project(semantic, vec![empty_card]);
+        assert_eq!(result["exito"], false);
+        assert_eq!(
+            result["errores"],
+            json!(["VALIDACION_SEMANTICA_NO_DISPONIBLE_BIM", "VISUAL_VACIO_1"])
+        );
+    }
+
+    #[test]
+    fn comments_inside_quotes_and_inline_block_comment_suffixes_preserve_code() {
+        let tmdl = concat!(
+            "table Sales\n",
+            "\tcolumn Amount\n",
+            "\tmeasure Url = \"https://example.com\" & THEN\n",
+            "\tmeasure FakeBlock = \"/* not a comment\" & ELSEIF\n",
+            "\tmeasure Inline = /* note */ THEN\n",
+            "\tmeasure LineBeforeBlock = 1 // /* not block\n",
+            "\tmeasure AfterLine = THEN\n",
+            "\tmeasure Clean = /* THEN */ SUM(Sales[Amount]) // END\n",
+        );
+        let semantic = json!({
+            "found": true,
+            "tables_dir_exists": true,
+            "tables_entries": ["Sales.tmdl"],
+            "tmdl_files": [{"filename": "Sales.tmdl", "readable": true, "content": tmdl}],
+            "model_bim_exists": false,
+        });
+        let valid_chart = visual_entry(json!({
+            "visual": {
+                "visualType": "barChart",
+                "query": {
+                    "queryState": {
+                        "Y": {
+                            "projections": [{
+                                "field": {
+                                    "Column": {
+                                        "Expression": {"SourceRef": {"Entity": "Sales"}},
+                                        "Property": "Amount"
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }));
+        let result = run_project(semantic, vec![valid_chart]);
+        assert_eq!(result["exito"], false);
+        assert_eq!(
+            result["dax_residuals"],
+            json!([
+                "Sales.tmdl:3",
+                "Sales.tmdl:4",
+                "Sales.tmdl:5",
+                "Sales.tmdl:7"
+            ])
+        );
+        assert_eq!(result["errores"], json!(["DAX_TABLEAU_RESIDUAL_4"]));
+    }
+
+    #[test]
+    fn leading_blank_lines_and_table_prefix_in_name_are_preserved() {
+        let tmdl = "\n/// doc comment\ntable 'Stable data'\n\tcolumn 'Customer''s Amount'\n";
+        let semantic = json!({
+            "found": true,
+            "tables_dir_exists": true,
+            "tables_entries": ["Stable.tmdl"],
+            "tmdl_files": [{"filename": "Stable.tmdl", "readable": true, "content": tmdl}],
+            "model_bim_exists": false,
+        });
+        let chart = visual_entry(json!({
+            "visual": {
+                "visualType": "barChart",
+                "query": {
+                    "queryState": {
+                        "Y": {
+                            "projections": [{
+                                "field": {
+                                    "Column": {
+                                        "Expression": {"SourceRef": {"Entity": "Stable data"}},
+                                        "Property": "Customer's Amount"
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }));
+        let result = run_project(semantic, vec![chart]);
+        assert_eq!(result["exito"], true);
+        assert_eq!(result["errores"], json!([]));
     }
 }

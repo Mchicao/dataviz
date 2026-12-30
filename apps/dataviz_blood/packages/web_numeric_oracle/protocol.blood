@@ -2,41 +2,13 @@ namespace dv.web_numeric_oracle
 
 priv const PROTOCOL: str = "dataviz.web_numeric_oracle.v1"
 priv const MAX_REQUEST_BYTES: u64 = 33554432
+priv const MAX_JSON_DEPTH: u64 = 127
+priv const MAX_JSON_NODES: u64 = 16000000
+priv const MAX_NUMBER_LEN: u64 = 4400
 
-priv fn normalized_json(v: std.json.Value) -> std.json.Value fails { Rejected } {
-    match v {
-        .Number(n) => {
-            if n.text != "-0" && (v.as_i64().is_some() || v.as_u64().is_some()) { return v.clone() }
-            let .Some(x) = number(v) else { fail reject("invalid_json") }
-            if !x.is_finite() { fail reject("invalid_json") }
-            float(x)
-        }
-        .Object { keys, values } => {
-            let unique = std.BTreeMap.new<str, u64>()
-            let names = std.buf.new<str>()
-            let vals: Vec<std.json.Value> = []
-            for i in 0..keys.len() {
-                let key = keys.get(i)
-                let value = normalized_json(values.get(i))?
-                if unique.get_cloned(key) is .Some(at) {
-                    vals[at] = move value
-                } else {
-                    unique.insert(key.clone(), vals.len())
-                    names.push(key.clone())
-                    vals.push(move value)
-                }
-            }
-            let items = std.buf.new<std.json.Value>()
-            for item in move vals { items.push(move item) }
-            .Object { keys: names, values: items }
-        }
-        .List(items) => {
-            let out = std.buf.new<std.json.Value>()
-            for i in 0..items.len() { out.push(normalized_json(items.get(i))?) }
-            .List(out)
-        }
-        _ => v.clone(),
-    }
+priv fn parse_error(reason: str) -> str {
+    if reason == "integer_out_of_range" || reason == "json_duplicate_key" { return reason.clone() }
+    "invalid_json"
 }
 
 priv fn check_range(v: std.json.Value) fails { Rejected } {
@@ -55,9 +27,20 @@ priv fn required(v: std.json.Value, key: str, reason: str) -> view std.json.Valu
 
 priv fn process(input: [u8]) -> std.json.Value fails { Rejected } {
     if input.len() > MAX_REQUEST_BYTES { fail reject("request_too_large") }
-    let raw = std.json.decode_value_bytes(input, 127) catch { std.json.Bad { .. } => fail reject("invalid_json") }
-    if dv.json.has_lone_surrogate(input) { fail reject("invalid_json") }
-    let request = normalized_json(raw)?
+    let limits = dv.json.Limits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_REQUEST_BYTES,
+        max_number_len: MAX_NUMBER_LEN,
+    }
+    let policy = dv.json.Policy {
+        big_int: .Reject("integer_out_of_range"),
+        negative_zero: .Integer,
+        non_finite: "invalid_json",
+    }
+    let request = dv.json.parse_with(input, limits, policy) catch {
+        dv.json.ParseError { reason } => fail reject(parse_error(reason))
+    }
     if !request.is_object() { fail reject("invalid_request") }
     if (field(request, "protocol").as_str() ?? "") != PROTOCOL { fail reject("protocol_mismatch") }
     check_range(request)?

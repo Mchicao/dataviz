@@ -13,7 +13,7 @@ use dataviz_service_migration::{
     CheckpointWriter, JobCompletion, JobFailure, JobHandler, VersionJobCompletion,
     VersionMaterialization, WorkerSettings,
     dataset::{Datasets, MaterializedDataset},
-    dispatch::{JOB_TYPE_POWER_BI_IMPORT, JOB_TYPE_TABLEAU_IMPORT},
+    dispatch::{JOB_TYPE_POWER_BI_IMPORT, JOB_TYPE_TABLEAU_TO_PBIP},
     ports::{
         LocalQueryExecutor, LocalSnapshot, LookupPlan, QueryRows, RuntimeFailure,
         RuntimeResultsMaterializer, RuntimeResultsRequest, SnapshotQuery, SnapshotQueryFailure,
@@ -377,10 +377,26 @@ fn unrestricted(version: &VersionJobCompletion) -> bool {
             .is_some_and(Vec::is_empty)
 }
 
+fn schema_marker(project: &Value) -> Value {
+    let notices: Vec<_> = project["approximations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            matches!(
+                item["category"].as_str(),
+                Some("unreadable" | "formula_blank")
+            )
+        })
+        .collect();
+    json!({"status":"schema_only","contains_source_data":false,"reason":"EXTERNAL_DATA_REQUIRED","notices":notices})
+}
+
 fn schema_only_project(
     data: &VersionMaterialization,
+    images: &BTreeMap<String, Vec<u8>>,
     name: &str,
-) -> Result<Vec<(PathBuf, String)>, String> {
+) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let mut datasets = Map::new();
     for entity in data.semantic_model["entities"]
         .as_array()
@@ -405,7 +421,8 @@ fn schema_only_project(
     let request = json!({
         "protocol":pbip_exporter::model::PROTOCOL,"operation":"build_project","origin":"tableau",
         "display_name":name,"model":data.semantic_model,"datasets":datasets,
-        "presentation":data.presentation_ir,"interaction":data.interaction_ir
+        "presentation":dataviz_service_migration::pbip_view::exported(&data.presentation_ir, &data.render_plan),
+        "interaction":data.interaction_ir
     });
     let bytes = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     let result: Value =
@@ -413,19 +430,28 @@ fn schema_only_project(
     let files = result["project"]["files"]
         .as_array()
         .ok_or("Schema-only PBIP export failed")?;
+    let files = files
+        .iter()
+        .map(|file| {
+            Ok((
+                file["relative_path"]
+                    .as_str()
+                    .ok_or("Invalid project path")?,
+                file["content"].as_str().ok_or("Invalid project content")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, &str>>()?;
     let mut out = Vec::new();
-    for file in files {
-        let rel = safe_relative_path(
-            file["relative_path"]
-                .as_str()
-                .ok_or("Invalid project path")?,
-        )?;
+    for (path, content) in &files {
         out.push((
-            Path::new("pbip").join(rel),
-            file["content"]
-                .as_str()
-                .ok_or("Invalid project content")?
-                .to_owned(),
+            Path::new("pbip").join(safe_relative_path(path)?),
+            content.as_bytes().to_vec(),
+        ));
+    }
+    for (path, bytes) in dataviz_service_migration::images::exported(files, images) {
+        out.push((
+            Path::new("pbip").join(safe_relative_path(&path)?),
+            bytes.to_vec(),
         ));
     }
     if !out
@@ -436,7 +462,7 @@ fn schema_only_project(
     }
     out.push((
         PathBuf::from("pbip/schema-only.json"),
-        json!({"status":"schema_only","contains_source_data":false,"reason":"EXTERNAL_DATA_REQUIRED"}).to_string(),
+        schema_marker(&result["project"]).to_string().into_bytes(),
     ));
     Ok(out)
 }
@@ -721,7 +747,7 @@ pub async fn migrate_workbook_pages(
     .map_err(|e| e.message)?;
 
     let job = local_job(if is_tableau {
-        JOB_TYPE_TABLEAU_IMPORT
+        JOB_TYPE_TABLEAU_TO_PBIP
     } else {
         JOB_TYPE_POWER_BI_IMPORT
     });
@@ -814,7 +840,10 @@ pub async fn migrate_workbook_pages(
         fs::write(&dest, data).map_err(|e| format!("Cannot write artifact: {e}"))?;
         written.push(rel.to_string_lossy().into_owned());
     }
-    if schema_only && let Ok(files) = schema_only_project(&version.materialization, default_name) {
+    if schema_only
+        && let Ok(files) =
+            schema_only_project(&version.materialization, &version.images, default_name)
+    {
         for (rel, content) in files {
             let dest = target_dir.join(&rel);
             if let Some(parent) = dest.parent() {
@@ -847,6 +876,13 @@ pub async fn migrate_workbook_pages(
 mod tests {
     use super::*;
 
+    #[test]
+    fn schema_marker_retains_omission_notices() {
+        let note = json!({"category":"unreadable","source":"v","detail":"unsupported calculation"});
+        let marker = schema_marker(&json!({"approximations":[note,{"category":"pbip_entry"}]}));
+        assert_eq!(marker["notices"], json!([note]));
+    }
+
     #[tokio::test]
     async fn dashboard_images_survive_packaged_workbooks_and_layout_only_reports() {
         use zip::{ZipWriter, write::SimpleFileOptions};
@@ -865,7 +901,20 @@ mod tests {
             <zone id="82" type-v2="web" param="https://example.org/" x="0" y="5000" w="5000" h="5000"/>"#,
             1,
         );
-        let layout = json!({"sections":[{"name":"page","visualContainers":[{
+        let behind = |name: &str, transparency: &str| {
+            json!({"objects": {"background": [{"properties": {
+                "transparency": {"expr": {"Literal": {"Value": transparency}}},
+                "image": {"image": {
+                    "scaling": {"expr": {"Literal": {"Value": "'Fill'"}}},
+                    "url": {"expr": {"ResourcePackageItem": {
+                        "PackageName": "RegisteredResources", "PackageType": 1, "ItemName": name
+                    }}}
+                }}
+            }}]}})
+        };
+        let layout = json!({"sections":[{"name":"lost","displayName":"Lost","visualContainers":[],
+            "config":behind("lost.png", "0D")
+        },{"name":"page","config":behind("logo.png", "20D"),"visualContainers":[{
             "x":0,"y":0,"width":80,"height":50,
             "config":{"name":"logo","singleVisual":{"visualType":"image","objects":{
                 "general":[{"properties":{"imageUrl":{"expr":{"ResourcePackageItem":{
@@ -919,7 +968,30 @@ mod tests {
                 .flat_map(|page| page["visuals"].as_array().unwrap())
                 .any(|v| v["intent"] == "image" && v["properties"]["image"] == logo["image"]);
             assert!(matches);
+            if extension == "pbix" {
+                assert_eq!(
+                    presentation["pages"][1]["properties"]["image"],
+                    json!({"alt": "", "fit": "cover", "sha256": digest, "content_type": "image/svg+xml", "opacity": 0.8})
+                );
+                assert_eq!(
+                    presentation["pages"][0]["properties"],
+                    json!({"page_id": "lost"})
+                );
+                let diagnostics = read("migration_diagnostics.json");
+                assert!(diagnostics.as_array().unwrap().iter().any(|item| {
+                    item["message"].as_str().is_some_and(|text| {
+                        text.starts_with("page 'Lost': its background picture is missing")
+                    })
+                }));
+            }
             if extension == "twbx" {
+                assert_eq!(
+                    fs::read(root.join(format!(
+                        "pbip/test.Report/StaticResources/RegisteredResources/{digest}.svg"
+                    )))
+                    .unwrap(),
+                    svg.as_slice()
+                );
                 assert_eq!(logo["image"]["alt"], "Logo");
                 assert!(
                     visuals

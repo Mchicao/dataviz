@@ -10,7 +10,40 @@ priv fn looks_up(lookups: std.json.Value, fact: str, entity: str) -> bool {
     false
 }
 
-pub fn query_facts(read: std.BTreeMap<str, ()>, groups: std.BTreeMap<str, ()>, lookups: std.json.Value) -> Vec<str> fails { Failure } {
+priv fn reaches(links: [std.json.Value], fact: str, table: str) -> bool {
+    if fact == table { return true }
+    for link in links { if looks_up(link, fact, table) { return true } }
+    false
+}
+
+priv fn reaches_all(links: [std.json.Value], fact: str, tables: std.BTreeMap<str, ()>) -> bool {
+    for table in tables.keys_cloned() { if !reaches(links, fact, table) { return false } }
+    true
+}
+
+priv fn without(names: std.BTreeMap<str, ()>, apart: std.BTreeMap<str, ()>) -> std.BTreeMap<str, ()> {
+    name_set([name.clone() for name in names.keys_cloned() if !apart.contains(name)])
+}
+
+priv fn repeats_measures(facts: Vec<str>, read: std.BTreeMap<str, ()>, groups: std.BTreeMap<str, ()>, lookups: std.json.Value, bridged: std.json.Value, related: std.json.Value) -> bool {
+    let near: Vec<std.json.Value> = [lookups.clone(), related.clone()]
+    let shared: Vec<std.json.Value> = [lookups.clone(), related.clone(), bridged.clone()]
+    let held = false
+    for fact in facts {
+        if reaches_all(near, fact, read) { return false }
+        held = held || reaches_all(shared, fact, groups)
+    }
+    held
+}
+
+pub fn needs_a_measure(filters: Vec<std.json.Value>) -> bool {
+    for filter in filters {
+        if text(filter, "op") == "is_not_null" && text(member_copy(filter, "expression"), "kind") is "agg" | "measure_ref" { return true }
+    }
+    false
+}
+
+pub fn query_facts(read: std.BTreeMap<str, ()>, groups: std.BTreeMap<str, ()>, apart: std.BTreeMap<str, ()>, lookups: std.json.Value, bridged: std.json.Value, related: Option<std.json.Value>) -> Vec<str> fails { Failure } {
     let facts: Vec<str> = []
     for entity in read.keys_cloned() {
         let covered = groups.contains(entity)
@@ -19,9 +52,11 @@ pub fn query_facts(read: std.BTreeMap<str, ()>, groups: std.BTreeMap<str, ()>, l
     }
     if facts.len() < 2 { fail failure(NO_SINGLE_ENTITY) }
     if facts.len() > MAX_FACTS { fail failure("visual query reads more than $MAX_FACTS fact tables") }
-    for group in groups.keys_cloned() {
+    let linked = without(groups, apart)
+    for group in linked.keys_cloned() {
         for fact in facts {
-            if fact != group && !looks_up(lookups, fact, group) {
+            if !reaches([lookups.clone(), bridged.clone()], fact, group) {
+                if related is .Some(links) && repeats_measures(facts, without(read, apart), linked, lookups, bridged, links) { return facts }
                 fail failure("grouping by a field of '$group' needs one active many-to-one path from '$fact'")
             }
         }
@@ -57,8 +92,27 @@ priv fn name_set(names: Vec<str>) -> std.BTreeMap<str, ()> {
 
 test "facts are the read tables that no other read table looks up" {
     let lookups = std.json.decode_value_bytes(std.bytes.of_str("{\"A\":[\"D\"],\"B\":[\"D\",\"E\"]}"), 8)?
-    assert query_facts(name_set(["A", "B", "D"]), name_set(["D"]), lookups)? == ["A", "B"]
-    assert (try query_facts(name_set(["A", "D"]), name_set([]), lookups)) is .Err(alone) && alone.message == NO_SINGLE_ENTITY
-    assert (try query_facts(name_set(["A", "B"]), name_set(["E"]), lookups)) is .Err(missing)
+    assert query_facts(name_set(["A", "B", "D"]), name_set(["D"]), name_set(["P"]), lookups, .Null, .None)? == ["A", "B"]
+    assert query_facts(name_set(["A", "B", "P"]), name_set(["P"]), name_set(["P"]), lookups, .Null, .None)? == ["A", "B"]
+    assert (try query_facts(name_set(["A", "D"]), name_set([]), name_set(["P"]), lookups, .Null, .None)) is .Err(alone) && alone.message == NO_SINGLE_ENTITY
+    assert (try query_facts(name_set(["A", "B"]), name_set(["E"]), name_set(["P"]), lookups, .Null, .None)) is .Err(missing)
         && missing.message == "grouping by a field of 'E' needs one active many-to-one path from 'A'"
+    let bridged = std.json.decode_value_bytes(std.bytes.of_str("{\"A\":[\"E\"]}"), 8)?
+    assert query_facts(name_set(["A", "B", "E"]), name_set(["E"]), name_set(["P"]), lookups, bridged, .None)? == ["A", "B"]
+}
+
+test "a fact without the group table repeats its measure when another one is required" {
+    let lookups = std.json.decode_value_bytes(std.bytes.of_str("{\"A\":[\"D\"],\"B\":[\"D\",\"E\"]}"), 8)?
+    let none = std.json.Value.Null
+    assert query_facts(name_set(["A", "B", "D", "E"]), name_set(["D", "E"]), name_set(["P"]), lookups, .Null, .Some(none.clone()))? == ["A", "B"]
+    assert (try query_facts(name_set(["A", "B", "F"]), name_set(["F"]), name_set(["P"]), lookups, .Null, .Some(none))) is .Err(_)
+    let near = std.json.decode_value_bytes(std.bytes.of_str("{\"B\":[\"F\"]}"), 8)?
+    assert query_facts(name_set(["A", "B", "F"]), name_set(["F"]), name_set(["P"]), lookups, .Null, .Some(near.clone()))? == ["A", "B"]
+    assert query_facts(name_set(["A", "B", "F", "P"]), name_set(["F", "P"]), name_set(["P"]), lookups, .Null, .Some(near.clone()))? == ["A", "B"]
+    let single = std.json.decode_value_bytes(std.bytes.of_str("{\"B\":[\"A\",\"F\"]}"), 8)?
+    assert (try query_facts(name_set(["A", "B", "F"]), name_set(["F"]), name_set(["P"]), lookups, .Null, .Some(single))) is .Err(_)
+    let required = std.json.decode_value_bytes(std.bytes.of_str("{\"op\":\"is_not_null\",\"expression\":{\"kind\":\"measure_ref\"}}"), 8)?
+    let column = std.json.decode_value_bytes(std.bytes.of_str("{\"op\":\"is_not_null\",\"expression\":{\"kind\":\"field_ref\"}}"), 8)?
+    assert needs_a_measure([required])
+    assert !needs_a_measure([column])
 }

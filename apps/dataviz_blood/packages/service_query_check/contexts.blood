@@ -1,8 +1,9 @@
 namespace dv.service_query_check
 
-priv const CONTEXT_MODEL: str = "{'entities':[{'name':'Sales','fields':[{'name':'Day'},{'name':'Item'},{'name':'Amount'}]},{'name':'Date','fields':[{'name':'Day','data_type':'date'},{'name':'Month'}]},{'name':'Product','fields':[{'name':'Item'},{'name':'Color'}]}],'relationships':[{'from_entity':'Sales','to_entity':'Date','from_fields':['Day'],'to_fields':['Day']},{'from_entity':'Sales','to_entity':'Product','from_fields':['Item'],'to_fields':['Item']}]}"
+priv const CONTEXT_MODEL: str = "{'entities':[{'name':'Sales','fields':[{'name':'Day'},{'name':'Item'},{'name':'Amount'}]},{'name':'Date','fields':[{'name':'Day','data_type':'date'},{'name':'Month'}]},{'name':'Launch','fields':[{'name':'Day','data_type':'date'},{'name':'Season'}]},{'name':'Product','fields':[{'name':'Item'},{'name':'Color'},{'name':'Launched','data_type':'date'}]}],'relationships':[{'from_entity':'Product','to_entity':'Launch','from_fields':['Launched'],'to_fields':['Day']},{'from_entity':'Sales','to_entity':'Date','from_fields':['Day'],'to_fields':['Day']},{'from_entity':'Sales','to_entity':'Product','from_fields':['Item'],'to_fields':['Item']}]}"
 priv const CONTEXT_SALES: str = "{'columns':['Day','Item','Amount'],'rows':[{'Day':'2023-01-05','Item':1,'Amount':10},{'Day':'2023-01-31','Item':2,'Amount':1},{'Day':'2023-02-05','Item':1,'Amount':20},{'Day':'2023-03-31','Item':2,'Amount':4}],'scalar_encoding_version':1,'scalar_types':{'0':{'Day':'date'},'1':{'Day':'date'},'2':{'Day':'date'},'3':{'Day':'date'}}}"
-priv const CONTEXT_PRODUCT: str = "{'columns':['Item','Color'],'rows':[{'Item':1,'Color':'red'},{'Item':2,'Color':'blue'},{'Item':3,'Color':'blue'}]}"
+priv const CONTEXT_PRODUCT: str = "{'columns':['Item','Color','Launched'],'rows':[{'Item':1,'Color':'red','Launched':'2023-01-01'},{'Item':2,'Color':'blue','Launched':'2023-01-02'},{'Item':3,'Color':'blue','Launched':'2023-01-03'}],'scalar_encoding_version':1,'scalar_types':{'0':{'Launched':'date'},'1':{'Launched':'date'},'2':{'Launched':'date'}}}"
+priv const CONTEXT_LAUNCH: str = "{'columns':['Day','Season'],'rows':[{'Day':'2023-01-01','Season':'a'},{'Day':'2023-01-02','Season':'b'},{'Day':'2023-01-03','Season':'c'}],'scalar_encoding_version':1,'scalar_types':{'0':{'Day':'date'},'1':{'Day':'date'},'2':{'Day':'date'}}}"
 
 priv fn total() -> str { sum("Sales", "Amount") }
 priv fn color() -> str { field("Product", "Color") }
@@ -23,7 +24,7 @@ priv fn calendar() -> str {
 }
 
 priv fn context(root: str, groups: [(str, str)], filters: str, measures: [str]) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
-    let snapshots: Vec<dv.service_query.PreparedSnapshot> = [stored(root, "Sales", CONTEXT_SALES)?, stored(root, "Date", calendar())?, stored(root, "Product", CONTEXT_PRODUCT)?]
+    let snapshots: Vec<dv.service_query.PreparedSnapshot> = [stored(root, "Sales", CONTEXT_SALES)?, stored(root, "Date", calendar())?, stored(root, "Product", CONTEXT_PRODUCT)?, stored(root, "Launch", CONTEXT_LAUNCH)?]
     let select: Vec<str> = []
     let keys: Vec<str> = []
     for group in groups {
@@ -46,9 +47,20 @@ priv fn selected_rows(root: str) needs { Report, dv.service_query.ObjectBackend,
     expect_rows("selected rows keep the other groups", try context(root, [("Color", color()), ("Month", month())], chosen, measures), "[{'Color':'red','Month':'01','chosen':30,'every':30,'others':10,'visual':31,'nothing':35},{'Color':'blue','Month':'01','chosen':1,'every':5,'others':1,'visual':31,'nothing':35},{'Color':'red','Month':'02','chosen':30,'every':30,'others':10,'visual':31,'nothing':35}]")
 }
 
+priv fn ranked_first(key: str) -> str { "{'op':'lte','values':[1],'expression':${modify("rank_desc", "", "", [key.clone(), total()])}}" }
+
 priv fn removed_filters(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
     let every: Vec<str> = [picked("every", modify("remove_filter", "", "", [total()]))]
     expect_rows("a filter every measure removes", try context(root, [], "[{'op':'in','expression':${color()},'values':['blue','red']}]", every), "[{'every':35}]")
+    let top = ranked_first(field("Product", "Item"))
+    let measures: Vec<str> = [picked("total", total()), picked("every", modify("remove_filter", "Product", "", [total()]))]
+    expect_rows("a hidden rank filters the shown groups", try context(root, [("Color", color())], "[$top]", measures), "[{'Color':'red','total':30,'every':35}]")
+    let blue = "{'op':'eq','expression':${color()},'values':['blue']}"
+    expect_rows("a hidden rank follows the other filters", try context(root, [("Color", color())], "[$top,$blue]", [picked("total", total())]), "[{'Color':'blue','total':5}]")
+    let above = "{'op':'gt','expression':${total()},'values':[1]}"
+    for other in [ranked_first(month()), ranked_first(color()), above] {
+        expect("a hidden rank stands alone", (try context(root, [("Color", color())], "[$top,$other]", measures)).is_err())
+    }
 }
 
 priv fn counted_tables(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
@@ -76,6 +88,29 @@ priv fn shifted_periods(root: str) needs { Report, dv.service_query.ObjectBacken
     expect("a shift needs a calendar", (try context(root, [], "[]", [picked("before", other)])).is_err())
 }
 
+priv fn launched_before(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let day = field("Launch", "Day")
+    let season = field("Launch", "Season")
+    let low = func("date_add", [agg("min", day), lit("'days'"), lit("-1")])
+    let high = func("date_add", [agg("max", day), lit("'days'"), lit("0")])
+    let range = bin("and", bin("ge", day, low), bin("lt", day, high))
+    let before: Vec<str> = [picked("before", modify("reset_filter", "Launch", "contiguous", [total(), range]))]
+    expect_rows("a calendar behind another lookup", try context(root, [], "[{'op':'in','expression':$season,'values':['b']}]", before), "[{'before':30}]")
+    expect_rows("a longer period behind another lookup", try context(root, [], "[{'op':'in','expression':$season,'values':['b','c']}]", before), "[{'before':35}]")
+    expect("a gap behind another lookup is refused", (try context(root, [], "[{'op':'in','expression':$season,'values':['a','c']}]", before)).is_err())
+}
+
+priv fn among(column: str, rows: str) -> str { modify("among_values", "", "", [column.clone(), rows.clone()]) }
+
+priv fn matched_values(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let day = field("Date", "Day")
+    let measures: Vec<str> = [
+        picked("same", modify("reset_filter", "", "", [total(), among(field("Sales", "Item"), field("Product", "Item"))])),
+        picked("days", modify("reset_filter", "Date", "", [total(), among(day, day)])),
+    ]
+    expect_rows("rows match the values of the context", try context(root, [("Color", color())], "[{'op':'eq','expression':${month()},'values':['01']}]", measures), "[{'Color':'red','same':30,'days':10},{'Color':'blue','same':5,'days':1}]")
+}
+
 priv fn january(entity: str) -> str {
     modify("reset_filter", "Date", "", [modify("remove_filter", entity, "aside", [total()]), bin("eq", month(), lit("'01'"))])
 }
@@ -86,8 +121,9 @@ priv fn cleared_contexts(root: str) needs { Report, dv.service_query.ObjectBacke
     let measures: Vec<str> = [
         picked("second", modify("replace_filter", "", "", [chosen, bin("eq", item, lit("2"))])),
         picked("first", modify("reset_filter", "", "", [total(), bin("eq", item, lit("1"))])),
+        picked("latest", modify("reset_filter", "", "", [total(), bin("eq", item, agg("max", item))])),
     ]
-    expect_rows("cleared contexts forget the group", try context(root, [("Item", item)], "[{'op':'eq','expression':${month()},'values':['01']}]", measures), "[{'Item':1,'second':2,'first':30},{'Item':2,'second':2,'first':30}]")
+    expect_rows("cleared contexts forget the group", try context(root, [("Item", item)], "[{'op':'eq','expression':${month()},'values':['01']}]", measures), "[{'Item':1,'second':2,'first':30,'latest':30},{'Item':2,'second':2,'first':30,'latest':5}]")
     expect_rows("later filters are kept", try context(root, [], "[]", [picked("kept", january("Product"))]), "[{'kept':11}]")
     expect("a filter aside of its own table is refused", (try context(root, [], "[]", [picked("kept", january("Sales"))])).is_err())
 }
@@ -179,6 +215,8 @@ pub fn context_checks(root: str) needs { Report, dv.service_query.ObjectBackend,
     counted_tables(root)
     removed_filters(root)
     shifted_periods(root)
+    launched_before(root)
+    matched_values(root)
     cleared_contexts(root)
     joined_and_ranked(root)
     tied_ranks(root)

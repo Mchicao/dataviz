@@ -54,9 +54,9 @@ struct StubStore {
 
 #[async_trait]
 impl AuthoringStore for StubStore {
-    async fn get_authoring_state(
+    async fn get_authoring_head(
         &self,
-        _tenant_id: &str,
+        _principal: &Principal,
         _project_id: &str,
     ) -> ServiceResult<Map<String, Value>> {
         let name = self
@@ -67,9 +67,7 @@ impl AuthoringStore for StubStore {
         let mut head = Map::new();
         head.insert("id".to_owned(), json!("v1"));
         head.insert("semantic".to_owned(), json!({"name": name, "entities": []}));
-        let mut state = Map::new();
-        state.insert("head".to_owned(), Value::Object(head));
-        Ok(state)
+        Ok(head)
     }
 
     async fn get_version(

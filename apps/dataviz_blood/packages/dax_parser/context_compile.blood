@@ -2,7 +2,9 @@ namespace dv.dax_parser.dax_lowering
 
 pub const CONTEXT_PROTOCOL: str = "dataviz.dax_context.v1"
 priv const FIELDS: u64 = 65536
-priv const TYPE_ROUNDS: u64 = 4
+priv const DOT_GROUPS: str = "ca ca-es da da-dk de de-be de-de de-it de-lu el el-cy el-gr es es-ar es-bo es-cl es-co es-ec es-es es-py es-uy es-ve eu eu-es gl gl-es hr hr-hr id id-id it it-it nl nl-be nl-nl pt pt-br ro ro-ro sl sl-si tr tr-tr vi vi-vn"
+priv const SPACE_GROUPS: str = "bg bg-bg cs cs-cz de-at es-cr et et-ee fi fi-fi fr-ca hu hu-hu lt lt-lt lv lv-lv nb nb-no nn nn-no pl pl-pl pt-pt ru ru-ru sk sk-sk sv sv-se uk uk-ua"
+priv const NARROW_GROUPS: str = "fr fr-fr"
 
 priv struct Given {
     key: str
@@ -145,15 +147,16 @@ priv fn typed_expression(item: Given, context: Context) -> Option<ScalarType> {
     scalar_type(typed_node(item.expression, item.entity, context))
 }
 
-priv fn learn_given(mut context: Context, given: Vec<Given>) {
-    for round in 0..TYPE_ROUNDS {
+priv fn learn_given(mut context: Context, given: Vec<Given>) -> bool {
+    loop {
+        if expired(context) { return false }
         let before = context.types.len()
         for item in given {
             if context.measures.contains(item.key) && !context.types.contains(item.key) {
                 learn(mut context, item.key, typed_expression(item, context))
             }
         }
-        if context.types.len() == before { return }
+        if context.types.len() == before { return true }
     }
 }
 
@@ -232,6 +235,45 @@ priv fn overlaps(names: std.BTreeMap<str, ()>, mentions: std.BTreeMap<str, ()>) 
     false
 }
 
+priv fn mentioned_measures(expression: std.json.Value, context: Context, mut found: std.BTreeMap<str, ()>) {
+    if text_member(expression, "kind") == .Some("measure_ref") {
+        found.insert(folded(context, text_member(expression, "name") ?? ""), ())
+    }
+    if expression.get_view("children") is .Some(listed) && listed is .List { items } {
+        for i in 0..items.len() { mentioned_measures(items.get(i), context, mut found) }
+    }
+}
+
+priv fn add_reader(mut readers: std.BTreeMap<str, Vec<u64>>, names: std.BTreeMap<str, ()>, index: u64) {
+    for name in names.keys_cloned() {
+        let held = readers.remove(name) ?? []
+        held.push(index)
+        readers.insert(name.clone(), held)
+    }
+}
+
+priv fn forget(context: Context, items: Vec<Item>, given: Vec<Given>, mentions: Vec<std.BTreeMap<str, ()>>, move pending: Vec<str>, mut lowered: Vec<Option<Node>>) {
+    let readers = std.BTreeMap.new<str, Vec<u64>>()
+    for i in 0..items.len() { add_reader(mut readers, mentions[i], i) }
+    for i in 0..given.len() {
+        let names = std.BTreeMap.new<str, ()>()
+        mentioned_measures(given[i].expression, context, mut names)
+        add_reader(mut readers, names, items.len() + i)
+    }
+    let unsure = pending
+    let seen = std.BTreeMap.new<str, ()>()
+    while (try unsure.pop()).ok() is .Some(name) {
+        let found: Vec<u64> = readers.get_cloned(name) ?? []
+        for index in found {
+            let key = if index < items.len() { items[index].key.clone() } else { given[index - items.len()].key.clone() }
+            if index < items.len() { lowered[index] = .None }
+            if context.types.contains(key) || seen.contains(key) { continue }
+            seen.insert(key.clone(), ())
+            unsure.push(key)
+        }
+    }
+}
+
 priv fn lower_items(mut p: Parser, items: Vec<Item>, given: Vec<Given>) -> Vec<Option<Node>> fails { Refused } {
     let lowered: Vec<Option<Node>> = []
     let mentions: Vec<std.BTreeMap<str, ()>> = []
@@ -239,22 +281,27 @@ priv fn lower_items(mut p: Parser, items: Vec<Item>, given: Vec<Given>) -> Vec<O
         lowered.push(.None)
         mentions.push(mentioned(item.text, mut p.context)?)
     }
-    learn_given(mut p.context, given)
+    let _ = learn_given(mut p.context, given)
     let learned = std.BTreeMap.new<str, ()>()
-    for round in 0..TYPE_ROUNDS {
+    let first = true
+    loop {
+        let unsure: Vec<str> = []
+        let stopped = false
         for i in 0..items.len() {
-            if round > 0 && !overlaps(learned, mentions[i]) { continue }
-            let exhausted = false
-            let result: Option<Node> = try { .Some(context_formula(mut p, items[i].text, items[i].entity)?) } catch {
-                Fail.Unsupported => .None,
-                Fail.Exhausted => {
-                    exhausted = true
-                    .None
+            if !first && !overlaps(learned, mentions[i]) { continue }
+            let result: Option<Node> = .None
+            if !stopped {
+                result = try { .Some(context_formula(mut p, items[i].text, items[i].entity)?) } catch {
+                    Fail.Unsupported => .None,
+                    Fail.Exhausted => {
+                        stopped = true
+                        .None
+                    }
                 }
             }
-            if exhausted {
-                if round == 0 { fail Refused {} }
-                return lowered
+            if stopped {
+                if first { fail Refused {} }
+                unsure.push(items[i].key.clone())
             }
             lowered[i] = result
         }
@@ -264,10 +311,19 @@ priv fn lower_items(mut p: Parser, items: Vec<Item>, given: Vec<Given>) -> Vec<O
                 learn(mut p.context, items[i].key, scalar_type(result))
             }
         }
-        learn_given(mut p.context, given)
+        let finished = learn_given(mut p.context, given)
         learned = std.BTreeMap.new<str, ()>()
         for name in p.context.types.keys_cloned() { if !before.contains(name) { learned.insert(name.clone(), ()) } }
-        if learned.is_empty() { break }
+        if !stopped && finished && learned.is_empty() { break }
+        if stopped || !finished || expired(p.context) {
+            if !finished { for item in given { unsure.push(item.key.clone()) } }
+            let pending: Vec<str> = []
+            for key in unsure { if !p.context.types.contains(key) { pending.push(key.clone()) } }
+            for name in learned.keys_cloned() { pending.push(name.clone()) }
+            forget(p.context, items, given, mentions, move pending, mut lowered)
+            break
+        }
+        first = false
     }
     lowered
 }
@@ -275,6 +331,26 @@ priv fn lower_items(mut p: Parser, items: Vec<Item>, given: Vec<Given>) -> Vec<O
 priv fn is_english(culture: str) -> bool {
     let folded = std.text.ascii_lower_str(culture)
     folded == "en" || folded.starts_with("en-")
+}
+
+priv fn lists_culture(names: str, culture: str) -> bool {
+    for name in names.split(" ") { if name == culture { return true } }
+    false
+}
+
+priv fn set_separators(mut context: Context, culture: str) {
+    let folded = std.text.ascii_lower_str(culture)
+    let group = if lists_culture(DOT_GROUPS, folded) {
+        "."
+    } else if lists_culture(SPACE_GROUPS, folded) {
+        "\u{a0}"
+    } else if lists_culture(NARROW_GROUPS, folded) {
+        "\u{202f}"
+    } else {
+        return
+    }
+    context.decimal = ","
+    context.group = group
 }
 
 priv fn read_calendars(request: std.json.Value, mut context: Context) fails { Refused } {
@@ -290,13 +366,17 @@ priv fn read_calendars(request: std.json.Value, mut context: Context) fails { Re
     }
 }
 
-priv fn compile_context(request: std.json.Value) -> std.json.Value fails { Refused } {
+priv fn compile_context(request: std.json.Value) -> std.json.Value fails { Refused } { compile_after(request, 0)? }
+
+priv fn compile_after(request: std.json.Value, spent: u64) -> std.json.Value fails { Refused } {
     if !request.is_object() { fail Refused {} }
-    let english = false
+    let context = new_context()
+    context.work = spent
     let expected: u64 = 4
     if request.get_view("culture") is .Some(given) {
         let .Some(culture) = given.as_str() else { fail Refused {} }
-        english = is_english(culture)
+        context.english = is_english(culture)
+        set_separators(mut context, culture)
         expected += 1
     }
     let linked = request.get_view("calendars").is_some()
@@ -306,8 +386,6 @@ priv fn compile_context(request: std.json.Value) -> std.json.Value fails { Refus
         || list_len(request, "fields")? > FIELDS {
         fail Refused {}
     }
-    let context = new_context()
-    context.english = english
     if linked { read_calendars(request, mut context)? }
     let ambiguous = read_fields(request, mut context)?
     let given = read_context_measures(request, mut context)?

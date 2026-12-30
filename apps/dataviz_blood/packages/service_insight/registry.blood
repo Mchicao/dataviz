@@ -9,6 +9,7 @@ pub struct ProjectedVersion {
     pub metric_assets: Vec<KnowledgeAsset>
     pub semantic_entities: Vec<SemanticEntity>
     pub metric_entries: Vec<MetricRegistryEntry>
+    pub omitted: Vec<str>
 }
 
 priv struct VerifiedVersion {
@@ -241,7 +242,7 @@ priv fn project_in(tx: dv.store.Tenant, request: ProjectionRequest) -> Projected
     }
     let out = ProjectedVersion {
         canonical_version_id: request.version_id.clone(), ir_checksum: plan.ir_checksum.clone(), semantic_asset, tables: [], columns: [], metric_assets: [],
-        semantic_entities: [], metric_entries: [],
+        semantic_entities: [], metric_entries: [], omitted: plan.omitted.clone(),
     }
     for table in plan.tables { out.tables.push(register_asset_in(tx, table, verified)?) }
     for column in plan.columns { out.columns.push(register_asset_in(tx, column, verified)?) }
@@ -273,4 +274,32 @@ pub fn project_published_version(tenant_id: str, project_id: str, version_number
         tenant_id: tenant_id.clone(), version_id: row.id.clone(), origin_kind: if origin == "tableau" || origin == "power_bi" { origin } else { "unknown" },
         created_by: row.published_by.clone(),
     })?
+}
+
+@derive(sql.Row)
+priv struct UnprojectedRow {
+    project_id: str
+    version_number: i64
+}
+
+pub fn project_missing_versions(tenant_id: str) -> u64 needs { sql.Db, std.sys.Clock, std.Log } fails { dv.service_core.ServiceError } {
+    let missing = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<UnprojectedRow> {
+        tx.all<UnprojectedRow>(
+            "SELECT p.id AS project_id, v.version_number::bigint AS version_number FROM projects p JOIN versions v ON v.tenant_id=p.tenant_id AND v.project_id=p.id AND v.version_number=p.published_version WHERE p.tenant_id=$$1::text AND NOT EXISTS (SELECT 1 FROM knowledge_assets a WHERE a.tenant_id=v.tenant_id AND a.asset_kind='semantic_model' AND a.natural_key='semantic:' || v.checksum) ORDER BY p.id LIMIT 100",
+            [sql.text(tenant_id)],
+        )?
+    })?
+    let projected: u64 = 0
+    for row in missing {
+        match (try project_published_version(tenant_id, row.project_id, row.version_number)) {
+            .Ok(_) => { projected += 1 }
+            .Err(problem) => {
+                let version = "${row.version_number}"
+                std.Log.error("knowledge_projection_failed", [
+                    .Str("tenant", tenant_id), .Str("project", row.project_id), .Str("version", version), .Str("error_code", problem.code),
+                ])
+            }
+        }
+    }
+    projected
 }

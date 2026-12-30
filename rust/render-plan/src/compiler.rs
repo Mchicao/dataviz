@@ -700,6 +700,7 @@ fn query(
     let mut roles = Map::new();
     let mut projections = Map::new();
     let mut sort_by: Vec<(Value, &str)> = Vec::new();
+    let mut parts: Vec<(bool, Value)> = Vec::new();
     let mut combo = crate::ComboRoles::default();
     let mut read = BTreeSet::new();
     let hidden_sorts = match visual["properties"].get("sort_by_columns") {
@@ -756,13 +757,42 @@ fn query(
             let target = hidden_sort.cloned().unwrap_or_else(|| expression.clone());
             sort_by.push((target, direction));
         }
+        if crate::is_date_part(&expression) {
+            parts.push((!matches!(role, "row" | "y_axis"), expression.clone()));
+        }
         projections.insert(alias, expression);
         add_role(&mut roles, role, &reference);
     }
     if projections.is_empty() {
         return Ok((roles, Value::Null));
     }
+    if sort_by.is_empty()
+        && matches!(s(visual, "intent"), "heatmap" | "pivot_matrix")
+        && s(&visual["properties"], "pbir_visual_type").is_empty()
+    {
+        parts.sort_by_key(|(is_across, _)| *is_across);
+        for (_, part) in parts {
+            if sort_by.iter().all(|(known, _)| *known != part) {
+                sort_by.push((part, "asc"));
+            }
+        }
+    }
     let shown: Vec<Value> = projections.values().cloned().collect();
+    if read.is_empty()
+        && let [value] = shown.as_slice()
+        && s(value, "kind") == "measure_ref"
+        && let Some(metric) = lookup.metrics.get(s(value, "name"))
+    {
+        let expression = &metric["expression"];
+        if s(expression, "kind") == "modify"
+            && s(expression, "name") == "selected_value"
+            && let [key, _] = array(expression, "children")
+            && s(key, "kind") == "field_ref"
+            && !s(key, "entity").is_empty()
+        {
+            dependencies(lookup, key, &BTreeSet::new(), &mut read, budget, 0, "")?;
+        }
+    }
     let mut blended = BTreeSet::new();
     for expression in &shown {
         blended_sources(lookup, expression, &mut blended, budget, 0)?;
@@ -861,15 +891,14 @@ fn query(
                 let (count, ranked) = crate::ranking_args(s(c, "scope"), array(c, "values"))
                     .ok_or("unsupported visual ranking filter")?;
                 let column = resolve_field(lookup, s(c, "target_field"), &mut read, budget, 0)?;
-                if !projections.values().any(|field| field == &column) {
-                    return Err("unresolved visual ranking target".into());
-                }
+                let is_shown = projections.values().any(|field| field == &column);
                 let metric = match ranked {
                     crate::RankedBy::Measure(owner, name)
-                        if lookup
-                            .metrics
-                            .get(name)
-                            .is_some_and(|m| s(m, "entity") == owner) =>
+                        if is_shown
+                            && lookup
+                                .metrics
+                                .get(name)
+                                .is_some_and(|m| s(m, "entity") == owner) =>
                     {
                         resolve(lookup, name, &mut read, budget, 0)?
                     }
@@ -878,6 +907,9 @@ fn query(
                     }
                     crate::RankedBy::Aggregate(function, field) => {
                         let field = resolve_field(lookup, field, &mut read, budget, 0)?;
+                        if !is_shown && !filter_scope.ranks_hidden(function, s(&field, "entity")) {
+                            return Err("unresolved visual ranking target".into());
+                        }
                         binding_expression(lookup, field, function, budget)?
                     }
                 };
@@ -921,9 +953,12 @@ fn query(
                         .is_some_and(|metric| s(metric, "entity") == owner)
                         .then_some(name)
                 });
-                let Some(name) = name
-                    .filter(|_| s(c, "scope") == "visual" && crate::compares_measures(op, values))
-                else {
+                let Some(name) = name.filter(|name| {
+                    let measure = &lookup.metrics[*name]["expression"];
+                    s(c, "scope") == "visual"
+                        && (crate::compares_measures(op, values)
+                            || crate::chooses_table_values(measure, op, values))
+                }) else {
                     return Err("unsupported or unresolved visual measure filter".into());
                 };
                 let target = resolve(lookup, name, &mut read, budget, 0)?;
@@ -1021,8 +1056,31 @@ fn query(
                     "",
                 )?;
             }
+            let mut used = BTreeSet::new();
+            for expression in projections
+                .values()
+                .filter(|expression| s(expression, "kind") == "measure_ref")
+            {
+                dependencies(
+                    lookup,
+                    expression,
+                    &BTreeSet::new(),
+                    &mut used,
+                    budget,
+                    0,
+                    "",
+                )?;
+            }
+            let apart = crate::disconnected(&groups, &used, &model["filter_reach"]);
             let reason = if aggregate_flags.contains(&true) {
-                match crate::query_facts(&read, &groups, &model["lookups"]) {
+                match crate::query_facts(
+                    &read,
+                    &groups,
+                    &apart,
+                    &model["lookups"],
+                    &model["bridged_lookups"],
+                    crate::needs_a_measure(&filters).then_some(&model["related_lookups"]),
+                ) {
                     Ok(found) => {
                         facts = found;
                         None
@@ -1038,6 +1096,7 @@ fn query(
                     &sources,
                     &read,
                     &groups,
+                    &apart,
                     &model["lookups"],
                     &model["related_lookups"],
                 ) {
@@ -1088,6 +1147,9 @@ fn query(
     let mut query = json!({"from_datasource":source,"select":select,"group_by":group_by,"filters":filters,"sort_by":sort_keys,"limit":limit,"parameters":{},"selections":[]});
     if !facts.is_empty() {
         query["facts"] = json!(facts);
+    }
+    if !crate::is_hidden_ranking_exact(&query) {
+        return Err(crate::HIDDEN_RANKING.into());
     }
     let native_type = s(&visual["properties"], "pbir_visual_type");
     let query = crate::blank_rules(
@@ -1297,8 +1359,13 @@ fn visual_format<'a>(lookup: &ModelLookup<'a>, v: &'a Value, kind: &str) -> Opti
             .map(format_of)
             .filter(|f| !f.is_empty());
     }
-    if matches!(kind, "card" | "kpi" | "decomposition_tree") {
-        return ["value", "y_axis", "label"].into_iter().find_map(|role| {
+    let shown: &[&str] = match kind {
+        "card" | "kpi" | "decomposition_tree" => &["value", "y_axis", "label"],
+        "slicer" => &["label"],
+        _ => &[],
+    };
+    if !shown.is_empty() {
+        return shown.iter().find_map(|&role| {
             bindings.iter().find_map(|binding| {
                 (s(binding, "role") == role)
                     .then(|| format_of(binding))
@@ -1334,6 +1401,41 @@ fn visual_format<'a>(lookup: &ModelLookup<'a>, v: &'a Value, kind: &str) -> Opti
     }
     formats.into_iter().next()
 }
+fn role_reference(name: &str, aggregation: &str, first: &str, is_measure: bool) -> String {
+    if first != aggregation {
+        let suffix = if aggregation.is_empty() {
+            "value"
+        } else {
+            aggregation
+        };
+        format!("field:{name}__{suffix}")
+    } else if is_measure {
+        format!("measure:{name}")
+    } else {
+        format!("field:{name}")
+    }
+}
+
+pub fn role_labels(
+    visual: &Value,
+    is_measure: impl Fn(&str) -> bool,
+) -> serde_json::Map<String, Value> {
+    let mut aliases: HashMap<&str, &str> = HashMap::new();
+    let mut labels = serde_json::Map::new();
+    for binding in array(visual, "bindings") {
+        let name = s(binding, "field_name");
+        let aggregation = s(binding, "aggregation");
+        let first = *aliases.entry(name).or_insert(aggregation);
+        let label = s(binding, "display_name");
+        if !label.trim().is_empty() && label != name {
+            labels
+                .entry(role_reference(name, aggregation, first, is_measure(name)))
+                .or_insert_with(|| json!(label));
+        }
+    }
+    labels
+}
+
 pub fn role_formats<'a>(
     visual: &'a Value,
     metric_format: impl Fn(&str) -> Option<&'a str>,
@@ -1357,19 +1459,11 @@ pub fn role_formats<'a>(
         if counted || format.is_empty() {
             continue;
         }
-        let reference = if first != aggregation {
-            let suffix = if aggregation.is_empty() {
-                "value"
-            } else {
-                aggregation
-            };
-            format!("field:{name}__{suffix}")
-        } else if metric_format(name).is_some() {
-            format!("measure:{name}")
-        } else {
-            format!("field:{name}")
-        };
-        formats.insert(reference, json!(format));
+        let is_measure = metric_format(name).is_some();
+        formats.insert(
+            role_reference(name, aggregation, first, is_measure),
+            json!(format),
+        );
     }
     if quantities.len() < 2 {
         formats.clear();
@@ -1499,6 +1593,9 @@ pub fn compile(
                 }
                 let mut compiled_visual =
                     visual(name, kind, roles, page_id, s(v, "title"), geometry, query);
+                if let Some(order) = v.get("tab_order") {
+                    compiled_visual["tab_order"] = order.clone();
+                }
                 for key in ["shape", "map_style"] {
                     if let Some(value) = v["properties"].get(key) {
                         compiled_visual[key] = value.clone();
@@ -1534,6 +1631,10 @@ pub fn compile(
                 let formats = role_formats(v, |name| lookup.metric_format(name));
                 if !formats.is_empty() {
                     compiled_visual["role_formats"] = formats.into();
+                }
+                let labels = role_labels(v, |name| lookup.metrics.contains_key(name));
+                if !labels.is_empty() {
+                    compiled_visual["role_labels"] = labels.into();
                 }
                 if let Some(spec) = custom {
                     compiled_visual["custom_spec"] = spec.normalized;

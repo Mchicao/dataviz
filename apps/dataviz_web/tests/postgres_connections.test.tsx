@@ -108,4 +108,20 @@ describe('configured PostgreSQL sources', () => {
     await expect(api.discover(signal)).rejects.toThrow('schema');
     await expect(api.postgres('sales', 'import', state, 'key', signal)).rejects.toThrow('integrity');
   });
+
+  it.each([
+    [413, 'TABULAR_INPUT_TOO_LARGE', 'authorized source exceeded its limits', false],
+    [401, 'OIDC_TOKEN_INVALID', 'session expired', false],
+    [429, 'QUOTA_EXCEEDED', 'Too many requests', true],
+    [504, 'INTERNAL_ERROR', 'took too long to answer', true],
+  ] as const)('explains an HTTP %s import by its cause and promises a safe retry only when retrying can work', async (status, code, text, retryNote) => {
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json(state))
+      .mockResolvedValueOnce(Response.json({ error: code, detail: 'private driver diagnostics' }, { status }));
+    render(<DataConnectionsPanel {...config} fetchImpl={fetcher} canImport onImported={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Import PostgreSQL' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(text);
+    expect(alert.textContent?.includes('Retrying the same request')).toBe(retryNote);
+    expect(alert.textContent).not.toMatch(/HTTP \d+|TABULAR_INPUT_TOO_LARGE|QUOTA_EXCEEDED|OIDC_TOKEN_INVALID|INTERNAL_ERROR|diagnostics|Reduce its size/);
+  });
 });

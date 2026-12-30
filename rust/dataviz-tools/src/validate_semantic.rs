@@ -104,7 +104,7 @@ pub fn run(args: &[String], streams: &mut Streams<'_>) -> Outcome {
         .count();
     if pending_python > 0 {
         return Err(Failure::new(format!(
-            "validate-semantic cannot execute {pending_python} generated Python measure(s) from PythonMeasures/measures.py without the Python/pandas runtime; use scripts/validate_semantic_oracle.py."
+            "validate-semantic cannot execute {pending_python} generated Python measure(s) from PythonMeasures/measures.py without the Python/pandas runtime; their values were not validated."
         )));
     }
     let data_dir = inside(&migration_root, &semantic_data_directory(&migration_root)?)?;

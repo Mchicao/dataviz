@@ -1,5 +1,6 @@
 import { truncateLabel } from './axisDensity';
 import { AXIS_TEXT, seriesColor, tr } from './chartPrimitives';
+import type { Paint } from './visualLook';
 
 export interface LegendPlan {
   cols: number;
@@ -31,7 +32,7 @@ export function planLegend(series: string[], width: number, height: number, font
   return { cols, height: rows * rowHeight + 4, hiddenCount, itemWidth, maxChars, rowHeight, rows, visible };
 }
 
-export function renderSeriesLegend(plan: LegendPlan | null, height: number, fontSize = 9.5) {
+export function renderSeriesLegend(plan: LegendPlan | null, height: number, fontSize = 9.5, paint: Paint = seriesColor) {
   if (!plan) {return null;}
   const startY = height - plan.height + 2;
   const moreIndex = plan.visible.length;
@@ -46,7 +47,7 @@ export function renderSeriesLegend(plan: LegendPlan | null, height: number, font
         const y = startY + row * plan.rowHeight;
         return (
           <g key={`${index}-${name}`}>
-            <rect x={x} y={y} width="9" height="9" rx="2" fill={seriesColor(index)} />
+            <rect x={x} y={y} width="9" height="9" rx="2" fill={paint(index, name)} />
             <text x={x + 14} y={y + 8} fill={AXIS_TEXT} fontSize={fontSize}>
               <title>{name}</title>
               {truncateLabel(name, plan.maxChars)}

@@ -124,6 +124,9 @@ describe('MapVisualAdvanced polygons, heatmap, clustering, zoom, and unresolved 
       selectedFieldRef="field:State" selectedValue="California" />);
     expect(caPath.getAttribute('aria-pressed')).toBe('true');
 
+    const notes = container.querySelector('.dataviz-map-notes')!;
+    expect(notes.nextElementSibling?.className).toBe('dataviz-map-view');
+    expect(notes.querySelector('[aria-label="Escala de regiones"]')).not.toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Ver sin ubicar (1)' }));
     expect(screen.getByRole('list', { name: 'Regiones sin ubicar' }).textContent).toContain('Atlantis');
 
@@ -242,6 +245,7 @@ describe('SaaS remoteBookmarks wiring without localStorage fallback', () => {
         visuals: [
           {
             data_roles: { filter_target: 'field:Region' },
+            role_labels: { 'field:Region': 'Zona comercial' },
             kind: 'slicer',
             name: 'region',
             page: 'Overview',
@@ -278,6 +282,7 @@ describe('SaaS remoteBookmarks wiring without localStorage fallback', () => {
       shared_with: [],
       state: { target_page_id: 'Overview' },
       updated_at: '2026-12-12T10:00:00Z',
+      values_withheld: false,
       version_id: 'ver_1',
       visibility: 'shared',
     };
@@ -292,6 +297,7 @@ describe('SaaS remoteBookmarks wiring without localStorage fallback', () => {
       shared_with: [],
       state: { target_page_id: 'Overview' },
       updated_at: '2026-12-12T11:00:00Z',
+      values_withheld: false,
       version_id: 'ver_1',
       visibility: 'private',
     };
@@ -368,5 +374,98 @@ describe('SaaS remoteBookmarks wiring without localStorage fallback', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Marcadores personales' }));
     await expect(screen.findByRole('alert')).resolves.toBeTruthy();
     expect(window.localStorage).toHaveLength(0);
+  });
+
+  it('reports removed filters and typed values from a remote bookmark before querying', async () => {
+    const bookmark: RemoteBookmark = {
+      created_at: '2026-12-12T10:00:00Z', description: null, id: 'bm_33333333333333333333333333333333',
+      is_owner: true, name: 'Old selection', owner_principal_id: 'alice', project_id: 'proj-1', shared_with: [],
+      state: { target_page_id: 'Overview', active_filters: {
+        region: { filter_id: 'region', is_interactive_slicer: true, operator: 'equals', target_field: 'Region', values: [15], target_visual_ids: ['total'] },
+        removed: { filter_id: 'removed', is_interactive_slicer: true, operator: 'equals', target_field: 'Region', values: ['North'] },
+      } },
+      updated_at: '2026-12-12T10:00:00Z', values_withheld: false, version_id: 'ver_1', visibility: 'private',
+    };
+    const sent: unknown[] = [];
+    const fetchImpl = vi.fn<RuntimeFetch>(async (url, init) => {
+      if (String(url).endsWith('/bookmarks')) {return response({ items: [bookmark] });}
+      const { queries } = JSON.parse(String(init.body)) as { queries: { filters: unknown[] }[] };
+      sent.push(...queries.map(({ filters }) => filters));
+      return response({ results: queries.map(() => ({ dataset: { rows: [{ total: 42 }] }, status: 200 })) });
+    });
+    render(<App initialPayload={samplePayload()} endpoint="https://api.example.test/api/versions/ver_1/runtime" fetchImpl={fetchImpl} remoteBookmarks />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Marcadores personales' }));
+    fireEvent.click(await screen.findByRole('option', { name: /Old selection/ }));
+    expect(screen.getByText(/Zona comercial \(15\)/).textContent).toContain('un filtro que ya no existe');
+    await waitFor(() => expect(sent).toEqual([[]]));
+  });
+
+  it.each(['Overview', 'Removed'])('keeps the row-security notice when restoring a withheld remote bookmark on %s', async (page) => {
+    const withheldBookmark: RemoteBookmark = {
+      created_at: '2026-12-12T10:00:00Z',
+      description: null,
+      id: 'bm_33333333333333333333333333333333',
+      is_owner: false,
+      name: 'Secured Colleague View',
+      owner_principal_id: 'alice',
+      project_id: 'proj-1',
+      shared_with: [],
+      state: {
+        schema_version: '1.1.0',
+        target_page_id: page,
+      },
+      updated_at: '2026-12-12T10:00:00Z',
+      values_withheld: true,
+      version_id: 'ver_1',
+      visibility: 'shared',
+    };
+    const sentFilters: unknown[][] = [];
+    const fetchImpl = vi.fn<RuntimeFetch>(async (url, init) => {
+      if (url === 'https://api.example.test/api/versions/ver_1/bookmarks' && (init.method ?? 'GET') === 'GET') {
+        return response({ items: [withheldBookmark] });
+      }
+      if (url === 'https://api.example.test/api/versions/ver_1/queries' && init.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { queries: { filters?: unknown[] }[] };
+        for (const query of body.queries) {
+          sentFilters.push(query.filters ?? []);
+        }
+        return response({
+          results: body.queries.map(() => ({ dataset: { rows: [{ total: 42 }] }, status: 200 })),
+        });
+      }
+      return response({ error: 'UNEXPECTED' }, 404);
+    });
+
+    render(
+      <App
+        initialPayload={samplePayload()}
+        endpoint="https://api.example.test/api/versions/ver_1/runtime"
+        fetchImpl={fetchImpl}
+        persistBookmarks={false}
+        remoteBookmarks
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Marcadores personales' }).textContent).toContain('(2)');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Marcadores personales' }));
+    const option = await screen.findByText('Secured Colleague View');
+    expect(screen.getByText(/Filtros no incluidos/)).toBeTruthy();
+
+    fireEvent.click(option);
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Los filtros de este marcador no se incluyen porque el informe tiene seguridad a nivel de fila/),
+      ).toBeTruthy();
+    });
+    if (page === 'Removed') {expect(screen.getByText(/seguridad a nivel de fila/).textContent).toContain('una página que ya no existe');}
+    expect(sentFilters.every((filters) => filters.length === 0)).toBe(true);
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cerrar aviso' }));
+    expect(
+      screen.queryByText('Los filtros de este marcador no se incluyen porque el informe tiene seguridad a nivel de fila.'),
+    ).toBeNull();
   });
 });

@@ -71,7 +71,11 @@ priv fn sheet_text(doc: dv.tableau_parser.xml.Document, worksheet: u64) -> str {
     let is_first = true
     for node in worksheet..doc.subtree_end(worksheet) {
         if !doc.is_element(node) { continue }
+        let dependency_column = if doc.parent(node) is .Some(parent) {
+            doc.is_named(node, "column") && doc.is_named(parent, "datasource-dependencies")
+        } else { false }
         for i in 0..doc.attribute_count(node) {
+            if dependency_column && doc.attribute_name(node, i) == "name" && doc.attribute_namespace(node, i) is .None { continue }
             if doc.attribute_value(node, i).is_empty() { continue }
             if !is_first { out.push(" ") }
             is_first = false
@@ -86,28 +90,138 @@ priv fn sheet_text(doc: dv.tableau_parser.xml.Document, worksheet: u64) -> str {
     out
 }
 
-priv fn field_usage(doc: dv.tableau_parser.xml.Document, root: u64) -> Usage {
-    let sources = std.BTreeSet.new<str>()
-    for source in datasources(doc, root) {
-        let _ = sources.insert(doc.attr_or(source, "name", "").to_owned())
-        let _ = sources.insert(doc.attr_or(source, "caption", "").to_owned())
+priv struct WorksheetUsage {
+    fields: Usage
+    qualified: Vec<Vec<(str, str)>>
+    unqualified: Vec<Vec<str>>
+    ws_sources: Vec<std.BTreeSet<str>>
+}
+
+priv fn put_worksheet(
+    mut out: WorksheetUsage,
+    key: str,
+    move fields: Vec<str>,
+    move qualified: Vec<(str, str)>,
+    move unqualified: Vec<str>,
+    move sources: std.BTreeSet<str>,
+) {
+    if out.fields.index.get_cloned(key) is .Some(at) {
+        out.fields.values[at] = fields
+        out.qualified[at] = qualified
+        out.unqualified[at] = unqualified
+        out.ws_sources[at] = sources
+        return
     }
-    let usage = empty_usage()
+    out.fields.index.insert(key.clone(), out.fields.keys.len())
+    out.fields.keys.push(key.clone())
+    out.fields.values.push(fields)
+    out.qualified.push(qualified)
+    out.unqualified.push(unqualified)
+    out.ws_sources.push(sources)
+}
+
+priv fn field_usage(doc: dv.tableau_parser.xml.Document, root: u64) -> WorksheetUsage {
+    let sources = std.BTreeSet.new<str>()
+    let caption_counts = std.BTreeMap.new<str, u64>()
+    let pairs: Vec<(str, str)> = []
+    for source in datasources(doc, root) {
+        let ds_name = doc.attr_or(source, "name", "").to_owned()
+        let ds_caption = doc.attr_or(source, "caption", "").to_owned()
+        if !ds_name.is_empty() {
+            let _ = sources.insert(ds_name.clone())
+            if !ds_caption.is_empty() {
+                let _ = sources.insert(ds_caption.clone())
+                let seen = caption_counts.get_cloned(ds_caption) ?? 0
+                caption_counts.insert(ds_caption.clone(), seen + 1)
+            }
+            pairs.push((ds_name, ds_caption))
+        } else if !ds_caption.is_empty() {
+            let _ = sources.insert(ds_caption)
+        }
+    }
+    let aliases = std.BTreeMap.new<str, str>()
+    for pair in pairs {
+        if !pair.1.is_empty() && (caption_counts.get_cloned(pair.1) ?? 0) == 1 {
+            aliases.insert(pair.1.clone(), pair.0.clone())
+        }
+    }
+    for pair in pairs { aliases.insert(pair.0.clone(), pair.0.clone()) }
+
+    let out = WorksheetUsage { fields: empty_usage(), qualified: [], unqualified: [], ws_sources: [] }
     for worksheet in doc.descendants(root, "worksheet") {
         let fields = std.BTreeSet.new<str>()
-        for dependencies in doc.descendants(worksheet, "datasource-dependencies") {
-            for column in doc.children(dependencies, "column") {
-                let _ = fields.insert(worksheet_field(doc.attr_or(column, "name", "").to_owned()))
+        let qualified: Vec<(str, str)> = []
+        let qualified_seen = std.BTreeSet.new<str>()
+        let unqualified = std.BTreeSet.new<str>()
+        let ws_sources = std.BTreeSet.new<str>()
+        for container in doc.descendants(worksheet, "datasources") {
+            for ds in doc.children(container, "datasource") {
+                let raw_ds = doc.attr_or(ds, "name", "").to_owned()
+                if !raw_ds.is_empty() {
+                    let resolved = aliases.get_cloned(raw_ds) ?? raw_ds
+                    if !resolved.contains("Parameters") { let _ = ws_sources.insert(resolved) }
+                }
             }
         }
-        for token in bracketed(sheet_text(doc, worksheet), "[") {
-            let field = worksheet_field(token)
-            if !sources.contains(field) { let _ = fields.insert(move field) }
+        for dependencies in doc.descendants(worksheet, "datasource-dependencies") {
+            let raw_dep = doc.attr_or(dependencies, "datasource", "").to_owned()
+            let dep_ds = if raw_dep.is_empty() { "" } else { aliases.get_cloned(raw_dep) ?? raw_dep }
+            if !dep_ds.is_empty() && !dep_ds.contains("Parameters") { let _ = ws_sources.insert(dep_ds.clone()) }
+            for column in doc.children(dependencies, "column") {
+                let name = worksheet_field(doc.attr_or(column, "name", "").to_owned())
+                if name.is_empty() { continue }
+                let _ = fields.insert(name.clone())
+                if !dep_ds.is_empty() {
+                    if qualified_seen.insert("$dep_ds\u{0}$name") { qualified.push((dep_ds.clone(), name)) }
+                } else {
+                    let _ = unqualified.insert(name)
+                }
+            }
+        }
+        let text = sheet_text(doc, worksheet)
+        let from: u64 = 0
+        while (try text.find_from("[", from)).ok() is .Some(start) {
+            let content = start + 1
+            let .Some(end) = (try text.find_from("]", content)).ok() else { break }
+            if end == content {
+                from = start + 1
+                continue
+            }
+            let first_raw = text[content..end].clone()
+            if end + 2 < text.len() && text.byte(end + 1) == '.' && text.byte(end + 2) == '[' {
+                if (try text.find_from("]", end + 3)).ok() is .Some(second_end) {
+                    if second_end > end + 3 && aliases.get_cloned(first_raw) is .Some(resolved_ds) {
+                        let second_field = worksheet_field(text[end + 3..second_end].clone())
+                        if !second_field.is_empty() && !sources.contains(second_field) {
+                            let _ = fields.insert(second_field.clone())
+                            if qualified_seen.insert("$resolved_ds\u{0}$second_field") {
+                                qualified.push((resolved_ds.clone(), second_field))
+                            }
+                            if !resolved_ds.contains("Parameters") { let _ = ws_sources.insert(resolved_ds) }
+                        }
+                        from = second_end + 1
+                        continue
+                    }
+                }
+            }
+            let field = worksheet_field(first_raw)
+            if !field.is_empty() && !sources.contains(field) {
+                let _ = fields.insert(field.clone())
+                let _ = unqualified.insert(move field)
+            }
+            from = end + 1
         }
         let _ = fields.remove("")
-        put_usage(mut usage, doc.attr_or(worksheet, "name", "").to_owned(), fields.to_vec_cloned())
+        put_worksheet(
+            mut out,
+            doc.attr_or(worksheet, "name", "").to_owned(),
+            fields.to_vec_cloned(),
+            move qualified,
+            unqualified.to_vec_cloned(),
+            move ws_sources,
+        )
     }
-    usage
+    out
 }
 
 priv fn is_generated_field(name: str) -> bool {
@@ -115,10 +229,22 @@ priv fn is_generated_field(name: str) -> bool {
         name == "Multiple Values"
 }
 
-priv fn assign_usage(mut analysis: Analysis) {
-    let calculations = std.BTreeMap.new<str, u64>()
+priv fn assign_usage(mut analysis: Analysis, usage_data: WorksheetUsage) {
+    let calc_by_source = std.BTreeMap.new<str, u64>()
+    let name_index = std.BTreeMap.new<str, u64>()
+    let name_slots: Vec<Vec<u64>> = []
     let parameters = std.BTreeMap.new<str, u64>()
-    for i in 0..analysis.calculations.len() { calculations.insert(analysis.calculations[i].name.clone(), i) }
+    for i in 0..analysis.calculations.len() {
+        let calc_source = analysis.calculations[i].source.clone()
+        let calc_name = analysis.calculations[i].name.clone()
+        calc_by_source.insert("$calc_source\u{0}$calc_name", i)
+        if name_index.get_cloned(calc_name) is .Some(slot) {
+            name_slots[slot].push(i)
+        } else {
+            name_index.insert(calc_name, name_slots.len())
+            name_slots.push([i])
+        }
+    }
     for i in 0..analysis.parameters.len() { parameters.insert(analysis.parameters[i].name.clone(), i) }
     for calculation in analysis.calculations {
         for name in calculation.referenced_parameters {
@@ -132,18 +258,47 @@ priv fn assign_usage(mut analysis: Analysis) {
             for label in analysis.filters.values[i] { analysis.parameters[at].referenced_by.push(label.clone()) }
         }
     }
-    for i in 0..analysis.fields.keys.len() {
-        let missing: Vec<str> = []
-        for field in analysis.fields.values[i] {
-            if calculations.get_cloned(field) is .Some(at) {
-                analysis.calculations[at].used_by.push(analysis.fields.keys[i].clone())
+    for i in 0..usage_data.fields.keys.len() {
+        let ws_name = usage_data.fields.keys[i].clone()
+        let resolved = std.BTreeSet.new<str>()
+        for pair in usage_data.qualified[i] {
+            if calc_by_source.get_cloned("${pair.0}\u{0}${pair.1}") is .Some(at) {
+                analysis.calculations[at].used_by.push(ws_name.clone())
+                let _ = resolved.insert(pair.1.clone())
+            } else if parameters.get_cloned(pair.1) is .Some(at) {
+                analysis.parameters[at].used_by.push(ws_name.clone())
+                let _ = resolved.insert(pair.1.clone())
+            }
+        }
+        for field in usage_data.unqualified[i] {
+            if resolved.contains(field) { continue }
+            if name_index.get_cloned(field) is .Some(slot) {
+                if name_slots[slot].len() == 1 {
+                    let at = name_slots[slot][0]
+                    analysis.calculations[at].used_by.push(ws_name.clone())
+                    let _ = resolved.insert(field.clone())
+                } else {
+                    let matched = false
+                    for at in name_slots[slot] {
+                        if usage_data.ws_sources[i].contains(analysis.calculations[at].source) {
+                            analysis.calculations[at].used_by.push(ws_name.clone())
+                            matched = true
+                        }
+                    }
+                    if matched { let _ = resolved.insert(field.clone()) }
+                }
             } else if parameters.get_cloned(field) is .Some(at) {
-                analysis.parameters[at].used_by.push(analysis.fields.keys[i].clone())
-            } else if is_generated_field(field) {
+                analysis.parameters[at].used_by.push(ws_name.clone())
+                let _ = resolved.insert(field.clone())
+            }
+        }
+        let missing: Vec<str> = []
+        for field in usage_data.fields.values[i] {
+            if !resolved.contains(field) && !parameters.contains(field) && is_generated_field(field) {
                 missing.push(field.clone())
             }
         }
-        if !missing.is_empty() { put_usage(mut analysis.unresolved, analysis.fields.keys[i], move missing) }
+        if !missing.is_empty() { put_usage(mut analysis.unresolved, ws_name, move missing) }
     }
     for calculation in mut analysis.calculations { calculation.used_by = sorted_unique(calculation.used_by) }
     for parameter in mut analysis.parameters {

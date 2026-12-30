@@ -9,8 +9,8 @@ use dataviz_service_insight::{
     AssetKind, AssetState, AuthorizationPort, Clock, DocumentRepository, DocumentWindowParams,
     EnterpriseDocument, EnterpriseKnowledgeService, KnowledgeAsset, KnowledgeReadRepository,
     KnowledgeReadService, MAX_LINEAGE_EDGES, MAX_LIST_LIMIT, MemoryDocumentRepository,
-    PassageSearchParams, PrivateDocumentInput, ProjectVersionAuthority, ProjectionInput,
-    ResourceRef, VersionRecord, chunk_document, prepare_query, private_source,
+    PassageSearchParams, PlannedKnowledgeProjection, PrivateDocumentInput, ProjectVersionAuthority,
+    ProjectionInput, ResourceRef, VersionRecord, chunk_document, prepare_query, private_source,
     publication_version_checksum, rank_and_snippet, resolve_postgres_projection_plan,
 };
 use serde_json::{Map, Value, json};
@@ -306,12 +306,6 @@ async fn private_documents_isolate_readers_and_check_revisions() {
             .status,
         404
     );
-    assert!(
-        service
-            .synchronize(&owner, &resource, &source_id, &[], true)
-            .await
-            .is_err()
-    );
     assert_eq!(
         service
             .index_private(&owner, &resource, &input)
@@ -460,17 +454,58 @@ impl KnowledgeReadRepository for FakeKnowledgeRepo {
         Ok((page, has_more))
     }
 
-    async fn describe_metric(
+    async fn list_assets_for_scope(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        version_id: Option<&str>,
+        asset_kind: Option<AssetKind>,
+        limit: usize,
+        offset: usize,
+    ) -> ServiceResult<(Vec<KnowledgeAsset>, bool)> {
+        let (all, _) = self
+            .list_assets(tenant_id, asset_kind, usize::MAX / 2, 0)
+            .await?;
+        let versions = self
+            .asset_versions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let matches: Vec<KnowledgeAsset> = all
+            .into_iter()
+            .filter(|asset| {
+                project_id == "project-a"
+                    && versions.get(&asset.asset_id).is_some_and(|version| {
+                        version == "local-version" && version_id.is_none_or(|id| id == version)
+                    })
+            })
+            .collect();
+        let has_more = offset + limit < matches.len();
+        let page = matches.into_iter().skip(offset).take(limit).collect();
+        Ok((page, has_more))
+    }
+
+    async fn describe_metric_for_scope(
         &self,
         tenant_id: &str,
         metric_id: &str,
+        project_id: Option<&str>,
+        _version_id: Option<&str>,
+        lineage_limit: usize,
     ) -> ServiceResult<Map<String, Value>> {
-        self.metrics
+        if project_id != Some("project-a") {
+            return Err(ServiceError::bad_request("metric not found in project"));
+        }
+        let mut detail = self
+            .metrics
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(tenant_id.to_owned(), metric_id.to_owned()))
             .cloned()
-            .ok_or_else(|| ServiceError::bad_request("metric not found in tenant"))
+            .ok_or_else(|| ServiceError::bad_request("metric not found in tenant"))?;
+        if let Some(edges) = detail.get_mut("used_by").and_then(Value::as_array_mut) {
+            edges.truncate(lineage_limit);
+        }
+        Ok(detail)
     }
 }
 
@@ -576,6 +611,16 @@ async fn knowledge_read_service_enforces_scope_and_caps_lineage() {
         .lock()
         .unwrap()
         .insert(("tenant-a".to_owned(), deleted.asset_id.clone()), deleted);
+    let unowned = sample_asset(
+        "20000000-0000-0000-0000-000000000001",
+        "tenant-a",
+        AssetKind::Dataset,
+        AssetState::Active,
+    );
+    repo.assets.lock().unwrap().insert(
+        ("tenant-a".to_owned(), unowned.asset_id.clone()),
+        unowned.clone(),
+    );
     let page = service
         .list_assets(&user, &resource, Some(AssetKind::Dataset), 10_000, 0, None)
         .await
@@ -583,6 +628,20 @@ async fn knowledge_read_service_enforces_scope_and_caps_lineage() {
     assert_eq!(page.limit, MAX_LIST_LIMIT);
     assert_eq!(page.items.len(), MAX_LIST_LIMIT);
     assert!(page.has_more);
+    let rest = service
+        .list_assets(&user, &resource, None, 100, 100, None)
+        .await
+        .unwrap();
+    assert_eq!(rest.items.len(), 5);
+    assert!(!rest.has_more);
+    assert_eq!(
+        service
+            .get_asset(&user, &resource, &unowned.asset_id, None)
+            .await
+            .unwrap_err()
+            .status,
+        404
+    );
     let mut detail = Map::new();
     detail.insert(
         "metric".to_owned(),
@@ -599,6 +658,14 @@ async fn knowledge_read_service_enforces_scope_and_caps_lineage() {
         .unwrap();
     assert_eq!(env.used_by.len(), MAX_LINEAGE_EDGES);
     assert!(env.lineage_truncated);
+    assert_eq!(
+        service
+            .get_metric(&user, &resource, "m2", Some("project-a"))
+            .await
+            .unwrap_err()
+            .status,
+        404
+    );
     assert_eq!(
         service
             .get_metric(&user, &resource, "m1", Some("other"))
@@ -618,9 +685,8 @@ async fn knowledge_read_service_enforces_scope_and_caps_lineage() {
     );
 }
 
-#[test]
-fn in_process_projection_plan_matches_canonical_ir() {
-    let semantic = json!({
+fn sales_model() -> Value {
+    json!({
         "schema_version": "2.0.0",
         "name": "SalesModel",
         "description": "",
@@ -680,7 +746,13 @@ fn in_process_projection_plan_matches_canonical_ir() {
         "parameters": [],
         "filters": [],
         "rls_intents": []
-    });
+    })
+}
+
+fn projected(
+    semantic: &Value,
+    declared: Option<&str>,
+) -> ServiceResult<PlannedKnowledgeProjection> {
     let presentation = json!({
         "schema_version": "1.0.0",
         "doc_id": "doc-1",
@@ -708,41 +780,83 @@ fn in_process_projection_plan_matches_canonical_ir() {
         "pages": [],
         "metadata": {}
     });
-    let checksum = publication_version_checksum(&semantic, &presentation, &interaction).unwrap();
-    let now = Utc.with_ymd_and_hms(2026, 10, 1, 12, 0, 0).unwrap();
-    let plan = resolve_postgres_projection_plan(&ProjectionInput {
-        semantic: &semantic,
+    let checksum = publication_version_checksum(semantic, &presentation, &interaction)?;
+    resolve_postgres_projection_plan(&ProjectionInput {
+        semantic,
         presentation: &presentation,
         interaction: &interaction,
-        declared_checksum: &checksum,
+        declared_checksum: declared.unwrap_or(&checksum),
         tenant_id: "tenant-a",
         version_id: "v1",
         origin_kind: "tableau",
         created_by: "user:author",
         owner: "user:owner",
-        observed_at: now,
+        observed_at: Utc.with_ymd_and_hms(2026, 10, 1, 12, 0, 0).unwrap(),
         semantic_asset_id_override: None,
     })
-    .unwrap();
-    assert_eq!(plan.ir_checksum, checksum);
+}
+
+#[test]
+fn in_process_projection_plan_matches_canonical_ir() {
+    let plan = projected(&sales_model(), None).unwrap();
+    assert!(plan.omitted.is_empty());
     assert_eq!(plan.tables.len(), 1);
     assert_eq!(plan.columns.len(), 2);
     assert_eq!(plan.metric_assets.len(), 1);
     assert_eq!(plan.metric_entries.len(), 1);
-    let bad = resolve_postgres_projection_plan(&ProjectionInput {
-        semantic: &semantic,
-        presentation: &presentation,
-        interaction: &interaction,
-        declared_checksum: &"0".repeat(64),
-        tenant_id: "tenant-a",
-        version_id: "v1",
-        origin_kind: "tableau",
-        created_by: "user:author",
-        owner: "user:owner",
-        observed_at: now,
-        semantic_asset_id_override: None,
-    });
-    assert!(bad.is_err());
+    assert!(projected(&sales_model(), Some(&"0".repeat(64))).is_err());
+}
+
+#[test]
+fn unsafe_columns_and_metrics_are_left_out_and_reported() {
+    let oversized = "a".repeat(513);
+    for name in [
+        "Net\tRevenue",
+        "token=abc",
+        "postgres://user:pw@host/db",
+        &oversized,
+    ] {
+        let mut semantic = sales_model();
+        semantic["entities"][0]["fields"][0]["name"] = json!(name);
+        semantic["metrics"][0]["name"] = json!(name);
+        let plan = projected(&semantic, None).unwrap();
+        assert_eq!(
+            plan.omitted,
+            ["entities/0/fields/0", "metrics/0"],
+            "{name:?}"
+        );
+        assert_eq!(plan.tables.len(), 1);
+        assert_eq!(plan.columns.len(), 1);
+        assert_eq!(plan.columns[0].display_name, "Market");
+        assert_eq!(plan.semantic_entities.len(), 2);
+        assert_eq!(plan.semantic_entities[0].grain.as_deref(), Some("Market"));
+        assert!(plan.metric_assets.is_empty() && plan.metric_entries.is_empty());
+        assert!(!serde_json::to_string(&plan).unwrap().contains(name));
+    }
+}
+
+#[test]
+fn an_unsafe_grain_name_never_reaches_the_catalogue() {
+    for name in ["Mar\tket", "token=abc"] {
+        let mut semantic = sales_model();
+        semantic["entities"][0]["fields"][1]["name"] = json!(name);
+        semantic["entities"][0]["grain"]["fields"][0] = json!(name);
+        let plan = projected(&semantic, None).unwrap();
+        assert_eq!(plan.semantic_entities[0].grain, None);
+        assert!(plan.omitted.contains(&"entities/0/grain".to_owned()));
+        assert!(plan.omitted.contains(&"entities/0/fields/1".to_owned()));
+        assert_eq!(plan.columns.len(), 1);
+    }
+}
+
+#[test]
+fn an_unsafe_table_or_relationship_name_still_refuses_the_model() {
+    let mut semantic = sales_model();
+    semantic["entities"][0]["name"] = json!("Sa\tles");
+    assert_eq!(projected(&semantic, None).unwrap_err().status, 400);
+    let mut semantic = sales_model();
+    semantic["relationships"] = json!([{"name": "a\tb"}]);
+    assert_eq!(projected(&semantic, None).unwrap_err().status, 400);
 }
 
 fn named_asset(name: &str) -> KnowledgeAsset {

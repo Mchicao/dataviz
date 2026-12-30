@@ -1,5 +1,3 @@
-use std::collections::{BTreeMap, HashSet};
-
 use dataviz_pycompat::{casefold, is_alnum, is_space, strip};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -351,21 +349,6 @@ fn rank_and_snippet(query: &str, candidates: &[Candidate], max_chars: usize) -> 
     Ok(hits)
 }
 
-pub fn fuse_rrf(lists: &[Vec<String>]) -> Vec<(String, f64)> {
-    let mut scores = BTreeMap::new();
-    for list in lists {
-        let mut seen = HashSet::new();
-        for (i, id) in list.iter().enumerate() {
-            if seen.insert(id) {
-                *scores.entry(id.clone()).or_insert(0.0_f64) += 1.0 / (61 + i) as f64;
-            }
-        }
-    }
-    let mut result: Vec<_> = scores.into_iter().collect();
-    result.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    result
-}
-
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
@@ -494,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn ties_identifiers_and_fusion() {
+    fn ties_keep_identifier_order() {
         let rows = [
             candidate("b", "ops-1"),
             candidate("a", "ops-1"),
@@ -502,9 +485,6 @@ mod tests {
         ];
         let hits = rank_and_snippet("ops-1", &rows, 480).unwrap();
         assert_eq!(hits.iter().map(|h| h.index).collect::<Vec<_>>(), [2, 1, 0]);
-        let fused = fuse_rrf(&[vec!["a".into(), "b".into()], vec!["b".into(), "c".into()]]);
-        assert_eq!(fused[0].0, "b");
-        assert_eq!(fused[0].1, 1.0 / 61.0 + 1.0 / 62.0);
     }
 
     #[test]

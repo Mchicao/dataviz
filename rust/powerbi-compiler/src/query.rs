@@ -467,6 +467,20 @@ pub fn snapshot(
     if projections.is_empty() {
         return Ok(Value::Null);
     }
+    if read.is_empty()
+        && let [(_, Resolved::Measure(name))] = projections.as_slice()
+        && let Some(index) = lookup.metrics.get(name.as_str())
+    {
+        let expression = &lookup.model.arena[lookup.model.metrics[*index].expr];
+        if expression.kind == "modify"
+            && expression.name == "selected_value"
+            && let [key, _] = expression.kids.as_slice()
+            && lookup.model.arena[*key].kind == "field_ref"
+            && !lookup.model.arena[*key].entity.is_empty()
+        {
+            lookup.dependencies(Item::Arena(*key), &mut read, work)?;
+        }
+    }
     let mut sources = read.clone();
     let filter_scope =
         dataviz_render_plan::FilterScope::for_visual(&sources, &lookup.model.filter_reach);
@@ -499,15 +513,14 @@ pub fn snapshot(
                 dataviz_render_plan::ranking_args(condition.scope, &condition.values)
                     .ok_or_else(|| value_error("unsupported visual ranking filter"))?;
             let column = lookup.resolve_field(&condition.target_field, &mut read, work)?;
-            if !projections.iter().any(|(_, field)| field == &column) {
-                return Err(value_error("unresolved visual ranking target"));
-            }
+            let is_shown = projections.iter().any(|(_, field)| field == &column);
             let metric = match ranked {
                 dataviz_render_plan::RankedBy::Measure(owner, name)
-                    if lookup
-                        .metrics
-                        .get(name)
-                        .is_some_and(|i| lookup.model.metrics[*i].entity == owner) =>
+                    if is_shown
+                        && lookup
+                            .metrics
+                            .get(name)
+                            .is_some_and(|i| lookup.model.metrics[*i].entity == owner) =>
                 {
                     lookup.resolve(name, &mut read, work)?
                 }
@@ -516,6 +529,11 @@ pub fn snapshot(
                 }
                 dataviz_render_plan::RankedBy::Aggregate(function, field) => {
                     let field = lookup.resolve_field(field, &mut read, work)?;
+                    let is_ranked = is_shown
+                        || matches!(&field, Resolved::Field { entity, .. } if filter_scope.ranks_hidden(function, entity));
+                    if !is_ranked {
+                        return Err(value_error("unresolved visual ranking target"));
+                    }
                     Resolved::Aggregate(function, Box::new(field))
                 }
             };
@@ -624,8 +642,24 @@ pub fn snapshot(
                     lookup.dependencies(item, &mut groups, work)?;
                 }
             }
+            let mut used = BTreeSet::new();
+            for (_, expression) in &projections {
+                if let Resolved::Measure(name) = expression {
+                    lookup.dependencies(Item::Measure(name.clone()), &mut used, work)?;
+                }
+            }
+            let apart =
+                dataviz_render_plan::disconnected(&groups, &used, &lookup.model.filter_reach);
             let reason = if flags.contains(&true) {
-                match dataviz_render_plan::query_facts(&read, &groups, &lookup.model.lookups) {
+                match dataviz_render_plan::query_facts(
+                    &read,
+                    &groups,
+                    &apart,
+                    &lookup.model.lookups,
+                    &lookup.model.bridged_lookups,
+                    dataviz_render_plan::needs_a_measure(&filters)
+                        .then_some(&lookup.model.related_lookups),
+                ) {
                     Ok(found) => {
                         facts = found;
                         None
@@ -641,6 +675,7 @@ pub fn snapshot(
                     &sources,
                     &read,
                     &groups,
+                    &apart,
                     &lookup.model.lookups,
                     &lookup.model.related_lookups,
                 ) {
@@ -713,6 +748,9 @@ pub fn snapshot(
     });
     if !facts.is_empty() {
         query["facts"] = json!(facts);
+    }
+    if !dataviz_render_plan::is_hidden_ranking_exact(&query) {
+        return Err(value_error(dataviz_render_plan::HIDDEN_RANKING));
     }
     let query = dataviz_render_plan::blank_rules(
         combo.restore_lines(query, visual.native_type),

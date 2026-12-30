@@ -59,18 +59,10 @@ priv fn superstore_checks(connection: dv.duckdb.Connection, hyperd: str, folder:
     expect("the Superstore rows", found.row_count == 9994)
     expect("the Superstore columns", found.schema.len() == 22)
     let table = "read_parquet('${found.parquet_path}')"
-    expect_text("the Superstore totals", answer(connection, "SELECT count(*), abs(sum(Sales) - 2297200.8603) < 1e-6, abs(sum(Profit) - 286397.0217) < 1e-6, CAST(sum(Quantity) AS BIGINT), CAST(min(\"Order Date\") AS VARCHAR), CAST(max(\"Order Date\") AS VARCHAR) FROM $table")?, "9994|true|true|37873|2017-01-03|2020-12-30")
+    expect_text("the Superstore totals", answer(connection, "SELECT count(*), count(Quantity), abs(sum(Sales) - 2297200.8603) < 1e-6, abs(sum(Profit) - 286397.0217) < 1e-6, CAST(sum(Quantity) AS BIGINT), CAST(min(\"Order Date\") AS VARCHAR), CAST(max(\"Order Date\") AS VARCHAR) FROM $table")?, "9994|9994|true|true|37873|2017-01-03|2020-12-30")
     expect_text("the date stays a date", answer(connection, "SELECT DISTINCT typeof(\"Order Date\") FROM $table")?, "DATE")
     expect_text("the People lookup", answer(connection, "SELECT count(*) FILTER (WHERE Person IS NULL OR Person = ''), count(*) FILTER (WHERE \"Region (People)\" IS DISTINCT FROM Region) FROM $table")?, "0|0")
     expect_text("the Returns lookup", answer(connection, "SELECT count(*), count(DISTINCT \"Order ID\"), count(*) FILTER (WHERE \"Order ID (Returns)\" IS DISTINCT FROM \"Order ID\") FROM $table WHERE Returned = 'Yes'")?, "800|296|0")
-}
-
-priv fn live_export_checks(connection: dv.duckdb.Connection, hyperd: str, extract: str, root: str) needs { Report, dv.duckdb.Sys, dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
-    let csv = dv.service_hydration.export_hyper_table(hyperd, extract, "$root/live/orders.csv", .Some("Orders")) catch { problem => fail stopped(service_text(problem)) }
-    expect("the CSV export has its types", csv.column_types.contains("Order ID"))
-    expect_text("the CSV export rows", answer(connection, "SELECT count(*) FROM read_csv('${csv.path}', header = true, all_varchar = true)")?, "9994")
-    let parquet = dv.service_hydration.export_hyper_table_to_parquet(hyperd, extract, "$root/live/orders.parquet", .Some("Orders")) catch { problem => fail stopped(service_text(problem)) }
-    expect_text("the Parquet export rows", answer(connection, "SELECT count(*) FROM read_parquet('${parquet.path}')")?, "9994")
 }
 
 priv fn stored_answer(connection: dv.duckdb.Connection, path: str, batches: Vec<dv.service_hydration.TypedTable>) -> str needs { dv.duckdb.Sys, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
@@ -78,7 +70,7 @@ priv fn stored_answer(connection: dv.duckdb.Connection, path: str, batches: Vec<
     let named = [dv.service_hydration.TypedTable.new(["id", "small", "whole", "real", "flag", "text", "day", "moment", "amount", "raw", "hour", "zoned"], batch.data.clone(), batch.row_count) for batch in batches]
     let schema = named[0].schema()
     let shapes = [shape.empty_like() for shape in batches[0].data]
-    dv.service_hydration.write_parquet_batches(path, schema, shapes, move named) catch { problem => fail stopped(service_text(problem)) }
+    write_tables(path, schema, shapes, named) catch { problem => fail stopped(service_text(problem)) }
     answer(connection, "SELECT * REPLACE (hex(raw) AS raw, CAST(hour AS VARCHAR) AS hour, epoch_us(zoned) AS zoned), typeof(zoned) FROM read_parquet('$path')")?
 }
 
@@ -107,9 +99,9 @@ priv fn span_checks(connection: dv.duckdb.Connection, hyper: u64, root: str) nee
     expect("an interval keeps its parts", table.data[2] is .Interval { values } && values == [Option<dv.service_hydration.CalendarSpan>.Some(dv.service_hydration.CalendarSpan { months: 1, days: -2, nanos: 10800000000000 }), .None])
     expect("an object identifier is a whole number", table.data[1] is .Int64 { values } && values == [Option<i64>.Some(4294967295), .None])
     let path = "$root/live/spans.parquet"
-    let refused = try dv.service_hydration.write_parquet_batches(path, table.schema(), table.data, [table.clone()])
+    let refused = try write_tables(path, table.schema(), table.data, [table.clone()])
     expect("interval rows are an internal error", refused is .Err(problem) && problem.status == 500 && problem.detail.starts_with("NYI: Attempting to write an Arrow interval type MonthDayNano"))
-    let written = dv.service_hydration.write_parquet_batches(path, table.schema(), table.data, []) catch { problem => fail stopped(service_text(problem)) }
+    let written = write_tables(path, table.schema(), table.data, []) catch { problem => fail stopped(service_text(problem)) }
     expect("an interval column without rows is stored", written == 0)
     expect_text("the empty interval column", answer(connection, "SELECT count(*), any_value(typeof(span)) FROM read_parquet('$path')")?, "0|null")
     expect_text("the stored interval type", answer(connection, "SELECT type, type_length, converted_type FROM parquet_schema('$path') WHERE name = 'span'")?, "FIXED_LEN_BYTE_ARRAY|12|INTERVAL")
@@ -189,7 +181,6 @@ priv fn live_checks(connection: dv.duckdb.Connection, root: str) needs { Report,
     provide { std.sys.Env.Fixed(variables) } {
         superstore_checks(connection, hyperd, folder, "$root/live/memory", 18446744073709551615)?
         superstore_checks(connection, hyperd, folder, "$root/live/disk", 0)?
-        live_export_checks(connection, hyperd, "$folder/$EXTRACT", root)?
         interruption_checks(hyperd, folder, root)?
         unusual_checks(connection, hyperd, "$folder/$EXTRACT", root)?
         session_checks(connection, hyperd, "$folder/$EXTRACT", root)?

@@ -1,0 +1,294 @@
+namespace dv.tableau_formula
+
+priv const EARLIEST_BLANK_DATE: str = "1899-12-30"
+
+priv enum Doubt {
+    Never
+    When(Node)
+    Mixed
+}
+
+priv fn same_node(a: Node, b: Node) -> bool {
+    if a.size != b.size || a.kind != b.kind || a.name != b.name || a.op != b.op { return false }
+    if a.entity != b.entity || a.data_type != b.data_type || a.children.len() != b.children.len() { return false }
+    if a.value.encode() != b.value.encode() { return false }
+    for i in 0..a.children.len() {
+        if !same_node(a.children[i], b.children[i]) { return false }
+    }
+    true
+}
+
+priv fn has_node(nodes: Vec<Node>, wanted: Node) -> bool {
+    for node in nodes {
+        if same_node(node, wanted) { return true }
+    }
+    false
+}
+
+priv fn missing_below(node: Node) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for child in node.children {
+        for item in missing_in(child) {
+            if !has_node(out, item) { out.push(item.clone()) }
+        }
+    }
+    out
+}
+
+priv fn number_of(node: Node) -> Option<f64> {
+    if node.kind != "literal" || node.value.is_null() || node.value.is_str() { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(node.value.encode())
+    parsed
+}
+
+priv fn keeps_missing(name: str) -> bool {
+    match name {
+        "abs" | "round" | "floor" | "ceil" | "lower" | "upper" | "trim" | "substring" | "length" => true,
+        "year" | "quarter" | "month" | "day" | "hour" | "minute" | "second" => true,
+        "date_add" | "date_diff" | "date_trunc" | "to_string" => true,
+        _ => false,
+    }
+}
+
+priv fn never_missing(node: Node) -> bool {
+    match node.kind {
+        "literal" => !node.value.is_null(),
+        "parameter_ref" => true,
+        "binary" => is_test(node),
+        "agg" => node.name.starts_with("count"),
+        "window" => node.name == "size",
+        "func" => {
+            if node.name == "coalesce" {
+                for child in node.children {
+                    if missing_in(child).is_empty() { return true }
+                }
+            }
+            node.name == "today" || node.name == "now" || node.name == "is_blank"
+        }
+        _ => false,
+    }
+}
+
+priv fn missing_in(node: Node) -> Vec<Node> {
+    if never_missing(node) { return [] }
+    let is_open = match node.kind {
+        "unary" => true,
+        "binary" => (node.op != "div" && node.op != "mod") || (number_of(node.children[1]) ?? 0.0) != 0.0,
+        "func" => keeps_missing(node.name),
+        _ => false,
+    }
+    if is_open { return missing_below(node) }
+    let own: Vec<Node> = [node.clone()]
+    own
+}
+
+priv fn is_comparison(op: str) -> bool {
+    match op {
+        "eq" | "ne" | "lt" | "le" | "gt" | "ge" => true,
+        _ => false,
+    }
+}
+
+priv fn is_joined(op: str) -> bool { op == "and" || op == "or" }
+
+priv fn is_test(node: Node) -> bool {
+    match node.kind {
+        "binary" => is_comparison(node.op) || is_joined(node.op),
+        "unary" => node.op == "not",
+        "func" => node.name == "contains",
+        _ => false,
+    }
+}
+
+priv fn opposite(op: str) -> str { if op == "and" { "or" } else { "and" } }
+
+priv fn decides(probe: Node, op: str, item: Node) -> bool {
+    if probe.op == "eq" { return op == "or" && is_null(probe.children[1]) && same_node(probe.children[0], item) }
+    if probe.op == "not" { return decides(probe.children[0], opposite(op), item) }
+    if probe.op != op { return false }
+    decides(probe.children[0], op, item) || decides(probe.children[1], op, item)
+}
+
+priv fn decides_all(probe: Node, op: str, items: Vec<Node>) -> bool {
+    for item in items {
+        if !decides(probe, op, item) { return false }
+    }
+    true
+}
+
+priv fn has_all(nodes: Vec<Node>, wanted: Vec<Node>) -> bool {
+    for item in wanted {
+        if !has_node(nodes, item) { return false }
+    }
+    true
+}
+
+priv fn settled(probe: Node) -> Option<Vec<Node>> {
+    if is_null(probe) { return .None }
+    let certain: Vec<Node> = []
+    if probe.op == "eq" && is_null(probe.children[1]) { return .Some(certain) }
+    if probe.op == "not" { return settled(probe.children[0]) }
+    if !is_joined(probe.op) { return .Some(if is_test(probe) { missing_below(probe) } else { missing_in(probe) }) }
+    let .Some(first) = settled(probe.children[0]) else { return .None }
+    let .Some(second) = settled(probe.children[1]) else { return .None }
+    if first.len() == second.len() && has_all(second, first) { return .Some(first) }
+    if first.is_empty() && decides_all(probe.children[0], probe.op, second) { return .Some(certain) }
+    if second.is_empty() && decides_all(probe.children[1], probe.op, first) { return .Some(certain) }
+    .None
+}
+
+priv fn stays_blank(node: Node) -> bool {
+    let checks = missing_in(node)
+    if checks.len() == 1 && same_node(checks[0], node) { return true }
+    if node.kind != "func" || node.children.is_empty() { return false }
+    match node.name {
+        "abs" | "round" | "lower" | "upper" | "trim" | "substring" | "to_string" => stays_blank(node.children[0]),
+        _ => false,
+    }
+}
+
+priv fn blank_order(literal: Node) -> Option<i64> {
+    let order: i64 = 0
+    if literal.value.as_str() is .Some(text) {
+        if literal.data_type == "unknown" {
+            if !text.is_empty() { order = -1 }
+        } else {
+            order = match std.text.cmp(EARLIEST_BLANK_DATE, text) {
+                .Less => -1,
+                .Equal => 0,
+                .Greater => 1,
+            }
+        }
+        return .Some(order)
+    }
+    if literal.value.as_bool() is .Some(flag) {
+        if flag { order = -1 }
+        return .Some(order)
+    }
+    let .Some(number) = number_of(literal) else { return .None }
+    if number > 0.0 { order = -1 }
+    if number < 0.0 { order = 1 }
+    .Some(order)
+}
+
+priv fn holds_when_blank(op: str, left: Node, right: Node) -> bool {
+    let order: i64 = 0
+    if right.kind == "literal" && stays_blank(left) {
+        let .Some(found) = blank_order(right) else { return true }
+        order = found
+    } else if left.kind == "literal" && stays_blank(right) {
+        let .Some(found) = blank_order(left) else { return true }
+        order = 0 - found
+    } else {
+        return true
+    }
+    match op {
+        "eq" => order == 0,
+        "lt" => order < 0,
+        "le" => order <= 0,
+        "gt" => order > 0,
+        "ge" => order >= 0,
+        _ => true,
+    }
+}
+
+priv fn may_hold_when_missing(probe: Node) -> bool {
+    match probe.op {
+        "and" => may_hold_when_missing(probe.children[0]) && may_hold_when_missing(probe.children[1]),
+        "or" => may_hold_when_missing(probe.children[0]) || may_hold_when_missing(probe.children[1]),
+        "not" => true,
+        _ => is_comparison(probe.op) && holds_when_blank(probe.op, probe.children[0], probe.children[1]),
+    }
+}
+
+priv fn null_check(mut p: Parser, op: str, tested: Node) -> Node fails { Fail } {
+    let empty = null(mut p)?
+    let copy = exact_copy(tested)
+    binary(mut p, op, move copy, move empty)?
+}
+
+priv fn compared(mut p: Parser, op: str, move left: Node, move right: Node) -> Node fails { Fail } {
+    if is_null(left) || is_null(right) { return null(mut p)? }
+    binary(mut p, op, move left, move right)?
+}
+
+priv fn decided(mut p: Parser, probe: Node, wanted: bool) -> Node fails { Fail } {
+    if is_null(probe) { return boolean(mut p, false)? }
+    if probe.op == "not" { return decided(mut p, probe.children[0], !wanted)? }
+    let .Some(checks) = settled(probe) else {
+        let left = decided(mut p, probe.children[0], wanted)?
+        let right = decided(mut p, probe.children[1], wanted)?
+        let op = if wanted { probe.op.clone() } else { opposite(probe.op) }
+        return binary(mut p, op, move left, move right)?
+    }
+    let out = exact_copy(probe)
+    if wanted && !may_hold_when_missing(probe) { return out }
+    if !wanted { out = unary(mut p, "not", move out)? }
+    let i = checks.len()
+    while i > 0 {
+        i -= 1
+        let present = null_check(mut p, "ne", checks[i])?
+        out = binary(mut p, "and", move present, move out)?
+    }
+    out
+}
+
+priv fn doubt(mut p: Parser, probe: Node) -> Doubt fails { Fail } {
+    let .Some(checks) = settled(probe) else { return .Mixed }
+    if checks.is_empty() { return .Never }
+    let guard = null_check(mut p, "eq", checks[0])?
+    for i in 1..checks.len() {
+        let check = null_check(mut p, "eq", checks[i])?
+        guard = binary(mut p, "or", move guard, move check)?
+    }
+    .When(guard)
+}
+
+priv fn split(mut p: Parser, probe: Node, move yes: Node, move no: Node, move unknown: Node) -> Node fails { Fail } {
+    let holds = decided(mut p, probe, true)?
+    let fails_too = decided(mut p, probe, false)?
+    let otherwise = conditional(mut p, move fails_too, move no, move unknown)?
+    conditional(mut p, move holds, move yes, move otherwise)?
+}
+
+priv fn valued(mut p: Parser, move node: Node) -> Node fails { Fail } {
+    if !is_test(node) { return node }
+    let found = doubt(mut p, node)?
+    match move found {
+        .Never => node,
+        .When(guard) => {
+            let unknown = null(mut p)?
+            conditional(mut p, move guard, move unknown, move node)?
+        }
+        .Mixed => {
+            let yes = boolean(mut p, true)?
+            let no = boolean(mut p, false)?
+            let unknown = null(mut p)?
+            split(mut p, node, move yes, move no, move unknown)?
+        }
+    }
+}
+
+priv fn operand(mut p: Parser) -> Node fails { Fail } {
+    let node = expression(mut p)?
+    valued(mut p, move node)?
+}
+
+priv fn iif(mut p: Parser, move args: Vec<Node>) -> Node fails { Fail } {
+    let count = args.len()
+    if count < 3 || count > 4 || args[0].size > GUARDED_CONDITION_NODES { fail .Unsupported }
+    let unknown = if count == 4 { next(mut args)? } else { null(mut p)? }
+    let no = next(mut args)?
+    let yes = next(mut args)?
+    let condition = next(mut args)?
+    if is_null(condition) { return unknown }
+    let found = doubt(mut p, condition)?
+    match move found {
+        .Never => conditional(mut p, move condition, move yes, move no)?,
+        .When(guard) => {
+            let choice = conditional(mut p, move condition, move yes, move no)?
+            conditional(mut p, move guard, move unknown, move choice)?
+        }
+        .Mixed => split(mut p, condition, move yes, move no, move unknown)?,
+    }
+}

@@ -1,15 +1,18 @@
 import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createAuthoringDocument, getHeadVersion, VisualAuthoringEditor } from '../src/authoring';
-import type { AuthoringPermission } from '../src/authoring';
+import { createAuthoringDocument } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import type { AuthoringPermission } from '../src/authoring/permissions';
 import { AuthoringCanvas } from '../src/authoring/AuthoringCanvas';
-import { remoteCanvasRender } from '../src/authoring/CanvasVisuals';
+import { remoteCanvasRender, renderCanvasVisuals } from '../src/authoring/CanvasVisuals';
 import type { CanvasRuntime } from '../src/authoring/AuthoringCanvas';
 import { presentationFromIR, presentationToIR } from '../src/authoring/presentationBridge';
 import { createVisual } from '../src/authoring/seed';
 import type { PresentationSnapshot } from '../src/authoring/types';
 import type { RuntimePayload } from '../src/runtime/client';
+import type { LoadTotals } from '../src/visuals/base/types';
 import { RENDER_PLAN_SCHEMA_VERSION, RUNTIME_RESULTS_SCHEMA_VERSION } from '../src/runtime/types';
 
 beforeEach(() => { window.localStorage.setItem('dataviz-demo-lang', 'es'); });
@@ -32,7 +35,7 @@ function runtimeBody(value: number): RuntimePayload {
 interface Call { url: URL; init?: RequestInit }
 type Intercept = (url: URL, init?: RequestInit) => Promise<Response> | undefined;
 
-function service(project: string, startHead = 4) {
+function service(project: string, startHead = 4, presentation = presentationIR) {
   const calls: Call[] = [];
   let head = startHead;
   let intercept: Intercept | undefined;
@@ -60,7 +63,7 @@ function service(project: string, startHead = 4) {
     }
     const id = url.pathname.match(/\/authoring\/versions\/[^/]+-v(\d+)$/)?.[1];
     if (id) {
-      return json({ project_id: project, schema_version: '1.0', version: { ...meta(Number(id)), interaction: seed.interaction_ir, presentation: presentationIR, semantic: { ...seed.model, name: `Modelo ${project}` } } });
+      return json({ project_id: project, schema_version: '1.0', version: { ...meta(Number(id)), interaction: seed.interaction_ir, presentation, semantic: { ...seed.model, name: `Modelo ${project}` } } });
     }
     return json({ anchor: { id: `${project}-v${head}`, version_number: head }, has_more: false, next_cursor: null, project_id: project, published_version: null, published_version_id: null, schema_version: '1.0', versions: Array.from({ length: head }, (_, i) => meta(head - i)) });
   }) as typeof fetch;
@@ -95,6 +98,49 @@ async function importCsv() {
 }
 
 describe('Studio remoto: datos autorizados del servicio en el lienzo', () => {
+  it.each(['table', 'matrix'])('queries exact %s totals with the saved filters and editor session', async (kind) => {
+    const data_roles: Record<string, string> = kind === 'table' ? { column: 'field:Region', column_2: 'measure:Sales' } : { row: 'field:Region', value: 'measure:Sales' };
+    const visual = createVisual(kind, 0, { id: 'sales', name: 'Ventas', data_roles });
+    const api = service('alpha', 4, presentationToIR({ ...snapshot, visuals: [visual] }, seed.presentation_ir.doc_id, '', seed.presentation_ir));
+    const region = { kind: 'field_ref', name: 'Region' };
+    const measure = { alias: 'Sales', expression: { kind: 'measure_ref', name: 'Sales' } };
+    const filters = [{ expression: region, op: 'eq', values: ['North'] }];
+    const query = { filters, group_by: [region], select: [{ alias: 'Region', expression: region }, measure] };
+    const payload = {
+      materialization_token: 'snapshot-4',
+      plan: { schema_version: RENDER_PLAN_SCHEMA_VERSION, visuals: [{ name: 'sales', kind, data_roles, query, totals: { columns: [], rows: [0] } }] },
+      results: { schema_version: RUNTIME_RESULTS_SCHEMA_VERSION, row_limited: ['sales'], visuals: { sales: { 'field:Region': ['North'], 'measure:Sales': [25] } } },
+    };
+    const pending = deferred();
+    api.setIntercept((url) => {
+      if (url.pathname.endsWith('/runtime')) {return Promise.resolve(json(payload));}
+      if (url.pathname.endsWith('/queries')) {return pending.promise;}
+      return;
+    });
+    const editor = (permissions: readonly AuthoringPermission[]) => <VisualAuthoringEditor initialDocument={createAuthoringDocument()} permissions={permissions} remote={remoteOf(api, 'alpha', 'restricted')} />;
+    const view = render(editor(ALL));
+    const queries = () => api.calls.filter(({ url }) => url.pathname.endsWith('/queries'));
+    await waitFor(() => expect(queries()).toHaveLength(1));
+    const [{ url, init }] = queries();
+    expect(url.pathname + url.search).toBe('/api/versions/alpha-v4/queries?materialization_token=snapshot-4');
+    expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer restricted');
+    expect(JSON.parse(String(init?.body)).queries).toEqual([{ filters, group_by: [], limit: 5000, select: [measure], sort_by: [] }]);
+    pending.resolve(json({ results: [{ status: 200, dataset: { has_more: false, rows: [{ Sales: 73 }] } }] }));
+    await waitFor(() => expect(canvas().textContent).toContain('73'));
+    expect(canvas().textContent).toContain('Mostrando las primeras 1 filas');
+    view.rerender(editor(['author']));
+    await waitFor(() => expect(canvas().textContent).toContain('Sin totales'));
+    expect(canvas().textContent).not.toContain('73');
+    expect(queries()).toHaveLength(1);
+    const renewed = deferred();
+    api.setIntercept((url) => url.pathname.endsWith('/queries') ? renewed.promise : undefined);
+    view.rerender(editor(ALL));
+    await waitFor(() => expect(queries()).toHaveLength(2));
+    expect(canvas().textContent).not.toContain('73');
+    renewed.resolve(json({ results: [{ status: 200, dataset: { has_more: false, rows: [{ Sales: 81 }] } }] }));
+    await waitFor(() => expect(canvas().textContent).toContain('81'));
+  });
+
   it('crear una fuente con checksum nuevo recarga el modelo y runtime mediante el transporte remoto', async () => {
     const api = service('alpha');
     const nextChecksum = 'd'.repeat(64);
@@ -326,6 +372,38 @@ describe('Studio remoto: conexiones de datos', () => {
 });
 
 describe('remoteCanvasRender: identidad estable y datos nunca obsoletos', () => {
+  it('discards late totals when the saved field changes even if the first rows were reused', async () => {
+    const first = { 'field:Region': ['North'], 'measure:Sales': [10], 'measure:Orders': [4] };
+    const pending = deferred();
+    const loadTotals = vi.fn<LoadTotals>(async ([spec]) => {
+      if (spec.data_roles?.column_2 === 'measure:Sales') {
+        await pending.promise;
+        return [{ 'measure:Sales': [918] }];
+      }
+      return [{ 'measure:Orders': [42] }];
+    });
+    const draw = (name: string) => {
+      const data_roles = { column: 'field:Region', column_2: `measure:${name}` };
+      const visual = createVisual('table', 0, { id: 'sales', data_roles });
+      const region = { kind: 'field_ref', name: 'Region' };
+      const query = { group_by: [region], select: [{ alias: 'Region', expression: region }, { alias: name, expression: { kind: 'measure_ref', name } }] };
+      const spec = { data_roles, kind: 'table', name: 'sales', query, totals: { columns: [], rows: [0] } };
+      const runtime: CanvasRuntime = { baseline: [visual], status: 'ready', loadTotals, payload: {
+        plan: { schema_version: RENDER_PLAN_SCHEMA_VERSION, visuals: [spec] },
+        results: { schema_version: RUNTIME_RESULTS_SCHEMA_VERSION, visuals: { sales: first } },
+      } };
+      return <>{renderCanvasVisuals({ presentation: { ...snapshot, visuals: [visual] }, model: seed.model, runtime })}</>;
+    };
+    const view = render(draw('Sales'));
+    await waitFor(() => expect(loadTotals).toHaveBeenCalledOnce());
+    view.rerender(draw('Orders'));
+    await waitFor(() => expect(screen.getByText('42')).toBeTruthy());
+    expect(loadTotals.mock.calls[0][1].aborted).toBe(true);
+    await act(async () => pending.resolve(json({})));
+    expect(screen.queryByText('918')).toBeNull();
+    expect(screen.getByText('42')).toBeTruthy();
+  });
+
   const payload = runtimeBody(400);
   const ready = (baseline = [card], modelChanged = false): CanvasRuntime => ({ baseline, modelChanged, payload, status: 'ready' });
   const at = (visuals: PresentationSnapshot['visuals']) => ({ ...snapshot, visuals });
@@ -347,6 +425,40 @@ describe('remoteCanvasRender: identidad estable y datos nunca obsoletos', () => 
 });
 
 describe('imported decorations in the editor', () => {
+  it('fits inert navigation and labels without displacing the next note or slicer', async () => {
+    const nav = createVisual('custom_visual', 0, { data_roles: {}, id: 'nav', title: 'Detail' });
+    const label = createVisual('custom_visual', 1, { data_roles: {}, id: 'label', title: 'Summary' });
+    const slicer = createVisual('slicer', 2, { data_roles: { filter_target: 'field:Region' }, id: 'filter', title: 'Region' });
+    const visuals = [nav, label, card, slicer];
+    const ir = presentationToIR({ ...snapshot, visuals }, 'pbi');
+    ir.metadata = { pbi_backgrounds: true };
+    ir.pages[0].visuals[0].properties.display_style = { font_size_pt: 18, text_align: 'left', bold: false };
+    ir.pages[0].visuals[2].style.primary_color = '#111827';
+    const presentation = presentationFromIR(ir);
+    const payload: RuntimePayload = {
+      plan: {
+        schema_version: RENDER_PLAN_SCHEMA_VERSION, metadata: { origin: 'power_bi', pbi_backgrounds: true },
+        interactions: [{ kind: 'page_navigation', name: 'open', source: 'nav', target: 'detail' }],
+        visuals: visuals.map(({ id, kind, title, data_roles }) => ({ data_roles, kind, name: id, page: 'detail', title })),
+      },
+      results: { schema_version: RUNTIME_RESULTS_SCHEMA_VERSION, visuals: {
+        [card.id]: { status: 'data_unavailable', reason: 'query_unavailable' }, filter: { 'field:Region': ['East'] },
+      } },
+    };
+    const { container } = render(<AuthoringCanvas canEdit model={seed.model} onAdd={vi.fn()} onDeselect={vi.fn()}
+      onMove={vi.fn()} onResize={vi.fn()} onSelect={vi.fn()} onVisualContextMenu={vi.fn()} onZoomChange={vi.fn()}
+      presentation={presentation} proposalPreview={false} runtime={{ baseline: presentation.visuals, payload, status: 'ready' }}
+      selectedId={null} viewportRef={React.createRef<HTMLDivElement>()} zoom={100} />);
+    await waitFor(() => expect(container.querySelector('[data-action-kind="page"][inert] > span')?.textContent).toBe('Detail'));
+    const style = container.querySelector<HTMLElement>('#dv-visual-nav')!.style;
+    expect(style.getPropertyValue('--pbi-size')).toBe('18pt');
+    expect(style.getPropertyValue('--pbi-align')).toBe('left');
+    expect(container.querySelector('.dv-text-box')?.textContent).toBe('Summary');
+    expect(container.querySelector<HTMLElement>('#dv-visual-kpi-sales')!.style.getPropertyValue('--dv-accent')).toBe('');
+    expect(container.querySelector('.dv-visual-data-unavailable strong + span')?.textContent).toContain('consulta original');
+    expect(container.querySelector('[data-visual-kind="slicer"] .dv-slicer')).toBeTruthy();
+  });
+
   it('shows neither an error nor an internal type name for shapes, and keeps button labels', async () => {
     const decorations = ['basicShape', 'Drill through to Detail'].map((title, index) =>
       createVisual('custom_visual', index, { data_roles: {}, id: `decoration-${index}`, name: title, title }));

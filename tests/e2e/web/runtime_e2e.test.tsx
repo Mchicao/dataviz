@@ -10,13 +10,8 @@ import {
   type RuntimeResults,
 } from '../../../apps/dataviz_web/src/runtime/types';
 import { renderPlan } from '../../../apps/dataviz_web/src/visuals/base/registry';
-import {
-  InteractionEngine,
-  INTERACTION_IR_SCHEMA_VERSION,
-  type InteractionIR,
-} from '../../../apps/dataviz_web/src/interactions';
-import { MapVisualAdvanced } from '../../../apps/dataviz_web/src/visuals/advanced/MapVisualAdvanced';
-import { MatrixVisual } from '../../../apps/dataviz_web/src/visuals/advanced/MatrixVisual';
+import { InteractionEngine } from '../../../apps/dataviz_web/src/interactions/engine';
+import { INTERACTION_IR_SCHEMA_VERSION, type InteractionIR } from '../../../apps/dataviz_web/src/interactions/types';
 import { PageTooltipOverlay } from '../../../apps/dataviz_web/src/visuals/advanced/PageTooltip';
 
 describe('DataVIZ Web Runtime E2E Path & Service Contract Validation', () => {
@@ -227,12 +222,10 @@ describe('DataVIZ Web Runtime E2E Path & Service Contract Validation', () => {
     const interactionIR: InteractionIR = {
       schema_version: INTERACTION_IR_SCHEMA_VERSION,
       doc_id: 'doc_e2e',
-      global_filters: [
-        { filter_id: 'f1', target_field: 'Region', operator: 'equals', values: ['North'] },
-      ],
       pages: [
         {
           page_id: 'page_summary',
+          filters: [{ filter_id: 'f1', target_field: 'Region', operator: 'equals', values: ['North'] }],
           drills: [
             {
               drill_id: 'd1',
@@ -252,7 +245,7 @@ describe('DataVIZ Web Runtime E2E Path & Service Contract Validation', () => {
     expect(engine.getState().currentPageId).toBe('page_summary');
     expect(engine.getState().activeFilters.f1.values).toEqual(['North']);
 
-    engine.drillDown('v_matrix');
+    engine.drill('v_matrix', 1);
     expect(engine.getState().activeDrills.v_matrix.current_level_index).toBe(1);
 
     const tooltipState = {

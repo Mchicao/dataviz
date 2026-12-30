@@ -1,6 +1,7 @@
 mod analyzers;
 pub mod archive;
 mod blocking;
+pub mod calculation_items;
 pub mod connections;
 pub mod credentials;
 pub mod dataset;
@@ -14,6 +15,8 @@ pub mod maintenance;
 mod notices;
 mod paths;
 pub mod pbip;
+pub mod pbip_export;
+pub mod pbip_view;
 pub mod pbit;
 pub mod ports;
 pub mod powerbi_import;

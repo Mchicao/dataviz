@@ -33,7 +33,7 @@ test "xpress8 decodes the recorded vectors" {
         expected.push_bytes("hello")
         let chunked = hex("86011e00ff7f002841410700ff494207001848454c4c4f20574f524c44205f000fcb0500050068656c6c6f")
         assert xpress8_decompress_chunked(chunked.view_of(), 395, mut budget)? == expected
-        assert budget.current_allocated() == 0
+        assert budget.current_allocated() == 281 + 282 + 1000 + 390 + 395
     }
 }
 
@@ -44,6 +44,23 @@ test "xpress8 rejects malformed input" {
             assert (try xpress8_decompress(hex(packed).view_of(), size, mut budget)).is_err()
         }
         assert (try xpress8_decompress_chunked(hex("0000050068656c6c6f").view_of(), 5, mut budget)).is_err()
+    }
+}
+
+test "an unpacked model counts towards the memory limit" {
+    provide { std.sys.Clock.Test } {
+        let model = abf_container("utf-16")
+        model[0] = 0xff
+        model[1] = 0xfe
+        let signature = wide_bytes(STREAM_STORAGE_SIGNATURE, false)
+        for i in 0..signature.len() { model[2 + i] = signature[i] }
+        let size = model.len()
+        let budget = DecodeBudget.new(HydrationLimits { max_memory_bytes: size + 5 })?
+        let opened = AbfDataModel.from_bytes(move model, mut budget)?
+        assert budget.current_allocated() == size
+        assert opened.member("model.bin", mut budget)? == text_bytes("model")
+        let .Err(problem) = try opened.member("model.bin", mut budget) else { fail PbixModelError.failed("accepted") }
+        assert problem == PbixModelError.budget("MemoryError")
     }
 }
 
@@ -85,6 +102,19 @@ test "huffman pages decode the recorded vectors" {
     }
 }
 
+test "a general page with broken text is refused" {
+    provide { std.sys.Clock.Test } {
+        let budget = DecodeBudget.new(HydrationLimits {})?
+        let lengths = Vec.filled<u8>(128, 0)
+        lengths[32] = 0x10
+        lengths[0] = 0x02
+        lengths[108] = 0x02
+        assert decode_page_strings([0x00, 0x40], lengths.view_of(), [0], 3, true, 0, mut budget)? == ["A"]
+        assert (try decode_page_strings([0x00, 0x00], lengths.view_of(), [0], 1, true, 0, mut budget)) is .Err(odd) && odd == invalid("huffman_utf16_len")
+        assert (try decode_page_strings([0x00, 0xb0], lengths.view_of(), [0], 4, true, 0, mut budget)) is .Err(half) && half == invalid("huffman_utf16_decode")
+    }
+}
+
 test "an expired deadline stops the decoders" {
     provide { std.sys.Clock.Test } {
         let budget = DecodeBudget.new(HydrationLimits { max_seconds: 1.0 })?
@@ -93,12 +123,6 @@ test "an expired deadline stops the decoders" {
         assert problem == PbixModelError.budget("timeout")
         assert (try decode_page_raw([0x00, 0x58], hex(ABC_LENGTHS).view_of(), [0, 3], 5, true, .None, mut budget)).is_err()
     }
-}
-
-test "diagnostics are limited to the known names" {
-    assert is_allowed_diagnostic(.Security, "security_role")
-    assert !is_allowed_diagnostic(.Security, "ClientRole")
-    assert is_allowed_diagnostic(.Invalid, "BadZipFile") && !is_allowed_diagnostic(.Invalid, "a client valueError")
 }
 
 test "a layout with a byte order mark is decoded" {

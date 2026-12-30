@@ -1,3 +1,6 @@
+#[cfg(feature = "ordered")]
+pub mod ordered;
+
 use serde_json::{Map, Number, Value};
 
 pub struct Limits {

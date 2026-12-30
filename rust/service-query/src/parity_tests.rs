@@ -131,14 +131,21 @@ async fn mixed_lookup_keys_match_only_canonical_integer_text() {
 
 #[tokio::test]
 async fn typed_lookup_keys_reject_duplicate_date_parts_and_keep_unmatched_rows() {
-    let model:SemanticModel=serde_json::from_value(json!({
+    let model = json!({
         "entities":[{"name":"fact","fields":[{"name":"day"},{"name":"amount"}]},{"name":"days","fields":[{"name":"day"},{"name":"label"}]}],
         "relationships":[{"from_entity":"fact","to_entity":"days","from_fields":["day"],"to_fields":["day"],"join_key_mode":"date_part"}]
-    })).unwrap();
+    });
     let q = query(
-        json!({"from_datasource":"fact","select":[{"expression":{"kind":"field_ref","entity":"days","name":"label"}},{"expression":{"kind":"field_ref","name":"amount"}}]}),
+        json!({"from_datasource":"fact","sort_by":[{"expression":{"kind":"field_ref","name":"amount"},"direction":"asc"}],
+            "select":[{"expression":{"kind":"field_ref","entity":"days","name":"label"}},{"expression":{"kind":"field_ref","name":"amount"}}]}),
     );
     let fact=decode_dataset(&json!({"columns":["day","amount"],"rows":[{"day":"2024-03-01T00:30:00.123456789","amount":3},{"day":null,"amount":9}]}),"fact").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let store = storage(&root);
+    let fact_snapshot = store
+        .prepare("tenant", "fact", fact.clone(), None)
+        .await
+        .unwrap();
     for duplicate in [false, true] {
         let mut days = decode_dataset(
             &json!({"columns":["day","label"],"rows":[{"day":"2024-03-01","label":"Friday"}]}),
@@ -152,29 +159,190 @@ async fn typed_lookup_keys_reject_duplicate_date_parts_and_keep_unmatched_rows()
             ]);
         }
         let runner = MemoryVisualRunner {
-            model: Arc::new(model.clone()),
+            model: Arc::new(serde_json::from_value(model.clone()).unwrap()),
             datasets: Arc::new(std::collections::BTreeMap::from([
                 ("fact".into(), Arc::new(fact.clone())),
-                ("days".into(), Arc::new(days)),
+                ("days".into(), Arc::new(days.clone())),
             ])),
             parameters: Default::default(),
             limits: Default::default(),
             forecasts: None,
         };
-        let result = runner.execute_query(q.clone()).await;
-        if duplicate {
-            assert_eq!(
-                result.unwrap_err().message,
-                "Duplicate lookup key would cause aggregate fanout."
-            )
-        } else {
-            assert_eq!(
-                result.unwrap().encode().unwrap()["rows"],
-                json!([{"label":"Friday","amount":3},{"label":null,"amount":9}])
-            )
+        let lookup = store.prepare("tenant", "days", days, None).await.unwrap();
+        let reads = Arc::new(Reads::new(
+            vec![fact_snapshot.clone(), lookup],
+            model.clone(),
+            false,
+        ));
+        let service = QueryService::new(reads, Some(store.clone()), engine(&root, 20), 1).unwrap();
+        for result in [
+            runner.execute_query(q.clone()).await,
+            service
+                .execute_query("tenant", "v1", q.clone(), None, None)
+                .await,
+        ] {
+            if duplicate {
+                assert_eq!(
+                    result.unwrap_err().message,
+                    "Duplicate lookup key would cause aggregate fanout."
+                )
+            } else {
+                assert_eq!(
+                    result.unwrap().encode().unwrap()["rows"],
+                    json!([{"label":"Friday","amount":3},{"label":null,"amount":9}])
+                )
+            }
+        }
+    }
+    let mut policy = model.clone();
+    policy["rls_intents"] = json!([{"entity":"days","roles":["owners"],
+        "expression":{"kind":"literal","value":true,"data_type":"boolean"}}]);
+    let days = decode_dataset(
+        &json!({"columns":["day","label"],"rows":[{"day":"2024-03-01","label":"Friday"}]}),
+        "days",
+    )
+    .unwrap();
+    let lookup = store.prepare("tenant", "days", days, None).await.unwrap();
+    let reads = Arc::new(Reads::new(vec![fact_snapshot, lookup], policy, false));
+    let service = QueryService::new(reads, Some(store), engine(&root, 20), 1).unwrap();
+    let result = service
+        .execute_query("tenant", "v1", q, Some(&principal("u")), None)
+        .await;
+    assert_eq!(
+        result.unwrap().encode().unwrap()["rows"],
+        json!([{"label":"Friday","amount":3}])
+    );
+}
+#[tokio::test]
+async fn a_distinct_count_reads_each_value_once_in_both_engines() {
+    let root = tempfile::tempdir().unwrap();
+    let store = storage(&root);
+    let fact = decode_dataset(
+        &json!({"name":"fact","columns":["k"],"rows":[{"k":"a"},{"k":"b"},{"k":"b"},{"k":null}]}),
+        "fact",
+    )
+    .unwrap();
+    let snapshot = store
+        .prepare("tenant", "fact", fact.clone(), None)
+        .await
+        .unwrap();
+    let count = |distinct: bool| json!({"kind":"agg","name":"count","distinct":distinct,"children":[{"kind":"field_ref","name":"k"}]});
+    let model = json!({"entities":[{"name":"fact","fields":[{"name":"k"}]}],
+        "metrics":[{"name":"Kinds","entity":"fact","expression":count(true)}]});
+    let q = query(json!({"from_datasource":"fact","select":[
+        {"alias":"rows","expression":count(false)},
+        {"alias":"kinds","expression":count(true)},
+        {"alias":"measure","expression":{"kind":"measure_ref","name":"Kinds"}}]}));
+    let runner = MemoryVisualRunner {
+        model: Arc::new(serde_json::from_value(model.clone()).unwrap()),
+        datasets: Arc::new(std::collections::BTreeMap::from([(
+            "fact".into(),
+            Arc::new(fact),
+        )])),
+        parameters: Default::default(),
+        limits: Default::default(),
+        forecasts: None,
+    };
+    let reads = Arc::new(Reads::new(vec![snapshot], model, false));
+    let service = QueryService::new(reads, Some(store), engine(&root, 20), 1).unwrap();
+    for result in [
+        runner.execute_query(q.clone()).await,
+        service.execute_query("tenant", "v1", q, None, None).await,
+    ] {
+        assert_eq!(
+            result.unwrap().encode().unwrap()["rows"],
+            json!([{"rows":3,"kinds":2,"measure":2}])
+        );
+    }
+}
+#[tokio::test]
+async fn distinct_is_refused_on_every_aggregate_but_count() {
+    let root = tempfile::tempdir().unwrap();
+    let store = storage(&root);
+    let fact = decode_dataset(
+        &json!({"name":"fact","columns":["n"],"rows":[{"n":1},{"n":2},{"n":2}]}),
+        "fact",
+    )
+    .unwrap();
+    let snapshot = store
+        .prepare("tenant", "fact", fact.clone(), None)
+        .await
+        .unwrap();
+    let fact = Arc::new(fact);
+    for name in ["sum", "avg", "min", "max", "median"] {
+        let once = json!({"kind":"agg","name":name,"distinct":true,"children":[{"kind":"field_ref","name":"n"}]});
+        let model = json!({"entities":[{"name":"fact","fields":[{"name":"n"}]}],
+            "metrics":[{"name":"Once","entity":"fact","expression":once.clone()}]});
+        for expression in [once, json!({"kind":"measure_ref","name":"Once"})] {
+            let q = query(json!({"from_datasource":"fact",
+                "select":[{"alias":"value","expression":expression}]}));
+            let runner = MemoryVisualRunner {
+                model: Arc::new(serde_json::from_value(model.clone()).unwrap()),
+                datasets: Arc::new(std::collections::BTreeMap::from([(
+                    "fact".into(),
+                    fact.clone(),
+                )])),
+                parameters: Default::default(),
+                limits: Default::default(),
+                forecasts: None,
+            };
+            let reads = Arc::new(Reads::new(vec![snapshot.clone()], model.clone(), false));
+            let service =
+                QueryService::new(reads, Some(store.clone()), engine(&root, 20), 1).unwrap();
+            for result in [
+                runner.execute_query(q.clone()).await,
+                service.execute_query("tenant", "v1", q, None, None).await,
+            ] {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    (error.status, error.code.as_str()),
+                    (422, "UNSUPPORTED_QUERY")
+                );
+                assert!(
+                    error.message.contains(&format!("'{name}' cannot skip")),
+                    "{}",
+                    error.message
+                );
+            }
         }
     }
 }
+#[tokio::test]
+async fn slicer_bounds_and_list_windows_keep_page_filters() {
+    let field = json!({"kind":"field_ref","name":"amount"});
+    let spec = json!({"from_datasource":"fact","select":[{"expression":field}],
+        "group_by":[field],"sort_by":[{"expression":field}],"limit":2,"offset":0,
+        "filters":[{"expression":{"kind":"field_ref","name":"owner"},"op":"eq","values":["u"]}]});
+    let roles = json!({"filter_target":"field:amount"});
+    let plan = serde_json::from_value(json!({"visuals":[
+        {"name":"bounds","kind":"slicer","slicer_style":"range","data_roles":roles,"query":spec},
+        {"name":"choices","kind":"slicer","data_roles":roles,"query":spec}
+    ]}))
+    .unwrap();
+    let runner = MemoryVisualRunner {
+        model: Default::default(),
+        datasets: Arc::new(std::collections::BTreeMap::from([(
+            "fact".into(),
+            Arc::new(dataset()),
+        )])),
+        parameters: Default::default(),
+        limits: Default::default(),
+        forecasts: None,
+    };
+    let out = materialize_runtime_results(
+        &plan,
+        &SemanticModel::default(),
+        None,
+        Arc::new(runner),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["visuals"]["bounds"]["field:amount"], json!([2, 5]));
+    assert_eq!(out["visuals"]["choices"]["field:amount"], json!([2, 3]));
+    assert_eq!(out["row_limited"], json!(["choices"]));
+}
+
 #[tokio::test]
 async fn memory_visuals_return_scalar_parameters_and_reject_unauthorized_rls() {
     let runner = MemoryVisualRunner {
@@ -314,7 +482,7 @@ async fn adjacent_utc_nanoseconds_remain_distinct_and_decimals_keep_scale() {
     let reads = Arc::new(Reads::new(vec![snap], json!(null), false));
     let service = QueryService::new(reads, Some(storage), engine(&root, 10), 1).unwrap();
     let q = query(
-        json!({"from_datasource":"fact","select":[{"expression":{"kind":"field_ref","name":"ts"}},{"expression":{"kind":"field_ref","name":"amount"}}],"filters":[{"op":"eq","expression":{"kind":"field_ref","name":"ts"},"values":[second]}]}),
+        json!({"from_datasource":"fact","select":[{"expression":{"kind":"field_ref","name":"ts"}},{"expression":{"kind":"field_ref","name":"amount"}}, {"alias":"parsed","expression":{"kind":"func","name":"parse_datetime","children":[{"kind":"field_ref","name":"ts"},{"kind":"literal","value":"auto"}]}}],"filters":[{"op":"eq","expression":{"kind":"field_ref","name":"ts"},"values":[second]}]}),
     );
     let r = service
         .execute_query("tenant", "v1", q, None, None)
@@ -322,7 +490,7 @@ async fn adjacent_utc_nanoseconds_remain_distinct_and_decimals_keep_scale() {
         .unwrap();
     assert_eq!(
         r.encode().unwrap()["rows"],
-        json!([{"ts":second,"amount":"20.250"}])
+        json!([{"ts":second,"amount":"20.250","parsed":second}])
     )
 }
 #[tokio::test]
@@ -357,6 +525,103 @@ async fn an_exclusive_end_keeps_the_whole_last_day() {
             .unwrap();
         assert_eq!(result.encode().unwrap()["rows"], json!([{"total":total}]));
     }
+}
+#[tokio::test]
+async fn a_date_bound_on_a_zoned_column_is_the_utc_day_it_groups_into() {
+    for (kind, fraction) in [("datetime", ""), ("timestamp", ".000000001")] {
+        let root = tempfile::tempdir().unwrap();
+        let storage = storage(&root);
+        let mut rows = Vec::new();
+        let mut types = serde_json::Map::new();
+        for (i, moment) in [
+            "2024-04-29T23:30:00",
+            "2024-04-30T00:30:00",
+            "2024-04-30T23:30:00",
+            "2024-05-01T00:00:00",
+        ]
+        .iter()
+        .enumerate()
+        {
+            rows.push(json!({"ts":format!("{moment}{fraction}+00:00"),"n":1 << i}));
+            types.insert(i.to_string(), json!({"ts":kind}));
+        }
+        let data = decode_dataset(
+            &json!({"name":"fact","columns":["ts","n"],"rows":rows,
+                "scalar_encoding_version":1,"scalar_types":types}),
+            "fact",
+        )
+        .unwrap();
+        let snap = storage.prepare("tenant", "fact", data, None).await.unwrap();
+        let reads = Arc::new(Reads::new(vec![snap], json!(null), false));
+        let service = QueryService::new(reads, Some(storage), engine(&root, 10), 10).unwrap();
+        let ts = json!({"kind":"field_ref","name":"ts"});
+        let total = json!({"alias":"total","expression":{"kind":"agg","name":"sum",
+            "children":[{"kind":"field_ref","name":"n"}]}});
+        let bounded = query(json!({"from_datasource":"fact","select":[total],
+            "filters":[{"op":"gte","expression":ts,"values":["2024-04-30"]},
+                {"op":"lt","expression":ts,"values":["2024-05-01"]}]}));
+        let result = service
+            .execute_query("tenant", "v1", bounded, None, None)
+            .await
+            .unwrap();
+        assert_eq!(result.encode().unwrap()["rows"], json!([{"total":6}]));
+        if kind == "timestamp" {
+            continue;
+        }
+        let day = json!({"kind":"func","name":"date_trunc","children":[
+            ts,{"kind":"literal","value":"day"}]});
+        let grouped = query(json!({"from_datasource":"fact","group_by":[day],
+            "select":[{"alias":"day","expression":day},total],
+            "sort_by":[{"expression":{"kind":"field_ref","name":"day"},"direction":"asc"}]}));
+        let result = service
+            .execute_query("tenant", "v1", grouped, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.encode().unwrap()["rows"],
+            json!([{"day":"2024-04-29","total":1},{"day":"2024-04-30","total":6},
+                {"day":"2024-05-01","total":8}])
+        );
+    }
+}
+#[test]
+fn a_zoned_column_takes_a_date_only_where_midnight_splits_whole_days() {
+    use crate::sql::{Bindings, Sql};
+    let field = PhysicalField {
+        name: "ts".into(),
+        physical_type: PhysicalType::Timestamp,
+        nullable: true,
+        precision: None,
+        scale: None,
+        time_unit: Some(TimestampUnit::Us),
+        timezone: Some("UTC".into()),
+    };
+    let fields = std::collections::BTreeMap::from([("ts".to_owned(), field)]);
+    let accepts = |op: &str, values: serde_json::Value| {
+        let q = query(json!({"from_datasource":"fact","filters":[
+            {"op":op,"expression":{"kind":"field_ref","name":"ts"},"values":values}]}));
+        let mut params = Bindings::default();
+        let mut sql = Sql {
+            fields: &fields,
+            params: &mut params,
+            query: &q,
+        };
+        sql.filter(&q.filters[0]).is_ok()
+    };
+    for (op, whole) in [
+        ("gte", true),
+        ("lt", true),
+        ("gt", false),
+        ("lte", false),
+        ("eq", false),
+        ("ne", false),
+        ("in", false),
+    ] {
+        assert_eq!(accepts(op, json!(["2024-04-30"])), whole, "{op}");
+        assert!(accepts(op, json!(["2024-04-30T00:00:00+00:00"])), "{op}");
+        assert!(!accepts(op, json!(["2024-04-30T00:00:00"])), "{op}");
+    }
+    assert!(!accepts("between", json!(["2024-04-29", "2024-04-30"])));
 }
 #[tokio::test]
 async fn removing_visual_context_keeps_identity_and_inactive_policy_checks() {
@@ -1494,4 +1759,76 @@ async fn sorting_by_a_name_two_tables_share_needs_an_alias() {
         sorted.encode().unwrap()["rows"],
         json!([{"name":"a","name_1":"a"},{"name":"b","name_1":"b"}])
     );
+}
+
+#[tokio::test]
+async fn sorting_by_another_tables_column_does_not_use_the_shown_one() {
+    let root = tempfile::tempdir().unwrap();
+    let store = storage(&root);
+    let mut snapshots = Vec::new();
+    for (name, labels) in [("fact", ["a", "b", "c"]), ("dim", ["y", "z", "x"])] {
+        let rows: Vec<_> = (1..)
+            .zip(labels)
+            .map(|(id, label)| json!({"id":id,"name":label}))
+            .collect();
+        let data = decode_dataset(&json!({"columns":["id","name"],"rows":rows}), name).unwrap();
+        snapshots.push(store.prepare("tenant", name, data, None).await.unwrap());
+    }
+    let model = json!({"entities":[
+        {"name":"fact","fields":[{"name":"id"},{"name":"name"}]},
+        {"name":"dim","fields":[{"name":"id"},{"name":"name"}]}],
+        "relationships":[{"from_entity":"fact","to_entity":"dim","from_fields":["id"],"to_fields":["id"]}]});
+    let reads = Arc::new(Reads::new(snapshots, model, false));
+    let service = QueryService::new(reads, Some(store), engine(&root, 10), 10).unwrap();
+    let field = |entity: &str| json!({"kind":"field_ref","entity":entity,"name":"name"});
+    let ask = |shown: serde_json::Value| {
+        let q = query(json!({"from_datasource":"fact","select":[shown],"limit":2,
+            "sort_by":[{"expression":field("dim"),"direction":"asc"}]}));
+        service.execute_query("tenant", "v1", q, None, None)
+    };
+    let error = ask(json!({"expression":field("fact")})).await.unwrap_err();
+    assert_eq!(
+        (error.status, error.code.as_str()),
+        (422, "UNSUPPORTED_QUERY")
+    );
+    assert!(error.message.contains("dim.name"), "{}", error.message);
+    let upper = json!({"kind":"func","name":"upper","children":[field("dim")]});
+    let sorted = ask(json!({"alias":"name","expression":upper}))
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted.encode().unwrap()["rows"],
+        json!([{"name":"X"},{"name":"Y"}])
+    );
+}
+
+#[tokio::test]
+async fn a_measure_sorts_by_its_own_value_when_another_output_has_its_name() {
+    let root = tempfile::tempdir().unwrap();
+    let store = storage(&root);
+    let rows = json!([{"k":"a","sales":1,"cost":7},{"k":"b","sales":2,"cost":9},{"k":"c","sales":3,"cost":8}]);
+    let raw = json!({"columns":["k","sales","cost"],"rows":rows});
+    let data = decode_dataset(&raw, "fact").unwrap();
+    let snapshot = store.prepare("tenant", "fact", data, None).await.unwrap();
+    let field = |name: &str| json!({"kind":"field_ref","name":name});
+    let sum = |name: &str| json!({"kind":"agg","name":"sum","children":[field(name)]});
+    let model = json!({"entities":[{"name":"fact","fields":[{"name":"k"},{"name":"sales"},{"name":"cost"}]}],
+        "metrics":[{"name":"Total","entity":"fact","expression":sum("sales")}]});
+    let reads = Arc::new(Reads::new(vec![snapshot], model, false));
+    let service = QueryService::new(reads, Some(store), engine(&root, 10), 10).unwrap();
+    for (name, wanted) in [
+        ("Total", json!([{"k":"c","Total":8},{"k":"b","Total":9}])),
+        ("Other", json!([{"k":"b","Other":9},{"k":"c","Other":8}])),
+    ] {
+        let q = query(
+            json!({"from_datasource":"fact","limit":2,"group_by":[field("k")],
+            "select":[{"alias":"k","expression":field("k")},{"alias":name,"expression":sum("cost")}],
+            "sort_by":[{"expression":{"kind":"measure_ref","name":name},"direction":"desc"}]}),
+        );
+        let sorted = service
+            .execute_query("tenant", "v1", q, None, None)
+            .await
+            .unwrap();
+        assert_eq!(sorted.encode().unwrap()["rows"], wanted);
+    }
 }

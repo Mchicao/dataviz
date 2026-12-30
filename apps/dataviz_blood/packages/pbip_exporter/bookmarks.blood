@@ -1,0 +1,213 @@
+namespace dv.pbip_exporter
+
+priv const ADDED_BY_USER: i64 = 1
+
+pub struct SavedVisual {
+    source: str
+    id: str
+    kind: str
+    filters: Vec<std.json.Value>
+    objects: Vec<(str, std.json.Value)>
+    is_hidden: bool
+}
+
+pub struct SavedPage {
+    filters: Vec<std.json.Value>
+    visuals: Vec<SavedVisual>
+}
+
+pub struct Bookmark {
+    name: str
+    label: str
+    navigator: str = ""
+    place: u64
+    opens_page: bool
+    shown: Vec<str>
+    hidden: Vec<str>
+    resets_data: bool
+    reset_visuals: Option<Vec<str>>
+}
+
+priv fn saved_filters(document: std.json.Value) -> Vec<std.json.Value> {
+    let saved: Vec<std.json.Value> = []
+    for filter in values(any_value(document, "filterConfig"), "filters") {
+        let members: Vec<(str, std.json.Value)> = [
+            ("name", any_value(filter, "name")), ("type", any_value(filter, "type")),
+            ("expression", any_value(filter, "field")), ("howCreated", int_value(ADDED_BY_USER)),
+        ]
+        let condition = any_value(filter, "filter")
+        if condition.is_object() { members.push(("filter", condition)) }
+        saved.push(object_value(members))
+    }
+    saved
+}
+
+pub fn SavedPage.new(document: std.json.Value) -> SavedPage { SavedPage { filters: saved_filters(document), visuals: [] } }
+
+pub fn SavedPage.add(mut page: SavedPage, source: str, id: str, document: std.json.Value) {
+    let body = any_value(document, "visual")
+    let kind = text(body, "visualType", "")
+    let objects: Vec<(str, std.json.Value)> = []
+    if kind.contains("slicer") || kind.contains("Slicer") {
+        for card in ["general", "data"] {
+            let entries = any_value(any_value(body, "objects"), card)
+            if !entries.is_null() { objects.push((card.clone(), entries)) }
+        }
+    }
+    page.visuals.push(SavedVisual {
+        source: source.clone(), id: id.clone(), kind, filters: saved_filters(document), objects,
+        is_hidden: flag(document, "isHidden", false),
+    })
+}
+
+priv fn listed_visuals(page: Page, parameters: std.json.Value, key: str) -> Option<Vec<str>> {
+    if !any_value(parameters, key).is_array() { return .None }
+    let listed = Names.new()
+    for name in values(parameters, key) {
+        if name.as_str() is .Some(id) { let _ = listed.claim(id) }
+    }
+    .Some([visual.visual_id.clone() for visual in page.visuals if listed.seen.contains(visual.visual_id)])
+}
+
+pub fn read_bookmark(action: std.json.Value, slot: u64, visual: Visual, page: Page, pages: Vec<Page>) -> Option<Bookmark> {
+    if text(action, "kind", "") != "bookmark" { return .None }
+    let target = text(action, "target_page_id", "")
+    let opened = if target.is_empty() { page.page_id.clone() } else { target.clone() }
+    let place: u64 = 0
+    while place < pages.len() && pages[place].page_id != opened { place += 1 }
+    if place == pages.len() { return .None }
+    let destination = pages[place].clone()
+    let parameters = any_value(action, "parameters")
+    let shown: Vec<str> = listed_visuals(destination, parameters, "show") ?? []
+    let hidden: Vec<str> = listed_visuals(destination, parameters, "hide") ?? []
+    let reset_visuals = listed_visuals(destination, parameters, "reset_visuals")
+    let resets_data = flag(parameters, "resets_data", false)
+    if reset_visuals is .Some(names) {
+        if names.is_empty() { resets_data = false }
+        if resets_data {
+            for other in destination.visuals {
+                let changes = has_text(shown, other.visual_id) || has_text(hidden, other.visual_id)
+                if changes && !has_text(names, other.visual_id) && !other.bindings.is_empty() { return .None }
+            }
+        }
+    }
+    if target.is_empty() && shown.is_empty() && hidden.is_empty() && !resets_data { return .None }
+    let label = dv.pycompat.strip(text(parameters, "label", ""))
+    if label.is_empty() { label = dv.pycompat.strip(shown_title(visual)) }
+    if label.is_empty() { label = "Bookmark" }
+    .Some(Bookmark {
+        name: joined_digest(["bookmark", page.name.clone(), visual.visual_id.clone(), "$slot"])[0..20].clone(),
+        label, place, opens_page: !target.is_empty(), shown, hidden, resets_data, reset_visuals,
+    })
+}
+
+pub fn bookmark_link(bookmark: Bookmark) -> std.json.Value {
+    property_list([
+        ("show", dv.powerbi_compiler.pbir_bool_literal(true)), ("type", dv.powerbi_compiler.pbir_text_literal("Bookmark")),
+        ("bookmark", dv.powerbi_compiler.pbir_text_literal(bookmark.name)),
+    ])
+}
+
+priv fn Bookmark.resets(b: Bookmark, id: str) -> bool {
+    if !b.resets_data { return false }
+    if b.reset_visuals is .Some(names) { return has_text(names, id) }
+    true
+}
+
+priv fn by_expression(filters: Vec<std.json.Value>) -> std.json.Value { object_value([("byExpr", list_value(filters.clone()))]) }
+
+priv fn Bookmark.container(b: Bookmark, found: SavedVisual, changes_view: bool) -> std.json.Value {
+    let single: Vec<(str, std.json.Value)> = [("visualType", string_value(found.kind))]
+    let container: Vec<(str, std.json.Value)> = []
+    if b.resets(found.source) {
+        let merged: Vec<(str, std.json.Value)> = []
+        if !found.objects.is_empty() { merged.push(("merge", object_value(found.objects.clone()))) }
+        single.push(("objects", object_value(merged)))
+        if !found.filters.is_empty() { container.push(("filters", by_expression(found.filters))) }
+    }
+    let is_hidden = has_text(b.hidden, found.source)
+    if is_hidden || (changes_view && !has_text(b.shown, found.source) && found.is_hidden) {
+        single.push(("display", object_value([("mode", string_value("hidden"))])))
+    }
+    container.push(("singleVisual", object_value(single)))
+    object_value(container)
+}
+
+priv fn Bookmark.document(b: Bookmark, pages: Vec<Page>, saved: Vec<SavedPage>, report: std.json.Value) -> std.json.Value {
+    let state = saved[b.place].clone()
+    let changes_view = !b.shown.is_empty() || !b.hidden.is_empty()
+    let resets_page = b.resets_data && b.reset_visuals.is_none()
+    let targets: Vec<std.json.Value> = []
+    let containers: Vec<(str, std.json.Value)> = []
+    for found in state.visuals {
+        if !has_text(b.shown, found.source) && !has_text(b.hidden, found.source) && !b.resets(found.source) { continue }
+        containers.push((found.id.clone(), b.container(found, changes_view)))
+        targets.push(string_value(found.id))
+    }
+    let section_id = page_hash(pages[b.place].name)
+    let section: Vec<(str, std.json.Value)> = [("visualContainers", object_value(containers))]
+    let exploration: Vec<(str, std.json.Value)> = [("version", string_value("1.3")), ("activeSection", string_value(section_id))]
+    let options: Vec<(str, std.json.Value)> = []
+    if resets_page {
+        if !state.filters.is_empty() { section.push(("filters", by_expression(state.filters))) }
+        let shared = saved_filters(report)
+        if !shared.is_empty() { exploration.push(("filters", by_expression(shared))) }
+    } else {
+        if !targets.is_empty() { options.push(("applyOnlyToTargetVisuals", bool_value(true))) }
+        options.push(("targetVisualNames", list_value(targets)))
+    }
+    exploration.push(("sections", object_value([(section_id.clone(), object_value(section))])))
+    if !b.opens_page { options.push(("suppressActiveSection", bool_value(true))) }
+    if !b.resets_data { options.push(("suppressData", bool_value(true))) }
+    if !changes_view { options.push(("suppressDisplay", bool_value(true))) }
+    object_value([
+        ("$$schema", schema_url("item/report/definition/bookmark/2.1.0")),
+        ("displayName", string_value(b.label)),
+        ("name", string_value(b.name)),
+        ("options", object_value(options)),
+        ("explorationState", object_value(exploration)),
+    ])
+}
+
+pub fn navigator_objects(visual: Visual, group: str) -> std.json.Value {
+    let orientation = if visual.geometry.height > visual.geometry.width { "1D" } else { "0D" }
+    let objects: Vec<(str, std.json.Value)> = [
+        ("layout", property_list([("orientation", dv.powerbi_compiler.pbir_literal_expr(orientation))])),
+    ]
+    if !group.is_empty() {
+        objects.push(("bookmarks", property_list([("bookmarkGroup", dv.powerbi_compiler.pbir_text_literal(group))])))
+    }
+    object_value(objects)
+}
+
+pub fn navigator_group(page: Page, visual: Visual) -> str {
+    joined_digest(["bookmark_group", visual_hash(page.name, visual.visual_id)])[0..20].clone()
+}
+
+pub fn Export.bookmark_files(
+    mut x: Export, folder: str, bookmarks: Vec<Bookmark>, pages: Vec<Page>, saved: Vec<SavedPage>, report: std.json.Value,
+) fails { ExportError } {
+    let items: Vec<std.json.Value> = []
+    let at: u64 = 0
+    while at < bookmarks.len() {
+        let group = bookmarks[at].navigator.clone()
+        let children: Vec<std.json.Value> = []
+        while at < bookmarks.len() && bookmarks[at].navigator == group && (children.is_empty() || !group.is_empty()) {
+            let bookmark = bookmarks[at].clone()
+            x.write_json("$folder/${bookmark.name}.bookmark.json", bookmark.document(pages, saved, report), "pbir_json")?
+            children.push(string_value(bookmark.name))
+            at += 1
+        }
+        if group.is_empty() {
+            items.push(object_value([("name", children[0].clone())]))
+        } else {
+            items.push(object_value([
+                ("name", string_value(group)), ("displayName", string_value("Bookmarks")), ("children", list_value(children)),
+            ]))
+        }
+    }
+    if items.is_empty() { return }
+    x.write_json("$folder/bookmarks.json", object_value([
+        ("$$schema", schema_url("item/report/definition/bookmarksMetadata/1.0.0")), ("items", list_value(items)),
+    ]), "pbir_json")?
+}

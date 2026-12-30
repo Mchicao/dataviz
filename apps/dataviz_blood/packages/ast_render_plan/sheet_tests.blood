@@ -44,6 +44,27 @@ test "forecasts over whole numbers keep only the history" {
     assert shown(output, "capabilities").contains(UNDATED_FORECAST)
 }
 
+priv fn forecast_of(value: str, encodings: str) -> std.json.Value fails { Fail } {
+    let input = sample("{'columns':['[ds].[tmn:Order Date:qk]'],'rows':['$value'],'encodings':$encodings,'datasources':['ds']}", PLACED, "{}")?
+    change_text(mut input, "model/metrics", "[{'name':'Sales','aggregation':'sum','entity':'ds'},{'name':'Ratio','aggregation':'','entity':'ds'}]")?
+    change(mut input, "worksheets/0/forecast", tag("{'enabled':true,'period':'month'}")?)
+    compile(input)?
+}
+
+test "forecasts need one series of values that add up" {
+    let split = "{'color':['[ds].[none:Region:nk]']}"
+    for item in [("avg:Sales:qk", "{}", AVERAGED_FORECAST), ("ctd:Region:qk", "{}", AVERAGED_FORECAST), ("usr:Ratio:qk", "{}", AVERAGED_FORECAST), ("sum:Sales:qk", split, SPLIT_FORECAST)] {
+        let output = forecast_of("[ds].[${item.0}]", item.1)?
+        assert shown(output, "visuals/0/forecast") == "null"
+        assert !shown(output, "visuals/0/data_roles").contains("upper_bound")
+        assert holds_text(sheet_notices(output), item.2)
+    }
+    let colored = forecast_of("[ds].[sum:Sales:qk]", "{'color':['[ds].[none:Region:nk]']}")?
+    assert shown(colored, "visuals/0/kind") == "'line'"
+    assert shown(colored, "visuals/0/data_roles/color") == "'field:Region'"
+    for value in ["[ds].[sum:Sales:qk]", "[ds].[cnt:Sales:qk]"] { assert shown(forecast_of(value, "{}")?, "visuals/0/forecast/horizon") == "12" }
+}
+
 test "compiles dashboard visual controls and filters" {
     let output = compile(sample(PLAIN, "{'x':10,'y':'20','w':'decimal 300.5','h':200,'type-v2':'worksheet'}", "{'operator':'in','values':['East',1]}")?)?
     assert shown(output, "visuals/0/name") == "'Dash::Sheet'"
@@ -93,6 +114,7 @@ test "aggregate filters run after grouping" {
     assert conditions.len() == 3
     assert shown(conditions[1], "target_field") == "'measure:ds.Sales'"
     assert shown(conditions[1], "operator") == "'greater_than_or_equals'"
+    assert shown(conditions[2], "operator") == "'less_than_or_equals'"
     assert shown(conditions[1], "target_visual_ids") == "['Dash::Sheet']"
     for item in [("avg:Sales:qk", "aggregate:avg:ds.Sales"), ("ctd:Region:qk", "aggregate:count_distinct:ds.Region"), ("usr:Ratio:qk", "measure:ds.Ratio")] {
         let other = aggregate_filter(item.0, "gte", "[5]", "{}")?
@@ -100,6 +122,67 @@ test "aggregate filters run after grouping" {
         let last = every(other, "interaction_pages/0/filters")
         assert is_text_at(last[last.len() - 1], "target_field", item.1)
     }
+}
+
+priv fn ranked_text(function: str, field: str) -> str {
+    let name = field_text(field)
+    if function.is_empty() { return name }
+    SALES.replace("measure_ref", "agg").replace("Sales", function).replace("'children':[]", "'children':[$name]")
+}
+
+priv fn top_filter(value: str, direction: str, sheet: str, other: str) -> std.json.Value fails { Fail } {
+    let attrs = merged("{'rows':['none:Region:nk'],'columns':['sum:Sales:qk'],'datasources':['ds']}", sheet)?
+    let input = sample(attrs, PLACED, "{'filter_kind':'top_n','manual_reason':'pending'}")?
+    change_text(mut input, "filters/0/top_n", "{'expression':$value,'direction':'$direction','limit':'5'}")?
+    if !other.is_empty() {
+        change(mut input, "filters/+", object_json([("name", text_json("[ds].[none:City:nk]")), ("attributes", tag(other)?), ("top_n", .Null)]))
+        change_text(mut input, "worksheets/0/filters", "[0,1]")?
+    }
+    change_text(mut input, "model/metrics", "[{'name':'Sales','aggregation':'sum','entity':'ds'},{'name':'Ratio','aggregation':'','entity':'ds'}]")?
+    add_calculation(mut input, "Ratio", "SUM([Sales]) / 2")?
+    add_field(mut input, "Ratio")?
+    add_field(mut input, "City")?
+    compile(input)?
+}
+
+test "top filters rank the filtered field on its own" {
+    let two = "{'rows':['none:Region:nk','none:City:nk']}"
+    let cases: Vec<(str, str, str, str)> = [
+        ("sum", "Sales", "{}", "aggregate:sum:ds.Sales"), ("avg", "Sales", "{}", "aggregate:avg:ds.Sales"),
+        ("sum", "Sales", two, "aggregate:sum:ds.Sales"), ("", "Ratio", "{}", "measure:ds.Ratio"),
+    ]
+    for item in cases {
+        let output = top_filter(ranked_text(item.0, item.1), "desc", item.2, "")?
+        assert notice(output, "filter") == ""
+        assert shown(output, "visuals/0/query/limit") == "null"
+        assert shown(output, "visuals/0/query/filters/0/op") == "'lte'"
+        assert shown(output, "visuals/0/query/filters/0/values") == "[['integer','5']]"
+        assert shown(output, "visuals/0/query/filters/0/expression/name") == "'rank_desc'"
+        assert shown(output, "visuals/0/query/filters/0/expression/children/0") == field_text("Region")
+        assert shown(output, "filters") == "[]"
+        let conditions = [found.clone() for found in every(output, "interaction_pages/0/filters") if is_text_at(found, "scope", "visual")]
+        assert conditions.len() == 1
+        assert shown(conditions[0], "operator") == "'top_n'"
+        assert shown(conditions[0], "target_field") == "'ds.Region'"
+        assert shown(conditions[0], "values") == "[['integer','5'],['string','${item.3}']]"
+    }
+}
+
+test "top filters that cannot be exact keep a notice" {
+    let sales = ranked_text("sum", "Sales")
+    let city = "{'operator':'in','values':['Lima']}"
+    let cases: Vec<(str, str, str, str)> = [
+        (sales.clone(), "asc", "{}", ""), (ranked_text("max", "Sales"), "desc", "{}", ""), (ranked_text("avg", "Ratio"), "desc", "{}", ""),
+        (ranked_text("", "Sales"), "desc", "{}", ""), (ranked_text("sum", "Missing"), "desc", "{}", ""),
+        (sales.clone(), "desc", "{'rows':['none:City:nk']}", ""), (sales.clone(), "desc", "{}", city),
+    ]
+    for item in cases {
+        let output = top_filter(item.0, item.1, item.2, item.3)?
+        assert notice(output, "filter") == RANKED_FILTER
+        assert shown(output, "visuals/0/query/limit") == "null"
+        assert !shown(output, "visuals/0/query/filters").contains("rank_desc")
+    }
+    assert notice(top_filter(sales, "desc", "{}", "{'operator':'in','values':['Lima'],'context':'true'}")?, "filter") == ""
 }
 
 priv fn is_refused(pill: str, values: str, sheet: str) -> bool fails { Fail } {
@@ -125,7 +208,7 @@ priv fn text_table(members: str, operator: str) -> std.json.Value fails { Fail }
 }
 
 test "measure names filters choose the measures of a text table" {
-    let single = text_table("['[ds].[max:Sales:qk]']", "in")?
+    let single = text_table("['[ds].[max:Sales:qk]']", "eq")?
     assert notice(single, "filter") == ""
     assert shown(single, "visuals/0/query/select/1/aggregation") == "'max'"
     let double = text_table("['[ds].[sum:Sales:qk]','[ds].[avg:Sales:qk]']", "in")?
@@ -133,9 +216,9 @@ test "measure names filters choose the measures of a text table" {
     assert shown(double, "visuals/0/kind") == "'table'"
     assert shown(double, "visuals/0/data_roles") == "{'y_axis':'field:Region','label':'measure:Sales','label_2':'measure:Sales__avg'}"
     assert shown(double, "visuals/0/query/select/2/aggregation") == "'avg'"
-    for item in [("sum:Sales:qk", "not_in"), ("std:Sales:qk", "in"), ("pcto:sum:Sales:qk", "in"), ("sum:Missing:qk", "in")] {
+    for item in [("sum:Sales:qk", "ne"), ("std:Sales:qk", "eq"), ("pcto:sum:Sales:qk", "eq"), ("sum:Missing:qk", "eq")] {
         let refused_table = text_table("['[ds].[${item.0}]']", item.1)?
-        assert notice(refused_table, "filter") != ""
+        assert notice(refused_table, "filter") == "filters on the list of measures that cannot be read exactly are not applied"
         assert shown(refused_table, "visuals/0/data_roles") == "{'y_axis':'field:Region'}"
     }
 }

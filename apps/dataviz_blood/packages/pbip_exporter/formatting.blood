@@ -1,0 +1,185 @@
+namespace dv.pbip_exporter
+
+priv struct ShownField {
+    key: str
+    reference: str
+}
+
+priv fn visual_shape(visual_type: str) -> str {
+    match visual_type {
+        "barChart" | "clusteredBarChart" | "hundredPercentStackedBarChart" => "bar",
+        "columnChart" | "clusteredColumnChart" | "hundredPercentStackedColumnChart" => "column",
+        "lineClusteredColumnComboChart" | "lineStackedColumnComboChart" => "combo",
+        "areaChart" | "stackedAreaChart" | "hundredPercentStackedAreaChart" => "area",
+        "tableEx" | "table" => "table",
+        "pivotTable" | "matrix" => "matrix",
+        _ => visual_type.clone(),
+    }
+}
+
+priv fn format_category(card: str) -> str {
+    match card {
+        "values" | "rowHeaders" | "columnFormatting" | "dataPoint" => "formatting",
+        _ => "analytics_line",
+    }
+}
+
+priv fn member_names(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys.get(i).clone()) } }
+    out
+}
+
+priv fn field_key(field: std.json.Value) -> str {
+    if any_value(field, "Aggregation") is .Object {
+        let body = any_value(field, "Aggregation")
+        return "${any_value(body, "Function").encode()}:${field_key(any_value(body, "Expression"))}"
+    }
+    for kind in ["Measure", "Column"] {
+        let body = any_value(field, kind)
+        if !body.is_object() { continue }
+        let table = text(any_value(any_value(body, "Expression"), "SourceRef"), "Entity", "")
+        return "$kind:${pair_key(table, text(body, "Property", ""))}"
+    }
+    ""
+}
+
+priv fn Export.restored_field(x: Export, kind: str, body: std.json.Value) -> Option<std.json.Value> {
+    let table = any_value(any_value(any_value(body, "Expression"), "SourceRef"), "Entity").as_str()?
+    let name = any_value(body, "Property").as_str()?
+    if kind == "Measure" {
+        let found: Option<Metric> = .None
+        for metric in x.model.metrics {
+            if metric.name == name && (found.is_none() || metric.entity == table) {
+                found = .Some(metric.clone())
+                if metric.entity == table { break }
+            }
+        }
+        table = x.metric_home(found?)
+    } else {
+        if !x.has_field(table, name) { return .None }
+        name = x.surrogates.get_cloned(pair_key(table, name)) ?? name
+    }
+    .Some(object_value([(kind.clone(), object_value([
+        ("Expression", object_value([("SourceRef", object_value([("Entity", string_value(table))]))])),
+        ("Property", string_value(name)),
+    ]))]))
+}
+
+priv fn Export.shown_reference(x: Export, field: std.json.Value, shown: Vec<ShownField>) -> Option<std.json.Value> {
+    let key = field_key(x.restored(field, shown)?)
+    if key.is_empty() { return .None }
+    for item in shown { if item.key == key { return .Some(string_value(item.reference)) } }
+    .None
+}
+
+priv fn Export.restored(x: Export, value: std.json.Value, shown: Vec<ShownField>) -> Option<std.json.Value> {
+    match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(x.restored(items.get(i), shown)?) }
+            .Some(list_value(move out))
+        }
+        .Object { keys, values } => {
+            let query_column = any_value(value, "SelectRef")
+            if query_column.is_object() {
+                let reference = x.shown_reference(any_value(query_column, "Field"), shown)?
+                return .Some(object_value([("SelectRef", object_value([("ExpressionName", reference)]))]))
+            }
+            for kind in ["Measure", "Column"] {
+                if value.get_view(kind).is_some() { return x.restored_field(kind, any_value(value, kind)) }
+            }
+            if value.get_view("SourceRef").is_some() || value.get_view("HierarchyLevel").is_some() { return .None }
+            let out: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() { out.push((keys.get(i).clone(), x.restored(values.get(i), shown)?)) }
+            .Some(object_value(move out))
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => .Some(value.clone()),
+    }
+}
+
+priv fn Export.restored_selector(x: Export, selector: std.json.Value, shown: Vec<ShownField>) -> Option<std.json.Value> {
+    let out: Vec<(str, std.json.Value)> = []
+    for name in member_names(selector) {
+        let value = any_value(selector, name)
+        if name == "field" {
+            out.push(("metadata", x.shown_reference(value, shown)?))
+        } else {
+            out.push((name.clone(), x.restored(value, shown)?))
+        }
+    }
+    .Some(object_value(move out))
+}
+
+priv fn shown_fields(visual: std.json.Value) -> Vec<ShownField> {
+    let out: Vec<ShownField> = []
+    let state = any_value(any_value(visual, "query"), "queryState")
+    for role in member_names(state) {
+        for item in values(any_value(state, role), "projections") {
+            out.push(ShownField { key: field_key(any_value(item, "field")), reference: text(item, "queryRef", "") })
+        }
+    }
+    out
+}
+
+pub fn has_wildcard(entry: std.json.Value) -> bool {
+    for item in values(any_value(entry, "selector"), "data") { if item.get_view("dataViewWildcard").is_some() { return true } }
+    false
+}
+
+priv fn renumbered(items: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let selector = with_entry(any_value(items[i], "selector"), "id", string_value("${i + 1}"))
+        out.push(with_entry(items[i], "selector", selector))
+    }
+    out
+}
+
+pub fn Export.write_formatting(x: Export, mut document: std.json.Value, visual: Visual) -> Vec<str> {
+    let entries = values(visual.properties, "native_formatting")
+    if entries.is_empty() { return [] }
+    let drawn = any_value(document, "visual")
+    let is_same = visual_shape(text(visual.properties, "pbir_visual_type", "")) == visual_shape(text(drawn, "visualType", ""))
+    let shown = shown_fields(drawn)
+    let lost = std.BTreeMap.new<str, ()>()
+    let written = std.BTreeMap.new<str, Vec<std.json.Value>>()
+    for entry in entries {
+        let card = text(entry, "card", "")
+        let category = format_category(card)
+        let selector = any_value(entry, "selector")
+        let target: Option<std.json.Value> = if selector.is_object() { x.restored_selector(selector, shown) } else { .Some(.Null) }
+        let is_whole = is_same && target.is_some()
+        let properties: Vec<(str, std.json.Value)> = []
+        if is_whole {
+            let source = any_value(entry, "properties")
+            for name in member_names(source) {
+                if x.restored(any_value(source, name), shown) is .Some(value) {
+                    properties.push((name.clone(), value.clone()))
+                } else {
+                    is_whole = false
+                }
+            }
+        }
+        if !is_whole { lost.insert(category.clone(), ()) }
+        if properties.is_empty() || (category == "analytics_line" && !is_whole) { continue }
+        let item: Vec<(str, std.json.Value)> = [("properties", object_value(move properties))]
+        if target is .Some(found) && found.is_object() { item.push(("selector", found.clone())) }
+        let known: Vec<std.json.Value> = written.get_cloned(card) ?? []
+        known.push(object_value(move item))
+        written.insert(card, known)
+    }
+    let objects = any_value(drawn, "objects")
+    for card in written.keys_cloned() {
+        let added: Vec<std.json.Value> = written.get_cloned(card) ?? []
+        let replaces = added.any(|item| has_wildcard(item))
+        let items: Vec<std.json.Value> = []
+        for item in values(objects, card) { if !replaces || !has_wildcard(item) { items.push(item.clone()) } }
+        let is_numbered = !items.is_empty() && card.ends_with("ReferenceLine")
+        for item in added { items.push(item.clone()) }
+        if is_numbered { items = renumbered(items) }
+        objects = with_entry(objects, card, list_value(items))
+    }
+    if !written.is_empty() { document = with_entry(document, "visual", with_entry(drawn, "objects", objects)) }
+    lost.keys_cloned()
+}

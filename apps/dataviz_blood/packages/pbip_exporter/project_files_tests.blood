@@ -27,9 +27,7 @@ priv fn search_json(pattern: str) -> str { call_json("contains", [text_field_jso
 
 priv fn project_output(model: str, datasets: str, extra: str) -> std.json.Value {
     let request = "{\"protocol\":\"dataviz.pbip_export.v1\",\"operation\":\"build_project\",\"model\":$model,\"datasets\":$datasets$extra}"
-    let output = run(request).to_str() catch { std.Malformed { .. } => "" }
-    let reader = Reader {}
-    reader.any(output) catch { Fault { .. } => .Null }
+    answer(request)
 }
 
 priv fn project_files(model: str, datasets: str, extra: str) -> Vec<std.json.Value> {
@@ -38,15 +36,32 @@ priv fn project_files(model: str, datasets: str, extra: str) -> Vec<std.json.Val
 
 priv const NUMBER_TABLE: str = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[{\"name\":\"n\",\"data_type\":\"integer\"}]}]}"
 
+test "download paths are portable and ignore source metadata" {
+    let model = r#"{"schema_version":"2.0.0","name":"../CoN","entities":[{"name":"LPT1","fields":[{"name":"n","data_type":"integer"}],"connection_string":"synthetic-source-marker"}]}"#
+    let datasets = r#"{"LPT1":{"name":"LPT1","columns":["n"],"rows":[[1]]}}"#
+    let extra = r#", "presentation":{"schema_version":"1.0.0","doc_id":"synthetic-doc-marker","pages":[{"page_id":"synthetic-page-marker","name":"Sales"}]}"#
+    let files = project_files(model, datasets, extra)
+    let paths = [text(file, "relative_path", "") for file in files]
+    assert paths.contains("CoN_.pbip")
+    assert paths.contains("CoN_.SemanticModel/definition/tables/LPT1_.tmdl")
+    for file in files {
+        let path = text(file, "relative_path", "")
+        let content = text(file, "content", "")
+        assert path.starts_with("CoN_.") && !path.contains("..")
+        assert !content.contains("synthetic-")
+        if path.ends_with("definition.pbir") { assert content.contains("../CoN_.SemanticModel") }
+    }
+}
+
 test "table tmdl keeps text positions and literal search" {
     let cases: Vec<(str, str, str)> = [
         ("Mid", part_json(literal_json("1"), "4"), "MID('T'[s], 2, 4)"),
         ("MidRest", part_json(literal_json("2"), "1073741824"), "MID('T'[s], 3, 1073741824)"),
         ("Left", part_json(literal_json("0"), "3"), "MID('T'[s], 1, 3)"),
-        ("StartsWith", equal_json(part_json(literal_json("0"), "2"), "\"ab\""), "(MID('T'[s], 1, 2) = \"ab\")"),
+        ("StartsWith", equal_json(part_json(literal_json("0"), "2"), "\"ab\""), "EXACT(MID('T'[s], 1, 2), \"ab\")"),
         ("Right", tail_json("3"), "RIGHT('T'[s], 3)"),
         ("RightPastTheText", tail_json("40"), "RIGHT('T'[s], 40)"),
-        ("EndsWith", equal_json(tail_json("2"), "\"ef\""), "(RIGHT('T'[s], 2) = \"ef\")"),
+        ("EndsWith", equal_json(tail_json("2"), "\"ef\""), "EXACT(RIGHT('T'[s], 2), \"ef\")"),
         (
             "Computed", part_json(call_json("length", [text_field_json("p")]), "2"),
             "MID('T'[s], MAX(LEN('T'[p]), 0) + 1, MAX(2 + MIN(LEN('T'[p]), 0), 0))",
@@ -85,6 +100,30 @@ test "table tmdl keeps text positions and literal search" {
     }
 }
 
+test "hidden pages stay hidden and keep their place" {
+    let notes = "{\"page_id\":\"Notes\",\"name\":\"Notes\",\"is_hidden\":true}"
+    let others = ",{\"page_id\":\"Sales\",\"name\":\"Sales\",\"is_hidden\":false},{\"page_id\":\"Costs\",\"name\":\"Costs\"}"
+    for item in [("$notes$others", "Notes:HiddenInViewMode Sales::active Costs:"), (notes.clone(), "Notes:HiddenInViewMode:active")] {
+        let presentation = ",\"presentation\":{\"schema_version\":\"1.0.0\",\"doc_id\":\"d\",\"pages\":[${item.0}]}"
+        let documents = std.BTreeMap.new<str, std.json.Value>()
+        for file in project_files("{\"schema_version\":\"2.0.0\",\"name\":\"m\"}", "{}", presentation) {
+            let path = text(file, "relative_path", "")
+            let reader = Reader {}
+            if path.ends_with(".json") { documents.insert(path, reader.any(text(file, "content", "")) catch { Fault { .. } => std.json.Value.Null }) }
+        }
+        let folder = "m.Report/definition/pages"
+        let list = documents.get_cloned("$folder/pages.json") ?? std.json.Value.Null
+        let shown: Vec<str> = []
+        for entry in values(list, "pageOrder") {
+            let id = entry.as_str() ?? ""
+            let page = documents.get_cloned("$folder/$id/page.json") ?? std.json.Value.Null
+            let mark = if id == text(list, "activePageName", "") { ":active" } else { "" }
+            shown.push("${text(page, "displayName", "")}:${text(page, "visibility", "")}$mark")
+        }
+        assert std.text.join(shown, " ") == item.1
+    }
+}
+
 test "tables with colliding file names keep their own files" {
     let expected: Vec<(str, str)> = [
         ("Orders (1)", "Orders_1"), ("orders 1", "orders_1_3"), ("Orders-1", "Orders_1_4"), ("ORDERS_1_2", "ORDERS_1_2"),
@@ -118,16 +157,39 @@ test "a table declared twice is still refused" {
     assert text(project_output(model, datasets, ""), "message", "").contains("rutas PBIPFile duplicadas")
 }
 
+test "scalar parameter slicer starts at its current value" {
+    let model = r#"{"schema_version":"2.0.0","name":"m","entities":[{"name":"T","fields":[{"name":"n","data_type":"integer"}]}],"parameters":[{"name":"Choice","data_type":"integer","default_value":2,"allowed_values":[1,2]}]}"#
+    let datasets = r#"{"T":{"name":"T","columns":["n"],"rows":[[1]]}}"#
+    let extra = r#","presentation":{"schema_version":"1.0.0","pages":[{"page_id":"p","name":"Page","visuals":[{"visual_id":"v","intent":"slicer_filter","bindings":[{"binding_id":"b","field_name":"Choice","role":"filter_target"}]}]}]}"#
+    let docs = [parsed(text(file, "content", "")) for file in project_files(model, datasets, extra) if text(file, "relative_path", "").ends_with("/visual.json")]
+    let objects = reaches(docs[0], ["visual", "objects"])
+    assert shown_literal(reaches(objects, ["selection", "0", "properties", "strictSingleSelect"])) == "true"
+    let filter = reaches(objects, ["general", "0", "properties", "filter", "filter"])
+    assert text(values(filter, "From")[0], "Entity", "") == "_Parameter_Choice"
+    assert text(reaches(filter, ["Where", "0", "Condition", "In", "Values", "0", "0", "Literal"]), "Value", "") == "2L"
+}
+
+test "date parameters start at a date" {
+    let parameters = r#"[{"name":"Day","data_type":"date","default_value":"2020-12-01"},{"name":"Moment","data_type":"datetime","default_value":"2020-12-01T03:04:05"},{"name":"Lost","data_type":"date","default_value":"soon"}]"#
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[{\"name\":\"n\",\"data_type\":\"integer\"}]}],\"parameters\":$parameters}"
+    let written = project_files(model, r#"{"T":{"name":"T","columns":["n"],"rows":[[1]]}}"#, r#","presentation":{"schema_version":"1.0.0","pages":[]}"#)
+    for part in ["'_Parameter_Day'[Value], DATE(2020, 12, 1))", "'_Parameter_Moment'[Value], (DATE(2020, 12, 1) + TIME(3, 4, 5)))", "'_Parameter_Lost'[Value], \"soon\")"] {
+        assert written.any(|file| text(file, "content", "").contains(part))
+    }
+}
+
 test "visuals that cannot be exported explain themselves" {
     let missing = "This visual was not exported because the model has none of its fields. Add it again in Power BI."
     let unknown = "This visual was not exported because its type cannot be converted to Power BI. Add it again in Power BI."
     let cases: Vec<(str, str, str)> = [
-        ("bar", "", "Untitled visual\n$missing"), ("bar", "Sales", "Sales\n$missing"),
-        ("hologram", "", "Untitled visual\n$unknown"), ("hologram", "Sales", "Sales\n$unknown"),
+        ("line", "Sales", "Sales\nunsupported calculation"),
+        ("bar", "", missing.clone()), ("bar", "Sales", "Sales\n$missing"),
+        ("hologram", "", unknown.clone()), ("hologram", "Sales", "Sales\n$unknown"),
     ]
     let datasets = "{\"T\":{\"name\":\"T\",\"columns\":[\"n\"],\"rows\":[[1]]}}"
     for (intent, title, expected) in cases {
-        let visual = "{\"visual_id\":\"v\",\"intent\":\"$intent\",\"title\":\"$title\"}"
+        let reason = if intent == "line" { r#","properties":{"query_unavailable_reason":"unsupported calculation"},"bindings":[{"binding_id":"n","field_name":"n","role":"y_axis","aggregation":"sum"}]"# } else { "" }
+        let visual = "{\"visual_id\":\"v\",\"intent\":\"$intent\",\"title\":\"$title\"$reason}"
         let pages = "[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[$visual]}]"
         let extra = ",\"presentation\":{\"schema_version\":\"1.0.0\",\"pages\":$pages}"
         let shown = [
@@ -140,5 +202,357 @@ test "visuals that cannot be exported explain themselves" {
         let general = values(any_value(any_value(document, "visual"), "objects"), "general")
         let paragraphs = values(any_value(general[0], "properties"), "paragraphs")
         assert text(values(paragraphs[0], "textRuns")[0], "value", "") == expected
+    }
+}
+
+test "fields named with their table reach the visual" {
+    let entities: Vec<str> = []
+    let datasets: Vec<str> = []
+    for (name, rows) in [("orders.2024 (copy)", "[[\"Lima\"],[\"LIMA\"]]"), ("orders.2025", "[[\"Quito\"]]")] {
+        entities.push("{\"name\":\"$name\",\"fields\":[{\"name\":\"Region\",\"data_type\":\"string\"}]}")
+        datasets.push("\"$name\":{\"name\":\"$name\",\"columns\":[\"Region\"],\"rows\":$rows}")
+    }
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[${std.text.join(entities, ",")}]}"
+    let bindings: Vec<str> = []
+    for field in ["orders.2025.Region", "orders.2024 (copy).Region"] {
+        bindings.push("{\"binding_id\":\"$field\",\"field_name\":\"$field\",\"role\":\"row\"}")
+    }
+    let visual = "{\"visual_id\":\"v\",\"intent\":\"table\",\"bindings\":[${std.text.join(bindings, ",")}]}"
+    let extra = ",\"presentation\":{\"schema_version\":\"1.0.0\",\"pages\":[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[$visual]}]}"
+    let shown = [
+        text(file, "content", "") for file in project_files(model, "{${std.text.join(datasets, ",")}}", extra)
+        if text(file, "relative_path", "").ends_with("/visual.json")
+    ]
+    assert shown.len() == 1
+    let reader = Reader {}
+    let document = reader.any(shown[0]) catch { Fault { .. } => .Null }
+    let state = any_value(any_value(any_value(document, "visual"), "query"), "queryState")
+    let shown_items = values(any_value(state, "Values"), "projections")
+    assert [text(item, "displayName", "-") for item in shown_items] == ["-", "Region"]
+    let columns = [any_value(any_value(item, "field"), "Column") for item in shown_items]
+    assert columns.len() == 2
+    let tables = [text(any_value(any_value(column, "Expression"), "SourceRef"), "Entity", "") for column in columns]
+    assert tables == ["orders.2025", "orders.2024 (copy)"]
+    assert text(columns[0], "Property", "") == "Region"
+    assert text(columns[1], "Property", "").starts_with("__bridge_case_")
+}
+
+test "visuals keep the aggregation they choose" {
+    let amount = "{\"kind\":\"field_ref\",\"name\":\"Amount\",\"entity\":\"\",\"data_type\":\"decimal\"}"
+    let doubled = "{\"kind\":\"binary\",\"op\":\"mul\",\"children\":[$amount,${literal_json("2")}]}"
+    let metrics: Vec<str> = []
+    for (name, child) in [("Total", amount.clone()), ("Double", doubled)] {
+        metrics.push("{\"name\":\"$name\",\"entity\":\"Sales\",\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[$child]}}")
+    }
+    let total = aggregate_json("sum", amount)
+    metrics.push("{\"name\":\"Ratio\",\"entity\":\"Sales\",\"expression\":{\"kind\":\"binary\",\"op\":\"div\",\"children\":[$total,$total]}}")
+    let fields = r#"{"name":"Amount","data_type":"decimal"},{"name":"Order","data_type":"string"},{"name":"Day","data_type":"date"}"#
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"Sales\",\"fields\":[$fields]}],\"metrics\":[${std.text.join(metrics, ",")}]}"
+    let bindings: Vec<str> = []
+    for (name, aggregation) in [("Total", "avg"), ("Total", "sum"), ("Double", "avg"), ("Ratio", "avg"), ("Order", "count"), ("Day", "year")] {
+        bindings.push("{\"binding_id\":\"$name $aggregation\",\"field_name\":\"$name\",\"role\":\"value\",\"aggregation\":\"$aggregation\",\"format_string\":\"0\"}")
+    }
+    let datasets = r#"{"Sales":{"name":"Sales","columns":["Amount","Order","Day"],"rows":[[1.5,"a","2024-01-02"]]}}"#
+    let visual = "{\"visual_id\":\"v\",\"intent\":\"table\",\"bindings\":[${std.text.join(bindings, ",")}]}"
+    let extra = ",\"presentation\":{\"schema_version\":\"1.0.0\",\"pages\":[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[$visual]}]}"
+    let project = any_value(project_output(model, datasets, extra), "project")
+    let contents = [text(file, "content", "") for file in values(project, "files") if text(file, "relative_path", "").ends_with("/visual.json")]
+    assert contents.len() == 1
+    let reader = Reader {}
+    let document = reader.any(contents[0]) catch { Fault { .. } => .Null }
+    let state = any_value(any_value(any_value(document, "visual"), "query"), "queryState")
+    let shown = ["${text(item, "queryRef", "")}|${text(item, "displayName", "")}|${text(item, "format", "")}" for item in values(any_value(state, "Values"), "projections")]
+    assert shown == ["Avg(Sales.Amount)|Total|0", "Sales.Total||0", "Sales.Double (avg)|Double|0", "Sales.Ratio||0", "CountNonNull(Sales.Order)||0", "Sales.Day (year)||0"]
+    let lost = [text(note, "source", "") for note in values(project, "approximations") if text(note, "category", "") == "aggregation"]
+    assert lost == ["v"]
+    let tables = [text(file, "content", "") for file in values(project, "files") if text(file, "relative_path", "").ends_with("/Sales.tmdl")]
+    assert tables[0].contains("column 'Day (year)' = ") && tables[0].contains("YEAR(")
+    assert tables[0].contains("measure 'Double (avg)' = ") && tables[0].contains("AVERAGEX('Sales', ")
+}
+
+test "colors that Power BI cannot group are reported" {
+    let fields = r#"{"name":"n","data_type":"integer"},{"name":"s","data_type":"string"},{"name":"flag","data_type":"boolean"}"#
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[$fields]}],\"parameters\":[{\"name\":\"Chosen\",\"data_type\":\"string\",\"default_value\":\"x\"}]}"
+    let visuals: Vec<str> = []
+    for (id, color) in [("set", "flag"), ("parameter", "Chosen"), ("text", "s")] {
+        let bindings = "{\"binding_id\":\"n\",\"field_name\":\"n\",\"role\":\"x_axis\"},{\"binding_id\":\"c\",\"field_name\":\"$color\",\"role\":\"color\"}"
+        visuals.push("{\"visual_id\":\"$id\",\"intent\":\"bar\",\"bindings\":[$bindings]}")
+    }
+    let extra = ",\"presentation\":{\"schema_version\":\"1.0.0\",\"pages\":[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[${std.text.join(visuals, ",")}]}]}"
+    let datasets = r#"{"T":{"name":"T","columns":["n","s","flag"],"rows":[[1,"a",true]]}}"#
+    let project = any_value(project_output(model, datasets, extra), "project")
+    assert [text(note, "source", "") for note in values(project, "approximations") if text(note, "category", "") == "color"] == ["parameter"]
+}
+
+priv fn drawn_objects(intent: str, origin: str, roles: Vec<(str, str)>) -> std.json.Value {
+    let fields = r#"{"name":"n","data_type":"integer"},{"name":"s","data_type":"string"},{"name":"flag","data_type":"boolean"}"#
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[$fields]}]}"
+    let bindings: Vec<str> = []
+    for (name, role) in roles {
+        let aggregation = if name == "n" { "\"sum\"" } else { "null" }
+        bindings.push("{\"binding_id\":\"$name\",\"field_name\":\"$name\",\"role\":\"$role\",\"aggregation\":$aggregation}")
+    }
+    let colors = r##"{"series_colors":{"true":"#112233","false":"#445566","other":"#778899"}}"##
+    let visual = "{\"visual_id\":\"v\",\"intent\":\"$intent\",\"properties\":$colors,\"bindings\":[${std.text.join(bindings, ",")}]}"
+    let view = "{\"schema_version\":\"1.0.0\",\"metadata\":{\"origin\":\"$origin\"},\"pages\":[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[$visual]}]}"
+    let datasets = r#"{"T":{"name":"T","columns":["n","s","flag"],"rows":[[1,"a",true]]}}"#
+    let project = any_value(project_output(model, datasets, ",\"presentation\":$view"), "project")
+    at_path(parsed(visual_contents(project)[0]), "visual/objects")
+}
+
+test "tables show totals only when the original does" {
+    let table: Vec<(str, str)> = [("s", "detail"), ("n", "value")]
+    let matrix: Vec<(str, str)> = [("s", "row"), ("flag", "column"), ("n", "value")]
+    let off = r#"{"expr":{"Literal":{"Value":"false"}}}"#
+    assert any_value(drawn_objects("table", "tableau", table), "total").encode() == "[{\"properties\":{\"totals\":$off}}]"
+    let hidden = any_value(drawn_objects("matrix", "tableau", matrix), "subTotals")
+    assert at_path(hidden, "first/properties/rowSubtotals").encode() == off
+    assert at_path(hidden, "first/properties/columnSubtotals").encode() == off
+    assert any_value(drawn_objects("table", "power_bi", table), "total").is_null()
+    assert any_value(drawn_objects("matrix", "power_bi", matrix), "subTotals").is_null()
+}
+
+test "true and false keep their colors" {
+    let bars: Vec<(str, str)> = [("s", "x_axis"), ("n", "y_axis"), ("flag", "color")]
+    let members: Vec<str> = []
+    for entry in values(drawn_objects("stacked_column", "tableau", bars), "dataPoint") {
+        members.push(text(at_path(entry, "selector/data/first/scopeId/Comparison/Right/Literal"), "Value", ""))
+    }
+    assert members == ["true", "false"]
+}
+
+priv fn metric_json(name: str, kind: str, expression: str) -> str {
+    "{\"name\":\"$name\",\"entity\":\"T\",\"data_type\":\"$kind\",\"expression\":$expression}"
+}
+
+priv fn aggregate_json(name: str, child: str) -> str { "{\"kind\":\"agg\",\"name\":\"$name\",\"entity\":\"T\",\"children\":[$child]}" }
+
+priv fn level_json(name: str, body: str) -> str { "{\"kind\":\"lod\",\"name\":\"$name\",\"children\":[$body,${text_field_json("s")}]}" }
+
+priv fn placed_json(id: str, intent: str, bindings: Vec<(str, str)>) -> str {
+    let placed: Vec<str> = []
+    for (name, role) in bindings { placed.push("{\"binding_id\":\"$name\",\"field_name\":\"$name\",\"role\":\"$role\"}") }
+    "{\"visual_id\":\"$id\",\"intent\":\"$intent\",\"bindings\":[${std.text.join(placed, ",")}]}"
+}
+
+priv fn colored_json(id: str, intent: str, color: str) -> str {
+    let bindings: Vec<(str, str)> = [("s", "y_axis"), ("Price", "x_axis"), (color.clone(), "color")]
+    placed_json(id, intent, bindings)
+}
+
+priv fn looks_json(id: str, intent: str, bindings: Vec<(str, str)>, properties: str) -> str {
+    let shown = placed_json(id, intent, bindings)
+    "${shown[0..shown.len() - 1]},\"properties\":$properties}"
+}
+
+priv fn told_by(project: std.json.Value, category: str) -> Vec<str> {
+    [text(note, "source", "") for note in values(project, "approximations") if text(note, "category", "") == category]
+}
+
+test "window extrema follow one consistent date axis" {
+    let amount = metric_json("Amount", "decimal", aggregate_json("sum", r#"{"kind":"field_ref","name":"n"}"#))
+    let total = aggregate_json("sum", r#"{"kind":"measure_ref","name":"Amount"}"#)
+    let metrics: Vec<str> = [amount]
+    for op in ["min", "max", "sum", "avg"] {
+        metrics.push(metric_json(op, "decimal", "{\"kind\":\"window\",\"name\":\"$op\",\"value\":{\"ordering_type\":\"Rows\",\"order_fields\":[]},\"children\":[$total]}"))
+    }
+    let gap = r#"{"kind":"binary","op":"sub","children":[{"kind":"measure_ref","name":"max"},{"kind":"measure_ref","name":"min"}]}"#
+    metrics.push(metric_json("Gap", "decimal", gap))
+    let card = placed_json("c", "kpi_card", [("Gap", "value")])
+    let fields = r#"{"name":"Week","data_type":"date"},{"name":"Day","data_type":"date"},{"name":"n","data_type":"integer"}"#
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[$fields]}],\"metrics\":[${std.text.join(metrics, ",")}]}"
+    let datasets = r#"{"T":{"name":"T","columns":["Week","Day","n"],"rows":[]}}"#
+    let grouped = placed_json("v", "table", [("Week", "y_axis"), ("n", "y_axis"), ("avg", "label"), ("max", "label")])
+    let view = ",\"presentation\":{\"schema_version\":\"1.0.0\",\"pages\":[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[$grouped]}]}"
+    let grouped_tables = [text(file, "content", "") for file in project_files(model, datasets, view) if text(file, "relative_path", "").ends_with("/T.tmdl")]
+    for op in ["AVERAGEX", "MAXX"] {
+        assert grouped_tables[0].contains("$op(ALLSELECTED('T'[Week], 'T'[n]), CALCULATE([Amount]))")
+    }
+    let first = placed_json("a", "line", [("Week", "x_axis"), ("sum", "y_axis"), ("min", "target_metric"), ("max", "comparison_metric")])
+    for (axis, extra_visual, ambiguous) in [("Week", "", false), ("Day", "", true), ("Week", ",$card", true)] {
+        let second = placed_json("b", "line", [(axis.clone(), "x_axis"), ("sum", "y_axis"), ("min", "target_metric"), ("max", "comparison_metric")])
+        let extra = ",\"presentation\":{\"schema_version\":\"1.0.0\",\"pages\":[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[$first,$second$extra_visual]}]}"
+        let tables = [text(file, "content", "") for file in project_files(model, datasets, extra) if text(file, "relative_path", "").ends_with("/T.tmdl")]
+        assert tables.len() == 1
+        assert tables[0].contains("SUMX(ALLSELECTED('T'[Week]), CALCULATE([Amount]))") == (axis == "Week")
+        for op in ["MINX", "MAXX"] {
+            assert tables[0].contains("$op(ALLSELECTED('T'[Week]), CALCULATE([Amount]))") == !ambiguous
+        }
+        assert tables[0].contains("WINDOW_MAX has no unambiguous visual partition") == ambiguous
+        assert !tables[0].contains("ALLSELECTED('T')")
+    }
+}
+
+test "what the report loses is noted once per visual and formula" {
+    let amount = aggregate_json("sum", r#"{"kind":"field_ref","name":"n","entity":"T","data_type":"decimal"}"#)
+    let running = "{\"kind\":\"window\",\"name\":\"sum\",\"entity\":\"T\",\"children\":[$amount]}"
+    let price = "{\"name\":\"Price\",\"entity\":\"T\",\"data_type\":\"decimal\",\"format_string\":${compact_json(string_value("\"$$\"#,##0"))},\"expression\":$amount}"
+    let metrics: Vec<str> = [
+        price,
+        metric_json("Status", "string", aggregate_json("max", text_field_json("s"))),
+        metric_json("Names", "string", aggregate_json("count_distinct", text_field_json("s"))),
+        metric_json("Exact", "decimal", level_json("fixed", amount)),
+        metric_json("Finer", "decimal", "{\"kind\":\"binary\",\"op\":\"add\",\"children\":[$running,${level_json("include", amount)}]}"),
+        metric_json("Running", "decimal", running),
+    ]
+    let visuals: Vec<str> = [
+        colored_json("scaled", "bar", "Price"), colored_json("counted", "bar", "Names"), colored_json("status", "bar", "Status"),
+        colored_json("places", "map", "Price"), placed_json("lost", "bar", [("gone", "color")]),
+        placed_json("range", "slicer", [("Price", "value")]), placed_json("list", "slicer", [("s", "value")]),
+    ]
+    let plain: Vec<(str, str)> = [("s", "x_axis"), ("Price", "y_axis")]
+    let paired: Vec<(str, str)> = [("s", "x_axis"), ("Price", "y_axis"), ("Exact", "comparison_metric")]
+    let up = r#"{"axes":{"value":{"reversed":true}}}"#
+    let step = r#"{"line_type":"step_after"}"#
+    visuals.push(looks_json("turned", "column", plain, up))
+    visuals.push(looks_json("fallen", "waterfall", plain, r#"{"axes":{"category":{"reversed":true}}}"#))
+    visuals.push(looks_json("paired", "combo", paired, up))
+    visuals.push(looks_json("upright", "combo", paired, r#"{"axes":{"value":{"reversed":true},"second":{"reversed":false}}}"#))
+    visuals.push(looks_json("grid", "table", plain, up))
+    visuals.push(looks_json("steps", "line", plain, step))
+    visuals.push(looks_json("squared", "table", plain, step))
+    visuals.push(looks_json("lined", "column", plain, r#"{"reference_lines":[{"compute":"constant","value":5.0}]}"#))
+    visuals.push(looks_json("summed", "column", plain, r#"{"reference_lines":[{"compute":"sum","scope":"table"}]}"#))
+    visuals.push(looks_json("restored", "column", plain, r#"{"reference_lines":[{"compute":"average","native":true}]}"#))
+    let fields = r#"{"name":"n","data_type":"decimal"},{"name":"s","data_type":"string"}"#
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[$fields]}],\"metrics\":[${std.text.join(metrics, ",")}]}"
+    let rules = r#"{"rule_id":"one","source_visual_id":"scaled","target_visual_ids":["places"]},{"rule_id":"two","source_visual_id":"status","target_visual_ids":["elsewhere"]}"#
+    let presentation = "{\"schema_version\":\"1.0.0\",\"pages\":[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[${std.text.join(visuals, ",")}]}]}"
+    let interaction = "{\"schema_version\":\"1.1.0\",\"pages\":[{\"page_id\":\"p\",\"cross_filters\":[$rules]}]}"
+    let datasets = r#"{"T":{"name":"T","columns":["n","s"],"rows":[[1.5,"a"]]}}"#
+    let project = any_value(project_output(model, datasets, ",\"presentation\":$presentation,\"interaction\":$interaction"), "project")
+    assert told_by(project, "measure_color") == ["status"]
+    assert told_by(project, "axis_direction") == ["fallen", "paired", "grid"]
+    assert told_by(project, "line_type") == ["squared"]
+    assert told_by(project, "analytics_line") == ["summed"]
+    assert told_by(project, "formula_blank") == ["Finer", "Running"]
+    assert told_by(project, "formula_approximate").is_empty()
+    assert told_by(project, "interaction_cross_filter") == ["status"]
+    assert told_by(project, "interaction_slicer") == ["range"]
+    let tables = [text(file, "content", "") for file in values(project, "files") if text(file, "relative_path", "").ends_with("/definition/tables/T.tmdl")]
+    assert tables.len() == 1
+    assert tables[0].contains("SUMX(SUMMARIZE('T', 'T'[s]), CALCULATE(SUM('T'[n])))")
+    assert tables[0].contains("\t\tformatString: \"\"\"$$\"\"#,##0\"\n")
+}
+
+test "the report registers each picture once" {
+    let digest = std.text.repeat("ab", 32)
+    let properties = "{\"image\":{\"sha256\":\"$digest\",\"content_type\":\"image/svg+xml\"}}"
+    let visuals = ["{\"visual_id\":\"$id\",\"intent\":\"image\",\"properties\":$properties}" for id in ["1", "2", "3"]]
+    let pages = "{\"page_id\":\"a\",\"name\":\"A\",\"visuals\":[${visuals[0]},${visuals[1]}]},{\"page_id\":\"b\",\"name\":\"B\",\"visuals\":[${visuals[2]}]}"
+    let extra = ",\"presentation\":{\"schema_version\":\"1.0.0\",\"pages\":[$pages]}"
+    let reports = [
+        text(file, "content", "") for file in project_files("{\"schema_version\":\"2.0.0\",\"name\":\"m\"}", "{}", extra)
+        if text(file, "relative_path", "") == "m.Report/definition/report.json"
+    ]
+    assert reports.len() == 1
+    let reader = Reader {}
+    let document = reader.any(reports[0]) catch { Fault { .. } => .Null }
+    let packages = values(document, "resourcePackages")
+    assert packages.len() == 1
+    assert text(packages[0], "name", "") == "RegisteredResources"
+    assert [text(item, "path", "") for item in values(packages[0], "items")] == ["$digest.svg"]
+}
+
+test "columns without data leave no reference behind" {
+    let gone = text_field_json("Gone")
+    let fields: Vec<str> = [
+        r#"{"name":"s","data_type":"string"},{"name":"n","data_type":"decimal"},{"name":"Gone","data_type":"decimal"}"#,
+        "{\"name\":\"Lost\",\"data_type\":\"string\",\"expression\":${call_json("upper", [gone.clone()])}}",
+        "{\"name\":\"Kept\",\"data_type\":\"string\",\"expression\":${call_json("upper", [text_field_json("s")])}}",
+    ]
+    let other = r#"{"name":"U","fields":[{"name":"k","data_type":"string"},{"name":"Gone","data_type":"string"}]}"#
+    let entities = "{\"name\":\"T\",\"fields\":[${std.text.join(fields, ",")}]},$other"
+    let edges = r#"{"name":"broken","from_entity":"T","from_fields":["Gone"],"to_entity":"U","to_fields":["k"]},{"name":"whole","from_entity":"T","from_fields":["s"],"to_entity":"U","to_fields":["k"]}"#
+    let metrics: Vec<str> = []
+    for (name, read) in [("Lost total", "Gone"), ("Kept total", "n")] {
+        metrics.push(metric_json(name, "decimal", aggregate_json("sum", "{\"kind\":\"field_ref\",\"name\":\"$read\",\"entity\":\"\",\"data_type\":\"decimal\"}")))
+    }
+    let filters = "{\"name\":\"narrow\",\"target\":$gone,\"operator\":\"in\",\"values\":[1],\"applies_to\":[]}"
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[$entities],\"relationships\":[$edges],\"metrics\":[${std.text.join(metrics, ",")}],\"filters\":[$filters]}"
+    let datasets = r#"{"T":{"name":"T","columns":["s","n"],"rows":[["a",1.5]]},"U":{"name":"U","columns":["k","Gone"],"rows":[["a","b"]]}}"#
+    let mixed = r#"{"visual_id":"mixed","intent":"bar","bindings":[{"binding_id":"a","field_name":"s","role":"y_axis"},{"binding_id":"b","field_name":"Kept total","role":"x_axis"},{"binding_id":"c","field_name":"T.Gone","role":"x_axis","sort_order":"desc"},{"binding_id":"d","field_name":"T.Gone","role":"color"}]}"#
+    let empty = placed_json("empty", "bar", [("T.Gone", "x_axis")])
+    let extra = ",\"presentation\":{\"schema_version\":\"1.0.0\",\"pages\":[{\"page_id\":\"p\",\"name\":\"Page\",\"visuals\":[$mixed,$empty]}]}"
+    let project = any_value(project_output(model, datasets, extra), "project")
+    let checked: u64 = 0
+    for file in values(project, "files") {
+        let path = text(file, "relative_path", "")
+        let content = text(file, "content", "")
+        if path.contains(".Report/") { assert !content.contains("Gone") }
+        if path.ends_with("/tables/T.tmdl") {
+            assert !content.contains("Gone")
+            for line in ["\tcolumn 'Lost' = BLANK()\n", "\tcolumn 'Kept' = UPPER('T'[s])\n", "\tmeasure 'Lost total' = BLANK()\n", "\tmeasure 'Kept total' = SUM('T'[n])\n"] {
+                assert content.contains(line)
+            }
+            checked += 1
+        }
+        if path.ends_with("/tables/U.tmdl") {
+            assert content.contains("Gone")
+            checked += 1
+        }
+        if path.ends_with("/relationships.tmdl") {
+            assert content.contains("whole") && !content.contains("broken")
+            checked += 1
+        }
+    }
+    assert checked == 3
+    assert told_by(project, "formula_blank") == ["Lost", "Lost total"]
+    assert told_by(project, "filter") == ["narrow"]
+    assert told_by(project, "missing_field") == ["mixed", "mixed", "empty"]
+    assert told_by(project, "tmdl_table") == ["T"]
+}
+
+test "custom report palette writes theme resource" {
+    let extra = r##","presentation":{"schema_version":"1.0.0","theme":{"color_palette":["#4E79A7","#F28E2B","#E15759"],"background_color":"#FAFAFA"},"pages":[{"page_id":"p","name":"Page"}]}"##
+    let written = project_files("{\"schema_version\":\"2.0.0\",\"name\":\"m\"}", "{}", extra)
+    let reports = [text(file, "content", "") for file in written if text(file, "relative_path", "") == "m.Report/definition/report.json"]
+    assert reports.len() == 1
+    let reader = Reader {}
+    let report = reader.any(reports[0]) catch { Fault { .. } => .Null }
+    assert text(any_value(any_value(report, "themeCollection"), "customTheme"), "name", "") == "dataviz_theme.json"
+    let packages = values(report, "resourcePackages")
+    assert text(values(packages[0], "items")[0], "type", "") == "CustomTheme"
+    let themes = [text(file, "content", "") for file in written if text(file, "relative_path", "") == "m.Report/StaticResources/RegisteredResources/dataviz_theme.json"]
+    assert themes.len() == 1
+    let theme_reader = Reader {}
+    let theme = theme_reader.any(themes[0]) catch { Fault { .. } => .Null }
+    assert text(theme, "background", "") == "#FAFAFA"
+    assert [item.as_str() ?? "" for item in values(theme, "dataColors")] == ["#4E79A7", "#F28E2B", "#E15759"]
+}
+
+test "measures that can be blank keep the result of the engine" {
+    let cases: Vec<(str, str, str)> = [
+        ("Gap", r#"{"kind":"binary","op":"sub","children":[{"kind":"measure_ref","name":"A"},{"kind":"measure_ref","name":"B"}]}"#, "(VAR __left0 = [A] VAR __right0 = [B] RETURN IF(ISBLANK(__left0) || ISBLANK(__right0), BLANK(), __left0 - __right0))"),
+        ("Product", r#"{"kind":"binary","op":"mul","children":[{"kind":"measure_ref","name":"A"},{"kind":"measure_ref","name":"B"}]}"#, "([A] * [B])"),
+        ("Rate", r#"{"kind":"binary","op":"div","children":[{"kind":"measure_ref","name":"A"},{"kind":"measure_ref","name":"B"}]}"#, "DIVIDE([A], [B])"),
+        ("Opposite", r#"{"kind":"unary","op":"neg","children":[{"kind":"measure_ref","name":"A"}]}"#, "-[A]"),
+        ("More rows", r#"{"kind":"binary","op":"add","children":[{"kind":"measure_ref","name":"N"},{"kind":"literal","value":1}]}"#, "([N] + 1)"),
+        ("Low", r#"{"kind":"conditional","children":[{"kind":"binary","op":"lt","children":[{"kind":"measure_ref","name":"A"},{"kind":"literal","value":5}]},{"kind":"literal","value":1},{"kind":"literal","value":0}]}"#, "IF((VAR __left1 = [A] RETURN IF(ISBLANK(__left1), BLANK(), __left1 < 5)), 1, 0)"),
+        ("High", r#"{"kind":"conditional","children":[{"kind":"binary","op":"gt","children":[{"kind":"measure_ref","name":"A"},{"kind":"literal","value":5}]},{"kind":"literal","value":1},{"kind":"literal","value":0}]}"#, "IF(([A] > 5), 1, 0)"),
+        ("Nothing", r#"{"kind":"binary","op":"eq","children":[{"kind":"measure_ref","name":"A"},{"kind":"literal","value":0}]}"#, "([A] == 0)"),
+        ("Filled", r#"{"kind":"binary","op":"sub","children":[{"kind":"func","name":"coalesce","children":[{"kind":"measure_ref","name":"A"},{"kind":"literal","value":0}]},{"kind":"func","name":"coalesce","children":[{"kind":"measure_ref","name":"B"},{"kind":"literal","value":0}]}]}"#, "(COALESCE([A], 0) - COALESCE([B], 0))"),
+        ("Later rows", r#"{"kind":"binary","op":"add","children":[{"kind":"measure_ref","name":"More rows"},{"kind":"literal","value":1}]}"#, "([More rows] + 1)"),
+        ("Power BI product", r#"{"kind":"binary","op":"sub","children":[{"kind":"conditional","children":[{"kind":"binary","op":"eq","children":[{"kind":"binary","op":"mul","children":[{"kind":"measure_ref","name":"A"},{"kind":"measure_ref","name":"B"}]},{"kind":"literal","value":null}]},{"kind":"literal","value":0},{"kind":"binary","op":"mul","children":[{"kind":"measure_ref","name":"A"},{"kind":"measure_ref","name":"B"}]}]},{"kind":"literal","value":1}]}"#, "(([A] * [B]) - 1)"),
+        ("Power BI gap", r#"{"kind":"conditional","children":[{"kind":"binary","op":"eq","children":[{"kind":"measure_ref","name":"A"},{"kind":"literal","value":null}]},{"kind":"conditional","children":[{"kind":"binary","op":"eq","children":[{"kind":"measure_ref","name":"B"},{"kind":"literal","value":null}]},{"kind":"literal","value":null},{"kind":"binary","op":"sub","children":[{"kind":"literal","value":0},{"kind":"measure_ref","name":"B"}]}]},{"kind":"binary","op":"sub","children":[{"kind":"measure_ref","name":"A"},{"kind":"conditional","children":[{"kind":"binary","op":"eq","children":[{"kind":"measure_ref","name":"B"},{"kind":"literal","value":null}]},{"kind":"literal","value":0},{"kind":"measure_ref","name":"B"}]}]}]}"#, "([A] - [B])"),
+        ("Present", r#"{"kind":"conditional","children":[{"kind":"binary","op":"ne","children":[{"kind":"measure_ref","name":"A"},{"kind":"literal","value":null}]},{"kind":"binary","op":"sub","children":[{"kind":"measure_ref","name":"A"},{"kind":"literal","value":1}]},{"kind":"literal","value":0}]}"#, "IF(NOT ISBLANK([A]), ([A] - 1), 0)"),
+    ]
+    let metrics: Vec<str> = []
+    for i in 0..cases.len() {
+        let (name, source, _) = cases[cases.len() - 1 - i]
+        metrics.push(metric_json(name, "decimal", source))
+    }
+    for (name, function, field) in [("A", "sum", "n"), ("B", "sum", "k"), ("N", "count", "n")] {
+        metrics.push(metric_json(name, "decimal", aggregate_json(function, "{\"kind\":\"field_ref\",\"name\":\"$field\",\"entity\":\"T\"}")))
+    }
+    let fields = r#"{"name":"n","data_type":"integer"},{"name":"k","data_type":"integer"}"#
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[$fields]}],\"metrics\":[${std.text.join(metrics, ",")}]}"
+    let datasets = r#"{"T":{"name":"T","columns":["n","k"],"rows":[[1,2]]}}"#
+    let view = r#","presentation":{"schema_version":"1.0.0","pages":[]}"#
+    let tables = [text(file, "content", "") for file in project_files(model, datasets, view) if text(file, "relative_path", "").ends_with("/T.tmdl")]
+    for (name, _, expected) in cases {
+        let shown = "'$name'"
+        let written = tables[0].contains("measure $shown = $expected\n") || tables[0].contains("measure $shown = ```\n\t\t$expected\n")
+        assert written
     }
 }

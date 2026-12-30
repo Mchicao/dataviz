@@ -97,14 +97,31 @@ priv fn call_of(formula: str) -> Option<(str, str)> {
     .Some((lower(dv.pycompat.strip(parts.0)), dv.pycompat.strip(parts.1)))
 }
 
-priv fn running_total(formula: str) -> Option<str> {
-    let .Some(total) = call_of(formula) else { return .None }
-    if total.0 != "running_sum" { return .None }
-    if bracketed_name(total.1) is .Some(name) { return .Some("usr:$name:qk") }
-    let .Some(inner) = call_of(total.1) else { return .None }
+priv fn measure_pill(text: str, own_prefix: str) -> Option<str> {
+    if bracketed_name(dv.pycompat.strip(text)) is .Some(name) { return .Some("$own_prefix:$name:qk") }
+    let .Some(inner) = call_of(text) else { return .None }
     if pill_operation(inner.0).is_none() { return .None }
     let .Some(name) = bracketed_name(inner.1) else { return .None }
     .Some("${inner.0}:$name:qk")
+}
+
+priv fn totalled_pill(function: str, formula: str) -> Option<str> {
+    let .Some(total) = call_of(formula) else { return .None }
+    if total.0 == function { measure_pill(total.1, "usr") } else { .None }
+}
+
+priv fn running_total(formula: str) -> Option<str> { totalled_pill("running_sum", formula) }
+
+priv fn negated(formula: str) -> Option<str> {
+    let text = dv.pycompat.strip(formula)
+    if text.ends_with("-1") {
+        let head = dv.pycompat.strip(text[0..text.len() - 2].clone())
+        if head.ends_with("*") { return .Some(head[0..head.len() - 1].clone()) }
+    }
+    let .Some(rest) = strip_prefix(text, "-") else { return .None }
+    let value = dv.pycompat.strip(rest)
+    if strip_prefix(value, "1") is .Some(after) && strip_prefix(dv.pycompat.strip(after), "*") is .Some(factor) { return .Some(factor.clone()) }
+    .Some(value)
 }
 
 priv fn plain_total(c: Compiler, pill: Shelved) -> Option<str> {
@@ -130,10 +147,26 @@ priv fn accumulates(c: Compiler, line: Shelved, bar: Shelved) -> bool {
     if strip_prefix(line.pill, "pcto:cum:") is .Some(inner) { return instance_name(inner) == instance_name(bar.pill) }
     let .Some(formula) = formula_of(c, line.name) else { return false }
     let .Some(parts) = split_once(formula, "/") else { return false }
-    let .Some(whole) = split_once(dv.pycompat.strip(parts.1), "(") else { return false }
-    if lower(dv.pycompat.strip(whole.0)) != "total" { return false }
     let .Some(inner) = running_total(parts.0) else { return false }
-    instance_name(inner) == instance_name(bar.pill)
+    let .Some(whole) = totalled_pill("total", parts.1) else { return false }
+    let name = instance_name(bar.pill)
+    let adds_up = name.starts_with("sum:") || name.starts_with("cnt:") || name.starts_with("usr:")
+    adds_up && instance_name(inner) == name && instance_name(whole) == name
+}
+
+priv fn measures_the_steps(c: Compiler, size: Shelved, plain: str) -> bool {
+    if instance_name(size.pill) == instance_name(plain) { return true }
+    let prefixes = pill_prefixes(size.pill)
+    if prefixes.len() != 1 { return false }
+    let .Some(formula) = formula_of(c, size.name) else { return false }
+    let .Some(value) = negated(formula) else { return false }
+    let .Some(step) = measure_pill(value, prefixes[0]) else { return false }
+    instance_name(step) == instance_name(plain)
+}
+
+priv fn draws_the_steps(c: Compiler, marks: Marks, plain: str) -> bool {
+    for size in encoded(marks, ["size"]) { if !measures_the_steps(c, size, plain) { return false } }
+    true
 }
 
 priv fn extension_chart(mut chart: Chart, extension: str, marks: Marks) {
@@ -193,7 +226,7 @@ priv fn bar_chart(c: Compiler, mut chart: Chart, marks: Marks) {
 
 priv fn gantt_chart(c: Compiler, mut chart: Chart, marks: Marks) {
     let values = values_on(marks, !chart.is_horizontal)
-    if values.len() == 1 && plain_total(c, values[0]) is .Some(plain) {
+    if values.len() == 1 && plain_total(c, values[0]) is .Some(plain) && draws_the_steps(c, marks, plain) {
         change_chart(mut chart, Change { pill: values[0].pill.clone(), plain: .Some(plain.clone()), drops_size: true })
         chart.kind = .Some("waterfall")
         return
@@ -407,7 +440,7 @@ priv fn read_chart(c: Compiler, attrs: Py, mark: str, datasource: Option<str>, m
     if raw.is_empty() { raw = "automatic" }
     if !is_known_mark(raw) { return chart }
     let marks = read_marks(c, attrs, datasource, mut work)?
-    if raw == "multipolygon" || is_mapped(marks) {
+    if is_mapped(marks, raw) {
         chart.kind = .Some("map")
         if raw == "heatmap" { chart.map_style = .Some("density") }
         return chart

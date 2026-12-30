@@ -178,12 +178,23 @@ fn extract(path: &Path, root: &Path) -> ServiceResult<PathBuf> {
     use dataviz_twbx_extractor as twbx;
     let invalid =
         || migration::errors::invalid_migration_input("Invalid or unsafe Tableau package.");
+    let package_error = |error| match error {
+        ArchiveError::Io => invalid(),
+        ArchiveError::TooLarge => migration::errors::migration_input_error(
+            "TOO_LARGE",
+            "The Tableau package exceeds import limits.",
+        ),
+        _ => migration::errors::migration_input_error(
+            "ARCHIVE",
+            "Invalid or unsafe Tableau package.",
+        ),
+    };
     let size = fs::metadata(path).map_err(ServiceError::internal)?.len();
     let (mut archive, _) =
-        open(path, twbx::DEFAULT_MAX_MEMBERS as u64, u64::MAX).map_err(|_| invalid())?;
+        open(path, twbx::DEFAULT_MAX_MEMBERS as u64, u64::MAX).map_err(package_error)?;
     let mut entries = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
-        let (entry, compressed, mode) = member(&archive, i).map_err(|_| invalid())?;
+        let (entry, compressed, mode) = member(&archive, i).map_err(package_error)?;
         entries.push(json!({"filename":entry.name,"external_attr":u64::from(mode)<<16,"file_size":entry.size,"compress_size":compressed,"is_dir":entry.is_dir}));
     }
     let plan = invoke(
@@ -199,7 +210,7 @@ fn extract(path: &Path, root: &Path) -> ServiceResult<PathBuf> {
             fs::create_dir_all(target.parent().ok_or_else(invalid)?)
                 .map_err(ServiceError::internal)?;
             let mut file = File::create_new(target).map_err(|_| invalid())?;
-            copy(&mut archive, index, &mut file, PACKAGE_BYTES as u64).map_err(|_| invalid())?;
+            copy(&mut archive, index, &mut file, PACKAGE_BYTES as u64).map_err(package_error)?;
         }
     }
     Ok(root.join(plan["twb_relative_path"].as_str().ok_or_else(invalid)?))

@@ -1,0 +1,30 @@
+namespace dv.service_http
+
+priv const ZIP_TYPE: str = "application/zip"
+priv const POWER_BI_NEXT_STEP: str = "Unzip it and open the .pbip file. In Power BI Desktop, press Refresh to load the data."
+
+pub fn Context.power_bi(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    context.scope([.Read])?
+    context.query_keys([], "INVALID_POWER_BI_EXPORT")?
+    context.authorize(.Author)?
+    if !Slots.try_acquire(.Export) {
+        fail explained(429, "POWER_BI_EXPORT_BUSY", "Another Power BI file is being prepared. Try again in a moment.")
+    }
+    defer Slots.release(.Export)
+    let built = RuntimeStore.power_bi_project(context.p, context.project(), context.version(), context.endpoint == Endpoint.PowerBiFile)?
+    context.unexpired()?
+    context.authorize(.Author)?
+    if context.endpoint == Endpoint.PowerBi {
+        let out = Record.new()
+        out.put("file_name", string(built.file_name))
+        out.put("media_type", string(ZIP_TYPE))
+        out.put("api_path", string("/api/projects/${context.project()}/versions/${context.version()}/power-bi/file"))
+        out.put("next_step", string(POWER_BI_NEXT_STEP))
+        out.put("notices", built.notices)
+        return ok(out.finish())?
+    }
+    let response = respond(200, built.content.clone(), ZIP_TYPE)
+    set_header(mut response.headers, "content-disposition", "attachment; filename=\"${built.file_name}\"")
+    set_header(mut response.headers, "x-content-type-options", "nosniff")
+    response
+}

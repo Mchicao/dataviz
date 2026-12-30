@@ -1,0 +1,200 @@
+namespace dv.tableau_importer
+
+priv const CONDITION_FILTER: str = "filters that keep the members that meet a condition are not applied"
+priv const MIXED_FILTER: str = "filters that combine lists, ranges and conditions in this way are not applied"
+priv const RANGE_FILTER: str = "filters on a range of text values are not applied"
+priv const EMPTY_FILTER: str = "filters that keep no member are not applied"
+priv const MAX_LISTS: u64 = 16
+priv const MAX_RANGE: u64 = 1000
+
+priv struct Members {
+    values: Vec<std.json.Value>
+    excluded: bool
+}
+
+priv enum Selection {
+    All
+    Listed(Members)
+    Range(Vec<std.json.Value>)
+    Condition(str)
+    Top(u64)
+    Unread(str)
+}
+
+priv fn all_members() -> Members {
+    let none: Vec<std.json.Value> = []
+    Members { values: move none, excluded: true }
+}
+
+priv fn only_members(move values: Vec<std.json.Value>) -> Members { Members { values: move values, excluded: false } }
+
+priv fn is_all(members: Members) -> bool { members.excluded && members.values.is_empty() }
+
+priv fn flipped(members: Members) -> Members { Members { values: members.values.clone(), excluded: !members.excluded } }
+
+priv fn member_keys(values: Vec<std.json.Value>) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for value in values { out.insert(value.encode(), ()) }
+    out
+}
+
+priv fn shared_members(parts: Vec<Members>) -> Option<Members> {
+    let dropped: Vec<std.json.Value> = []
+    let lists: Vec<Vec<std.json.Value>> = []
+    for part in parts {
+        if part.excluded { dropped.append_move(part.values.clone()) } else { lists.push(part.values.clone()) }
+    }
+    if lists.len() > MAX_LISTS { return .None }
+    if lists.is_empty() { return .Some(Members { values: move dropped, excluded: true }) }
+    let kept = lists[0].clone()
+    for i in 1..lists.len() {
+        let other = member_keys(lists[i])
+        kept.retain { value => other.contains(value.encode()) }
+    }
+    if !dropped.is_empty() {
+        let gone = member_keys(dropped)
+        kept.retain { value => !gone.contains(value.encode()) }
+    }
+    .Some(only_members(move kept))
+}
+
+priv fn joined_members(parts: Vec<Members>) -> Option<Members> {
+    let turned: Vec<Members> = []
+    for part in parts { turned.push(flipped(part)) }
+    let .Some(found) = shared_members(turned) else { return .None }
+    .Some(flipped(found))
+}
+
+priv fn has_rule(d: dv.tableau_parser.xml.Document, root: u64, rule: str) -> bool {
+    for i in root..d.subtree_end(root) {
+        if d.is_element(i) && group_rule(d, i, rule) { return true }
+    }
+    false
+}
+
+priv fn is_exclusive(d: dv.tableau_parser.xml.Document, root: u64) -> bool {
+    for i in root..d.subtree_end(root) {
+        if !d.is_element(i) { continue }
+        if d.any_attr(i, "ui-enumeration") is .Some(found) && std.text.eq_ignore_ascii_case(found.to_owned(), "exclusive") { return true }
+    }
+    false
+}
+
+priv fn unread_reason(d: dv.tableau_parser.xml.Document, root: u64) -> str {
+    if has_rule(d, root, "crossjoin") { return JOINED_FILTER }
+    if has_rule(d, root, "filter") { return CONDITION_FILTER }
+    if has_rule(d, root, "range") { return RANGE_FILTER }
+    MIXED_FILTER
+}
+
+priv fn keeps_all(d: dv.tableau_parser.xml.Document, mut s: State, parts: Vec<u64>, prefix: str) -> bool fails { Rejected } {
+    for part in parts {
+        let levels: Vec<str> = []
+        let .Some(found) = read_group(d, mut s, part, prefix, mut levels)? else { return false }
+        if !is_all(found) { return false }
+    }
+    true
+}
+
+priv fn listed_range(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, prefix: str) -> Option<Members> fails { Rejected } {
+    let from = dv.tableau_parser.trim(attribute(d, node, "from"))
+    let to = dv.tableau_parser.trim(attribute(d, node, "to"))
+    if from.is_empty() || to.is_empty() { return .None }
+    let first_value = dated_member(prefix, filter_literal(literal(from)?))
+    if from == to { return .Some(only_members([first_value.clone()])) }
+    let last_value = filter_literal(literal(to)?)
+    let .Some(low) = first_value.as_u64() else { return .None }
+    let .Some(high) = last_value.as_u64() else { return .None }
+    if !(prefix is "yr" | "qr" | "mn" | "dy") || low > high || high - low >= MAX_RANGE { return .None }
+    charge(mut s, 64 * (high - low + 1))?
+    let values: Vec<std.json.Value> = []
+    for i in 0..high - low + 1 { values.push(count_json(low + i)) }
+    .Some(only_members(move values))
+}
+
+priv fn range_bounds(d: dv.tableau_parser.xml.Document, node: u64, prefix: str) -> Option<Vec<std.json.Value>> fails { Rejected } {
+    let is_truncated = date_part(prefix) is .Some(at) && DATE_PARTS[at].formula.starts_with("DATETRUNC")
+    let values: Vec<std.json.Value> = []
+    for key in ["from", "to"] {
+        let text = dv.tableau_parser.trim(attribute(d, node, key))
+        let value = dated_member(prefix, filter_literal(literal(text)?))
+        let is_date = value.is_str() && (text.starts_with("#") || (prefix is "my" | "mdy"))
+        if !is_date && (is_truncated || !value.is_number()) { return .None }
+        values.push(value.clone())
+    }
+    if values[0].is_number() != values[1].is_number() { return .None }
+    .Some(values)
+}
+
+priv fn read_leaf(
+    d: dv.tableau_parser.xml.Document, mut s: State, node: u64, prefix: str, mut levels: Vec<str>,
+) -> Option<Members> fails { Rejected } {
+    let function = attribute(d, node, "function")
+    let level = attribute(d, node, "level")
+    if function != "empty-level" && !level.is_empty() && levels.len() < 2 && !levels.contains(level) { levels.push(level.clone()) }
+    if function == "level-members" { return .Some(all_members()) }
+    if function == "empty-level" { return .Some(only_members([])) }
+    if function == "range" { return listed_range(d, mut s, node, prefix)? }
+    if function != "member" { return .None }
+    let .Some(member) = optional_attribute(d, node, "member") else { return .None }
+    .Some(only_members([dated_member(prefix, filter_literal(literal(member)?))]))
+}
+
+priv fn read_group(
+    d: dv.tableau_parser.xml.Document, mut s: State, node: u64, prefix: str, mut levels: Vec<str>,
+) -> Option<Members> fails { Rejected } {
+    let parts = elements(d, node, "groupfilter")
+    if parts.is_empty() { return read_leaf(d, mut s, node, prefix, mut levels)? }
+    let function = attribute(d, node, "function")
+    if function == "crossjoin" { return if keeps_all(d, mut s, parts, prefix)? { .Some(all_members()) } else { .None } }
+    let is_shared = function is "intersect" | "intersection" | "except"
+    if !is_shared && function != "union" && function != "reorder-dimensionality" { return .None }
+    if function == "reorder-dimensionality" && parts.len() != 1 { return .None }
+    if function == "except" && parts.len() < 2 { return .None }
+    let read: Vec<Members> = []
+    for i in 0..parts.len() {
+        let .Some(part) = read_group(d, mut s, parts[i], prefix, mut levels)? else { return .None }
+        read.push(if function == "except" && i > 0 { flipped(part) } else { part.clone() })
+    }
+    if is_shared { shared_members(read) } else { joined_members(read) }
+}
+
+priv fn read_list(d: dv.tableau_parser.xml.Document, mut s: State, root: u64, found: Vec<u64>, prefix: str) -> Selection fails { Rejected } {
+    let levels: Vec<str> = []
+    let read: Vec<Members> = []
+    for node in found {
+        let .Some(part) = read_group(d, mut s, node, prefix, mut levels)? else { break }
+        read.push(part.clone())
+    }
+    if levels.len() > 1 { return .Unread(unread_reason(d, root)) }
+    if read.len() == found.len() && joined_members(read) is .Some(members) {
+        if is_all(members) { return .All }
+        if members.values.is_empty() { return .Unread(EMPTY_FILTER) }
+        return .Listed(members.clone())
+    }
+    if found.len() == 1 && group_rule(d, found[0], "range") {
+        if range_bounds(d, found[0], prefix)? is .Some(bounds) { return .Range(bounds.clone()) }
+    }
+    .Unread(unread_reason(d, root))
+}
+
+priv fn read_selection(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, part: Option<u64>, prefix: str) -> Selection fails { Rejected } {
+    let root = part ?? node
+    let found: Vec<u64> = if part is .Some(at) { [at] } else { elements(d, node, "groupfilter") }
+    while found.len() == 1 && group_rule(d, found[0], "reorder-dimensionality") { found = elements(d, found[0], "groupfilter") }
+    if found.len() == 1 {
+        let only = found[0]
+        let inner = elements(d, only, "groupfilter")
+        let expression = attribute(d, only, "expression")
+        if group_rule(d, only, "filter") && !expression.is_empty() {
+            return if keeps_all(d, mut s, inner, prefix)? { .Condition(expression) } else { .Unread(MIXED_FILTER) }
+        }
+        if group_rule(d, only, "end") {
+            if inner.len() == 1 && group_rule(d, inner[0], "order") { inner = elements(d, inner[0], "groupfilter") }
+            return if keeps_all(d, mut s, inner, prefix)? { .Top(only) } else { .Unread(MIXED_FILTER) }
+        }
+    }
+    if is_exclusive(d, root) && !has_rule(d, root, "except") { return .Unread(unread_reason(d, root)) }
+    if found.is_empty() { return .All }
+    read_list(d, mut s, root, found, prefix)?
+}

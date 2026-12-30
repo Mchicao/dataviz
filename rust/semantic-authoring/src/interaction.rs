@@ -34,9 +34,16 @@ const FILTER_OPERATORS: &[&str] = &[
 const FILTER_SCOPES: &[&str] = &["visual", "page", "workbook"];
 const CROSS_FILTER_BEHAVIORS: &[&str] = &["filter", "highlight", "none"];
 const TOOLTIP_KINDS: &[&str] = &["default", "custom_fields", "report_page"];
-const NAVIGATION_KINDS: &[&str] = &["page_nav", "url_nav", "back", "bookmark", "clear_filters"];
+const NAVIGATION_KINDS: &[&str] = &[
+    "page_nav",
+    "url_nav",
+    "back",
+    "bookmark",
+    "clear_filters",
+    "apply_filters",
+];
 
-const SELECTION_KEYS: &[&str] = &[
+pub const SELECTION_KEYS: &[&str] = &[
     "selection_id",
     "source_visual_id",
     "target_field",
@@ -44,7 +51,7 @@ const SELECTION_KEYS: &[&str] = &[
     "selected_values",
     "is_cleared_on_deselect",
 ];
-const FILTER_KEYS: &[&str] = &[
+pub const FILTER_KEYS: &[&str] = &[
     "filter_id",
     "name",
     "target_field",
@@ -54,14 +61,14 @@ const FILTER_KEYS: &[&str] = &[
     "target_visual_ids",
     "is_interactive_slicer",
 ];
-const CROSS_FILTER_KEYS: &[&str] = &[
+pub const CROSS_FILTER_KEYS: &[&str] = &[
     "rule_id",
     "source_visual_id",
     "target_visual_ids",
     "behavior",
     "bidirectional",
 ];
-const DRILL_KEYS: &[&str] = &[
+pub const DRILL_KEYS: &[&str] = &[
     "drill_id",
     "target_visual_id",
     "hierarchy_levels",
@@ -70,7 +77,7 @@ const DRILL_KEYS: &[&str] = &[
     "allow_drill_up",
     "drill_through_page_id",
 ];
-const TOOLTIP_KEYS: &[&str] = &[
+pub const TOOLTIP_KEYS: &[&str] = &[
     "tooltip_id",
     "source_visual_id",
     "kind",
@@ -78,7 +85,7 @@ const TOOLTIP_KEYS: &[&str] = &[
     "target_page_id",
     "trigger",
 ];
-const NAVIGATION_KEYS: &[&str] = &[
+pub const NAVIGATION_KEYS: &[&str] = &[
     "action_id",
     "trigger_source_id",
     "kind",
@@ -86,7 +93,7 @@ const NAVIGATION_KEYS: &[&str] = &[
     "target_url",
     "parameters",
 ];
-const PAGE_KEYS: &[&str] = &[
+pub const PAGE_KEYS: &[&str] = &[
     "page_id",
     "selections",
     "filters",
@@ -95,7 +102,7 @@ const PAGE_KEYS: &[&str] = &[
     "tooltips",
     "navigations",
 ];
-const DOCUMENT_KEYS: &[&str] = &[
+pub const DOCUMENT_KEYS: &[&str] = &[
     "schema_version",
     "doc_id",
     "global_filters",
@@ -138,19 +145,19 @@ pub fn parse_filter_condition(raw: &Value) -> Result<Value, String> {
         return Err("is_not_null requires an empty values array".into());
     }
     if operator == "relative_date" {
-        let Some(
-            [
-                Value::String(direction),
-                count,
-                Value::String(unit),
-                Value::Bool(today),
-            ],
-        ) = values.as_array().map(Vec::as_slice)
+        let Some([Value::String(direction), count, Value::String(unit), end]) =
+            values.as_array().map(Vec::as_slice)
         else {
             return Err("invalid relative_date values".into());
         };
         let count = count.as_i64().ok_or("invalid relative_date count")?;
-        dataviz_relative_date::parse(direction, count, unit, *today)?;
+        let end = match end {
+            Value::Bool(today) => dataviz_relative_date::End::IncludeToday(*today),
+            value => dataviz_relative_date::End::LastPeriod(
+                value.as_i64().ok_or(dataviz_relative_date::INVALID)?,
+            ),
+        };
+        dataviz_relative_date::parse_range(direction, count, unit, end)?;
     }
     Ok(record(vec![
         ("filter_id", identifier(object, "filter_id", label)?),
@@ -171,6 +178,21 @@ pub fn parse_filter_condition(raw: &Value) -> Result<Value, String> {
             flag_or(object, "is_interactive_slicer", false, label)?,
         ),
     ]))
+}
+
+#[test]
+fn relative_dates_check_offsets_before_saving() {
+    use serde_json::json;
+    let check = |values: Value| {
+        parse_filter_condition(
+            &json!({"filter_id":"period","operator":"relative_date","target_field":"Calendar.Day","values":values}),
+        )
+    };
+    let valid = json!(["periods", -2, "calendar_quarter", 0]);
+    assert_eq!(check(valid.clone()).unwrap()["values"], valid);
+    assert!(check(json!(["periods", 0, "calendar_month", false])).is_err());
+    assert!(check(json!(["periods", 0, "calendar_month", 0.5])).is_err());
+    assert!(check(json!(["periods", 1, "calendar_month", 0])).is_err());
 }
 
 fn parse_cross_filter(raw: &Value) -> Result<Value, String> {
@@ -261,7 +283,8 @@ fn parse_navigation(raw: &Value) -> Result<Value, String> {
     if object.get("kind").and_then(Value::as_str) == Some("bookmark")
         && let Some(Value::Object(parameters)) = object.get("parameters")
     {
-        for key in ["show", "hide"] {
+        flag_or(parameters, "resets_data", false, "bookmark parameters")?;
+        for key in ["show", "hide", "reset_visuals"] {
             string_items(parameters, key, "bookmark parameters")?;
         }
     }

@@ -82,6 +82,16 @@ function pointRoles(
   };
 }
 
+const BAR_KINDS = new Set(['bar', 'stacked_bar', 'percent_stacked_bar']);
+
+function uprightRoles(roles: Readonly<Record<string, string>>, numericRefs: readonly string[]): Record<string, string> {
+  const nameOf = (ref: string) => ref.slice(ref.indexOf(':') + 1);
+  const numbers = new Set(numericRefs.map(nameOf));
+  const isNumeric = (ref: string) => ref.startsWith('measure:') || numbers.has(nameOf(ref));
+  const { category, x_axis: across = category, y_axis: down, ...rest } = roles;
+  return across && down && !rest.value && isNumeric(across) && !isNumeric(down) ? { ...rest, category: down, value: across } : { ...roles };
+}
+
 export function rolesForKindChange(
   fromKind: string,
   toKind: string,
@@ -89,6 +99,9 @@ export function rolesForKindChange(
   categoricalFields: readonly string[] = [],
   numericRefs: readonly string[] = [],
 ): Record<string, string> {
+  if (BAR_KINDS.has(fromKind) && !BAR_KINDS.has(toKind)) {
+    return rolesForKindChange('column', toKind, uprightRoles(roles, numericRefs), categoricalFields, numericRefs);
+  }
   if (isAnalysisKind(toKind)) {return normalizeAnalysisRoles(toKind, roles, categoricalFields);}
   if (toKind === 'shape') {return {};}
   if (fromKind === 'shape') {

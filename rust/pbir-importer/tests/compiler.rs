@@ -526,35 +526,6 @@ fn unicode_scope_resolution_is_bounded_but_operand_text_and_scalar_kinds_are_not
 }
 
 #[test]
-#[ignore = "manual repeated synthetic compiler timing, not a performance gate"]
-fn synthetic_compile_timing() {
-    let m = model();
-    for count in [1, 10, 100] {
-        let mut p = presentation(json!([binding("r", "region", "row", None)]));
-        let template = p["pages"][0]["visuals"][0].clone();
-        p["pages"][0]["visuals"] = json!(
-            (0..count)
-                .map(|n| {
-                    let mut v = template.clone();
-                    v["visual_id"] = json!(format!("v{n}"));
-                    v
-                })
-                .collect::<Vec<_>>()
-        );
-        let mut samples = Vec::new();
-        for _ in 0..7 {
-            let start = std::time::Instant::now();
-            for _ in 0..50 {
-                std::hint::black_box(compile(&m, Some(&p), None, "unknown").unwrap());
-            }
-            samples.push(start.elapsed().as_micros());
-        }
-        samples.sort();
-        eprintln!("unoptimized no-filter visuals={count} 50-compiles-us={samples:?}");
-    }
-}
-
-#[test]
 fn semantic_filter_corpus_and_emitted_runtime_queries() {
     let fixture = golden::load("semantic_filters");
     let columns = &fixture["columns"];
@@ -605,72 +576,6 @@ fn semantic_filter_corpus_and_emitted_runtime_queries() {
         }
     }
     assert!(executed > 0 && blocked > 0);
-}
-
-#[test]
-#[ignore = "manual release lookup benchmark, not a performance gate"]
-fn compiler_lookup_timing() {
-    use sha2::{Digest, Sha256};
-    for (label, fields, metrics, visuals, mode, iterations) in [
-        ("small", 2, 1, 1, "mixed", 1000),
-        ("wide_fields", 1500, 1000, 300, "fields", 3),
-        ("wide_metrics", 1500, 1000, 300, "metrics", 3),
-        ("wide_mixed", 1500, 1000, 300, "mixed", 3),
-        ("semantic_only", 1500, 1000, 0, "mixed", 3),
-    ] {
-        let m = json!({"schema_version":"2.0.0","name":"lookup-benchmark",
-            "entities":[{"name":"sales","fields":(0..fields).map(|n| json!({"name":format!("f{n}"),"data_type":"decimal"})).collect::<Vec<_>>()}],
-            "metrics":(0..metrics).map(|n| json!({"name":format!("m{n}"),"data_type":"decimal","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","entity":"sales","name":format!("f{}",fields-1)}]}})).collect::<Vec<_>>(),
-            "parameters":[{"name":"threshold"}]});
-        let mut p = presentation(json!([]));
-        let template = p["pages"][0]["visuals"][0].clone();
-        p["pages"][0]["visuals"] = json!(
-            (0..visuals)
-                .map(|n| {
-                    let mut v = template.clone();
-                    v["visual_id"] = json!(format!("v{n}"));
-                    v["bindings"] = json!(
-                        (0..if fields == 2 { 2 } else { 8 })
-                            .map(|b| {
-                                let metric = mode == "metrics" || (mode == "mixed" && b % 2 == 1);
-                                let name = if metric {
-                                    format!("m{}", metrics - 1 - b % metrics)
-                                } else {
-                                    format!("sales.f{}", fields - 1 - b % fields)
-                                };
-                                binding(&format!("b{b}"), &name, "value", None)
-                            })
-                            .collect::<Vec<_>>()
-                    );
-                    v
-                })
-                .collect::<Vec<_>>()
-        );
-        let presentation = (visuals != 0).then_some(&p);
-        let mut plan = compile(&m, presentation, None, "unknown").unwrap();
-        assert!(plan["body"]["metadata"]["diagnostics"].is_null());
-        if visuals != 0 {
-            assert!(
-                plan["body"]["visuals"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|v| !v["query"].is_null())
-            );
-        }
-        plan.sort_all_objects();
-        let bytes = serde_json::to_vec(&plan).unwrap();
-        let start = std::time::Instant::now();
-        for _ in 0..iterations {
-            std::hint::black_box(compile(&m, presentation, None, "unknown").unwrap());
-        }
-        eprintln!(
-            "lookup-bench {label} iterations={iterations} ns_per_compile={} bytes={} sha256={:x}",
-            start.elapsed().as_nanos() / iterations,
-            bytes.len(),
-            Sha256::digest(&bytes)
-        );
-    }
 }
 
 #[test]

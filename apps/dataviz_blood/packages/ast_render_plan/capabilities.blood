@@ -31,15 +31,19 @@ priv fn unsupported(mut ledger: Ledger, kind: str, name: str, reason: str) { emi
 
 priv fn verdict(status: str, reason: str) -> Verdict { Verdict { status: status.clone(), reason: reason.clone() } }
 
-priv fn is_ranked(filter: SourceFilter) -> bool fails { Fail } { ranking_of(filter)?.is_some() }
-
-priv fn classify_filter(c: Compiler, raw_type: str, filter: SourceFilter) -> Verdict fails { Fail } {
+priv fn classify_filter(c: Compiler, raw_type: str, filter: SourceFilter, mut work: u64) -> Verdict fails { Fail } {
     let kind = text_or(filter.attrs, "filter_kind")?
-    if kind == "relative_date" && relative_bounds(c.request.today, filter.attrs)?.is_some() { return verdict("supported", "") }
-    if kind == "top_n" && is_ranked(filter)? { return verdict("supported", "") }
+    if kind == "relative_date" {
+        if relative_values(c, filter, mut work)?.is_some() { return verdict("supported", "") }
+        return verdict("unsupported", "relative date filters that cannot be read exactly are not applied")
+    }
+    if kind == "top_n" {
+        let _ = ranking_of(filter)?
+        return verdict("unsupported", RANKED_FILTER)
+    }
     let manual = dv.pycompat.strip(text_or(filter.attrs, "manual_reason")?)
     if !manual.is_empty() { return verdict("unsupported", manual) }
-    if upper(raw_type).contains("ACTION") { return verdict("unsupported", "Action filter has no direct Power BI equivalent") }
+    if upper(raw_type).contains("ACTION") { return verdict("unsupported", "filters saved by a dashboard action are not applied") }
     verdict("supported", "")
 }
 
@@ -51,24 +55,28 @@ priv fn bound_filters(c: Compiler) -> std.BTreeSet<u64> fails { Fail } {
         }
         if !has_virtual_encoding(worksheet.attrs, "Measure Names")? && !shows_measures_as_text(worksheet.attrs)? { continue }
         let datasource = worksheet_datasource(c, worksheet.attrs)?
+        let alongs = read_alongs(c, worksheet.attrs, datasource)?
         for index in worksheet.filters {
-            let shown = measure_names_pills(c, c.request.filters[index], datasource)?.len()
+            let shown = measure_names_pills(c, c.request.filters[index], datasource, alongs)?.len()
             if shown > 0 && shown == items_at(c.request.filters[index].attrs, "values").len() { out.insert(index) }
         }
     }
     out
 }
 
-priv fn has_aggregate_filter(c: Compiler, filters: Vec<u64>) -> bool fails { Fail } {
+priv fn is_lowered_later(c: Compiler, filters: Vec<u64>) -> bool fails { Fail } {
     let found = false
-    for index in filters { if is_aggregate_filter(c.request.filters[index])? { found = true } }
+    for index in filters {
+        let filter = c.request.filters[index].clone()
+        if is_aggregate_filter(filter)? || filter.top_n is .Ranked(_) { found = true }
+    }
     found
 }
 
 priv fn lowered_filters(c: Compiler, mut work: u64) -> std.BTreeSet<u64> fails { Fail } {
     let out = std.BTreeSet.new<u64>()
     for worksheet in c.request.worksheets {
-        if !has_aggregate_filter(c, worksheet.filters)? { continue }
+        if !is_lowered_later(c, worksheet.filters)? { continue }
         let datasource = worksheet_datasource(c, worksheet.attrs)?
         let enabled = is_forecast(worksheet)
         let sheet = read_sheet(c, worksheet, datasource, enabled, mut work)?
@@ -99,18 +107,20 @@ priv fn emit_buttons(c: Compiler, dashboard: Dashboard, pages: std.BTreeSet<str>
     }
 }
 
-priv fn is_migrated_zone(zone: Zone, kind: str, complete_story: bool) -> bool {
+priv const LINKED_PAGE: str = "web pages on dashboards are shown as links"
+
+priv fn zone_reason_applies(zone: Zone, kind: str, reason: str, complete_story: bool) -> bool {
     match kind {
-        "bitmap" => is_set(attr(zone.attrs, "dashboard_image"), "sha256"),
-        "web" => is_set(attr(zone.attrs, "dashboard_image"), "href"),
-        _ => complete_story,
+        "bitmap" => !is_set(attr(zone.attrs, "dashboard_image"), "sha256"),
+        "web" => is_set(attr(zone.attrs, "dashboard_image"), "href") == (reason == LINKED_PAGE),
+        _ => !complete_story,
     }
 }
 
 priv fn emit_zones(c: Compiler, dashboard: Dashboard, complete_story: bool, mut ledger: Ledger) fails { Fail } {
-    for item in [("bitmap", "dashboard images whose file is missing from the workbook or cannot be read are not shown"), ("web", "web pages on dashboards are not migrated"), ("flipboard", "stories are not migrated")] {
+    for item in [("bitmap", "dashboard images whose file is missing from the workbook or cannot be read are not shown"), ("web", "web pages on dashboards are not migrated"), ("web", LINKED_PAGE), ("flipboard", "stories are not migrated")] {
         for zone in dashboard.zones {
-            if zone_kind(zone)? == item.0 && !is_migrated_zone(zone, item.0, complete_story) {
+            if zone_kind(zone)? == item.0 && zone_reason_applies(zone, item.0, item.1, complete_story) {
                 unsupported(mut ledger, "dashboard", dashboard.name, item.1)
                 break
             }
@@ -118,7 +128,7 @@ priv fn emit_zones(c: Compiler, dashboard: Dashboard, complete_story: bool, mut 
     }
 }
 
-priv fn emit_dashboards(c: Compiler, pages: std.BTreeSet<str>, mut ledger: Ledger) fails { Fail } {
+priv fn emit_dashboards(c: Compiler, output: Output, mut ledger: Ledger) fails { Fail } {
     for dashboard in c.request.dashboards {
         supported(mut ledger, "dashboard", dashboard.name)
         let points = story_points(dashboard)
@@ -129,7 +139,9 @@ priv fn emit_dashboards(c: Compiler, pages: std.BTreeSet<str>, mut ledger: Ledge
                 break
             }
         }
-        emit_buttons(c, dashboard, pages, mut ledger)?
+        emit_buttons(c, dashboard, output.pages, mut ledger)?
+        if output.lost_navigators.contains(dashboard.name) { unsupported(mut ledger, "dashboard", dashboard.name, LOST_NAVIGATOR) }
+        if loses_an_extension(dashboard)? { unsupported(mut ledger, "dashboard", dashboard.name, LOST_EXTENSION) }
         emit_zones(c, dashboard, complete, mut ledger)?
     }
 }
@@ -141,9 +153,20 @@ priv fn emit_worksheets(c: Compiler, visuals: Vec<Visual>, mut ledger: Ledger) {
         let lost = visual.unavailable.clone()
         if visual.query.is_some() && visual.forecast.is_none() && lost.is_none() {
             for worksheet in c.request.worksheets { if worksheet.name == visual.sheet && is_forecast(worksheet) { lost = .Some(UNDATED_FORECAST) } }
+            if visual.query is .Some(query) && !query.lost_forecast.is_empty() { lost = .Some(query.lost_forecast.clone()) }
         }
-        let .Some(reason) = lost else { continue }
-        if hidden.insert((visual.sheet.clone(), reason.clone())) { unsupported(mut ledger, "worksheet", visual.sheet, reason) }
+        if lost is .Some(reason) && hidden.insert((visual.sheet.clone(), reason.clone())) { unsupported(mut ledger, "worksheet", visual.sheet, reason) }
+        let .Some(query) = visual.query else { continue }
+        for reason in visual.styling.lost { if hidden.insert((visual.sheet.clone(), reason.clone())) { unsupported(mut ledger, "worksheet", visual.sheet, reason) } }
+        for reason in query.omitted {
+            if hidden.insert((visual.sheet.clone(), reason.clone())) { unsupported(mut ledger, "worksheet", visual.sheet, reason.replace("sheets with", "measures with")) }
+        }
+        if query.has_lost_sort && visual.forecast.is_none() && hidden.insert((visual.sheet.clone(), LOST_SORT)) { unsupported(mut ledger, "worksheet", visual.sheet, LOST_SORT) }
+    }
+    let placed = std.BTreeSet.new<str>()
+    for visual in visuals { placed.insert(visual.sheet.clone()) }
+    for worksheet in c.request.worksheets {
+        if is_set(worksheet.attrs, "hidden_window") && !placed.contains(worksheet.name) { unsupported(mut ledger, "worksheet", worksheet.name, HIDDEN_SHEET) }
     }
 }
 
@@ -165,18 +188,19 @@ priv fn emit_fields(c: Compiler, mut ledger: Ledger) {
     }
 }
 
-priv fn filter_verdict(c: Compiler, filter: SourceFilter) -> Verdict fails { Fail } {
+priv fn filter_verdict(c: Compiler, filter: SourceFilter, mut work: u64) -> Verdict fails { Fail } {
     let raw_type = first_text(filter.attrs, ["filter_type", "class", "type"])?
     if is_aggregate_filter(filter)? && is_set(filter.attrs, "operator") { return verdict("unsupported", AGGREGATED_FILTER) }
-    if is_virtual(filter.logical) { return verdict("manual", "Tableau virtual-field filter cannot be safely lowered to visual bindings") }
-    classify_filter(c, raw_type, filter)?
+    if chooses_a_date_part(filter) && is_set(filter.attrs, "operator") { return verdict("unsupported", DATE_PART_FILTER) }
+    if is_virtual(filter.logical) { return verdict("manual", "filters on the list of measures that cannot be read exactly are not applied") }
+    classify_filter(c, raw_type, filter, mut work)?
 }
 
 priv fn read_capabilities(c: Compiler, output: Output, mut work: u64) -> Vec<Capability> fails { Fail } {
     let exact = bound_filters(c)?
     let lowered = lowered_filters(c, mut work)?
     let ledger = Ledger { items: [], counters: std.BTreeMap.new<str, u64>() }
-    emit_dashboards(c, output.pages, mut ledger)?
+    emit_dashboards(c, output, mut ledger)?
     emit_worksheets(c, output.visuals, mut ledger)
     emit_fields(c, mut ledger)
     for index in 0..c.request.filters.len() {
@@ -186,7 +210,7 @@ priv fn read_capabilities(c: Compiler, output: Output, mut work: u64) -> Vec<Cap
             supported(mut ledger, "filter", filter.name)
             continue
         }
-        let found = filter_verdict(c, filter)?
+        let found = filter_verdict(c, filter, mut work)?
         emit(mut ledger, "filter", filter.name, found.status, found.reason)
     }
     for index in 0..c.request.actions.len() {

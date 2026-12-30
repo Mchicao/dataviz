@@ -6,6 +6,11 @@ priv struct Controls {
     conditions: Vec<std.json.Value>
 }
 
+priv struct PlacedSheet {
+    visual: str
+    worksheet: str
+}
+
 priv struct Target {
     field: str
     datasource: str
@@ -28,7 +33,7 @@ priv fn datasource_for_reference(c: Compiler, value: str) -> str fails { Fail } 
     if captioned.len() == 1 { return captioned[0].clone() }
     for worksheet in c.request.worksheets {
         if worksheet.name != raw { continue }
-        let sources = texts_at(worksheet.attrs, "datasources")?
+        let sources = [name.clone() for name in texts_at(worksheet.attrs, "datasources")? if name != "Parameters"]
         if sources.len() == 1 { return sources[0].clone() }
         break
     }
@@ -45,16 +50,43 @@ priv fn same_values(a: Vec<std.json.Value>, b: Vec<std.json.Value>) -> bool {
     true
 }
 
-priv fn selected_values(c: Compiler, dashboard: Dashboard, name: str, mut work: u64) -> Vec<std.json.Value> fails { Fail } {
+priv fn filters_field(filter: SourceFilter, sheet_source: str, field: str, datasource: str) -> bool {
+    if filter.logical != field { return false }
+    let source = if qualified_full(dv.pycompat.strip(filter.name)) is .Some(found) { found.source.clone() } else { sheet_source.clone() }
+    datasource.is_empty() || source.is_empty() || source == datasource
+}
+
+priv fn control_targets(c: Compiler, raw: Py, sheets: Vec<PlacedSheet>, target: Target, mut work: u64) -> Vec<str> fails { Fail } {
+    let field = logical(target.field)
+    let out: Vec<str> = []
+    if is_set(raw, "field") && !is_set(raw, "set_parameter") {
+        for sheet in sheets {
+            let .Some(index) = c.by_name.get_cloned(sheet.worksheet) else { continue }
+            let sheet_source = worksheet_datasource(c, c.request.worksheets[index].attrs)? ?? ""
+            for position in c.request.worksheets[index].filters {
+                spend(mut work, 1)?
+                if filters_field(c.request.filters[position], sheet_source, field, target.datasource) {
+                    out.push(sheet.visual.clone())
+                    break
+                }
+            }
+        }
+    }
+    if out.is_empty() { [sheet.visual.clone() for sheet in sheets] } else { out }
+}
+
+priv fn selected_values(c: Compiler, dashboard: Dashboard, name: str, datasource: str, mut work: u64) -> Vec<std.json.Value> fails { Fail } {
     let field = logical(name)
     let selected: Option<Vec<std.json.Value>> = .None
     for zone in dashboard.zones {
         let .Some(index) = c.by_name.get_cloned(zone_name(zone)?) else { continue }
+        let sheet_source = worksheet_datasource(c, c.request.worksheets[index].attrs)? ?? ""
         for position in c.request.worksheets[index].filters {
             spend(mut work, 1)?
             let filter = c.request.filters[position].clone()
+            if !filters_field(filter, sheet_source, field, datasource) { continue }
             let operator = text_or(filter.attrs, "operator")?
-            if !is_list_at(filter.attrs, "values") || filter.logical != field { continue }
+            if !is_list_at(filter.attrs, "values") { continue }
             if (operator != "eq" && operator != "in") || is_aggregate_filter(filter)? { continue }
             let values = [encode(value) for value in items_at(filter.attrs, "values")]
             if selected is .Some(known) && !same_values(known, values) { return [] }
@@ -111,6 +143,8 @@ priv fn control_visual(c: Compiler, dashboard: Dashboard, raw: Py, name: str, ta
     if find(raw, "layout") is .Some(layout) && is_map(layout) { geometry = read_geometry(layout, normalized)? }
     let title = control_title(c, raw, target.field, target.datasource)?
     let visual = plain_visual(name, "slicer", dashboard.name, title, geometry, control_liveness(c, target.reference))
+    visual.styling = control_styling(c, dashboard.attrs, raw)
+    visual.geometry = framed(geometry, visual.styling)
     if !target.reference.is_empty() { visual.roles.push(Role { name: "filter_target", reference: target.reference.clone() }) }
     if is_set(raw, "set_parameter") { visual.roles.push(Role { name: "value", reference: "parameter:${text_or(raw, "set_parameter")?}" }) }
     let source: Option<str> = if target.datasource.is_empty() { .None } else { .Some(target.datasource.clone()) }
@@ -130,7 +164,7 @@ priv fn selects_everything(values: Vec<Py>) -> bool {
     }
 }
 
-priv fn add_control(c: Compiler, dashboard: Dashboard, raw: Py, index: u64, sheets: Vec<str>, normalized: Option<PageSize>, sources: std.BTreeSet<str>, mut out: Controls, mut work: u64) fails { Fail } {
+priv fn add_control(c: Compiler, dashboard: Dashboard, raw: Py, index: u64, sheets: Vec<PlacedSheet>, normalized: Option<PageSize>, sources: std.BTreeSet<str>, mut out: Controls, mut work: u64) fails { Fail } {
     let id = "${dashboard.name}::control_$index"
     let target = control_target(c, raw, sources)?
     let visual = control_visual(c, dashboard, raw, id, target, normalized)?
@@ -141,9 +175,10 @@ priv fn add_control(c: Compiler, dashboard: Dashboard, raw: Py, index: u64, shee
     if is_list_at(raw, "values") {
         values = [encode(value) for value in present]
     } else if is_set(raw, "field") {
-        values = selected_values(c, dashboard, target.field, mut work)?
+        values = selected_values(c, dashboard, target.field, target.datasource, mut work)?
     }
-    for sheet in sheets {
+    let targets = control_targets(c, raw, sheets, target, mut work)?
+    for sheet in targets {
         spend(mut work, 1)?
         out.interactions.push(interaction_json("$id->$sheet", id, sheet, "filter", target.reference, values))
     }
@@ -156,12 +191,12 @@ priv fn add_control(c: Compiler, dashboard: Dashboard, raw: Py, index: u64, shee
         ("operator", text_json(if chosen.len() > 1 { "in" } else { "equals" })),
         ("values", list_json(chosen)),
         ("scope", text_json("page")),
-        ("target_visual_ids", text_list(sheets)),
+        ("target_visual_ids", text_list(targets)),
         ("is_interactive_slicer", bool_json(true)),
     ]))
 }
 
-priv fn read_controls(c: Compiler, dashboard: Dashboard, sheets: Vec<str>, normalized: Option<PageSize>, sources: std.BTreeSet<str>, mut work: u64) -> Controls fails { Fail } {
+priv fn read_controls(c: Compiler, dashboard: Dashboard, sheets: Vec<PlacedSheet>, normalized: Option<PageSize>, sources: std.BTreeSet<str>, mut work: u64) -> Controls fails { Fail } {
     let out = Controls { visuals: [], interactions: [], conditions: [] }
     let controls = items_at(dashboard.attrs, "controls")
     for index in 0..controls.len() {

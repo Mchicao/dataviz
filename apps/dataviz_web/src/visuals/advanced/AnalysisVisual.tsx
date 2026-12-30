@@ -1,15 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { QueryResults, RenderPlan, Scalar, VisualSpec } from '../../runtime/types';
 import { formatScalar } from '../base/data';
-import { fieldLabel } from '../base/title';
+import { labelOf } from '../base/title';
 import type { AnalysisRequest, FieldRef, RequestAnalysis } from './analysisClient';
 import { AnalysisRequestError } from './analysisClient';
 import { pathToTree } from './analysisState';
 import type { AnalysisNode, AnalysisScalar, AnalysisState, QuestionContext } from './analysisState';
+import { slicedVisual } from '../../runtime/slicedQuery';
+import type { QueryContext } from '../../runtime/slicedQuery';
+import { queryBody } from '../../runtime/queryBody';
 import './analysis.css';
 import { tr, uiLang } from '../../uiText';
 
 interface Props {
+  queryContext?: QueryContext;
   spec: VisualSpec;
   data?: QueryResults;
   plan: RenderPlan;
@@ -51,6 +55,10 @@ function useAnalysis(analyze: RequestAnalysis | undefined, request: AnalysisRequ
 }
 
 function alias(ref?: string) {return ref ? ref.slice(ref.indexOf(':') + 1) : '';}
+function namesOf(spec: VisualSpec) {
+  const refs = new Map(Object.values(spec.data_roles ?? {}).map((ref) => [alias(ref), ref]));
+  return (name: string) => labelOf(spec, refs.get(name) ?? name);
+}
 function label(value: unknown) {return value === null || value === undefined ? tr('(En blanco)', '(Blank)') : String(value);}
 function pct(value: unknown) {return typeof value === 'number' ? `${(100 * value).toFixed(1)} %` : '—';}
 function fixed(value: unknown, digits = 2) {return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '—';}
@@ -220,7 +228,7 @@ function Tree({ spec, data, analyze, state, onChange }: Props) {
         return item ? { entity: item.entity, name: item.name } : undefined;
       },
       format: (value) => formatScalar(value, metric, spec.format_string ?? undefined),
-      mode, nameFor: (name) => byAlias.get(name)?.name ?? name, nodes,
+      mode, nameFor: (name) => spec.role_labels?.[`field:${name}`] ?? byAlias.get(name)?.name ?? name, nodes,
       remove: (key) => {
         const removed = new Set([key]);
         for (const node of nodes) {if (node.parent && removed.has(node.parent)) {removed.add(node.key);}}
@@ -234,7 +242,7 @@ function Tree({ spec, data, analyze, state, onChange }: Props) {
   }
   const roots = nodes.filter((node) => node.parent === undefined);
   return <>
-    <header><strong>{fieldLabel(alias(metric))} · <span title={String(root)}>{ctx.format(root)}</span></strong>
+    <header><strong>{labelOf(spec, metric ?? '')} · <span title={String(root)}>{ctx.format(root)}</span></strong>
       <select aria-label={tr('Recomendación', 'Recommendation')} value={mode} onChange={(event) => onChange({ ...state, mode: event.target.value === 'low' ? 'low' : 'high' })}>
         <option value="high">{tr('Mayor valor', 'Highest value')}</option><option value="low">{tr('Menor valor', 'Lowest value')}</option>
       </select>
@@ -273,7 +281,8 @@ function factorKind(expression: Json | undefined, datasource: unknown, outcome: 
   return;
 }
 
-function MeanRanking({ output, direction, format }: {
+function MeanRanking({ output, direction, format, nameOf }: {
+  nameOf: (name: string) => string;
   output: Json; direction: 'increase' | 'decrease'; format?: string | null;
 }) {
   const rows = records(output.influencers).flatMap(({ factor, member, count, mean, other_mean: other, delta }) =>
@@ -299,7 +308,7 @@ function MeanRanking({ output, direction, format }: {
       {' '}{tr('Comparación descriptiva entre cada grupo y el resto.', 'Descriptive comparison of each group with the rest.')}{percent && tr(' Diferencias en puntos porcentuales (pp).', ' Differences in percentage points (pp).')}</p>
     {rows.length ? <ul className="dv-mean-ranking">{rows.map(({ factor, member, count, mean, other, delta }) =>
       <li key={JSON.stringify([factor, member])}>
-        <span>{fieldLabel(factor)} {tr('es', 'is')} {label(member)}<br /><small>n = {count.toLocaleString(uiLang())}</small></span>
+        <span>{nameOf(factor)} {tr('es', 'is')} {label(member)}<br /><small>n = {count.toLocaleString(uiLang())}</small></span>
         <span className="dv-means">
           <span>{tr('Grupo', 'Group')}</span>{bar(mean)}<span>{value(mean)}</span>
           <span>{tr('Resto', 'Rest')}</span>{bar(other)}<span>{value(other)}</span>
@@ -326,6 +335,7 @@ function Influencers({ spec, data, analyze, state, onChange }: Props) {
   const columns = records(spec.query?.select);
   const expressions = new Map(columns.map(item => [item.alias, item.expression as Json | undefined]));
   const outcome = alias(roles.value);
+  const nameOf = useMemo(() => namesOf(spec), [spec]);
   const kind = (name: string) => factorKind(expressions.get(name), spec.query?.from_datasource, expressions.get(outcome));
   const available = candidates.filter(name => kind(name));
   const factors = (selection ? available.filter(name => selection.includes(name)) : available).slice(0, MAX_FACTORS);
@@ -351,15 +361,15 @@ function Influencers({ spec, data, analyze, state, onChange }: Props) {
   if (!request) {return <p role="status">{tr('No hay resultados comparables para analizar.', 'There are no comparable outcomes to analyze.')}</p>;}
   const output = (result?.result ?? {}) as Json;
   const model = (output.model ?? {}) as Json;
-  const numeric = records(output.numeric_factors).map(item => fieldLabel(String(item.factor)));
-  const constant = Array.isArray(output.constant_factors) ? output.constant_factors.map((name) => fieldLabel(String(name))) : [];
+  const numeric = records(output.numeric_factors).map(item => nameOf(String(item.factor)));
+  const constant = Array.isArray(output.constant_factors) ? output.constant_factors.map((name) => nameOf(String(name))) : [];
   const influencers = records(output.influencers);
   const shown = all ? influencers : influencers.filter((item) => item.significant === true);
   const segments = records(output.segments).filter((item) => all || item.significant === true);
   const target = String(request.target);
   const adjusted = tr('p aj.', 'adj. p');
   return <>
-    <header><strong>{continuous ? fieldLabel(outcome) : tr(`Qué influye en que ${fieldLabel(outcome)} sea`, `What influences ${fieldLabel(outcome)} to be`)}</strong>
+    <header><strong>{continuous ? nameOf(outcome) : tr(`Qué influye en que ${nameOf(outcome)} sea`, `What influences ${nameOf(outcome)} to be`)}</strong>
       {continuous && <select aria-label={tr('Comparación', 'Comparison')} value={direction ?? 'exact'} onChange={(event) => {
         const choice = event.target.value;
         onChange(choice === 'exact' ? { ...state, mode: undefined, target: selected }
@@ -378,7 +388,7 @@ function Influencers({ spec, data, analyze, state, onChange }: Props) {
         <input type="checkbox" checked={factors.includes(name)}
           disabled={!kind(name) || (factors.includes(name) ? factors.length === 1 : factors.length === MAX_FACTORS)}
           onChange={event => setSelection(event.target.checked ? [...factors, name] : factors.filter(field => field !== name))} />
-        {fieldLabel(name)}{kind(name) === 'numeric' ? tr(' (por observación)', ' (per observation)') : kind(name) ? '' : tr(' (no compatible)', ' (not compatible)')}
+        {nameOf(name)}{kind(name) === 'numeric' ? tr(' (por observación)', ' (per observation)') : kind(name) ? '' : tr(' (no compatible)', ' (not compatible)')}
       </label>)}
     </details> : null}
     {loading && <p role="status">{tr('Calculando…', 'Calculating…')}</p>}
@@ -386,7 +396,7 @@ function Influencers({ spec, data, analyze, state, onChange }: Props) {
     {result && <>
       {numeric.length > 0 && <p>{numeric.join(', ')}{tr(': valores por observación, agrupados por cuartiles. Los valores en blanco forman otro grupo.', ': values per observation, grouped by quartile. Blank values form another group.')}</p>}
       {constant.length > 0 && <p>{tr('Sin variación en estos datos:', 'No variation in this data:')} {constant.join(', ')}.{!comparison && tr(' No se puede estimar su efecto.', ' Their effect cannot be estimated.')}</p>}
-      {direction ? <MeanRanking output={output} direction={direction} format={spec.format_string} /> : <>
+      {direction ? <MeanRanking nameOf={nameOf} output={output} direction={direction} format={spec.format_string} /> : <>
       {typeof request.target === 'number' && <p>{tr('Se compara el valor exacto seleccionado con los demás valores.', 'The selected exact value is compared with the other values.')}</p>}
       <p>{Number(output.hits).toLocaleString(uiLang())} {tr('de', 'of')} {Number(output.total).toLocaleString(uiLang())} ({pct(output.base_rate)}).
         {model.converged === true ? ` ${tr('Regresión logística', 'Logistic regression')} (p ${pValue(model.lr_p_value)}); ${adjusted}: Benjamini-Hochberg.`
@@ -397,13 +407,13 @@ function Influencers({ spec, data, analyze, state, onChange }: Props) {
         <label><input type="checkbox" checked={all} onChange={(event) => setAll(event.target.checked)} /> {tr('Incluir no significativos', 'Include non-significant')}</label>
       </div>
       {view === 'factors' ? <ul>{shown.map((item) => <li key={JSON.stringify([item.factor, item.member])}><div>
-        <span>{fieldLabel(String(item.factor))} {tr('es', 'is')} {label(item.member)}<br /><small>{item.status === 'adjusted'
+        <span>{nameOf(String(item.factor))} {tr('es', 'is')} {label(item.member)}<br /><small>{item.status === 'adjusted'
           ? `${tr('OR ajustado', 'Adjusted OR')} ${fixed(item.odds_ratio)} (${tr('IC', 'CI')} ${fixed(item.ci_low)}–${fixed(item.ci_high)}) · ${adjusted} ${pValue(item.p_adjusted)} · n ${item.count}`
           : `${statusText()[String(item.status)] ?? ''} ${adjusted} ${pValue(item.p_adjusted)} · n ${item.count}`}</small></span>
         <strong>{influencerText(item, target)}</strong>
       </div></li>)}</ul>
         : <ul>{segments.map((item, index) => <li key={index}><div>
-          <span>{records(item.conditions).map((c) => `${fieldLabel(String(c.factor))} ${c.op === 'ne' ? '≠' : '='} ${label(c.value)}`).join(tr(' y ', ' and '))}
+          <span>{records(item.conditions).map((c) => `${nameOf(String(c.factor))} ${c.op === 'ne' ? '≠' : '='} ${label(c.value)}`).join(tr(' y ', ' and '))}
             <br /><small>{pct(item.population_share)} {tr('de la población', 'of the population')} · {adjusted} {pValue(item.p_adjusted)}</small></span>
           <strong>{pct(item.rate)} vs {pct(output.base_rate)}</strong>
         </div></li>)}</ul>}
@@ -506,7 +516,18 @@ function Questions({ spec, plan, analyze, state, onChange }: Props) {
   </>;
 }
 
-export default function AnalysisVisual(props: Props) {
+function analysisSpec(visual: VisualSpec, context?: QueryContext): VisualSpec {
+  if (!visual.query || !context) {return visual;}
+  try {
+    const sliced = slicedVisual(visual, context);
+    return { ...visual, query: JSON.parse(queryBody(sliced.visual, sliced.predicates)) as VisualSpec['query'] };
+  } catch {
+    return { ...visual, query: null };
+  }
+}
+
+export default function AnalysisVisual(input: Props) {
+  const props = { ...input, spec: analysisSpec(input.spec, input.queryContext) };
   return <div className="dv-analysis">{props.spec.kind === 'decomposition_tree' ? <Tree {...props} />
     : props.spec.kind === 'key_influencers' ? <Influencers key={props.spec.name} {...props} /> : <Questions key={props.spec.name} {...props} />}</div>;
 }

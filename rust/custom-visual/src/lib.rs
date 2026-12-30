@@ -612,6 +612,7 @@ fn visual_detail(catalog: &VisualCatalog, raw: &str) -> Value {
     json!({
         "schema_version": catalog.root["schema_version"],
         "mode": "detail",
+        "editing": catalog.root["editing"],
         "visual": visual,
         "example_operation": example_operation(&visual),
     })

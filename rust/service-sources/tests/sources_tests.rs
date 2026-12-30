@@ -2,37 +2,48 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use arrow_array::array::{
-    BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array, StringArray,
-};
+use arrow_array::array::{BooleanArray, Date32Array, Decimal128Array, Int64Array, StringArray};
 use arrow_array::{Array, RecordBatch};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use dataviz_service_core::{Permission, Principal, Scope, ServiceError, ServiceResult, Version};
 use dataviz_service_sources::{
     AlwaysAuthorized, AuthorizeGuard, Authorizer, CancelGuard, Clock, CredentialRef, Expression,
-    InsertRunOutcome, JsonLimits, LocalJsonConnector, MAX_IMPORT_BYTES, MissedRunPolicy,
-    NeverCancelled, PgFiniteDate, PgFiniteTimestamp, PgFiniteTimestamptz, PgNumeric, PhysicalField,
-    PhysicalType, PostgresColumnInfo, PostgresConfig, PostgresConnectionFactory,
-    PostgresExtractSession, PostgresSourceDirectory, PostgresSourceProfile, PostgresTableInfo,
-    Predicate, PredicateValue, PreparationAction, PreparationRequest, PreparationResponse,
-    PrincipalResolver, QuerySpec, ResourceRef, RunFailure, SaveScheduleParams, SecretResolver,
-    SelectItem, SortDirection, SortKey, SourceDirectory, SourceKind, SyncAuthorizeGuard,
-    TabularImportExecutor, TabularRefreshPoller, TabularRefreshRepository, TabularRefreshRun,
-    TabularRefreshRunStatus, TabularRefreshSchedule, TabularRefreshService, TimestampUnit,
-    TypedTable, VerifiedTlsPostgresFactory, arrow_schema, backoff_delay, binding_digest,
-    canonical_frames_digest, check_schema_drift, compile_query, draft_version_id,
-    failure_transition, import_idempotency_key, is_pgsrc_id, lease_valid, like_value_escape,
-    neutral_type, plan_refresh_tick, prepare, preview_csv, read_csv_batches, refresh_run_id,
-    sanitize_postgres_error, uuid_v5_url, validate_profile_admission, validate_schema,
+    InsertRunOutcome, MAX_IMPORT_BYTES, MissedRunPolicy, NeverCancelled, PgFiniteDate,
+    PgFiniteTimestamp, PgFiniteTimestamptz, PgNumeric, PhysicalField, PhysicalType,
+    PostgresColumnInfo, PostgresConfig, PostgresConnectionFactory, PostgresExtractSession,
+    PostgresSourceDirectory, PostgresSourceProfile, PostgresTableInfo, Predicate, PredicateValue,
+    PreparationAction, PreparationRequest, PreparationResponse, PrincipalResolver, QuerySpec,
+    ResourceRef, RunFailure, SaveScheduleParams, SecretResolver, SelectItem, SortDirection,
+    SortKey, SourceDirectory, SyncAuthorizeGuard, TabularImportExecutor, TabularRefreshPoller,
+    TabularRefreshRepository, TabularRefreshRun, TabularRefreshRunStatus, TabularRefreshSchedule,
+    TabularRefreshService, TimestampUnit, TypedTable, VerifiedTlsPostgresFactory, arrow_schema,
+    backoff_delay, binding_digest, canonical_frames_digest, check_schema_drift, compile_query,
+    draft_version_id, failure_transition, import_idempotency_key, is_pgsrc_id, lease_valid,
+    like_value_escape, neutral_type, plan_refresh_tick, prepare, preview_csv, read_csv_batches,
+    refresh_run_id, uuid_v5_url, validate_profile_admission, validate_schema,
 };
 use serde_json::json;
 
-use dataviz_service_sources::ingest::json::read_json_bytes_batches;
 use dataviz_service_sources::managed::traits::{RefreshImportCall, RefreshImportOutcome};
 
 fn t0() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 11, 11, 12, 0, 0).unwrap()
+}
+
+#[test]
+fn stored_digest_releases_each_batch_before_reading_the_next() {
+    let schema = [PhysicalField::new("id", PhysicalType::Int64, false)];
+    let fields = Arc::new(arrow_schema(&schema).unwrap());
+    let column = Arc::new(Int64Array::from(vec![1, 2]));
+    let make = || RecordBatch::try_new(fields.clone(), vec![column.clone()]).unwrap();
+    let batches = (0..3).map(|_| {
+        assert_eq!(Arc::strong_count(&column), 1);
+        Ok(make())
+    });
+    let result = dataviz_service_sources::stored_frames_digest(&schema, &schema, batches).unwrap();
+    let expected = canonical_frames_digest(&schema, &[make(), make(), make()]).unwrap();
+    assert_eq!(result, (expected.0, 6));
 }
 
 fn sample_schema() -> Vec<PhysicalField> {
@@ -95,9 +106,6 @@ fn reference_digests_and_uuids_match_python() {
     );
     assert!(is_pgsrc_id(&source_id));
     assert!(!is_pgsrc_id("orders"));
-    assert_eq!(SourceKind::Csv.as_str(), "csv");
-    assert_eq!(SourceKind::Json.as_str(), "json");
-    assert_eq!(SourceKind::Postgres.as_str(), "postgres");
 }
 
 #[test]
@@ -163,6 +171,11 @@ fn csv_precision_nulls_blank_lines_budgets_and_preview() {
         413
     );
     assert!(read_csv_batches(b"id,text,amount\n\"unterminated", "test", &schema, 10).is_err());
+    let text_last = vec![
+        PhysicalField::new("id", PhysicalType::Int64, false),
+        PhysicalField::new("text", PhysicalType::String, true),
+    ];
+    assert!(read_csv_batches(b"id,text\n1,\"open\n2,closed\n", "test", &text_last, 10).is_err());
     assert!(read_csv_batches(b"id,text,amount\n1,a,NaN\n", "test", &schema, 10).is_err());
     assert_eq!(
         read_csv_batches(b"id,text,amount\n1,a,1\n2,b,2\n", "test", &schema, 1)
@@ -239,99 +252,6 @@ fn csv_precision_nulls_blank_lines_budgets_and_preview() {
     assert_eq!(dates.value(1), 0);
     assert!(flags.value(0));
     assert!(!flags.value(1));
-}
-
-#[test]
-fn json_keys_may_follow_whitespace_after_a_comma() {
-    let compact = br#"[{"a":1,"b":{"c":2,"d":3}}]"#;
-    let spaced = b"[ { \"a\" : 1 ,\r\n\t \"b\" : { \"c\" : 2 , \"d\" : 3 } } ]";
-    let expected = read_json_bytes_batches("t", compact, None, &JsonLimits::default()).unwrap();
-    let table = read_json_bytes_batches("t", spaced, None, &JsonLimits::default()).unwrap();
-    assert_eq!(table.schema, expected.schema);
-    assert_eq!(table.batches, expected.batches);
-
-    for trailing in [
-        b"[{\"a\":1, }]".as_slice(),
-        b"[{\"a\":{\"b\":1, }}]".as_slice(),
-    ] {
-        assert!(read_json_bytes_batches("t", trailing, None, &JsonLimits::default()).is_err());
-    }
-}
-
-#[test]
-fn json_ingest_types_canonicalization_and_sandbox() {
-    let body = br#"[
-        {"b":true,"n":1,"f":1.5,"s":"hi","nested":{"z":1,"a":[true,2.0]}},
-        {"b":false,"n":2,"f":2,"nested":{"a":[false,3],"z":9}}
-    ]"#;
-    let table = read_json_bytes_batches("items", body, None, &JsonLimits::default()).unwrap();
-    assert_eq!(table.row_count, 2);
-    assert_eq!(table.column_names(), vec!["b", "n", "f", "s", "nested"]);
-    assert_eq!(table.schema[0].physical_type, PhysicalType::Boolean);
-    assert_eq!(table.schema[1].physical_type, PhysicalType::Int64);
-    assert_eq!(table.schema[2].physical_type, PhysicalType::Float64);
-    assert_eq!(table.schema[3].physical_type, PhysicalType::String);
-    assert_eq!(table.schema[4].physical_type, PhysicalType::String);
-
-    let batch = &table.batches[0];
-    let floats = batch
-        .column(2)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .unwrap();
-    assert!((floats.value(0) - 1.5).abs() < f64::EPSILON);
-    assert!((floats.value(1) - 2.0).abs() < f64::EPSILON);
-    let nested = batch
-        .column(4)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    assert_eq!(nested.value(0), "{\"a\":[true,2.0],\"z\":1}");
-    assert_eq!(nested.value(1), "{\"a\":[false,3],\"z\":9}");
-
-    let subset =
-        read_json_bytes_batches("items", body, Some(&["n", "b"]), &JsonLimits::default()).unwrap();
-    assert_eq!(subset.column_names(), vec!["n", "b"]);
-
-    let mixed_bool_int = br#"[{"x":true},{"x":5}]"#;
-    let promoted =
-        read_json_bytes_batches("p", mixed_bool_int, None, &JsonLimits::default()).unwrap();
-    assert_eq!(promoted.schema[0].physical_type, PhysicalType::Int64);
-    let ints = promoted.batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    assert_eq!(ints.value(0), 1);
-    assert_eq!(ints.value(1), 5);
-
-    let bigint = br#"[{"x":99999999999999999999999999}]"#;
-    let big = read_json_bytes_batches("b", bigint, None, &JsonLimits::default()).unwrap();
-    assert_eq!(big.schema[0].physical_type, PhysicalType::String);
-
-    for bad in [
-        b"\xef\xbb\xbf[]".as_slice(),
-        b"{}".as_slice(),
-        b"[1]".as_slice(),
-        b"[{\"a\":1,\"a\":2}]".as_slice(),
-        b"[{\"a\":NaN}]".as_slice(),
-        br#"[{"a":"\uD800"}]"#.as_slice(),
-    ] {
-        assert!(read_json_bytes_batches("bad", bad, None, &JsonLimits::default()).is_err());
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("data.json");
-    std::fs::write(&path, body).unwrap();
-    let connector = LocalJsonConnector::new(dir.path(), "data.json", 1024, 1).unwrap();
-    let info = connector.payload_info().unwrap();
-    assert_eq!(info.row_count, 2);
-    assert_eq!(
-        connector.read_batches("items", None).unwrap().batches.len(),
-        2
-    );
-    assert!(LocalJsonConnector::new(dir.path(), "../escape.json", 1024, 1).is_err());
-    assert!(LocalJsonConnector::new(dir.path(), "data.txt", 1024, 1).is_err());
 }
 
 #[test]
@@ -496,10 +416,6 @@ fn postgres_compiler_admission_drift_and_wire_decoders() {
         compiled.sql,
         "SELECT \"amount\" AS \"total%amt\", \"at\" FROM \"public\".\"sales\" WHERE \"amount\" >= $1 AND \"region\" LIKE $2 ESCAPE '\\' AND \"at\" IS NOT NULL ORDER BY \"at\" DESC LIMIT $3"
     );
-    assert_eq!(
-        compiled.sql_percent,
-        "SELECT \"amount\" AS \"total%%amt\", \"at\" FROM \"public\".\"sales\" WHERE \"amount\" >= %s AND \"region\" LIKE %s ESCAPE '\\' AND \"at\" IS NOT NULL ORDER BY \"at\" DESC LIMIT %s"
-    );
     assert_eq!(compiled.params.len(), 3);
     assert_eq!(compiled.params[1], PredicateValue::String("%a\\_b%".into()));
     assert_eq!(compiled.params[2], PredicateValue::Int64(100));
@@ -592,11 +508,6 @@ fn postgres_compiler_admission_drift_and_wire_decoders() {
     );
     assert!(PgFiniteTimestamp::from_sql(&Type::TIMESTAMP, &i64::MAX.to_be_bytes()).is_err());
     assert!(PgFiniteTimestamptz::from_sql(&Type::TIMESTAMPTZ, &i64::MIN.to_be_bytes()).is_err());
-
-    assert_eq!(
-        sanitize_postgres_error("connect failed postgresql://user:secret@host/db"),
-        "Configured PostgreSQL source could not be read."
-    );
 }
 
 #[test]
@@ -619,10 +530,6 @@ fn postgres_text_casts_keep_the_output_name() {
     assert_eq!(
         compiled.sql,
         "SELECT \"id\"::text AS \"id\", \"id\"::text AS \"a%b\" FROM \"public\".\"sales\""
-    );
-    assert_eq!(
-        compiled.sql_percent,
-        "SELECT \"id\"::text AS \"id\", \"id\"::text AS \"a%%b\" FROM \"public\".\"sales\""
     );
     assert_eq!(compiled.output_names, vec!["id", "a%b"]);
 }
@@ -726,7 +633,9 @@ impl PostgresExtractSession for FakeSession {
     async fn fetch_batch(
         &mut self,
         _schema: &[PhysicalField],
+        timeout_ms: u64,
     ) -> ServiceResult<Option<RecordBatch>> {
+        assert!(timeout_ms > 0);
         if self.cursor >= self.batches.len() {
             return Ok(None);
         }
@@ -854,7 +763,7 @@ async fn postgres_directory_enforces_scoping_budgets_drift_and_cancel() {
     assert_eq!(table.row_count, 2);
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     assert_eq!(closes.load(Ordering::SeqCst), 1);
-    assert!(timeouts.lock().unwrap().len() >= 2);
+    assert_eq!(timeouts.lock().unwrap().len(), 2);
 
     let tls_factory = VerifiedTlsPostgresFactory::new().unwrap();
     let mut insecure_cfg = profile.config.clone();
@@ -1293,6 +1202,9 @@ impl TabularRefreshRepository for InMemoryRefreshRepo {
             sched.last_success_run_id = Some(run_id.to_owned());
             sched.last_success_version_id = Some(draft_version_id.to_owned());
             sched.last_success_rows = source_rows;
+            sched.last_failure_at = None;
+            sched.last_failure_code = None;
+            sched.last_failure_message = None;
         }
         Ok(true)
     }

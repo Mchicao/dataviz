@@ -1,4 +1,4 @@
-import type { AllowlistedQueryPredicate, FilterOperator } from '../interactions';
+import type { AllowlistedQueryPredicate, FilterOperator } from '../interactions/types';
 import { validateInteractionValues } from '../interactions/types';
 import type { QueryResults, Row, VisualSpec } from './types';
 

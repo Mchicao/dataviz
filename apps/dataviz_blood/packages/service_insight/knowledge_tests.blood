@@ -25,24 +25,37 @@ priv layer MemoryKnowledge: KnowledgeRecords, KnowledgeFixture {
         if asset_id.starts_with("0") { .Some("local-version") } else { .None }
     }
     fn list_assets(tenant_id: str, asset_kind: Option<AssetKind>, limit: u64, offset: u64) -> AssetPage fails { dv.service_core.ServiceError } {
-        let matches: Vec<KnowledgeAsset> = []
+        let all: Vec<KnowledgeAsset> = []
+        state.with { mut held =>
+            for id in held.assets.keys_cloned() { if held.assets.get_cloned(id) is .Some(asset) { all.push(asset.clone()) } }
+        }
+        fixture_page(all, asset_kind, limit, offset)
+    }
+    fn list_assets_for_scope(tenant_id: str, project_id: str, query: AssetQuery) -> AssetPage fails { dv.service_core.ServiceError } {
+        let owned: Vec<KnowledgeAsset> = []
         state.with { mut held =>
             for id in held.assets.keys_cloned() {
-                if held.assets.get_cloned(id) is .Some(asset) && asset.state != AssetState.Deleted && (asset_kind.is_none() || asset_kind == Option.Some(asset.asset_kind)) {
-                    matches.push(asset.clone())
-                }
+                if held.assets.get_cloned(id) is .Some(asset) && project_id == "project" && id.starts_with("0") { owned.push(asset.clone()) }
             }
         }
-        let items: Vec<KnowledgeAsset> = []
-        for i in offset..std.num.min<u64>(offset + limit, matches.len()) { items.push(matches[i].clone()) }
-        AssetPage { items, has_more: offset + limit < matches.len() }
+        fixture_page(owned, query.asset_kind, query.limit, query.offset)
     }
-    fn describe_metric(tenant_id: str, metric_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    fn describe_metric_for_scope(tenant_id: str, metric_id: str, scope: MetricScope) -> std.json.Value fails { dv.service_core.ServiceError } {
         let found: std.json.Value = .Null
         state.with { mut held => { found = held.metric.clone() } }
-        if metric_id != "m1" { fail bad_request("metric not found in tenant") }
+        if metric_id != "m1" || scope.project_id != Option.Some("project") { fail bad_request("metric not found in project") }
         found
     }
+}
+
+priv fn fixture_page(assets: Vec<KnowledgeAsset>, asset_kind: Option<AssetKind>, limit: u64, offset: u64) -> AssetPage {
+    let matches: Vec<KnowledgeAsset> = []
+    for asset in assets {
+        if asset.state != AssetState.Deleted && (asset_kind.is_none() || asset_kind == Option.Some(asset.asset_kind)) { matches.push(asset.clone()) }
+    }
+    let items: Vec<KnowledgeAsset> = []
+    for i in offset..std.num.min<u64>(offset + limit, matches.len()) { items.push(matches[i].clone()) }
+    AssetPage { items, has_more: offset + limit < matches.len() }
 }
 
 priv layer LocalVersions: VersionAuthority {
@@ -112,8 +125,10 @@ test "a governed metric context is invalidated by any change" {
     }
 }
 
-priv fn projected(declared: Option<str>) -> ProjectionPlan fails { dv.service_core.ServiceError } {
-    let semantic = parsed("{\"schema_version\":\"2.0.0\",\"name\":\"SalesModel\",\"description\":\"\",\"entities\":[{\"name\":\"Sales\",\"description\":\"Sales rows\",\"grain\":{\"fields\":[\"Market\"],\"description\":\"\"},\"hidden\":false,\"fields\":[{\"name\":\"Revenue\",\"data_type\":\"decimal\",\"is_key\":false,\"nullable\":true,\"hidden\":false,\"description\":\"\",\"source_column\":\"Revenue\",\"expression\":null},{\"name\":\"Market\",\"data_type\":\"string\",\"is_key\":false,\"nullable\":true,\"hidden\":false,\"description\":\"\",\"source_column\":\"Market\",\"expression\":null}]}],\"relationships\":[],\"metrics\":[{\"name\":\"TotalRevenue\",\"expression\":{\"kind\":\"agg\",\"value\":null,\"data_type\":null,\"name\":\"sum\",\"entity\":null,\"op\":null,\"distinct\":false,\"children\":[{\"kind\":\"field_ref\",\"value\":null,\"data_type\":null,\"name\":\"Revenue\",\"entity\":\"Sales\",\"op\":null,\"distinct\":false,\"children\":[]}]},\"entity\":\"Sales\",\"data_type\":\"decimal\",\"format_string\":\"\",\"description\":\"\",\"hidden\":false}],\"parameters\":[],\"filters\":[],\"rls_intents\":[]}")?
+priv const SALES_MODEL: str = "{\"schema_version\":\"2.0.0\",\"name\":\"SalesModel\",\"description\":\"\",\"entities\":[{\"name\":\"Sales\",\"description\":\"Sales rows\",\"grain\":{\"fields\":[\"Market\"],\"description\":\"\"},\"hidden\":false,\"fields\":[{\"name\":\"Revenue\",\"data_type\":\"decimal\",\"is_key\":false,\"nullable\":true,\"hidden\":false,\"description\":\"\",\"source_column\":\"Revenue\",\"expression\":null},{\"name\":\"Market\",\"data_type\":\"string\",\"is_key\":false,\"nullable\":true,\"hidden\":false,\"description\":\"\",\"source_column\":\"Market\",\"expression\":null}]}],\"relationships\":[],\"metrics\":[{\"name\":\"TotalRevenue\",\"expression\":{\"kind\":\"agg\",\"value\":null,\"data_type\":null,\"name\":\"sum\",\"entity\":null,\"op\":null,\"distinct\":false,\"children\":[{\"kind\":\"field_ref\",\"value\":null,\"data_type\":null,\"name\":\"Revenue\",\"entity\":\"Sales\",\"op\":null,\"distinct\":false,\"children\":[]}]},\"entity\":\"Sales\",\"data_type\":\"decimal\",\"format_string\":\"\",\"description\":\"\",\"hidden\":false}],\"parameters\":[],\"filters\":[],\"rls_intents\":[]}"
+
+priv fn projected_model(model: str, declared: Option<str>) -> ProjectionPlan fails { dv.service_core.ServiceError } {
+    let semantic = parsed(model)?
     let presentation = parsed("{\"schema_version\":\"1.0.0\",\"doc_id\":\"doc-1\",\"title\":\"Sales\",\"theme\":{\"font_family\":\"Inter\",\"font_size_pt\":11,\"primary_color\":\"#126ca8\",\"background_color\":\"#ffffff\",\"card_background_color\":\"#ffffff\",\"text_color\":\"#172536\",\"color_palette\":[],\"border_color\":\"#d0d7de\",\"border_width_px\":1,\"border_radius_px\":4,\"shadow_enabled\":false},\"pages\":[],\"metadata\":{}}")?
     let interaction = parsed("{\"schema_version\":\"1.0.0\",\"doc_id\":\"doc-1\",\"global_filters\":[],\"pages\":[],\"metadata\":{}}")?
     let checksum = publication_version_checksum(semantic, presentation, interaction)?
@@ -124,10 +139,35 @@ priv fn projected(declared: Option<str>) -> ProjectionPlan fails { dv.service_co
 }
 
 test "the projection plan matches the canonical documents" {
-    let plan = projected(.None)?
+    let plan = projected_model(SALES_MODEL, .None)?
+    assert plan.omitted.is_empty()
     assert plan.tables.len() == 1 && plan.columns.len() == 2 && plan.metric_assets.len() == 1 && plan.metric_entries.len() == 1
     assert plan.semantic_asset.asset_kind == AssetKind.SemanticModel
-    assert status_of(try projected(.Some(repeated("0", 64)))) != 200
+    assert status_of(try projected_model(SALES_MODEL, .Some(repeated("0", 64)))) != 200
+}
+
+test "unsafe columns and metrics are left out and reported" {
+    for name in ["Net\\tRevenue", "token=abc", "postgres://user:pw@host/db", repeated("a", 513)] {
+        let model = SALES_MODEL.replace("\"name\":\"Revenue\",\"data_type\"", "\"name\":\"$name\",\"data_type\"").replace("\"TotalRevenue\"", "\"$name\"")
+        let plan = projected_model(model, .None)?
+        assert plan.omitted == ["entities/0/fields/0", "metrics/0"]
+        assert plan.tables.len() == 1 && plan.columns.len() == 1 && plan.semantic_entities.len() == 2
+        assert plan.columns[0].display_name == "Market" && plan.semantic_entities[0].grain == Option.Some("Market")
+        assert plan.metric_assets.is_empty() && plan.metric_entries.is_empty()
+    }
+}
+
+test "an unsafe grain name never reaches the catalogue" {
+    for name in ["Mar\\tket", "token=abc"] {
+        let plan = projected_model(SALES_MODEL.replace("\"Market\"", "\"$name\""), .None)?
+        assert plan.semantic_entities[0].grain.is_none() && plan.columns.len() == 1 && plan.omitted.len() == 2
+        assert plan.omitted.contains("entities/0/grain") && plan.omitted.contains("entities/0/fields/1")
+    }
+}
+
+test "an unsafe table or relationship name still refuses the model" {
+    assert status_of(try projected_model(SALES_MODEL.replace("\"name\":\"Sales\"", "\"name\":\"Sa\\tles\""), .None)) == 400
+    assert status_of(try projected_model(SALES_MODEL.replace("\"relationships\":[]", "\"relationships\":[{\"name\":\"a\\tb\"}]"), .None)) == 400
 }
 
 priv fn named_asset(name: str) -> KnowledgeAsset {

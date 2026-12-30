@@ -67,6 +67,7 @@ export function DataRoles({ api, projectId, people, t }: DataRolesProps) {
   }, [api, projectId]);
 
   const change = async (input: { role: string; add?: string[]; remove?: string[] }) => {
+    if (operation.current) { return false; }
     const current = new AbortController();
     operation.current = current;
     setBusy(true);
@@ -75,14 +76,18 @@ export function DataRoles({ api, projectId, people, t }: DataRolesProps) {
     let done = false;
     try {
       const items = await api.changeDataRole(projectId, input, current.signal);
-      if (current.signal.aborted) { return false; }
-      setRoles(items);
-      setNotice(t.dataRoleSaved(input.role));
-      done = true;
+      if (!current.signal.aborted) {
+        setRoles(items);
+        setNotice(t.dataRoleSaved(input.role));
+        done = true;
+      }
     } catch (error_) {
       if (!current.signal.aborted) { setError(error_); }
     }
-    if (!current.signal.aborted) { setBusy(false); }
+    if (operation.current === current) {
+      operation.current = null;
+      if (!current.signal.aborted) { setBusy(false); }
+    }
     return done;
   };
 

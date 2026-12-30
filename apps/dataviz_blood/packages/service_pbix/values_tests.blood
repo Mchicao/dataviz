@@ -29,6 +29,25 @@ test "dictionary ids out of range are refused and blanks stay blank" {
     }
 }
 
+test "a column without an encoding is blank only when its ids are" {
+    let meta = SegmentMeta { min_data_id: XM_DATA_ID_NULL, has_nulls: false, count_bit_packed: 0, bit_width: 0, records: 5 }
+    assert blank_plan(meta)?.real_len == 5
+    meta.min_data_id = XM_FIRST_DATA_ID
+    assert (try blank_plan(meta)) is .Err(problem) && problem == PbixModelError.unsupported("column_values_without_encoding")
+    meta.records = 0
+    assert blank_plan(meta)?.real_len == 0
+}
+
+test "repeated text is counted before it is copied" {
+    let decoder = decoder_of(.Dictionary(.Strings(["abcd"])))
+    let ids: Vec<Option<u64>> = [.Some(XM_FIRST_DATA_ID), .Some(XM_FIRST_DATA_ID), .Some(XM_DATA_ID_NULL), .None]
+    assert column_slice_bytes(decoder, "string", ids.view_of())? == 4 * VALUE_BYTES + 8
+    let spent = std.sync.Atomic.new<u64>(0)
+    charge(spent, 100, 60)?
+    assert (try charge(spent, 100, 60)).is_err()
+    assert (try charge(spent, 100, 101)).is_err()
+}
+
 priv fn text_page(declared: u64) -> Vec<u8> {
     let out = little_endian(2, 4)
     out.append_move(Vec.filled<u8>(41, 0))
@@ -46,9 +65,123 @@ test "dictionary pages must hold the strings they declare" {
         let budget = DecodeBudget.new(HydrationLimits {})?
         let .Strings(texts) = parse_dictionary(text_page(2).view_of(), mut budget)? else { fail PbixModelError.failed("not text") }
         assert texts == ["a", "b"]
+        assert budget.current_allocated() == 2 * (TEXT_ITEM_BYTES + 1)
         for declared in [0u64, 1, 3] {
             let .Err(problem) = try parse_dictionary(text_page(declared).view_of(), mut budget) else { fail PbixModelError.failed("accepted") }
             assert problem == invalid("vertipaq_page_strings")
         }
+        let stray = text_page(2)
+        stray[stray.len() - 12] = 1
+        stray.append_move(little_endian(0, 4))
+        stray.append_move(little_endian(5, 4))
+        assert (try parse_dictionary(stray.view_of(), mut budget)) is .Err(lost) && lost == invalid("vertipaq_page_strings")
     }
+}
+
+priv fn windowed_raw_id(k: u64) -> u64 { if k % 5 == 0 { 0 } else { k % 15 + 1 } }
+
+priv fn windowed_expected_id(row: u64) -> Option<u64> {
+    if row < 65530 { return .Some(10) }
+    if row < 65560 {
+        let raw = windowed_raw_id(row - 65530)
+        return if raw == 0 { .None } else { .Some(raw + 2) }
+    }
+    if row < 131060 { return .Some(12) }
+    if row < 131090 { return .None }
+    if row < 196620 { return .Some(15) }
+    let raw = windowed_raw_id(30 + (row - 196620))
+    if raw == 0 { .None } else { .Some(raw + 2) }
+}
+
+priv fn windowed_segment_plan(null_id: Option<u64>) -> DecodedSegmentPlan {
+    let packed_count: u64 = 103410
+    let words = Vec.filled<u64>((packed_count + 15) / 16, 0)
+    for k in 0..packed_count {
+        let shift = (k % 16) * 4
+        words[k / 16] = words[k / 16] | (windowed_raw_id(k) << shift)
+    }
+    let primary: Vec<RleEntry> = [
+        RleEntry { data_value: 10, repeat_value: 65530 },
+        RleEntry { data_value: std.u32.MAX, repeat_value: 30 },
+        RleEntry { data_value: 12, repeat_value: 65500 },
+        RleEntry { data_value: 2, repeat_value: 30 },
+        RleEntry { data_value: 15, repeat_value: 65530 },
+        RleEntry { data_value: std.u32.MAX - 30, repeat_value: 103380 },
+    ]
+    let per_entry: Vec<u64> = [65530, 30, 65500, 30, 65530, 103380]
+    let meta = SegmentMeta { min_data_id: XM_DATA_ID_NULL, has_nulls: true, count_bit_packed: packed_count, bit_width: 4, records: 300000 }
+    DecodedSegmentPlan { segment: .Some(IdfSegment { primary, sub_segment: words }), meta, per_entry, real_len: 300000, null_id }
+}
+
+test "large segment decodes across windows under a tight memory cap" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test } {
+        let total: u64 = 300000
+        let dict_values: Vec<i64> = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500]
+        let encoded_decoder = ColumnDecoder {
+            column_name: "EncodedVal",
+            data_type: 6,
+            mode: .Hidx { base_id: -3.0, magnitude: 1.0, scaled: .None },
+            segments: [windowed_segment_plan(.Some(XM_DATA_ID_NULL))],
+        }
+        let dict_decoder = ColumnDecoder {
+            column_name: "DictVal",
+            data_type: 6,
+            mode: .Dictionary(.Integers(dict_values)),
+            segments: [windowed_segment_plan(.None)],
+        }
+        let decoders: Vec<ColumnDecoder> = [encoded_decoder, dict_decoder]
+        let specs: Vec<ColumnSpec> = [
+            ColumnSpec { name: "EncodedVal", kind: "int64", date_part: false, whole_days: false },
+            ColumnSpec { name: "DictVal", kind: "int64", date_part: false, whole_days: false },
+        ]
+        let budget = DecodeBudget.new(HydrationLimits { max_memory_bytes: 6 * 1024 * 1024 })?
+        let columns = open_segment_columns(decoders, specs, 0)?
+        let offset: u64 = 0
+        while offset < total {
+            let take = std.num.min(total - offset, WORKER_CHUNK_ROWS)
+            let batch = decode_window(decoders, specs, mut columns, take, budget)?
+            let .Integers(enc_vals) = batch[0] else { fail PbixModelError.failed("not integers") }
+            let .Integers(dict_vals) = batch[1] else { fail PbixModelError.failed("not integers") }
+            assert enc_vals.len() == take && dict_vals.len() == take
+            for i in 0..take {
+                let id = windowed_expected_id(offset + i)
+                let exp_enc: Option<i64> = if id is .Some(v) { .Some(v.to_i64() - 3) } else { .None }
+                let exp_dict: Option<i64> = if id is .Some(v) { .Some((v.to_i64() - 2) * 100) } else { .None }
+                assert enc_vals[i] == exp_enc
+                assert dict_vals[i] == exp_dict
+            }
+            offset += take
+        }
+        let schema: Vec<DatasetColumn> = [
+            DatasetColumn { name: "EncodedVal", data_type: "int64", nullable: true },
+            DatasetColumn { name: "DictVal", data_type: "int64", nullable: true },
+        ]
+        let writer = ParquetWriter.create("/windowed.parquet", schema)?
+        write_segments(decoders, mut specs, mut writer, total, 0, 64 * 1024 * 1024, mut budget)?
+        let file = writer.finish()?
+        assert file.bytes > 0
+    }
+}
+
+priv fn check_open_segment_error(
+    move primary: Vec<RleEntry>, move words: Vec<u64>, move per_entry: Vec<u64>, real_len: u64, count_bit_packed: u64, bit_width: u32, min_data_id: u64, expected: str,
+) fails { PbixModelError } {
+    let meta = SegmentMeta { min_data_id, has_nulls: false, count_bit_packed, bit_width, records: real_len }
+    let plan = DecodedSegmentPlan { segment: .Some(IdfSegment { primary, sub_segment: words }), meta, per_entry, real_len, null_id: .None }
+    let decoder = ColumnDecoder {
+        column_name: "A",
+        data_type: 6,
+        mode: .Hidx { base_id: 0.0, magnitude: 1.0, scaled: .None },
+        segments: [plan],
+    }
+    let .Err(problem) = try decoder.open_segment_ids(0) else { fail PbixModelError.failed("accepted: $expected") }
+    assert problem == invalid(expected)
+}
+
+test "open_segment_ids validates bitpack and runs up front" {
+    check_open_segment_error(move [RleEntry { data_value: std.u32.MAX, repeat_value: 2 }], move [], move [2], 2, 2, 4, 3, "vertipaq_bitpack_empty")?
+    check_open_segment_error(move [RleEntry { data_value: std.u32.MAX, repeat_value: 17 }], move [1], move [17], 17, 17, 4, 3, "vertipaq_bitpack_truncated")?
+    check_open_segment_error(move [RleEntry { data_value: std.u32.MAX, repeat_value: 5 }], move [1], move [5], 5, 4, 4, 3, "vertipaq_bitpack_overrun")?
+    check_open_segment_error(move [RleEntry { data_value: std.u32.MAX, repeat_value: 1 }], move [1], move [1], 1, 1, 4, std.u64.MAX, "vertipaq_id_overflow")?
+    check_open_segment_error(move [RleEntry { data_value: 3, repeat_value: 2 }], move [], move [2], 3, 0, 0, 3, "row_count_mismatch")?
 }

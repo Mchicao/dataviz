@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use serde_json::{Value, json};
 
 pub const DATA_ROLE_PREFIX: &str = "data_role:";
@@ -6,6 +8,8 @@ const MAX_SOURCE_CHARS: usize = 20_000;
 const MAX_TOKENS: usize = 4_096;
 const MAX_DEPTH: usize = 48;
 const MAX_NODES: usize = 4_096;
+pub const MAX_POLICY_WORK: usize = 1 << 20;
+pub(crate) const TOO_MUCH_WORK: &str = "the policy needs more work than this version allows";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -59,29 +63,220 @@ pub fn user_literal(name: &str) -> Predicate {
     }
 }
 
+#[derive(Debug)]
+pub struct Work(Cell<usize>);
+
+impl Work {
+    pub fn with_limit(limit: usize) -> Self {
+        Self(Cell::new(limit))
+    }
+
+    pub fn unlimited() -> Self {
+        Self(Cell::new(usize::MAX))
+    }
+
+    pub(crate) fn charge(&self, nodes: usize) -> bool {
+        let remaining = self.0.get().saturating_sub(nodes);
+        self.0.set(remaining);
+        remaining > 0
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.0.get() == 0
+    }
+
+    fn combine(
+        &self,
+        items: impl IntoIterator<Item = Predicate>,
+        op: &'static str,
+        neutral: bool,
+    ) -> Predicate {
+        let items: Vec<Predicate> = items.into_iter().collect();
+        if !self.charge(items.iter().map(nodes).sum()) {
+            return Predicate::Bool(neutral);
+        }
+        let mut kept: Vec<Predicate> = Vec::new();
+        for item in items {
+            match self.truth(item) {
+                Predicate::Bool(value) if value == neutral => {}
+                Predicate::Bool(value) => return Predicate::Bool(value),
+                other if kept.contains(&other) => {}
+                other => kept.push(other),
+            }
+        }
+        balanced(kept, op).unwrap_or(Predicate::Bool(neutral))
+    }
+
+    fn negate(&self, item: Predicate) -> Predicate {
+        match self.truth(item) {
+            Predicate::Bool(value) => Predicate::Bool(!value),
+            Predicate::Not(inner) => *inner,
+            other => Predicate::Not(Box::new(other)),
+        }
+    }
+
+    fn truth(&self, item: Predicate) -> Predicate {
+        match item {
+            Predicate::Null => Predicate::Bool(false),
+            Predicate::When(branches, fallback) if !self.is_exhausted() => {
+                let mut reached = Vec::new();
+                let mut options = Vec::new();
+                for (condition, value) in branches {
+                    let condition = self.truth(condition);
+                    let value = self.truth(value);
+                    let grants = value == Predicate::Bool(true);
+                    let cloned = reached.iter().map(nodes).sum::<usize>()
+                        + nodes(&condition)
+                        + nodes(&value);
+                    if !self.charge(cloned) {
+                        return Predicate::Bool(false);
+                    }
+                    options.push(self.combine(
+                        reached.iter().cloned().chain([condition.clone(), value]),
+                        "and",
+                        true,
+                    ));
+                    if !grants {
+                        reached.push(self.negate(condition));
+                    }
+                }
+                reached.push(self.truth(*fallback));
+                options.push(self.combine(reached, "and", true));
+                self.combine(options, "or", false)
+            }
+            Predicate::When(..) => Predicate::Bool(false),
+            other => other,
+        }
+    }
+
+    fn compare(
+        &self,
+        op: &'static str,
+        left: Predicate,
+        right: Predicate,
+        dialect: Dialect,
+    ) -> Translation<Predicate> {
+        match (left, right) {
+            (Predicate::When(branches, fallback), other)
+            | (other, Predicate::When(branches, fallback))
+                if matches!(op, "eq" | "ne") =>
+            {
+                if !self.charge(branches.len().saturating_mul(nodes(&other))) {
+                    return unsupported(TOO_MUCH_WORK);
+                }
+                let branches = branches
+                    .into_iter()
+                    .map(|(condition, value)| {
+                        Ok((condition, self.compare(op, value, other.clone(), dialect)?))
+                    })
+                    .collect::<Translation<Vec<_>>>()?;
+                let fallback = self.compare(op, *fallback, other, dialect)?;
+                Ok(self.truth(Predicate::When(branches, Box::new(fallback))))
+            }
+            (Predicate::When(..), _) | (_, Predicate::When(..)) => {
+                unsupported("conditional values can only be compared for equality")
+            }
+            (Predicate::Null, _) | (_, Predicate::Null) => Ok(Predicate::Bool(false)),
+            (Predicate::Bool(expected), item) | (item, Predicate::Bool(expected))
+                if matches!(op, "eq" | "ne") && is_boolean(&item) =>
+            {
+                Ok(if expected == (op == "eq") {
+                    self.truth(item)
+                } else {
+                    self.negate(item)
+                })
+            }
+            (Predicate::Text(left), Predicate::Text(right)) if matches!(op, "eq" | "ne") => {
+                let same = match dialect {
+                    Dialect::Tableau => left == right,
+                    Dialect::Dax => left.to_lowercase() == right.to_lowercase(),
+                };
+                Ok(Predicate::Bool(same == (op == "eq")))
+            }
+            (Predicate::Identity, Predicate::Text(name))
+            | (Predicate::Text(name), Predicate::Identity)
+                if matches!(op, "eq" | "ne") =>
+            {
+                let user = user_literal(&name);
+                Ok(if op == "eq" { user } else { self.negate(user) })
+            }
+            (left, right) => {
+                let kinds = (kind_of(&left), kind_of(&right));
+                if kinds.0 == Some("time")
+                    || kinds.1 == Some("time")
+                    || matches!(kinds, (Some(left), Some(right)) if left != right)
+                {
+                    return unsupported("comparison between different types");
+                }
+                let folded = kinds.0.or(kinds.1) == Some("text")
+                    && (dialect == Dialect::Dax || mentions(&left) || mentions(&right));
+                let side = |item: Predicate| match item {
+                    Predicate::Text(text) if folded => Predicate::Text(text.to_lowercase()),
+                    Predicate::Call("lower", _) => item,
+                    item if folded => Predicate::Call("lower", vec![item]),
+                    item => item,
+                };
+                Ok(Predicate::Binary(
+                    op,
+                    Box::new(side(left)),
+                    Box::new(side(right)),
+                ))
+            }
+        }
+    }
+
+    pub fn parse<'a>(
+        &'a self,
+        source: &str,
+        dialect: Dialect,
+        fields: &'a dyn FieldResolver,
+        depth: usize,
+    ) -> Translation<Predicate> {
+        let mut parser = Parser {
+            tokens: tokenize(source.trim_start().trim_start_matches('='), dialect, self)?,
+            at: 0,
+            dialect,
+            fields,
+            depth,
+            work: self,
+        };
+        let result = parser.disjunction()?;
+        if parser.at != parser.tokens.len() {
+            return unsupported("unsupported syntax in the policy");
+        }
+        if self.is_exhausted() {
+            return unsupported(TOO_MUCH_WORK);
+        }
+        Ok(result)
+    }
+}
+
+pub fn nodes(item: &Predicate) -> usize {
+    1 + match item {
+        Predicate::Not(inner) => nodes(inner),
+        Predicate::Binary(_, left, right) => nodes(left) + nodes(right),
+        Predicate::Call(_, args) => args.iter().map(nodes).sum(),
+        Predicate::When(branches, fallback) => {
+            branches
+                .iter()
+                .map(|(condition, value)| nodes(condition) + nodes(value))
+                .sum::<usize>()
+                + nodes(fallback)
+        }
+        _ => 0,
+    }
+}
+
 pub fn all_of(items: impl IntoIterator<Item = Predicate>) -> Predicate {
-    combine(items, "and", true)
+    Work::unlimited().combine(items, "and", true)
 }
 
 pub fn any_of(items: impl IntoIterator<Item = Predicate>) -> Predicate {
-    combine(items, "or", false)
+    Work::unlimited().combine(items, "or", false)
 }
 
-fn combine(
-    items: impl IntoIterator<Item = Predicate>,
-    op: &'static str,
-    neutral: bool,
-) -> Predicate {
-    let mut kept: Vec<Predicate> = Vec::new();
-    for item in items {
-        match truth(item) {
-            Predicate::Bool(value) if value == neutral => {}
-            Predicate::Bool(value) => return Predicate::Bool(value),
-            other if kept.contains(&other) => {}
-            other => kept.push(other),
-        }
-    }
-    balanced(kept, op).unwrap_or(Predicate::Bool(neutral))
+pub fn negate(item: Predicate) -> Predicate {
+    Work::unlimited().negate(item)
 }
 
 fn balanced(mut items: Vec<Predicate>, op: &'static str) -> Option<Predicate> {
@@ -97,38 +292,6 @@ fn balanced(mut items: Vec<Predicate>, op: &'static str) -> Option<Predicate> {
         items = next;
     }
     items.pop()
-}
-
-pub fn negate(item: Predicate) -> Predicate {
-    match truth(item) {
-        Predicate::Bool(value) => Predicate::Bool(!value),
-        Predicate::Not(inner) => *inner,
-        other => Predicate::Not(Box::new(other)),
-    }
-}
-
-fn truth(item: Predicate) -> Predicate {
-    match item {
-        Predicate::Null => Predicate::Bool(false),
-        Predicate::When(branches, fallback) => {
-            let mut reached = Vec::new();
-            let mut options = Vec::new();
-            for (condition, value) in branches {
-                let condition = truth(condition);
-                let value = truth(value);
-                let grants = value == Predicate::Bool(true);
-                options.push(all_of(
-                    reached.iter().cloned().chain([condition.clone(), value]),
-                ));
-                if !grants {
-                    reached.push(negate(condition));
-                }
-            }
-            options.push(all_of(reached.into_iter().chain([truth(*fallback)])));
-            any_of(options)
-        }
-        other => other,
-    }
 }
 
 fn is_boolean(item: &Predicate) -> bool {
@@ -181,70 +344,7 @@ pub fn compare(
     right: Predicate,
     dialect: Dialect,
 ) -> Translation<Predicate> {
-    match (left, right) {
-        (Predicate::When(branches, fallback), other)
-        | (other, Predicate::When(branches, fallback))
-            if matches!(op, "eq" | "ne") =>
-        {
-            let branches = branches
-                .into_iter()
-                .map(|(condition, value)| {
-                    Ok((condition, compare(op, value, other.clone(), dialect)?))
-                })
-                .collect::<Translation<Vec<_>>>()?;
-            let fallback = compare(op, *fallback, other, dialect)?;
-            Ok(truth(Predicate::When(branches, Box::new(fallback))))
-        }
-        (Predicate::When(..), _) | (_, Predicate::When(..)) => {
-            unsupported("conditional values can only be compared for equality")
-        }
-        (Predicate::Null, _) | (_, Predicate::Null) => Ok(Predicate::Bool(false)),
-        (Predicate::Bool(expected), item) | (item, Predicate::Bool(expected))
-            if matches!(op, "eq" | "ne") && is_boolean(&item) =>
-        {
-            Ok(if expected == (op == "eq") {
-                truth(item)
-            } else {
-                negate(item)
-            })
-        }
-        (Predicate::Text(left), Predicate::Text(right)) if matches!(op, "eq" | "ne") => {
-            let same = match dialect {
-                Dialect::Tableau => left == right,
-                Dialect::Dax => left.to_lowercase() == right.to_lowercase(),
-            };
-            Ok(Predicate::Bool(same == (op == "eq")))
-        }
-        (Predicate::Identity, Predicate::Text(name))
-        | (Predicate::Text(name), Predicate::Identity)
-            if matches!(op, "eq" | "ne") =>
-        {
-            let user = user_literal(&name);
-            Ok(if op == "eq" { user } else { negate(user) })
-        }
-        (left, right) => {
-            let kinds = (kind_of(&left), kind_of(&right));
-            if kinds.0 == Some("time")
-                || kinds.1 == Some("time")
-                || matches!(kinds, (Some(left), Some(right)) if left != right)
-            {
-                return unsupported("comparison between different types");
-            }
-            let folded = kinds.0.or(kinds.1) == Some("text")
-                && (dialect == Dialect::Dax || mentions(&left) || mentions(&right));
-            let side = |item: Predicate| match item {
-                Predicate::Text(text) if folded => Predicate::Text(text.to_lowercase()),
-                Predicate::Call("lower", _) => item,
-                item if folded => Predicate::Call("lower", vec![item]),
-                item => item,
-            };
-            Ok(Predicate::Binary(
-                op,
-                Box::new(side(left)),
-                Box::new(side(right)),
-            ))
-        }
-    }
+    Work::unlimited().compare(op, left, right, dialect)
 }
 
 fn mentions(item: &Predicate) -> bool {
@@ -290,7 +390,7 @@ fn excluding_roles(item: &Predicate, grants: bool, found: &mut std::collections:
 }
 
 pub fn once_excluded_roles_have_members(item: Predicate) -> Predicate {
-    let item = truth(item);
+    let item = Work::unlimited().truth(item);
     let mut found = std::collections::BTreeSet::new();
     excluding_roles(&item, true, &mut found);
     all_of(found.into_iter().map(Predicate::AssignedRole).chain([item]))
@@ -298,7 +398,7 @@ pub fn once_excluded_roles_have_members(item: Predicate) -> Predicate {
 
 pub fn to_expression(item: &Predicate) -> Translation<Value> {
     let mut budget = MAX_NODES;
-    let item = truth(item.clone());
+    let item = Work::unlimited().truth(item.clone());
     if !is_boolean(&item) {
         return unsupported("the policy does not return true or false");
     }
@@ -417,9 +517,13 @@ const SYMBOLS: &[&str] = &[
     "&&", "||", "<>", "!=", "<=", ">=", "==", "=", "<", ">", "(", ")", "{", "}", ",", ";", ".",
 ];
 
-fn tokenize(source: &str, dialect: Dialect) -> Translation<Vec<Token>> {
-    if source.chars().count() > MAX_SOURCE_CHARS {
+fn tokenize(source: &str, dialect: Dialect, work: &Work) -> Translation<Vec<Token>> {
+    let chars = source.chars().count();
+    if chars > MAX_SOURCE_CHARS {
         return unsupported("the policy is too long");
+    }
+    if !work.charge(chars) {
+        return unsupported(TOO_MUCH_WORK);
     }
     let chars: Vec<char> = source.chars().collect();
     let mut tokens = Vec::new();
@@ -512,6 +616,7 @@ struct Parser<'a> {
     dialect: Dialect,
     fields: &'a dyn FieldResolver,
     depth: usize,
+    work: &'a Work,
 }
 
 pub fn parse(
@@ -520,18 +625,7 @@ pub fn parse(
     fields: &dyn FieldResolver,
     depth: usize,
 ) -> Translation<Predicate> {
-    let mut parser = Parser {
-        tokens: tokenize(source.trim_start().trim_start_matches('='), dialect)?,
-        at: 0,
-        dialect,
-        fields,
-        depth,
-    };
-    let result = parser.disjunction()?;
-    if parser.at != parser.tokens.len() {
-        return unsupported("unsupported syntax in the policy");
-    }
-    Ok(result)
+    Work::unlimited().parse(source, dialect, fields, depth)
 }
 
 impl Parser<'_> {
@@ -576,7 +670,7 @@ impl Parser<'_> {
         while self.symbol("||") || (self.dialect == Dialect::Tableau && self.word("or")) {
             items.push(self.conjunction()?);
         }
-        self.joined(items, any_of)
+        self.joined(items, "or", false)
     }
 
     fn conjunction(&mut self) -> Translation<Predicate> {
@@ -585,13 +679,14 @@ impl Parser<'_> {
         while self.symbol("&&") || (self.dialect == Dialect::Tableau && self.word("and")) {
             items.push(self.negation()?);
         }
-        self.joined(items, all_of)
+        self.joined(items, "and", true)
     }
 
     fn joined(
         &self,
         mut items: Vec<Predicate>,
-        join: fn(Vec<Predicate>) -> Predicate,
+        op: &'static str,
+        neutral: bool,
     ) -> Translation<Predicate> {
         if items.len() == 1 {
             return Ok(items.remove(0));
@@ -599,7 +694,7 @@ impl Parser<'_> {
         if !items.iter().all(is_boolean) {
             return unsupported("a logical operator is applied to a value");
         }
-        Ok(join(items))
+        Ok(self.work.combine(items, op, neutral))
     }
 
     fn negation(&mut self) -> Translation<Predicate> {
@@ -639,14 +734,14 @@ impl Parser<'_> {
         };
         self.at += 1;
         let right = self.operand()?;
-        compare(op, left, right, self.dialect)
+        self.work.compare(op, left, right, self.dialect)
     }
 
     fn negated(&self, item: Predicate) -> Translation<Predicate> {
         if self.dialect == Dialect::Tableau && may_hide_nulls(&item) {
             return unsupported("NOT over a condition that can be empty");
         }
-        Ok(negate(item))
+        Ok(self.work.negate(item))
     }
 
     fn membership(&mut self, item: Predicate) -> Translation<Predicate> {
@@ -669,13 +764,16 @@ impl Parser<'_> {
             ) {
                 return unsupported("lists can only contain values");
             }
-            options.push(compare("eq", item.clone(), value, self.dialect)?);
+            if !self.work.charge(nodes(&item)) {
+                return unsupported(TOO_MUCH_WORK);
+            }
+            options.push(self.work.compare("eq", item.clone(), value, self.dialect)?);
             if !self.symbol(",") {
                 break;
             }
         }
         self.expect(close)?;
-        Ok(any_of(options))
+        Ok(self.work.combine(options, "or", false))
     }
 
     fn operand(&mut self) -> Translation<Predicate> {
@@ -760,7 +858,9 @@ impl Parser<'_> {
             ("USERPRINCIPALNAME", 0) if !tableau => Ok(Predicate::Identity),
             ("ISCURRENTUSER" | "ISUSERNAME", 1) if tableau => match args.remove(0) {
                 Predicate::Text(user) => Ok(user_literal(&user)),
-                item => compare("eq", item, Predicate::Identity, self.dialect),
+                item => self
+                    .work
+                    .compare("eq", item, Predicate::Identity, self.dialect),
             },
             ("ISMEMBEROF", 1) if tableau => match args.remove(0) {
                 Predicate::Text(group) if !group.trim().is_empty() => {
@@ -768,8 +868,8 @@ impl Parser<'_> {
                 }
                 _ => unsupported("ISMEMBEROF needs a group name"),
             },
-            ("AND", 2) if !tableau && boolean(&args) => Ok(all_of(args)),
-            ("OR", 2) if !tableau && boolean(&args) => Ok(any_of(args)),
+            ("AND", 2) if !tableau && boolean(&args) => Ok(self.work.combine(args, "and", true)),
+            ("OR", 2) if !tableau && boolean(&args) => Ok(self.work.combine(args, "or", false)),
             ("NOT", 1) if boolean(&args) => self.negated(args.remove(0)),
             ("IF", 2 | 3) if !tableau => {
                 let fallback = if args.len() == 3 {
@@ -841,8 +941,12 @@ impl Parser<'_> {
             if !self.word("then") {
                 return unsupported("CASE needs THEN");
             }
+            if !self.work.charge(nodes(&subject)) {
+                return unsupported(TOO_MUCH_WORK);
+            }
             branches.push((
-                compare("eq", subject.clone(), value, self.dialect)?,
+                self.work
+                    .compare("eq", subject.clone(), value, self.dialect)?,
                 self.nested(Self::disjunction)?,
             ));
         }

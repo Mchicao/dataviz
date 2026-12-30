@@ -2,7 +2,8 @@ import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { name } from '@gdp-ts/core';
-import { createAuthoringDocument, getHeadVersion } from '../src/authoring';
+import { createAuthoringDocument } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
 import { PublicationActionsPanel } from '../src/publication/PublicationActionsPanel';
 import type { PublicationActionsPanelProps } from '../src/publication/PublicationActionsPanel';
 import type { ReviewFetch } from '../src/publication/api';
@@ -328,6 +329,27 @@ describe('governed publication actions', () => {
       expect(row.querySelector('time')?.getAttribute('datetime')).toBe(open.requested_at);
       fireEvent.click(screen.getByRole('button', { name: 'Review v2' }));
       await loaded();
+    });
+
+    it('shows people who can only request the state of their requests, without actions', async () => {
+      const asking = { canRequest: true, canApprove: false, canActivate: false, canRollback: false };
+      const api = listing(200, [{ ...open, approval_id: 'approval-7', approved: true }]);
+      mount(api, { initialCandidateId: undefined, permissions: asking, principal: { ...principal, id: 'requester' } });
+      const row = (await screen.findByRole('rowheader', { name: 'v2' })).closest('tr')!;
+      expect(row.textContent).toContain('You');
+      expect(row.textContent).toContain('Approved');
+      fireEvent.click(screen.getByRole('button', { name: 'Review v2' }));
+      await loaded();
+      expect(row.getAttribute('aria-current')).toBe('true');
+      expect(screen.queryByRole('checkbox')).toBeNull();
+      expect(api.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+    });
+
+    it('does not ask for the list without permission to request', async () => {
+      const api = listing(200, [open]);
+      mount(api, { initialCandidateId: undefined, permissions: { canRequest: false, canApprove: false, canActivate: false, canRollback: false } });
+      await screen.findByLabelText('Candidate ID');
+      expect(api).not.toHaveBeenCalled();
     });
 
     it('fills in the approval of an approved request', async () => {

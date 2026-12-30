@@ -9,6 +9,7 @@ pub struct ColumnReference {
 @derive(Eq, Ord)
 priv enum JoinKey {
     Whole { value: i64 }
+    Real { value: i64 }
     Text { value: str }
 }
 
@@ -22,8 +23,10 @@ priv fn packaged(message: str) -> PackagedDataError { PackagedDataError.new(mess
 @overflow(wrap)
 priv fn float_key(value: f64) -> Option<JoinKey> {
     if std.f64.is_nan(value) { return .None }
-    let zero: f64 = 0.0
-    .Some(.Whole { value: (if value == 0.0 { zero } else { value }).to_bits().cast_signed() })
+    if value >= -9223372036854775808.0 && value < 9223372036854775808.0 && std.f64.fract(value) == 0.0 {
+        return .Some(.Whole { value: value.to_i64() })
+    }
+    .Some(.Real { value: value.to_bits().cast_signed() })
 }
 
 priv fn is_int(column: ColumnData) -> bool { column is .Int64 { .. } }
@@ -34,7 +37,7 @@ priv fn are_comparable(left: ColumnData, right: ColumnData) -> bool {
     left.data_type() == right.data_type() || (is_int(left) && is_float(right)) || (is_float(left) && is_int(right))
 }
 
-priv fn key_at(column: ColumnData, index: u64, as_float: bool) -> Option<JoinKey> {
+priv fn key_at(column: ColumnData, index: u64) -> Option<JoinKey> {
     match column {
         .Null { .. } => .None
         .Bool { values } => {
@@ -43,7 +46,7 @@ priv fn key_at(column: ColumnData, index: u64, as_float: bool) -> Option<JoinKey
         }
         .Int64 { values } => {
             let value = values[index]?
-            if as_float { float_key(value.to_f64()) } else { .Some(.Whole { value }) }
+            .Some(.Whole { value })
         }
         .Float64 { values } => float_key(values[index]?)
         .Utf8 { values } => match values[index] {
@@ -121,11 +124,11 @@ priv struct KeyCounts {
     nulls: u64
 }
 
-priv fn count_keys(column: ColumnData, as_float: bool) -> KeyCounts {
+priv fn count_keys(column: ColumnData) -> KeyCounts {
     let counts = std.BTreeMap.new<JoinKey, u64>()
     let nulls: u64 = 0
     for i in 0..column.len() {
-        match key_at(column, i, as_float) {
+        match key_at(column, i) {
             .Some(key) => {
                 let seen = counts.get_cloned(key) ?? 0
                 counts.insert(move key, seen + 1)
@@ -146,9 +149,8 @@ priv fn unmatched(side: KeyCounts, other: KeyCounts, comparable: bool) -> u64 {
 
 pub fn estimate_join_rows(left: ColumnData, right: ColumnData, how: str) -> u64 {
     let comparable = are_comparable(left, right)
-    let as_float = is_float(left) || is_float(right)
-    let left_side = count_keys(left, as_float)
-    let right_side = count_keys(right, as_float)
+    let left_side = count_keys(left)
+    let right_side = count_keys(right)
     let total: u64 = 0
     if comparable {
         for (key, count) in left_side.counts.entries_cloned() {
@@ -306,7 +308,6 @@ priv fn cross_indices(left_rows: u64, right_rows: u64, max_rows: Option<u64>) ->
 
 priv fn join_indices(left: ColumnData, right: ColumnData, left_rows: u64, right_rows: u64, how: str) -> RowPairs {
     let comparable = are_comparable(left, right)
-    let as_float = is_float(left) || is_float(right)
     let keeps_left = how == "left" || how == "outer"
     let keeps_right = how == "right" || how == "outer"
     let groups = std.BTreeMap.new<JoinKey, u64>()
@@ -314,7 +315,7 @@ priv fn join_indices(left: ColumnData, right: ColumnData, left_rows: u64, right_
     let right_nulls: Vec<u64> = []
     let matched: Vec<bool> = []
     for r in 0..right_rows {
-        match key_at(right, r, as_float) {
+        match key_at(right, r) {
             .Some(key) => match groups.get_cloned(key) {
                 .Some(group) => members[group].push(r)
                 .None => {
@@ -329,7 +330,7 @@ priv fn join_indices(left: ColumnData, right: ColumnData, left_rows: u64, right_
     let out = RowPairs { left: [], right: [] }
     let left_nulls: Vec<u64> = []
     for l in 0..left_rows {
-        let .Some(key) = key_at(left, l, as_float) else {
+        let .Some(key) = key_at(left, l) else {
             left_nulls.push(l)
             continue
         }

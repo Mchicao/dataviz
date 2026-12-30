@@ -66,7 +66,11 @@ impl McpSession {
         let state = self
             .services
             .store
-            .get_authoring_history_summaries(&resource.tenant_id, &resource.project_id)
+            .get_authoring_history_summaries(
+                &resource.tenant_id,
+                &self.principal.id,
+                &resource.project_id,
+            )
             .await?;
         let versions: Vec<_> = state["history"].as_array().ok_or_else(invalid)?.iter().filter(|row| row.is_object()).map(|row| json!({
             "id":row["id"],"version_number":row["version_number"],"checksum":row["checksum"],"parent_version_id":row["parent_version_id"],

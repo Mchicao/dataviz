@@ -20,16 +20,83 @@ priv struct Omission {
     evidence: str
 }
 
-priv fn normalized_names(names: Vec<str>) -> std.BTreeMap<str, str> {
-    let out = std.BTreeMap.new<str, str>()
-    for name in names { out.insert(dv.expected_sheets.normalized(name), name.clone()) }
+priv struct NameGroups {
+    index: std.BTreeMap<str, u64>
+    lists: Vec<Vec<str>>
+}
+
+priv struct PageMatch {
+    matched: Vec<str>
+    missing: Vec<str>
+    extra: Vec<str>
+}
+
+priv fn group_normalized(names: Vec<str>) -> NameGroups {
+    let out = NameGroups { index: std.BTreeMap.new<str, u64>(), lists: [] }
+    for name in names {
+        let key = dv.expected_sheets.normalized(name)
+        if out.index.get_cloned(key) is .Some(slot) {
+            out.lists[slot].push(name.clone())
+        } else {
+            out.index.insert(key, out.lists.len())
+            out.lists.push([name.clone()])
+        }
+    }
     out
 }
 
-priv fn selected(names: std.BTreeMap<str, str>, others: std.BTreeMap<str, str>, wanted: bool) -> Vec<str> {
-    let out: Vec<str> = [entry.1.clone() for entry in names.entries_cloned() if others.contains(entry.0) == wanted]
-    out.sort()
-    out
+priv fn match_pages(expected_names: Vec<str>, actual_names: Vec<str>) -> PageMatch {
+    let expected = group_normalized(expected_names)
+    let actual = group_normalized(actual_names)
+    let keys = std.BTreeSet.new<str>()
+    for key in expected.index.keys_cloned() { let _ = keys.insert(key.clone()) }
+    for key in actual.index.keys_cloned() { let _ = keys.insert(key.clone()) }
+    let matched: Vec<str> = []
+    let missing: Vec<str> = []
+    let extra: Vec<str> = []
+    for key in keys.to_vec_cloned() {
+        let exp_list: Vec<str> = if expected.index.get_cloned(key) is .Some(slot) { expected.lists[slot].clone() } else { [] }
+        let act_list: Vec<str> = if actual.index.get_cloned(key) is .Some(slot) { actual.lists[slot].clone() } else { [] }
+        exp_list.sort()
+        act_list.sort()
+        let ei: u64 = 0
+        let ai: u64 = 0
+        let rem_exp: Vec<str> = []
+        let rem_act: Vec<str> = []
+        while ei < exp_list.len() && ai < act_list.len() {
+            match exp_list[ei].cmp(act_list[ai]) {
+                .Equal => {
+                    matched.push(exp_list[ei].clone())
+                    ei += 1
+                    ai += 1
+                }
+                .Less => {
+                    rem_exp.push(exp_list[ei].clone())
+                    ei += 1
+                }
+                .Greater => {
+                    rem_act.push(act_list[ai].clone())
+                    ai += 1
+                }
+            }
+        }
+        while ei < exp_list.len() {
+            rem_exp.push(exp_list[ei].clone())
+            ei += 1
+        }
+        while ai < act_list.len() {
+            rem_act.push(act_list[ai].clone())
+            ai += 1
+        }
+        let paired = if rem_exp.len() < rem_act.len() { rem_exp.len() } else { rem_act.len() }
+        for i in 0..paired { matched.push(rem_exp[i].clone()) }
+        for i in paired..rem_exp.len() { missing.push(rem_exp[i].clone()) }
+        for i in paired..rem_act.len() { extra.push(rem_act[i].clone()) }
+    }
+    matched.sort()
+    missing.sort()
+    extra.sort()
+    PageMatch { matched, missing, extra }
 }
 
 priv fn status_positions(statuses: Vec<CalculationStatus>) -> std.BTreeMap<str, u64> {
@@ -44,15 +111,20 @@ priv fn name_set(names: Vec<str>) -> std.BTreeMap<str, ()> {
     out
 }
 
-priv fn compare(source: Source, target: Target) -> Comparison {
-    let expected = normalized_names(source.expected_page_names)
-    let actual = normalized_names([page.name.clone() for page in target.pages])
-    let positions = status_positions(target.statuses)
+priv fn compare(source: Source, target: Target, positions: std.BTreeMap<str, u64>) -> Comparison {
+    let pages = match_pages(source.expected_page_names, [page.name.clone() for page in target.pages])
     let objects = name_set(target.semantic_objects)
     let represented: Vec<str> = []
     let unsupported: Vec<str> = []
     let unrepresented: Vec<str> = []
-    for name in name_set(source.calculation_names).keys_cloned() {
+    let names = source.calculation_names.clone()
+    names.sort()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        if i > 0 && names[i - 1] == name {
+            unrepresented.push(name.clone())
+            continue
+        }
         let status = match positions.get_cloned(name) {
             .Some(at) => target.statuses[at].status.as_str() ?? "",
             .None => "",
@@ -68,9 +140,9 @@ priv fn compare(source: Source, target: Target) -> Comparison {
     let traceable: Vec<str> = [name.clone() for name in source.parameter_names if positions.contains(name)]
     traceable.sort()
     Comparison {
-        matched_pages: selected(expected, actual, true),
-        missing_pages: selected(expected, actual, false),
-        extra_pages: selected(actual, expected, false),
+        matched_pages: pages.matched,
+        missing_pages: pages.missing,
+        extra_pages: pages.extra,
         represented,
         unsupported,
         unrepresented,
@@ -87,12 +159,20 @@ priv fn reason_text(value: std.json.Value) -> str {
     }
 }
 
+priv fn status_text(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => if text.is_empty() { "vacío" } else { text.clone() },
+        .Null => "null",
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .Number { .. } | .List { .. } | .Object { .. } => value.encode(),
+    }
+}
+
 priv fn omission(category: str, source_item: str, reason: str, evidence: str) -> Omission {
     Omission { category: category.clone(), source_item: source_item.clone(), reason: reason.clone(), evidence: evidence.clone() }
 }
 
-priv fn find_omissions(source: Source, target: Target, comparison: Comparison) -> Vec<Omission> {
-    let positions = status_positions(target.statuses)
+priv fn find_omissions(source: Source, target: Target, comparison: Comparison, positions: std.BTreeMap<str, u64>) -> Vec<Omission> {
     let out: Vec<Omission> = []
     for name in comparison.unsupported {
         let reason = match positions.get_cloned(name) {
@@ -102,17 +182,25 @@ priv fn find_omissions(source: Source, target: Target, comparison: Comparison) -
         out.push(omission("calculation", name, reason, MANIFEST))
     }
     let absent = "No tiene objeto TMDL ni estado en el manifiesto de cálculos"
+    let claimed = name_set(comparison.represented)
+    for name in comparison.unsupported { claimed.insert(name.clone(), ()) }
     for name in comparison.unrepresented {
-        out.push(omission("calculation", name, absent, "SemanticModel/definition/tables + $MANIFEST"))
+        let reason = if claimed.contains(name) {
+            "Nombre de cálculo ambiguo: la evidencia no distingue los orígenes de datos"
+        } else { match positions.get_cloned(name) {
+            .Some(at) => "No tiene objeto TMDL y el manifiesto de cálculos reporta estado no representado (${status_text(target.statuses[at].status)})",
+            .None => absent.clone(),
+        } }
+        out.push(omission("calculation", name, reason, "SemanticModel/definition/tables + $MANIFEST"))
     }
     let missing = "No existe una página PBIR con el mismo nombre normalizado"
     for name in comparison.missing_pages {
         out.push(omission("page", name, missing, "Report/definition/pages"))
     }
-    let expected = normalized_names(source.expected_page_names)
+    let expected = group_normalized(source.expected_page_names)
     let empty = "La página PBIR existe pero no contiene visuales inventariables"
     for page in target.pages {
-        if page.visual_types.is_empty() && expected.contains(dv.expected_sheets.normalized(page.name)) {
+        if page.visual_types.is_empty() && expected.index.contains(dv.expected_sheets.normalized(page.name)) {
             out.push(omission("page_content", page.name, empty, "Report/definition/pages/*/visuals"))
         }
     }
@@ -214,8 +302,9 @@ priv fn assurance_json() -> std.json.Value {
 
 priv fn analyze(input: Case) -> std.json.Value fails { Refused } {
     let target = inventory(input)?
-    let comparison = compare(input.source, target)
-    let omissions = find_omissions(input.source, target, comparison)
+    let positions = status_positions(target.statuses)
+    let comparison = compare(input.source, target, positions)
+    let omissions = find_omissions(input.source, target, comparison, positions)
     let out = std.json.object()
     out.push("sourceFile", string(input.source_file))
     out.push("migrationRun", string(input.migration_run))

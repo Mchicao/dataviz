@@ -1,0 +1,117 @@
+namespace dv.service_migration
+
+pub const MAX_PROJECT_BYTES: u64 = 134217728
+priv const MAX_DOWNLOAD_ROWS: u64 = 5000000
+priv const MAX_DOWNLOAD_CELLS: u64 = 10000000
+priv const MAX_DOWNLOAD_STORED_BYTES: u64 = 268435456
+
+pub struct ExportedVersion {
+    pub semantic_model: std.json.Value
+    pub presentation: std.json.Value
+    pub interaction: std.json.Value
+    pub render_plan: std.json.Value
+    pub datasets: std.BTreeMap<str, MaterializedDataset>
+    pub display_name: str
+}
+
+@derive(Copy, Eq)
+pub struct StoredTable {
+    pub rows: u64
+    pub columns: u64
+    pub bytes: u64
+}
+
+pub struct ExportedProject {
+    pub files: Vec<PbipFile>
+    pub notices: std.json.Value
+}
+
+priv struct BuiltProject {
+    files: Vec<PbipFile>
+    changes: Vec<std.json.Value>
+}
+
+priv fn export_refused(reason: str, message: str) -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.uncorrelated(409, "POWER_BI_EXPORT_$reason", message)
+}
+
+pub fn nothing_to_export() -> dv.service_core.ServiceError {
+    export_refused("EMPTY", "This version has no dashboard to export.")
+}
+
+pub fn too_large() -> dv.service_core.ServiceError {
+    export_refused("TOO_LARGE", "The dashboard has too much data for a Power BI file. The limit is 5 million rows, 10 million values and 128 MiB of project files.")
+}
+
+pub fn check_export(semantic_model: std.json.Value, tables: std.BTreeMap<str, StoredTable>) fails { dv.service_core.ServiceError } {
+    if !items_of(semantic_model, "rls_intents").is_empty() {
+        fail export_refused("ROW_SECURITY", "This dashboard limits which rows each person can see. A Power BI file would carry every row, so it cannot be downloaded.")
+    }
+    let missing: Vec<str> = []
+    for entity in items_of(semantic_model, "entities") {
+        let name = text_of(entity, "name")
+        if !tables.contains(name) && !items_of(entity, "fields").is_empty() { missing.push(name) }
+    }
+    if !missing.is_empty() {
+        fail export_refused("DATA_NOT_LOADED", "Load the data of these tables first: ${listed_names(missing)}${and_more(missing)}.")
+    }
+    let rows: u64 = 0
+    let cells: u64 = 0
+    let stored: u64 = 0
+    for (_, table) in tables.entries_cloned() {
+        rows = std.u64.saturating_add(rows, table.rows)
+        cells = std.u64.saturating_add(cells, std.u64.saturating_mul(table.rows, table.columns))
+        stored = std.u64.saturating_add(stored, table.bytes)
+    }
+    if rows > MAX_DOWNLOAD_ROWS || cells > MAX_DOWNLOAD_CELLS || stored > MAX_DOWNLOAD_STORED_BYTES {
+        fail too_large()
+    }
+}
+
+priv fn build_version(version: ExportedVersion, origin: str, relationship_strategy: str, titles: FieldTitles, data: PbipData) -> BuiltProject
+    needs { PbipProjectBuilder } fails { dv.service_core.ServiceError } {
+    let built = PbipProjectBuilder.build_project(PbipProjectRequest {
+        data,
+        semantic_model: version.semantic_model.clone(),
+        datasets: version.datasets.clone(),
+        origin: origin.clone(),
+        presentation: exported_view(version.presentation, version.render_plan),
+        interaction: version.interaction.clone(),
+        display_name: version.display_name.clone(),
+        relationship_strategy: relationship_strategy.clone(),
+    })?
+    let changes = unexported(version.semantic_model, version.presentation)
+    for notice in export_notices(built.notes, titles, version.presentation, version.render_plan) { changes.push(notice.clone()) }
+    if data == PbipData.Migration {
+        return BuiltProject { files: std.mem.take(mut built.files), changes: [without_member(change, "params") for change in changes] }
+    }
+    BuiltProject { files: std.mem.take(mut built.files), changes }
+}
+
+priv fn download_problem(problem: dv.service_core.ServiceError) -> dv.service_core.ServiceError {
+    if !is_migration_input(problem.code) { return problem.clone() }
+    let cause = if problem.code == "MIGRATION_INPUT_UNSUPPORTED" { ": ${problem.message}" } else { "" }
+    export_refused("UNSUPPORTED", "The dashboard uses a calculation or feature that cannot be exported to Power BI${cause}.")
+}
+
+pub fn export_version(version: ExportedVersion, diagnostics: Vec<std.json.Value>, include_data: bool) -> ExportedProject
+    needs { PbipProjectBuilder } fails { dv.service_core.ServiceError } {
+    let data = if include_data { PbipData.Download } else { PbipData.Summary }
+    let built = build_version(version, "unknown", "", described_titles(version.semantic_model), data) catch {
+        problem => fail download_problem(problem)
+    }
+    let notices: Vec<std.json.Value> = []
+    for change in built.changes {
+        let notice = Members.new()
+        notice.push("code", json_text("POWER_BI_EXPORT_NOTE"))
+        notice.push("message", json_text(text_of(change, "message")))
+        notice.push("params", member(change, "params"))
+        notices.push(notice.finish())
+    }
+    let earlier: Vec<std.json.Value> = []
+    for diagnostic in diagnostics {
+        if text_of(diagnostic, "code") != "VISUAL_ROWS_LIMITED" { earlier.push(diagnostic.clone()) }
+    }
+    for notice in list_items(lasting(earlier)) { notices.push(notice.clone()) }
+    ExportedProject { files: std.mem.take(mut built.files), notices: json_list(move notices) }
+}

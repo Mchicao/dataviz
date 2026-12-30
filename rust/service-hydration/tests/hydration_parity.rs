@@ -3,18 +3,14 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use arrow_array::array::{
-    BooleanArray, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
-};
+use arrow_array::array::{BooleanArray, Float64Array, Int64Array, StringArray};
 use arrow_array::{Array, RecordBatch};
-use arrow_schema::DataType;
 use dataviz_service_core::external_source::{ColumnRef, Comparison, RowFilter, SourceLiteral};
 use dataviz_service_hydration::{
-    CancelToken, ColumnData, ConnectorLimits, LocalExcelConnector, MaterializeOptions, NodeKind,
-    PackagedErrorKind, SOURCE_AST_SCHEMA_VERSION, SourceAst, SourceNode, TableauPackage,
-    TypedTable, export_excel_table, federate_tables, generate_csv_m_expression, hyper_relation_sql,
-    hyper_type_to_m, load_excel_sheets, logical_aliases, materialize_tableau_datasets,
-    parse_hyper_bindings, parse_hyper_lookup_keys, select_member,
+    ColumnData, MaterializeOptions, NodeKind, PackagedErrorKind, SOURCE_AST_SCHEMA_VERSION,
+    SourceAst, SourceNode, TableauPackage, TypedTable, federate_tables, hyper_relation_sql,
+    load_excel_sheets, logical_aliases, materialize_tableau_datasets, parse_hyper_bindings,
+    select_member,
 };
 use hyperdb_api::TableName;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -597,19 +593,22 @@ fn packaged_rows_outside_a_data_source_filter_are_not_kept() {
         })
         .collect();
     assert_eq!(ids, [1, 3]);
+    std::fs::write(&ds.parquet_path, b"prior").unwrap();
+    options.max_cells = Some(3);
+    assert!(materialize_tableau_datasets(&ast, &pkg, &options).is_err());
+    assert_eq!(std::fs::read(&ds.parquet_path).unwrap(), b"prior");
+    options.row_filters.clear();
+    options.skip_oversized = true;
+    assert!(
+        materialize_tableau_datasets(&ast, &pkg, &options)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(std::fs::read(&ds.parquet_path).unwrap(), b"prior");
 }
 
 #[test]
-fn hyper_helpers_and_m_expression_match_python() {
-    assert_eq!(hyper_type_to_m("TIMESTAMP"), "type datetime");
-    assert_eq!(hyper_type_to_m("DATE"), "type date");
-    assert_eq!(hyper_type_to_m("BOOLEAN"), "type logical");
-    assert_eq!(hyper_type_to_m("BIGINT"), "Int64.Type");
-    assert_eq!(hyper_type_to_m("NUMERIC(18, 2)"), "type number");
-    assert_eq!(hyper_type_to_m("TEXT"), "type text");
-    assert_eq!(hyper_type_to_m("INTERVAL"), "type text");
-    assert_eq!(hyper_type_to_m("TIME"), "type text");
-
+fn hyper_bindings_and_relations_match_python() {
     let raw_bindings = BTreeMap::from([("col".to_owned(), "[Tab]]le].[Col]]Name]".to_owned())]);
     let parsed = parse_hyper_bindings(&raw_bindings).expect("bindings");
     assert_eq!(parsed["col"], ("Tab]le".to_owned(), "Col]Name".to_owned()));
@@ -620,50 +619,6 @@ fn hyper_helpers_and_m_expression_match_python() {
             .message
             .contains("mapping is absent or ambiguous")
     );
-
-    let graph = json!({
-        "tag": "object-graph",
-        "children": [{
-            "tag": "relationships",
-            "children": [{
-                "tag": "relationship",
-                "children": [
-                    {
-                        "tag": "expression",
-                        "attrib": {"op": "="},
-                        "children": [
-                            {"tag": "expression", "attrib": {"op": "[Invoice]"}},
-                            {"tag": "expression", "attrib": {"op": "[Ref]"}}
-                        ]
-                    },
-                    {"tag": "first-end-point", "attrib": {"object-id": "Lines_A"}},
-                    {"tag": "second-end-point", "attrib": {"object-id": "Flags_B"}}
-                ]
-            }]
-        }]
-    });
-    let rel_bindings = BTreeMap::from([
-        (
-            "Invoice".to_owned(),
-            ("Lines_A".to_owned(), "id".to_owned()),
-        ),
-        ("Ref".to_owned(), ("Flags_B".to_owned(), "id".to_owned())),
-    ]);
-    let lookups = parse_hyper_lookup_keys(&graph, "Lines_A", &rel_bindings);
-    assert_eq!(
-        lookups,
-        BTreeMap::from([(
-            "Flags_B".to_owned(),
-            ("Invoice".to_owned(), "Ref".to_owned())
-        )])
-    );
-
-    let unbound = BTreeMap::from([(
-        "Invoice".to_owned(),
-        ("Lines_A".to_owned(), "id".to_owned()),
-    )]);
-    assert!(parse_hyper_lookup_keys(&graph, "Lines_A", &unbound).is_empty());
-    assert!(parse_hyper_lookup_keys(&graph, "Third", &rel_bindings).is_empty());
 
     let mut tables = BTreeMap::new();
     tables.insert(
@@ -699,33 +654,10 @@ fn hyper_helpers_and_m_expression_match_python() {
         sql,
         "(\"Extract\".\"Orders\" AS \"t0\" LEFT JOIN \"Extract\".\"Returns\" AS \"t1\" ON \"t0\".\"Order ID\" = \"t1\".\"Order ID\")"
     );
-
-    let temp = TempDir::new().expect("temp dir");
-    let csv_path = temp.path().join("data \"quoted\".csv");
-    let expr = generate_csv_m_expression(
-        &csv_path,
-        Some(&BTreeMap::from([
-            ("Order Date".to_owned(), "type date".to_owned()),
-            ("Sales".to_owned(), "type number".to_owned()),
-        ])),
-        Some(&BTreeMap::from([(
-            "Order Date Year".to_owned(),
-            "Order Date".to_owned(),
-        )])),
-        Some(&BTreeMap::from([(
-            "Order Date Month".to_owned(),
-            "Order Date".to_owned(),
-        )])),
-    );
-    assert!(expr.contains("Csv.Document(File.Contents("));
-    assert!(expr.contains("data \"\"quoted\"\".csv"));
-    assert!(expr.contains("Table.TransformColumnTypes(PromotedHeaders, {{\"Order Date\", type date}, {\"Sales\", type number}}, \"en-US\")"));
-    assert!(expr.contains("DerivedYear1 = Table.AddColumn(TypedColumns, \"Order Date Year\", each Date.Year([#\"Order Date\"]), Int64.Type)"));
-    assert!(expr.contains("DerivedMonth1 = Table.AddColumn(DerivedYear1, \"Order Date Month\", each Date.StartOfMonth(Date.From([#\"Order Date\"])), type date)"));
 }
 
 #[test]
-fn excel_connector_export_and_federation_match_python() {
+fn excel_sheets_and_federation_match_python() {
     let temp = TempDir::new().expect("temp dir");
     let people_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Ignore</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"n\"><v>1</v></c></row></sheetData></worksheet>";
     let orders_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Order ID</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>Sales</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>Active</t></is></c><c r=\"D1\" t=\"inlineStr\"><is><t>Order Date</t></is></c><c r=\"E1\" t=\"inlineStr\"><is><t>Note</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"n\"><v>1</v></c><c r=\"B2\" t=\"n\"><v>10.5</v></c><c r=\"C2\" t=\"b\"><v>1</v></c><c r=\"D2\" s=\"1\" t=\"n\"><v>46082</v></c><c r=\"E2\" t=\"inlineStr\"><is><t>alpha</t></is></c></row><row r=\"3\"><c r=\"A3\" t=\"n\"><v>2</v></c><c r=\"B3\" t=\"n\"><v>20</v></c><c r=\"C3\" t=\"b\"><v>0</v></c><c r=\"D3\" s=\"1\" t=\"n\"><v>46083</v></c></row></sheetData></worksheet>";
@@ -735,107 +667,38 @@ fn excel_connector_export_and_federation_match_python() {
         &[("People", people_xml), ("Orders", orders_xml)],
     );
 
-    let exported = export_excel_table(&xlsx_path, &temp.path().join("Orders.csv"), Some("Orders$"))
-        .expect("export excel");
-    let csv_text = std::fs::read_to_string(&exported.path).expect("read exported csv");
+    let sheets =
+        load_excel_sheets("Book", &xlsx_path, &["Orders".to_owned()], 2).expect("load sheets");
+    let orders = &sheets["Orders"];
     assert_eq!(
-        csv_text,
-        "Order ID,Sales,Active,Order Date,Note\n1,10.5,True,2026-03-01,alpha\n2,20.0,False,2026-03-02,\n"
+        orders.columns,
+        ["Order ID", "Sales", "Active", "Order Date", "Note"]
     );
+    assert_eq!(whole(&orders.data[0]), [Some(1), Some(2)]);
+    let ColumnData::Float64(amounts) = &orders.data[1] else {
+        panic!("expected float column");
+    };
+    assert_eq!(amounts, &[Some(10.5), Some(20.0)]);
+    let ColumnData::Bool(active) = &orders.data[2] else {
+        panic!("expected bool column");
+    };
+    assert_eq!(active, &[Some(true), Some(false)]);
+    let ColumnData::TimestampMicros(dates) = &orders.data[3] else {
+        panic!("expected timestamp column");
+    };
     assert_eq!(
-        exported.column_types,
-        BTreeMap::from([
-            ("Order ID".to_owned(), "Int64.Type".to_owned()),
-            ("Sales".to_owned(), "type number".to_owned()),
-            ("Active".to_owned(), "type logical".to_owned()),
-            ("Order Date".to_owned(), "type datetime".to_owned()),
-            ("Note".to_owned(), "type text".to_owned()),
-        ])
+        dates,
+        &[Some(1_772_323_200_000_000), Some(1_772_409_600_000_000)]
     );
-
-    let connector = LocalExcelConnector::new(
-        temp.path(),
-        "book.xlsx",
-        Some("Orders".to_owned()),
-        None,
-        None,
-    )
-    .expect("connector");
-    let info = connector.sheet_info().expect("sheet_info");
-    assert_eq!(info.sheet_name, "Orders");
-    assert_eq!(
-        info.columns,
-        vec!["Order ID", "Sales", "Active", "Order Date", "Note"]
-    );
-    let mat = connector
-        .materialize(None, None, None)
-        .expect("materialize");
-    assert_eq!(mat.rows_emitted, 2);
-    assert_eq!(mat.stopped_reason, "complete");
-    assert_eq!(mat.schema.field(0).data_type(), &DataType::Int64);
-    assert_eq!(mat.schema.field(1).data_type(), &DataType::Float64);
-    assert_eq!(mat.schema.field(2).data_type(), &DataType::Boolean);
-    assert!(matches!(
-        mat.schema.field(3).data_type(),
-        DataType::Timestamp(_, None)
-    ));
-    let dates = mat.batches[0]
-        .column(3)
-        .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()
-        .expect("dates");
-    assert_eq!(
-        chrono::DateTime::from_timestamp_micros(dates.value(0))
-            .unwrap()
-            .format("%Y-%m-%d")
-            .to_string(),
-        "2026-03-01"
-    );
-
-    let row_limited = connector
-        .materialize(
-            None,
-            Some(&ConnectorLimits {
-                max_rows: Some(1),
-                max_seconds: None,
-                batch_size: 10,
-            }),
-            None,
-        )
-        .expect("row limit");
-    assert_eq!(row_limited.rows_emitted, 1);
-    assert_eq!(row_limited.stopped_reason, "row_limit");
-
-    let cancel = CancelToken::new();
-    cancel.cancel();
-    let cancelled = connector
-        .materialize(None, None, Some(&cancel))
-        .expect("cancelled");
-    assert_eq!(cancelled.rows_emitted, 0);
-    assert_eq!(cancelled.stopped_reason, "cancelled");
+    assert_eq!(texts(&orders.data[4]), [Some("alpha"), None]);
 
     let formula_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>name</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>computed</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>a</t></is></c><c r=\"B2\"><f>1+1</f></c></row><row r=\"3\"><c r=\"A3\" t=\"inlineStr\"><is><t>b</t></is></c><c r=\"B3\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c></row></sheetData></worksheet>";
     let formula_path = temp.path().join("formula.xlsx");
     write_minimal_xlsx(&formula_path, &[("Data", formula_xml)]);
-    let formula_conn =
-        LocalExcelConnector::new(temp.path(), "formula.xlsx", None, None, None).expect("formula");
-    let formula_mat = formula_conn
-        .materialize(None, None, None)
-        .expect("formula mat");
-    let computed = formula_mat.batches[0]
-        .column(1)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("computed");
-    assert!(computed.is_null(0));
-    assert_eq!(computed.value(1), "#DIV/0!");
-
-    std::fs::write(temp.path().join("legacy.xls"), b"fake").unwrap();
-    std::fs::write(temp.path().join("macro.xlsm"), b"fake").unwrap();
-    assert!(LocalExcelConnector::new(temp.path(), "../outside.xlsx", None, None, None).is_err());
-    assert!(LocalExcelConnector::new(temp.path(), "legacy.xls", None, None, None).is_err());
-    assert!(LocalExcelConnector::new(temp.path(), "macro.xlsm", None, None, None).is_err());
-    assert!(LocalExcelConnector::new(temp.path(), "book.xlsx", None, Some(10), None).is_err());
+    let formulas = load_excel_sheets("Formula", &formula_path, &["Data".to_owned()], 2)
+        .expect("formula sheet");
+    assert_eq!(texts(&formulas["Data"].data[0]), [Some("a"), Some("b")]);
+    assert!(matches!(formulas["Data"].data[1], ColumnData::Null(2)));
 
     let ast_json = make_ast(vec![make_ds(
         "excel_ds",
@@ -873,4 +736,38 @@ fn excel_connector_export_and_federation_match_python() {
         .downcast_ref::<StringArray>()
         .expect("notes");
     assert_eq!((notes.value(0), notes.is_null(1)), ("alpha", true));
+}
+
+#[test]
+fn subsecond_excel_timestamps_are_preserved_in_mixed_columns() {
+    let temp = TempDir::new().expect("temp dir");
+    let times_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Pure</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>Mixed</t></is></c></row><row r=\"2\"><c r=\"A2\" s=\"1\" t=\"n\"><v>46082.000005787037</v></c><c r=\"B2\" s=\"1\" t=\"n\"><v>46082.524265046296</v></c></row><row r=\"3\"><c r=\"A3\" s=\"1\" t=\"n\"><v>46082.524265046296</v></c><c r=\"B3\" s=\"1\" t=\"n\"><v>46082.25</v></c></row><row r=\"4\"><c r=\"A4\" s=\"1\" t=\"n\"><v>46082.25</v></c><c r=\"B4\" t=\"inlineStr\"><is><t>N/A</t></is></c></row></sheetData></worksheet>";
+    let xlsx_path = temp.path().join("times.xlsx");
+    write_minimal_xlsx(&xlsx_path, &[("Times", times_xml)]);
+
+    let sheets =
+        load_excel_sheets("Times", &xlsx_path, &["Times".to_owned()], 100).expect("load sheets");
+    let table = &sheets["Times"];
+    let ColumnData::TimestampMicros(pure) = &table.data[0] else {
+        panic!("expected timestamp column");
+    };
+    assert_eq!(
+        pure,
+        &[
+            Some(1_772_323_200_500_000),
+            Some(1_772_368_496_500_000),
+            Some(1_772_344_800_000_000),
+        ]
+    );
+    let ColumnData::Utf8(mixed) = &table.data[1] else {
+        panic!("expected utf8 mixed column");
+    };
+    assert_eq!(
+        mixed,
+        &[
+            Some("2026-03-01 12:34:56.500".to_owned()),
+            Some("2026-03-01 06:00:00".to_owned()),
+            Some("N/A".to_owned()),
+        ]
+    );
 }

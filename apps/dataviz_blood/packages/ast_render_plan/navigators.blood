@@ -86,18 +86,49 @@ priv fn read_navigator(c: Compiler, dashboard: Dashboard, raw: Py, normalized: O
     .Some(finish(move out))
 }
 
-priv fn navigators(c: Compiler, mut work: u64) -> std.json.Value fails { Fail } {
-    let out: Vec<std.json.Value> = []
-    let seen = std.BTreeSet.new<(str, str)>()
+priv struct Navigators {
+    contracts: Vec<std.json.Value>
+    lost: std.BTreeSet<str>
+}
+
+priv fn navigators(c: Compiler, mut work: u64) -> Navigators fails { Fail } {
+    let out = Navigators { contracts: [], lost: std.BTreeSet.new<str>() }
+    let seen = std.BTreeSet.new<(str, str, str)>()
     for dashboard in c.pages {
         let normalized = normalized_layout(dashboard)?
-        for raw in items_at(dashboard.attrs, "hierarchy_navigators") {
+        let entries = items_at(dashboard.attrs, "hierarchy_navigators")
+        for index in 0..entries.len() {
             spend(mut work, 1)?
-            if !is_map(raw) { continue }
-            let instance_id = text_or(raw, "instance_id")?
-            if !is_map(attr_or_map(raw, "config")) || !seen.insert((dashboard.name.clone(), instance_id.clone())) { continue }
-            if read_navigator(c, dashboard, raw, normalized, instance_id)? is .Some(contract) { out.push(contract.clone()) }
+            let raw = entries[index].clone()
+            let instance_id = navigator_id(raw, "instance_id")
+            let key = instance_id.clone()
+            let zone = ""
+            if instance_id.is_empty() {
+                instance_id = "${dashboard.name}::navigator_$index"
+                key = encode(attr(raw, "config")).encode()
+                let geometry = attr(raw, "geometry")
+                zone = zone_id(geometry)
+                if zone.is_empty() { zone = encode(geometry).encode() }
+            }
+            if !seen.insert((dashboard.name.clone(), key, zone)) { continue }
+            let found = read_navigator(c, dashboard, raw, normalized, instance_id) catch { Fail { .. } => .None }
+            if found is .Some(contract) { out.contracts.push(contract.clone()) } else { out.lost.insert(dashboard.source.clone()) }
         }
     }
-    list_json(out)
+    out
+}
+
+priv fn navigator_id(attrs: Py, key: str) -> str {
+    let value = attr(attrs, key)
+    if truthy(value) { maybe_text(value) ?? "" } else { "" }
+}
+
+priv fn zone_id(attrs: Py) -> str { navigator_id(attrs, "id") }
+
+priv fn loses_an_extension(dashboard: Dashboard) -> bool fails { Fail } {
+    let known = [zone_id(attr(item, "geometry")) for item in items_at(dashboard.attrs, "hierarchy_navigators")]
+    for zone in dashboard.zones {
+        if zone_kind(zone)? == "dashboard-object" && !is_map_at(zone.attrs, "button") && !holds_text(known, zone_id(zone.attrs)) { return true }
+    }
+    false
 }

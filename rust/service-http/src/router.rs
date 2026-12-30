@@ -37,6 +37,8 @@ pub enum Endpoint {
     State,
     History,
     Detail,
+    PowerBi,
+    PowerBiFile,
     Draft,
     Rollback,
     Publish,
@@ -125,6 +127,16 @@ pub const ROUTES: &[(&str, &str, Endpoint)] = &[
         "/api/projects/{project_id}/authoring/versions/{version_id}",
         "GET",
         Detail,
+    ),
+    (
+        "/api/projects/{project_id}/versions/{version_id}/power-bi",
+        "GET",
+        PowerBi,
+    ),
+    (
+        "/api/projects/{project_id}/versions/{version_id}/power-bi/file",
+        "GET",
+        PowerBiFile,
     ),
     ("/api/projects/{project_id}/authoring/drafts", "POST", Draft),
     (
@@ -443,6 +455,7 @@ pub struct AppState {
     pub(crate) hosts: Vec<String>,
     pub(crate) preparation_slots: Semaphore,
     pub(crate) external_slots: Semaphore,
+    pub(crate) export_slot: Arc<Semaphore>,
     pub(crate) upload_slots: TenantSlots,
     pub(crate) csv_slots: TenantSlots,
     pub(crate) motion_slots: Semaphore,
@@ -513,6 +526,7 @@ impl AppState {
             uploads: None,
             preparation_slots: Semaphore::new(PREPARATIONS_AT_ONCE),
             external_slots: Semaphore::new(2),
+            export_slot: Arc::new(Semaphore::new(1)),
             upload_slots: TenantSlots::uploads(),
             csv_slots: TenantSlots::csv_imports(),
             motion_slots: Semaphore::new(2),
@@ -620,6 +634,14 @@ impl Context {
         if project.tenant_id != self.p.tenant_id || project.id != self.project() {
             return Err(denied());
         }
+        let published = if permissions.contains(&Permission::Consume) {
+            self.app
+                .store
+                .published_version_id(&self.p.tenant_id, self.project())
+                .await?
+        } else {
+            None
+        };
         let write = self.scope(&[Scope::Write]).is_ok();
         let mut permissions = permissions
             .into_iter()
@@ -627,14 +649,17 @@ impl Context {
             .map(Permission::as_str)
             .collect::<Vec<_>>();
         permissions.sort_unstable();
-        ok(json!({
+        let mut access = json!({
             "schema_version": "1.0",
             "project_id": project.id,
             "project_name": project.name,
             "principal": {"id": self.p.id, "tenant_id": self.p.tenant_id, "organization_id": self.p.tenant_id},
             "permissions": permissions
-        }))
-        .await
+        });
+        if let Some(version) = published {
+            access["published_version_id"] = json!(version);
+        }
+        ok(access).await
     }
     async fn handle(&self, body: Body) -> ServiceResult<Response> {
         if !matches!(self.endpoint, Batch | Advanced | History | Detail) {
@@ -654,6 +679,7 @@ impl Context {
             UploadLinks => self.create_link(body).await,
             UploadLinkStatus => self.link_status().await,
             SubmitJob | Job | CancelJob => self.jobs(body).await,
+            PowerBi | PowerBiFile => self.power_bi().await,
             Analysis | Snapshot | Replay | AgentAnalysis | KnowledgeSearch | PrivateDocument
             | RevokeSource | Document | Assets | Asset | Metric => self.insight(body).await,
             Bookmarks | Bookmark | Share => self.bookmark(body).await,

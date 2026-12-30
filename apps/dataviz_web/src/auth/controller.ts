@@ -445,13 +445,3 @@ export function createAuthController(config: AuthConfig, options: AuthController
     },
   };
 }
-
-export type WorkspaceIdentity =
-  | ({ readonly kind: 'oidc'; readonly sessionEpoch: number } & ProviderIdentity)
-  | { readonly kind: 'local-demo'; readonly sessionEpoch: number };
-
-export function workspaceIdentity(snapshot: AuthSnapshot): WorkspaceIdentity | null {
-  if (snapshot.status === 'authenticated') {return { kind: 'oidc', sessionEpoch: snapshot.epoch, ...snapshot.identity };}
-  if (snapshot.status === 'local-demo') {return { kind: 'local-demo', sessionEpoch: snapshot.epoch };}
-  return null;
-}

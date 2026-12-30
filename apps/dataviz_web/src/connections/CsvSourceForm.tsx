@@ -1,12 +1,14 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { RemoteDurableVersion } from '../authoring/types';
 import type { ConnectionsApi, ConnectionState, CsvColumn, CsvPreview } from './api';
+import { isTabularConflict } from './api';
 import { connectionCopy } from './copy';
 import type { ConnectionsLocale } from './copy';
 
-export function CsvSourceForm({ api, state, canImport, locale, onImported }: {
+export function CsvSourceForm({ api, state, canImport, locale, onImported, onBaseReloaded }: {
   api: ConnectionsApi; state: ConnectionState; canImport: boolean; locale: ConnectionsLocale;
   onImported: (version: RemoteDurableVersion) => void | Promise<void>;
+  onBaseReloaded: (state: ConnectionState, message: string) => void;
 }) {
   const copy = connectionCopy(locale);
   const id = useId();
@@ -41,7 +43,13 @@ export function CsvSourceForm({ api, state, canImport, locale, onImported }: {
         catch { if (!pending.signal.aborted) { setError(copy.reloadFailed); } }
       }
     } catch (error_) {
-      if (!pending.signal.aborted) { setError(error_ instanceof Error ? error_.message : copy.importFailed); }
+      if (!pending.signal.aborted && isTabularConflict(error_)) {
+        setKey(crypto.randomUUID());
+        try {
+          const canonical = await api.discover(pending.signal);
+          if (!pending.signal.aborted) { onBaseReloaded(canonical, error_.message); }
+        } catch { if (!pending.signal.aborted) { setError(copy.tabularReloadFailed); } }
+      } else if (!pending.signal.aborted) { setError(error_ instanceof Error ? error_.message : copy.importFailed); }
     }
     if (!pending.signal.aborted) { setBusy(false); }
   }

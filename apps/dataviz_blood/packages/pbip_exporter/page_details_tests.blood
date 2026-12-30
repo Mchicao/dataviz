@@ -1,0 +1,253 @@
+namespace dv.pbip_exporter
+
+priv const DETAIL_MODEL: str = r#"{"schema_version":"2.0.0","name":"m","entities":[{"name":"Sales","fields":[{"name":"Region","data_type":"string"},{"name":"Amount","data_type":"decimal"},{"name":"Day","data_type":"date"}]},{"name":"People","fields":[{"name":"Region","data_type":"string"},{"name":"Lead","data_type":"string"}]}],"relationships":[{"name":"both","from_entity":"Sales","from_fields":["Region","Amount"],"to_entity":"People","to_fields":["Region","Lead"]}],"metrics":[{"name":"Total","entity":"Sales","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Amount","entity":"Sales"}]}}]}"#
+priv const DETAIL_DATA: str = r#"{"Sales":{"name":"Sales","columns":["Region","Amount","Day"],"rows":[["East",1.5,"2024-01-02"]]},"People":{"name":"People","columns":["Region","Lead"],"rows":[["East","Ana"]]}}"#
+
+priv fn detail_project(visuals: str, properties: str, interaction: str) -> std.json.Value {
+    let pages = "{\"page_id\":\"home\",\"name\":\"Home\",\"visuals\":[$visuals],\"properties\":$properties},{\"page_id\":\"detail\",\"name\":\"Detail\"}"
+    let home = "{\"page_id\":\"home\"$interaction}"
+    let extra = ",\"presentation\":{\"schema_version\":\"1.0.0\",\"pages\":[$pages]},\"interaction\":{\"schema_version\":\"1.1.0\",\"pages\":[$home]}"
+    any_value(project_output(DETAIL_MODEL, DETAIL_DATA, extra), "project")
+}
+
+priv fn detail_file(project: std.json.Value, path: str) -> std.json.Value {
+    for file in values(project, "files") {
+        if text(file, "relative_path", "") != "m.Report/definition/$path" { continue }
+        let reader = Reader {}
+        return reader.any(text(file, "content", "")) catch { Fault { .. } => .Null }
+    }
+    .Null
+}
+
+priv fn detail_visual(project: std.json.Value, id: str) -> std.json.Value {
+    detail_file(project, "pages/${page_hash("Home")}/visuals/${visual_hash("Home", id)}/visual.json")
+}
+
+priv fn detail_json(id: str, intent: str, x: i64, y: i64, tab_index: i64, extra: str) -> str {
+    "{\"visual_id\":\"$id\",\"intent\":\"$intent\",\"title\":\"$id\",\"geometry\":{\"x\":$x,\"y\":$y,\"width\":10,\"height\":10},\"accessibility\":{\"tab_index\":$tab_index,\"alt_text\":\"\"}$extra}"
+}
+
+priv fn at_path(value: std.json.Value, path: str) -> std.json.Value {
+    let found = value.clone()
+    for part in path.split("/") {
+        if part != "first" {
+            found = any_value(found, part)
+            continue
+        }
+        let .Some(item) = found.at_view(0) else { return .Null }
+        let next = item.to_owned()
+        found = next
+    }
+    found
+}
+
+priv fn literal_at(value: std.json.Value, path: str) -> str { text(at_path(value, "$path/expr/Literal"), "Value", "") }
+
+test "tab reaches visuals in the order of the viewer" {
+    let visuals: Vec<str> = [
+        detail_json("low", "text_box", 0, 90, 0, ""), detail_json("right", "text_box", 50, 10, 0, ""),
+        detail_json("skipped", "text_box", 0, 0, -1, ""), detail_json("second", "text_box", 0, 95, 2, ""),
+        detail_json("left", "text_box", 5, 10, 0, ""), detail_json("first", "text_box", 0, 99, 1, ""),
+    ]
+    let project = detail_project(std.text.join(visuals, ","), "{}", "")
+    let orders: Vec<i64> = []
+    for id in ["first", "second", "left", "right", "low", "skipped"] {
+        orders.push(whole(any_value(detail_visual(project, id), "position"), "tabOrder"))
+    }
+    assert orders == [4, 3, 2, 1, 0, -1]
+}
+
+test "buttons open the page they open in the viewer" {
+    let styled = r##","properties":{"display_style":{"text_color":"#FFFFFF","background_color":"#112233"}}"##
+    let go = std.text.replace(detail_json("go", "custom_visual", 0, 0, 0, styled), "\"alt_text\":\"\"", "\"alt_text\":\"Ana's page\"")
+    let visuals: Vec<str> = [
+        go, detail_json("actionButton", "custom_visual", 0, 0, 0, r#","properties":{"pbir_visual_type":"actionButton"}"#),
+        detail_json("shape", "shape", 0, 0, 0, ""), detail_json("toggle", "custom_visual", 0, 0, 0, ""),
+        detail_json("lost", "custom_visual", 0, 0, 0, ""), detail_json("clear", "custom_visual", 0, 0, 0, ""),
+        detail_json("apply", "shape", 0, 0, 0, ""), detail_json("twice", "custom_visual", 0, 0, 0, ""),
+    ]
+    let navigations = std.text.join([
+        r#"{"trigger_source_id":"go","kind":"page_nav","target_page_id":"detail","parameters":{}}"#,
+        r#"{"trigger_source_id":"actionButton","kind":"bookmark","target_page_id":"detail","parameters":{"label":"Detail"}}"#,
+        r#"{"trigger_source_id":"shape","kind":"back","target_page_id":null,"parameters":{}}"#,
+        r#"{"trigger_source_id":"toggle","kind":"bookmark","target_page_id":"home","parameters":{"show":["go"],"hide":[]}}"#,
+        r#"{"trigger_source_id":"lost","kind":"page_nav","target_page_id":"gone","parameters":{}}"#,
+        r#"{"trigger_source_id":"clear","kind":"clear_filters","target_page_id":null,"parameters":{}}"#,
+        r#"{"trigger_source_id":"apply","kind":"apply_filters","target_page_id":null,"parameters":{}}"#,
+        r#"{"trigger_source_id":"twice","kind":"clear_filters","target_page_id":null,"parameters":{}}"#,
+        r#"{"trigger_source_id":"twice","kind":"apply_filters","target_page_id":null,"parameters":{}}"#,
+    ], ",")
+    let project = detail_project(std.text.join(visuals, ","), "{}", ",\"navigations\":[$navigations],\"selections\":[{}],\"tooltips\":[{}]")
+    let link = "visual/visualContainerObjects/visualLink/first/properties"
+    for id in ["go", "actionButton"] {
+        let shown = detail_visual(project, id)
+        assert text(any_value(shown, "visual"), "visualType", "") == "actionButton"
+        assert literal_at(shown, "$link/show") == "true"
+        assert literal_at(shown, "$link/type") == "'PageNavigation'"
+        assert literal_at(shown, "$link/navigationSection") == "'${page_hash("Detail")}'"
+        let labels = values(at_path(shown, "visual/objects"), "text")
+        if id == "go" {
+            assert literal_at(labels[1], "properties/text") == "'go'"
+            assert literal_at(labels[1], "properties/fontColor/solid/color") == "'#FFFFFF'"
+            assert at_path(shown, "visual/visualContainerObjects/background/first/properties/color").is_object()
+            assert literal_at(shown, "visual/visualContainerObjects/general/first/properties/altText") == "'Ana''s page'"
+        } else {
+            assert labels.is_empty()
+        }
+    }
+    let shape = detail_visual(project, "shape")
+    assert text(any_value(shape, "visual"), "visualType", "") == "shape"
+    assert literal_at(shape, "$link/type") == "'Back'"
+    assert text(any_value(detail_visual(project, "toggle"), "visual"), "visualType", "") == "actionButton"
+    assert literal_at(detail_visual(project, "toggle"), "$link/type") == "'Bookmark'"
+    assert text(any_value(detail_visual(project, "lost"), "visual"), "visualType", "") == "textbox"
+    for (id, native, action) in [("clear", "actionButton", "'ClearAllSlicers'"), ("apply", "shape", "'ApplyAllSlicers'")] {
+        let button = detail_visual(project, id)
+        assert text(any_value(button, "visual"), "visualType", "") == native
+        assert literal_at(button, "$link/show") == "true" && literal_at(button, "$link/type") == action
+    }
+    assert told_by(project, "interaction_slicer_button") == ["home", "home"]
+    assert told_by(project, "interaction_bookmark").is_empty()
+    for category in ["interaction_navigation", "interaction_selection", "interaction_tooltip"] {
+        assert told_by(project, category) == ["home"]
+    }
+    assert told_by(project, "visual") == ["lost", "twice"]
+    assert told_by(project, "relationship") == ["Sales - People"]
+}
+
+test "pages keep their background picture" {
+    let digest = std.text.repeat("ab", 32)
+    let project = detail_project("", "{\"background_color\":\"#112233\",\"image\":{\"sha256\":\"$digest\",\"content_type\":\"image/png\",\"fit\":\"contain\",\"opacity\":0.25}}", "")
+    let page = detail_file(project, "pages/${page_hash("Home")}/page.json")
+    let background = at_path(page, "objects/background/first/properties")
+    assert literal_at(background, "transparency") == "75D"
+    assert literal_at(background, "color/solid/color") == "'#112233'"
+    assert literal_at(background, "image/image/name") == "'$digest.png'"
+    assert literal_at(background, "image/image/scaling") == "'Fit'"
+    assert text(at_path(background, "image/image/url/expr/ResourcePackageItem"), "ItemName", "") == "$digest.png"
+    assert text(at_path(detail_file(project, "report.json"), "resourcePackages/first/items/first"), "name", "") == "$digest.png"
+    assert any_value(detail_file(project, "pages/${page_hash("Detail")}/page.json"), "objects").is_null()
+}
+
+priv fn condition_json(id: str, target: str, operator: str, chosen: str) -> str {
+    let is_slicer = if id.contains("::") { "true" } else { "false" }
+    "{\"filter_id\":\"$id\",\"target_field\":\"$target\",\"operator\":\"$operator\",\"values\":[$chosen],\"scope\":\"visual\",\"target_visual_ids\":[\"chart\"],\"is_interactive_slicer\":$is_slicer}"
+}
+
+test "a measure filter writes its values as comparisons" {
+    let chart = detail_json("chart", "bar", 0, 0, 0, r#","bindings":[{"binding_id":"t","field_name":"Total","role":"x_axis"}]"#)
+    let filters = std.text.join([
+        condition_json("one", "measure:Sales.Total", "in", "1"),
+        condition_json("two", "measure:Sales.Total", "not_in", "1,2"),
+        condition_json("many", "measure:Sales.Total", "in", "1,2,3"),
+    ], ",")
+    let project = detail_project(chart, "{}", ",\"filters\":[$filters]")
+    let written = values(at_path(detail_visual(project, "chart"), "filterConfig"), "filters")
+    assert [text(filter, "type", "") for filter in written] == ["Advanced", "Advanced"]
+    let right = "Comparison/Right/Literal"
+    assert text(at_path(written[0], "filter/Where/first/Condition/$right"), "Value", "") == "1L"
+    let either = at_path(written[1], "filter/Where/first/Condition/Not/Expression/Or")
+    assert text(at_path(either, "Left/$right"), "Value", "") == "1L"
+    assert text(at_path(either, "Right/$right"), "Value", "") == "2L"
+}
+
+test "filters on dates write their values as moments" {
+    let filters = std.text.join([
+        condition_json("day", "Sales.Day", "in", "\"2024-01-02\",null"),
+        condition_json("since", "aggregate:max:Sales.Day", "gte", "\"2024-01-02 03:04:05\""),
+        condition_json("text", "Sales.Region", "eq", "\"2024-01-02\""),
+        condition_json("lost", "Sales.Day", "eq", "\"January\""),
+    ], ",")
+    let chart = detail_json("chart", "bar", 0, 0, 0, r#","bindings":[{"binding_id":"t","field_name":"Total","role":"x_axis"}]"#)
+    let project = detail_project(chart, "{}", ",\"filters\":[$filters]")
+    let written = values(at_path(detail_visual(project, "chart"), "filterConfig"), "filters")
+    assert written.len() == 3
+    let chosen = [compact_json(at_path(filter, "filter/Where/first/Condition")) for filter in written]
+    assert chosen[0].contains("[[{\"Literal\":{\"Value\":\"datetime'2024-01-02T00:00:00'\"}}],[{\"Literal\":{\"Value\":\"null\"}}]]")
+    assert chosen[1].contains("\"datetime'2024-01-02T03:04:05'\"")
+    assert chosen[2].contains("\"'2024-01-02'\"")
+}
+
+test "visuals keep filters on values and rankings" {
+    let chart = detail_json("chart", "bar", 0, 0, 0, r#","bindings":[{"binding_id":"r","field_name":"Sales.Region","role":"y_axis"},{"binding_id":"t","field_name":"Total","role":"x_axis"}]"#)
+    let filters = std.text.join([
+        condition_json("over", "measure:Sales.Total", "gt", "10"),
+        condition_json("same", "aggregate:avg:Sales.Amount", "eq", "2"),
+        condition_json("top", "Sales.Region", "top_n", "5,\"measure:Sales.Total\""),
+        condition_json("joined", "People.Lead", "top_n", "3,\"aggregate:sum:Sales.Amount\""),
+        condition_json("unknown", "Sales.Region", "top_n", "5,\"measure:Sales.Gone\""),
+    ], ",")
+    let project = detail_project(chart, "{}", ",\"filters\":[$filters]")
+    let written = values(at_path(detail_visual(project, "chart"), "filterConfig"), "filters")
+    assert [text(filter, "type", "") for filter in written] == ["Advanced", "Advanced", "TopN", "TopN"]
+    assert text(at_path(written[0], "field/Measure"), "Property", "") == "Total"
+    assert whole(at_path(written[1], "field/Aggregation"), "Function") == 1
+    let compared = at_path(written[1], "filter/Where/first/Condition/Comparison")
+    assert whole(compared, "ComparisonKind") == 0
+    assert text(at_path(compared, "Right/Literal"), "Value", "") == "2L"
+    let query = at_path(written[2], "filter/From/first/Expression/Subquery/Query")
+    let territory = r#"{"Expression":{"SourceRef":{"Source":"f"}},"Property":"Region"}"#
+    assert whole(query, "Top") == 5
+    assert compact_json(any_value(query, "From")) == r#"[{"Entity":"Sales","Name":"f","Type":0}]"#
+    assert compact_json(at_path(query, "Select/first/Column")) == territory
+    assert text(at_path(query, "Select/first"), "Name", "") == "field"
+    assert whole(at_path(query, "OrderBy/first"), "Direction") == 2
+    assert text(at_path(query, "OrderBy/first/Expression/Measure"), "Property", "") == "Total"
+    let chosen = at_path(written[2], "filter/Where/first/Condition/In")
+    assert compact_json(at_path(chosen, "Expressions/first/Column")) == territory
+    assert text(at_path(chosen, "Table/SourceRef"), "Source", "") == "subquery"
+    let joined = at_path(written[3], "filter/From/first/Expression/Subquery/Query")
+    assert text(values(joined, "From")[1], "Entity", "") == "Sales"
+    let ranked = at_path(joined, "OrderBy/first/Expression/Aggregation")
+    assert whole(ranked, "Function") == 0
+    assert text(at_path(ranked, "Expression/Column/Expression/SourceRef"), "Source", "") == "m"
+    assert told_by(project, "filter") == ["unknown"]
+}
+
+test "a slicer keeps a selection made of several conditions" {
+    let days = detail_json("days", "slicer", 0, 0, 0, r#","bindings":[{"binding_id":"d","field_name":"Sales.Day","role":"value"}]"#)
+    let filters = std.text.join([
+        condition_json("days::0", "Sales.Day", "gte", "\"2024-01-01\""), condition_json("days::1", "Sales.Day", "lte", "\"2024-01-31\""),
+    ], ",")
+    let project = detail_project("$days,${detail_json("chart", "text_box", 0, 0, 0, "")}", "{}", ",\"filters\":[$filters]")
+    let general = values(at_path(detail_visual(project, "days"), "visual/objects"), "general")
+    assert general.len() == 1
+    let clauses = values(at_path(general[0], "properties/filter/filter"), "Where")
+    assert [whole(at_path(clause, "Condition/Comparison"), "ComparisonKind") for clause in clauses] == [2, 4]
+    let edges = values(detail_file(project, "pages/${page_hash("Home")}/page.json"), "visualInteractions")
+    assert edges.len() == 1
+    assert text(edges[0], "source", "") == visual_hash("Home", "days")
+    assert text(edges[0], "target", "") == visual_hash("Home", "chart")
+    assert text(edges[0], "type", "") == "DataFilter"
+    assert told_by(project, "interaction_slicer").is_empty()
+}
+
+priv fn chart_json(id: str, intent: str, x: i64, look: str) -> str {
+    let bindings = r#"[{"binding_id":"x","field_name":"Region","role":"x_axis"},{"binding_id":"y","field_name":"Total","role":"y_axis"}]"#
+    detail_json(id, intent, x, 0, 0, ",\"properties\":$look,\"bindings\":$bindings")
+}
+
+priv fn label_colors(visual: std.json.Value) -> Vec<str> {
+    let objects = at_path(visual, "visual/objects")
+    [
+        literal_at(objects, "$object/first/properties/$name/solid/color")
+        for (object, name) in [("categoryAxis", "labelColor"), ("valueAxis", "titleColor"), ("legend", "labelColor")]
+    ]
+}
+
+test "axes and legends can be read on the color behind them" {
+    let dark = r##"{"background_color":"#3E566D"}"##
+    let panel = detail_json("panel", "shape", 90, 0, 0, r##","properties":{"shape":{"fill":"#102030"}}"##).replace("\"width\":10,", "\"width\":20,")
+    let visuals: Vec<str> = [
+        panel, chart_json("dark", "bar", 0, dark),
+        chart_json("chosen", "bar", 20, r##"{"background_color":"#3E566D","label_color":"#b4b4b4"}"##),
+        chart_json("light", "bar", 40, r##"{"background_color":"#F0F0F0"}"##), chart_json("plain", "bar", 60, "{}"),
+        chart_json("over", "bar", 95, r#"{"background_color":"transparent"}"#),
+        chart_json("open", "bar", 120, r#"{"background_color":"transparent"}"#), chart_json("slices", "pie", 140, dark),
+    ]
+    let project = detail_project(std.text.join(visuals, ","), "{}", "")
+    for (id, color) in [("dark", "'#F1F5F9'"), ("chosen", "'#B4B4B4'"), ("light", ""), ("plain", ""), ("over", "'#F1F5F9'"), ("open", "")] {
+        assert label_colors(detail_visual(project, id)) == [color.clone(), color.clone(), color.clone()]
+    }
+    assert label_colors(detail_visual(project, "slices")) == ["", "", "'#F1F5F9'"]
+}

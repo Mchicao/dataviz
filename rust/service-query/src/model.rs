@@ -2,12 +2,12 @@ use crate::errors::*;
 use chrono::NaiveDate;
 use dataviz_relative_date as rd;
 use dataviz_service_core::{ServiceError, ServiceResult};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, remote = "Self")]
 pub struct Expression {
     pub kind: String,
     pub value: Value,
@@ -17,6 +17,21 @@ pub struct Expression {
     pub op: String,
     pub distinct: bool,
     pub children: Vec<Expression>,
+}
+impl<'de> Deserialize<'de> for Expression {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut expression = Self::deserialize(deserializer)?;
+        if expression.kind == "agg" && expression.name == "count" && expression.distinct {
+            expression.name = "count_distinct".into();
+            expression.distinct = false;
+        }
+        Ok(expression)
+    }
+}
+impl Serialize for Expression {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
 }
 impl Default for Expression {
     fn default() -> Self {
@@ -39,6 +54,22 @@ impl Expression {
             name: name.into(),
             ..Default::default()
         }
+    }
+    pub(crate) fn check_distinct(&self) -> ServiceResult<()> {
+        if self.distinct
+            && self.kind == "agg"
+            && !matches!(self.name.as_str(), "count" | "count_distinct")
+        {
+            return Err(ServiceError::new(
+                format!(
+                    "Only 'count' accepts 'distinct'; '{}' cannot skip repeated values.",
+                    self.name
+                ),
+                422,
+                "UNSUPPORTED_QUERY",
+            ));
+        }
+        Ok(())
     }
     pub(crate) fn walk(&self, visit: &mut impl FnMut(&Self)) {
         visit(self);
@@ -104,10 +135,18 @@ pub(crate) fn same(left: &Expression, right: &Expression, owner: &str) -> bool {
             && left.name == right.name
             && owned(&left.entity, owner) == owned(&right.entity, owner))
 }
-const MAX_FACTS: usize = 8;
+fn reads_key(e: &Expression, key: &Expression, owner: &str) -> bool {
+    same(e, key, owner)
+        || (e.kind == "measure_ref" && key.kind == "measure_ref" && e.name == key.name)
+        || e.children.iter().any(|child| reads_key(child, key, owner))
+}
+pub(crate) const MAX_FACTS: usize = 8;
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QuerySpec {
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) force_correlated: bool,
     pub from_datasource: String,
     pub select: Vec<SelectItem>,
     pub filters: Vec<Predicate>,
@@ -169,9 +208,6 @@ pub struct Parameter {
 fn many_to_one() -> String {
     "many_to_one".into()
 }
-fn single() -> String {
-    "single".into()
-}
 fn yes() -> bool {
     true
 }
@@ -186,12 +222,27 @@ pub struct Relationship {
     pub to_fields: Vec<String>,
     #[serde(default = "many_to_one")]
     pub cardinality: String,
-    #[serde(default = "single")]
+    #[serde(default)]
     pub cross_filter: String,
     #[serde(default = "yes")]
     pub active: bool,
     #[serde(default = "exact")]
     pub join_key_mode: String,
+}
+impl Relationship {
+    fn has_one_key(&self) -> bool {
+        self.cardinality == "many_to_one"
+            && self.from_fields.len() == 1
+            && self.to_fields.len() == 1
+            && self.join_key_mode != "date_part"
+    }
+    pub(crate) fn direction(&self) -> &str {
+        match (self.cross_filter.as_str(), self.cardinality.as_str()) {
+            ("", "many_to_many") => "both",
+            ("", _) => "single",
+            (given, _) => given,
+        }
+    }
 }
 #[derive(Default, Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -206,6 +257,31 @@ impl SemanticModel {
     pub(crate) fn entity(&self, name: &str) -> Option<&Entity> {
         self.entities.iter().find(|e| e.name == name)
     }
+    fn bridges(&self, table: &str, two_way: bool) -> BTreeSet<&str> {
+        let links = |other: &str| {
+            self.relationships
+                .iter()
+                .filter(|edge| edge.active)
+                .map(|edge| [edge.from_entity.as_str(), edge.to_entity.as_str()])
+                .filter(|ends| ends.contains(&table) && ends.contains(&other))
+                .count()
+        };
+        self.relationships
+            .iter()
+            .filter(|edge| {
+                edge.active
+                    && edge.from_entity == table
+                    && edge.has_one_key()
+                    && (!two_way || edge.direction() == "both")
+                    && links(&edge.to_entity) == 1
+            })
+            .map(|edge| edge.to_entity.as_str())
+            .collect()
+    }
+    pub(crate) fn is_bridged(&self, fact: &str, entity: &str) -> bool {
+        let shared = self.bridges(entity, true);
+        self.bridges(fact, false).intersection(&shared).count() == 1
+    }
     pub(crate) fn field(&self, entity: &str, name: &str) -> Option<&Field> {
         self.entity(entity)?.fields.iter().find(|f| f.name == name)
     }
@@ -215,6 +291,9 @@ impl QuerySpec {
         if !self.omit_blank_rows || self.group_by.is_empty() {
             return Vec::new();
         }
+        self.measures()
+    }
+    pub(crate) fn measures(&self) -> Vec<usize> {
         let source = &self.from_datasource;
         self.select
             .iter()
@@ -293,6 +372,7 @@ impl QuerySpec {
             {
                 return Err(unsupported());
             }
+            e.check_distinct()?;
             pending.extend(e.children.iter().map(|c| (c, d + 1)))
         }
         Ok(())
@@ -314,7 +394,7 @@ impl QuerySpec {
             }
         }
     }
-    pub(crate) fn check_sort_names(&self) -> ServiceResult<()> {
+    pub(crate) fn check_sort_names(&self, model: &SemanticModel) -> ServiceResult<()> {
         for key in &self.sort_by {
             if !matches!(key.expression.kind.as_str(), "field_ref" | "measure_ref") {
                 continue;
@@ -337,10 +417,23 @@ impl QuerySpec {
                     "UNSUPPORTED_QUERY",
                 ));
             }
+            let entity = key.expression.entity.as_str();
+            if key.expression.kind == "field_ref"
+                && model.field(entity, name).is_some()
+                && !reads_key(first, &key.expression, &self.from_datasource)
+            {
+                return Err(ServiceError::new(
+                    format!(
+                        "The query sorts by '{entity}.{name}', but its value '{name}' comes from something else; select '{entity}.{name}' with its own alias to sort by it."
+                    ),
+                    422,
+                    "UNSUPPORTED_QUERY",
+                ));
+            }
         }
         Ok(())
     }
-    pub(crate) fn project_sort_keys(&mut self) -> usize {
+    pub(crate) fn project_sort_keys(&mut self, model: &SemanticModel) -> usize {
         self.sort_by_outputs();
         let visible = self.select.len();
         if self.group_by.is_empty() || visible == 0 {
@@ -349,10 +442,13 @@ impl QuerySpec {
         for (index, key) in self.sort_by.iter_mut().enumerate() {
             let hidden = match key.expression.kind.as_str() {
                 "lod" | "agg" => true,
-                "measure_ref" => self
-                    .select
-                    .iter()
-                    .all(|item| item.name() != key.expression.name),
+                "measure_ref" => {
+                    let metric = model.metrics.iter().any(|m| m.name == key.expression.name);
+                    self.select
+                        .iter()
+                        .filter(|item| item.name() == key.expression.name)
+                        .all(|item| metric && !reads_key(&item.expression, &key.expression, ""))
+                }
                 _ => false,
             };
             if hidden {
@@ -409,7 +505,10 @@ impl QuerySpec {
                 direction: dir.as_str().ok_or_else(bad)?,
                 count: count.as_i64().ok_or_else(bad)?,
                 unit: unit.as_str().ok_or_else(bad)?,
-                include_today: include.as_bool().ok_or_else(bad)?,
+                end: match include {
+                    Value::Bool(today) => rd::End::IncludeToday(*today),
+                    value => rd::End::LastPeriod(value.as_i64().ok_or_else(bad)?),
+                },
             })
         }
         let query = rd::Query {

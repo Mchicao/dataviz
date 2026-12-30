@@ -42,11 +42,6 @@ pub fn read_model_cache(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails
     std.sys.Fs.read_regular_bounded(path, MAX_DATA_MODEL_BYTES) catch { _ => fail invalid("invalid_path") }
 }
 
-pub fn check_archive_readable(path: str) -> bool needs { std.sys.Fs } fails { PbixModelError } {
-    let info = std.sys.Fs.stat(path) catch { _ => fail invalid("invalid_path") }
-    info.len > 0
-}
-
 priv fn schema_by_table(move entries: Vec<ColumnSchemaEntry>) -> std.BTreeMap<str, Vec<ColumnSchemaEntry>> {
     let out = std.BTreeMap.new<str, Vec<ColumnSchemaEntry>>()
     for entry in move entries {
@@ -108,50 +103,58 @@ priv fn build_decoders(table: str, specs: Vec<ColumnSpec>, parts: ModelParts, mu
     decoders
 }
 
-priv struct SegmentColumn {
+priv struct WindowColumn {
+    cursor: SegmentIdCursor
     whole_days: bool
-    values: Vec<ColumnValues>
+    values: Option<ColumnValues>
     failure: Option<PbixModelError>
 }
 
-priv fn decode_column(decoder: ColumnDecoder, spec: ColumnSpec, segment: u64, rows: u64, budget: DecodeBudget, mut column: SegmentColumn) needs { std.sys.Clock } fails { PbixModelError } {
-    let own = budget.clone()
-    let ids = decoder.decode_segment_ids(segment, mut own)?
-    if ids.len() != rows { fail invalid("row_count_mismatch") }
-    let start: u64 = 0
-    while start < rows {
-        budget.check_deadline()?
-        let end = std.num.min(rows, start + WORKER_CHUNK_ROWS)
-        column.values.push(materialize_column_slice(decoder, spec.kind, ids[start..end], spec.date_part, mut column.whole_days)?)
-        start = end
+priv fn open_segment_columns(decoders: Vec<ColumnDecoder>, specs: Vec<ColumnSpec>, segment: u64) -> Vec<WindowColumn> fails { PbixModelError } {
+    let columns = Vec.with_capacity<WindowColumn>(decoders.len())
+    for i in 0..decoders.len() {
+        columns.push(WindowColumn {
+            cursor: decoders[i].open_segment_ids(segment)?,
+            whole_days: specs[i].whole_days,
+            values: .None,
+            failure: .None,
+        })
     }
+    columns
 }
 
-priv fn segment_batches(decoders: Vec<ColumnDecoder>, mut specs: Vec<ColumnSpec>, segment: u64, rows: u64, budget: DecodeBudget) -> Vec<Vec<ColumnValues>>
-    needs { std.sys.Clock, std.tasks.Tasks } fails { PbixModelError } {
-    let columns = [SegmentColumn { whole_days: spec.whole_days, values: [], failure: .None } for spec in specs]
-    let tasks = if rows < PARALLEL_ROWS { 1u64 } else { MAX_COLUMN_TASKS }
+priv fn decode_window_column(
+    decoder: ColumnDecoder, spec: ColumnSpec, take: u64, budget: DecodeBudget, spent: std.sync.Atomic<u64>, mut column: WindowColumn,
+) needs { std.sys.Clock } fails { PbixModelError } {
+    budget.check_deadline()?
+    let scratch = std.u64.saturating_mul(take, ROW_ID_BYTES)
+    charge(spent, budget.memory_cap(), scratch)?
+    defer { let _ = spent.fetch_sub(scratch, .SeqCst) }
+    let ids = column.cursor.next_window(decoder, take)?
+    charge(spent, budget.memory_cap(), column_slice_bytes(decoder, spec.kind, ids.view_of())?)?
+    column.values = .Some(materialize_column_slice(decoder, spec.kind, ids.view_of(), spec.date_part, mut column.whole_days)?)
+}
+
+priv fn decode_window(
+    decoders: Vec<ColumnDecoder>, specs: Vec<ColumnSpec>, mut columns: Vec<WindowColumn>, take: u64, budget: DecodeBudget,
+) -> Vec<ColumnValues> needs { std.sys.Clock, std.tasks.Tasks } fails { PbixModelError } {
+    let tasks = if take < PARALLEL_ROWS { 1u64 } else { MAX_COLUMN_TASKS }
     let run = (columns.len() + tasks - 1) / tasks
+    let spent = std.sync.Atomic.new<u64>(budget.current_allocated())
     std.tasks.par_for_chunks_mut(mut columns.slice_mut(0, columns.len()), run, { first, mut part =>
         for i in 0..part.len {
             let at = first * run + i
-            let outcome = try decode_column(decoders[at], specs[at], segment, rows, budget, mut part[i])
+            let outcome = try decode_window_column(decoders[at], specs[at], take, budget, spent, mut part[i])
             part[i].failure = outcome.err()
         }
     })
-    let batches: Vec<Vec<ColumnValues>> = []
-    for _ in 0..(rows + WORKER_CHUNK_ROWS - 1) / WORKER_CHUNK_ROWS { batches.push([]) }
+    let batch = Vec.with_capacity<ColumnValues>(columns.len())
     for i in 0..columns.len() {
         if columns[i].failure is .Some(problem) { fail problem.clone() }
-        specs[i].whole_days = columns[i].whole_days
-        let at: u64 = 0
-        let decoded = std.mem.replace(mut columns[i].values, [])
-        for values in move decoded {
-            batches[at].push(move values)
-            at += 1
-        }
+        let .Some(values) = std.mem.replace<Option<ColumnValues>>(mut columns[i].values, .None) else { fail PbixModelError.failed("protocol") }
+        batch.push(move values)
     }
-    batches
+    batch
 }
 
 priv fn write_segments(
@@ -164,13 +167,18 @@ priv fn write_segments(
         let rows = lengths[segment]
         if rows == 0 { continue }
         if rows > count - seen { fail invalid("row_count_mismatch") }
-        let batches = segment_batches(decoders, mut specs, segment, rows, budget)?
-        for batch in move batches {
+        let columns = open_segment_columns(decoders, specs, segment)?
+        let offset: u64 = 0
+        while offset < rows {
             budget.check_deadline()?
-            writer.add(batch, batch[0].len())?
-            seen += batch[0].len()
+            let take = std.num.min(rows - offset, WORKER_CHUNK_ROWS)
+            let batch = decode_window(decoders, specs, mut columns, take, budget)?
+            writer.add(batch, take)?
+            seen += take
+            offset += take
             if std.u64.saturating_add(used, writer.written()) > limit { fail PbixModelError.budget("output_limit") }
         }
+        for i in 0..columns.len() { specs[i].whole_days = columns[i].whole_days }
     }
     if seen != count { fail invalid("row_count_mismatch") }
 }
@@ -191,6 +199,7 @@ priv fn decode_table(
     let cells = try { count.checked_mul(columns.len())? } catch { std.Overflow {} => fail PbixModelError.budget("max_cells") }
     state.cells = add_within(state.cells, cells, limits.max_cells, "max_cells")?
     let specs = column_specs(name, columns, parts.endpoints)?
+    let before = budget.current_allocated()
     let decoders = build_decoders(name, specs, parts, mut budget)?
     let schema: Vec<DatasetColumn> = []
     let types: Vec<str> = []
@@ -202,6 +211,7 @@ priv fn decode_table(
     let path = "${state.dir}/table-$index.parquet"
     let writer = ParquetWriter.create(path, schema)?
     write_segments(decoders, mut specs, mut writer, count, state.parquet_bytes, limits.max_output_bytes, mut budget)?
+    budget.restore(before)
     let file = writer.finish()?
     state.parquet_bytes = add_within(state.parquet_bytes, file.bytes, limits.max_output_bytes, "output_limit")?
     let whole_days = std.BTreeSet.new<str>()
@@ -254,11 +264,15 @@ priv fn read_model_metadata(mut db: bsqlite.Database, limits: HydrationLimits) -
 
 priv fn open_model(move raw: Vec<u8>, limits: HydrationLimits, mut budget: DecodeBudget) -> OpenedModel
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { PbixModelError } {
+    let packed = raw.len()
     let abf = AbfDataModel.from_bytes(move raw, mut budget)?
+    budget.release(packed)
     let image = abf.member("metadata.sqlitedb", mut budget)?
     let db = open_metadata(image.view_of())?
     let read = try read_model_metadata(mut db, limits)
     db.close()
+    budget.check_deadline()?
+    budget.release(image.len())
     let (extracted, clean, entries) = read?
     let scaled = prepare_scaled_offsets(entries)?
     let parts = ModelParts { abf, schema: schema_by_table(entries), scaled, endpoints: extracted.date_part_endpoints }
@@ -281,14 +295,8 @@ priv fn decode_data_model(move raw: Vec<u8>, limits: HydrationLimits, staging_di
             fail problem
         }
     }
-    let typed_model = PbixModelMetadata.from_value(opened.model) catch {
-        problem => {
-            if owned is .Some(folder) { let _ = try std.sys.Fs.remove_tree(folder) }
-            fail problem
-        }
-    }
     PbixModelOutput {
-        model: opened.model, typed_model, row_counts: opened.counts,
+        model: opened.model, row_counts: opened.counts,
         hydration: PbixModelHydration {
             datasets: state.datasets, sources: state.sources, decoder_sha256: decoder_sha256(), decoder_versions: decoder_versions(),
             model_scan: opened.report, staging_lease: owned,
@@ -305,5 +313,7 @@ pub fn decode_pbix_model(data: [u8], limits: HydrationLimits, staging_dir: Optio
 pub fn decode_model_cache(path: str, limits: HydrationLimits, staging_dir: Option<str>) -> PbixModelOutput
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PbixModelError } {
     let budget = DecodeBudget.new(limits)?
-    decode_data_model(read_model_cache(path)?.view_of().to_vec(), limits, staging_dir, mut budget)?
+    let raw = read_model_cache(path)?.view_of().to_vec()
+    budget.reserve(raw.len())?
+    decode_data_model(move raw, limits, staging_dir, mut budget)?
 }

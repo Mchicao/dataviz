@@ -1,5 +1,9 @@
 namespace dv.service_query
 
+priv const MINUTE_NS: i64 = 60000000000
+priv const DELETION_MINUTES: i64 = 30
+priv const FENCE_ABANDONED_MINUTES: i64 = 60
+
 pub struct CollectionScan {
     priv tenant: str
     priv cutoff: std.time.Timestamp
@@ -43,7 +47,26 @@ priv fn verify_fence(tenant: str, owner: str) needs { ObjectBackend } fails { dv
     }
 }
 
-pub fn begin_collection(tenant: str) -> str needs { ObjectBackend, std.Log, std.sys.Random } fails { dv.service_core.ServiceError } {
+priv fn fence_placed(tenant: str) -> Option<std.time.Timestamp> needs { ObjectBackend } fails { dv.service_core.ServiceError } {
+    let key = fence_key(tenant)?
+    ObjectBackend.list_uploaded(key)?.get_cloned(key)
+}
+
+priv fn minutes_after(at: std.time.Timestamp, minutes: i64) -> std.time.Timestamp fails { dv.service_core.ServiceError } {
+    std.time.add(at, std.time.Duration { ns: minutes * MINUTE_NS }) catch { std.Overflow {} => fail invalid() }
+}
+
+pub fn begin_collection(tenant: str) -> str needs { ObjectBackend, std.Log, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    begin_collection_at(tenant, std.sys.Clock.wall())?
+}
+
+priv fn begin_collection_at(tenant: str, now: std.time.Timestamp) -> str needs { ObjectBackend, std.Log, std.sys.Random } fails { dv.service_core.ServiceError } {
+    if fence_placed(tenant)? is .Some(since) {
+        if now >= minutes_after(since, FENCE_ABANDONED_MINUTES)? {
+            if (try ObjectBackend.delete(fence_key(tenant)?)) is .Err(problem) && problem.status != 404 { fail problem }
+            std.Log.warn("snapshot_gc_fence_reclaimed", [.Str("tenant", tenant)])
+        }
+    }
     let owner = "${new_token()?}${new_token()?}"
     let body = fence_body(tenant, owner)?
     let placed = try ObjectBackend.put_if_absent(fence_key(tenant)?, std.bytes.of_str(body))
@@ -127,9 +150,14 @@ priv fn delete_rank(key: str) -> u64 {
     if key.contains("/logical/") { 0 } else if key.contains("/manifests/") { 1 } else { 2 }
 }
 
-priv fn delete_keys(keys: Vec<str>) -> u64 needs { ObjectBackend } fails { dv.service_core.ServiceError } {
-    for key in keys { ObjectBackend.delete(key)? }
-    keys.len()
+priv fn delete_until(keys: Vec<str>, deadline: std.time.Timestamp) -> u64 needs { ObjectBackend, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let deleted: u64 = 0
+    for key in keys {
+        if std.sys.Clock.wall() >= deadline { return deleted }
+        ObjectBackend.delete(key)?
+        deleted += 1
+    }
+    deleted
 }
 
 pub fn collect_unreachable(o: SnapshotOptions, tenant: str, reachable: std.BTreeSet<str>, owner: str, scan: CollectionScan, before_delete: || -> Result<(), dv.service_core.ServiceError>) -> u64 needs { ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
@@ -145,9 +173,10 @@ pub fn collect_unreachable(o: SnapshotOptions, tenant: str, reachable: std.BTree
     keys.sort_by { a, b => delete_rank(a).cmp(delete_rank(b)) }
     evict_snapshots(o, tenant)?
     verify_fence(tenant, owner)?
+    let deadline = minutes_after(fence_placed(tenant)? ?? fail fenced(), DELETION_MINUTES)?
     let ready = before_delete()
     ready?
-    let result = try delete_keys(keys)
+    let result = try delete_until(keys, deadline)
     evict_snapshots(o, tenant)?
     result?
 }

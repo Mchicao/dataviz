@@ -63,10 +63,13 @@ impl PostgresStore {
             .tenant_row(
                 tenant,
                 "SELECT project_id FROM versions
-                 WHERE tenant_id=$1 AND id=$2 AND EXISTS (
+                 WHERE tenant_id=$1 AND id=$2 AND (EXISTS (
                     SELECT 1 FROM jsonb_array_elements(render_plan->'visuals') AS visual
                     WHERE visual->>'kind'='image' AND visual#>>'{image,sha256}'=$3
-                 )",
+                 ) OR EXISTS (
+                    SELECT 1 FROM jsonb_path_query(presentation_ir, '$.pages[*].properties.image.sha256') AS picture
+                    WHERE picture #>> '{}'=$3
+                 ))",
                 &[&tenant, &version, &digest],
             )
             .await?

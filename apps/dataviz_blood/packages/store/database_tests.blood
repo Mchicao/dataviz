@@ -1,0 +1,56 @@
+namespace dv.store
+
+test "internal PostgreSQL endpoints keep their requested transport" {
+    for host in ["postgres", "db", "db-2", "LOCALHOST", "%64b", "127.2.3.4", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.9.8", "[::1]", "[FC00::1]", "[fdff::2]", "[fe80::1]", "[febf::1]"] {
+        let config = pool_config("postgresql://u@$host:5432/dataviz", 2)?
+        assert config.pg.sslmode == .Prefer
+    }
+    let disabled = pool_config("postgres://u:sslmode=verify-ca@db/app?sslmode=disable&application_name=sslmode%3Dverify-full", 1)?
+    assert disabled.pg.sslmode == .Disable && disabled.pg.password == "sslmode=verify-ca"
+    assert pool_config("postgres://u@db/app?sslmode=require", 1)?.pg.sslmode == .Require
+}
+
+test "external PostgreSQL requires verified TLS and preserves credentials" {
+    for url in [
+        "postgresql://u:sslmode=verify-full@db.example/app?sslmode=verify-full",
+        "POSTGRES://u:sslmode=verify-full@DB.EXAMPLE/app?sslmode=verify-full",
+        "postgres://u:sslmode=verify-full@db%2Eexample/app?application_name=example&%73slmode=verify-full",
+    ] {
+        let config = pool_config(url, 1)?
+        assert config.pg.sslmode == .VerifyFull && config.pg.password == "sslmode=verify-full"
+    }
+}
+
+test "unsafe and unsupported PostgreSQL URLs fail without exposing secrets" {
+    for url in [
+        "postgres://hidden:sensitive@db.example/app",
+        "postgres://hidden:sensitive@db.example:bad/app",
+        "postgres://hidden:sslmode=verify-full@db.example/app",
+        "postgres://u@db.example/app?application_name=sslmode%3Dverify-full",
+        "postgres://u@db%2Eexample/app?sslmode=prefer",
+        "postgres://u@db.example/app?sslmode=disable",
+        "postgres://u@DB.EXAMPLE/app?sslmode=require",
+        "postgres://u@db.example/app?sslmode=verify-ca",
+        "postgres://u@db,db.example/app",
+        "postgres://u@db.example,localhost/app",
+        "postgres://u@db/app?hostaddr=203.0.113.1",
+        "postgres://u@db/app?%68ost=remote.example",
+        "postgres://u@[2001:db8::1]/app",
+        "postgres://u@[fec0::1]/app",
+        "postgres://u@[::ffff:203.0.113.1]/app",
+        "postgres://u@172.15.255.255/app",
+        "postgres://u@172.32.0.1/app",
+        "postgres://u@169.254.1.1/app",
+        "postgres://u@192.169.0.1/app",
+        "postgres://u@3405803777/app",
+        "postgres://u@0xcb007101/app",
+        "postgres://u@db.example/app?sslmode=verify-full&%73slmode=disable",
+        "postgres://u@db.example/app?sslmode=prefer&SSLMODE=verify-full",
+        "postgres://u@%2Ftmp/app",
+        "postgres://u@db.example,localhost/app?sslmode=verify-full",
+        "host=remote.example user=hidden password='sensitive sslmode=verify-full'",
+    ] {
+        assert (try pool_config(url, 2)) is .Err(problem) && problem.detail.contains("sslmode=verify-full")
+            && !problem.detail.contains("hidden") && !problem.detail.contains("sensitive") && !problem.detail.contains(url)
+    }
+}

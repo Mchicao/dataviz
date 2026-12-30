@@ -30,15 +30,10 @@ test "binary, time and zoned columns are named like Arrow" {
     assert shape_of_type("BYTEA").data_type() == "binary" && shape_of_type("TIME").data_type() == "string" && shape_of_type("TIMESTAMP WITH TIME ZONE").data_type() == "timestamptz(UTC)"
 }
 
-test "a Hyper CSV shows bytes as hex, zoned moments in UTC and no times" {
-    let table = rare_rows("+02:00")
-    let rows: Vec<str> = []
-    for row in 0..3 {
-        let fields: Vec<str> = []
-        for column in table.data { fields.push(export_cell(column, row)) }
-        rows.push(std.text.join(fields, "|"))
-    }
-    assert rows == ["1|4f4b||2024-01-01 00:00:00", "2|ff00||2024-01-01 08:30:00.000005", "3|||"]
+priv fn write_tables(path: str, schema: Vec<DatasetColumn>, shapes: Vec<ColumnData>, tables: Vec<TypedTable>) -> u64 needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let output = ParquetOutput.create(path, schema, shapes)?
+    for table in tables { output.add(table)? }
+    output.commit()?
 }
 
 priv fn span(months: i32, days: i32, nanos: i64) -> Option<CalendarSpan> { .Some(CalendarSpan { months, days, nanos }) }
@@ -56,7 +51,6 @@ test "intervals have the name and the text that Arrow gives them" {
     let shown: Vec<str> = []
     for row in 0..6u64 { shown.push(text_of(table.data[1], row)? ?? "null") }
     assert shown == ["0 secs", "1 mons -2 days 3 hours 2 mins 1.000000005 secs", "-1 hours", "-0.000000001 secs", "-13 mons -1 mins -1.500000000 secs", "null"]
-    assert export_cell(table.data[1], 1) == ""
     let kept = keep_rows(table, [matches("Span", .Eq, .Text("-1 hours"))])?
     assert kept.row_count == 1 && kept.data[0] is .Int64 { values } && values == [Option<i64>.Some(3)]
     assert keep_rows(table, [matches("Span", .Ge, .Number("0"))])?.row_count == 0
@@ -65,11 +59,11 @@ test "intervals have the name and the text that Arrow gives them" {
 test "Parquet refuses interval rows with an internal error and keeps the empty column" {
     provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Live } {
         let table = span_rows()
-        let refused = try write_parquet_batches("/out/spans.parquet", table.schema(), table.data, [table.clone()])
+        let refused = try write_tables("/out/spans.parquet", table.schema(), table.data, [table.clone()])
         assert refused is .Err(problem) && problem.status == 500 && problem.code == "INTERNAL_ERROR" && problem.message == "Internal service error."
         assert refused is .Err(problem) && problem.detail == "NYI: Attempting to write an Arrow interval type MonthDayNano to parquet that is not yet implemented"
         let none = keep_rows(table, [matches("Span", .Eq, .Text("x"))])?
-        assert write_parquet_batches("/out/spans.parquet", table.schema(), table.data, [none.clone()])? == 0
+        assert write_tables("/out/spans.parquet", table.schema(), table.data, [none.clone()])? == 0
         assert hex_text(std.sys.Fs.read("/out/spans.parquet")?.view_of()).contains("150e1518150218045370616e252a00")
     }
 }
@@ -103,14 +97,14 @@ test "Parquet keeps binary, time and zoned types" {
             .Binary { values: [] }, .TimeMicros { values: [] }, .ZonedMicros { values: [], zone: "UTC" }, .TimestampMicros { values: [] },
         ]
         let schema: Vec<DatasetColumn> = [named("b", true, shapes[0]), named("t", true, shapes[1]), named("z", false, shapes[2]), named("n", false, shapes[3])]
-        assert write_parquet_batches("/out/leaves.parquet", schema, shapes, [])? == 0
+        assert write_tables("/out/leaves.parquet", schema, shapes, [])? == 0
         let leaves = hex_text(std.sys.Fs.read("/out/leaves.parquet")?.view_of())
         assert leaves.contains("150c250218016200")
         assert leaves.contains("1504250218017425104c7c121c2c0000000000")
         assert leaves.contains("1504250018017a25144c8c111c2c0000000000")
         assert leaves.contains("1504250018016e25144c8c121c2c0000000000")
         let table = rare_rows("UTC")
-        assert write_parquet_batches("/out/rare.parquet", table.schema(), table.data, [table.clone()])? == 3
+        assert write_tables("/out/rare.parquet", table.schema(), table.data, [table.clone()])? == 3
         let file = std.sys.Fs.read("/out/rare.parquet")?
         let meta = parquet.read_metadata_slice(file)?
         assert meta.num_rows == 3 && parquet.sum_column_slice(file, meta, 2)?.nulls == 1

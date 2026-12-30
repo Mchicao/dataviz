@@ -45,9 +45,9 @@ struct TableIndex {
 }
 
 struct ArtifactIndex {
+    field_owners: HashMap<String, String>,
     tables: Vec<TableIndex>,
-    measures: HashSet<String>,
-    measure_file: String,
+    measures: HashMap<String, String>,
     relationships: Vec<(String, String)>,
     model_file: String,
     relationship_file: String,
@@ -728,10 +728,28 @@ fn extend_visual_filters(
     }
 }
 
-fn build_index(project: &Value) -> Result<ArtifactIndex> {
+fn build_index(project: &Value, model: &Value) -> Result<ArtifactIndex> {
+    let mut field_owners = HashMap::<String, String>::new();
+    for entity in req_array(model, "entities")? {
+        let owner = req_str(entity, "name")?;
+        for field in req_array(entity, "fields")? {
+            field_owners
+                .entry(req_str(field, "name")?.to_owned())
+                .and_modify(|known| {
+                    if known != owner {
+                        known.clear();
+                    }
+                })
+                .or_insert_with(|| owner.to_owned());
+        }
+    }
+    for metric in req_array(model, "metrics")? {
+        if let Some(owner) = metric["entity"].as_str().filter(|s| !s.is_empty()) {
+            field_owners.insert(req_str(metric, "name")?.to_owned(), owner.to_owned());
+        }
+    }
     let mut tables: Vec<TableIndex> = Vec::new();
-    let mut measures: HashSet<String> = HashSet::new();
-    let mut measure_file = String::new();
+    let mut measures: HashMap<String, String> = HashMap::new();
     let mut relationships: Vec<(String, String)> = Vec::new();
     let mut model_file = String::new();
     let mut relationship_file = String::new();
@@ -758,12 +776,13 @@ fn build_index(project: &Value) -> Result<ArtifactIndex> {
             } else if (path.contains("/tables/") || path.ends_with(".tmdl"))
                 && let Some(table) = parse_table_file(path, content)
             {
-                tables.push(table);
-                let file_measures = parse_measures(content);
-                if !file_measures.is_empty() {
-                    measures.extend(file_measures);
-                    measure_file = path.to_string();
+                for name in parse_measures(content) {
+                    field_owners
+                        .entry(name.clone())
+                        .or_insert_with(|| table.name.clone());
+                    measures.entry(name).or_insert_with(|| path.to_string());
                 }
+                tables.push(table);
             }
         } else if kind == "pbir_json" {
             let Some(data) = safe_json_object(content)? else {
@@ -814,9 +833,9 @@ fn build_index(project: &Value) -> Result<ArtifactIndex> {
     }
 
     Ok(ArtifactIndex {
+        field_owners,
         tables,
         measures,
-        measure_file,
         relationships,
         model_file,
         relationship_file,
@@ -967,11 +986,13 @@ fn assess_structure(
             let fname = req_str(fld, "name")?;
             let field_name = format!("{ename}.{fname}");
             let field_sid = format!("field:{ename}:{fname}");
+            let present = table.columns.contains(fname);
+            let state = if present { "present" } else { "absent" };
             let field_ev = vec![make_evidence(
                 &table.file_path,
-                &format!("column '{ename}.{fname}' present"),
+                &format!("column '{ename}.{fname}' {state}"),
             )?];
-            if table.columns.contains(fname) {
+            if present {
                 verdicts.push(native_verdict(
                     "layout",
                     &field_name,
@@ -1002,11 +1023,8 @@ fn assess_structure(
 
     for metric in req_array(model, "metrics")? {
         let mname = req_str(metric, "name")?;
-        let ev_file = if !index.measure_file.is_empty() {
-            index.measure_file.as_str()
-        } else {
-            index.model_file.as_str()
-        };
+        let declared_in = index.measures.get(mname);
+        let ev_file = declared_in.unwrap_or(&index.model_file).as_str();
         let ev = if !ev_file.is_empty() {
             vec![make_evidence(
                 ev_file,
@@ -1016,7 +1034,7 @@ fn assess_structure(
             Vec::new()
         };
         let sid = format!("measure:{mname}");
-        if index.measures.contains(mname) {
+        if declared_in.is_some() {
             verdicts.push(native_verdict(
                 "calculated_field",
                 mname,
@@ -1205,7 +1223,13 @@ fn assess_filters(
     Ok(verdicts)
 }
 
-fn native_visual_fields(visual_json: &Value) -> Vec<String> {
+struct Projection<'a> {
+    role: &'a str,
+    entity: &'a str,
+    property: &'a str,
+}
+
+fn native_projections(visual_json: &Value) -> Vec<Projection<'_>> {
     let mut fields = Vec::new();
     let Some(query_state) = visual_json
         .get("visual")
@@ -1217,7 +1241,7 @@ fn native_visual_fields(visual_json: &Value) -> Vec<String> {
     else {
         return fields;
     };
-    for role in query_state.values() {
+    for (bucket, role) in query_state {
         let Some(projections) = role
             .as_object()
             .and_then(|r| r.get("projections"))
@@ -1226,28 +1250,32 @@ fn native_visual_fields(visual_json: &Value) -> Vec<String> {
             continue;
         };
         for projection in projections {
-            let Some(field) = projection
-                .as_object()
-                .and_then(|p| p.get("field"))
-                .and_then(|f| f.as_object())
-            else {
-                continue;
-            };
-            let measure = field.get("Measure").filter(|v| is_py_truthy(v));
-            let expr = if let Some(m) = measure {
-                Some(m)
-            } else {
-                field.get("Column").filter(|v| is_py_truthy(v))
-            };
-            if let Some(prop) = expr
-                .and_then(|e| e.as_object())
-                .and_then(|e| e.get("Property"))
-                .filter(|v| is_py_truthy(v))
+            let mut field = &projection["field"];
+            while let Some(inner) = field
+                .pointer("/Aggregation/Expression")
+                .or_else(|| field.get("Expression"))
             {
-                fields.push(py_value_str(prop));
+                field = inner;
             }
+            let reference = field.get("Measure").unwrap_or(&field["Column"]);
+            fields.push(Projection {
+                role: bucket,
+                entity: reference
+                    .pointer("/Expression/SourceRef/Entity")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                property: reference["Property"].as_str().unwrap_or_default(),
+            });
         }
     }
+    fields
+}
+
+fn native_visual_fields(visual_json: &Value) -> Vec<String> {
+    let mut fields: Vec<_> = native_projections(visual_json)
+        .into_iter()
+        .map(|p| p.property.to_owned())
+        .collect();
     fields.sort();
     fields
 }
@@ -1290,7 +1318,7 @@ fn source_visual_signature(visual: &Value) -> Result<VisualSig> {
     let (visual_type, _) = intent_to_pbir(intent);
     let mut fields = Vec::new();
     for b in req_array(visual, "bindings")? {
-        fields.push(req_str(b, "field_name")?.to_string());
+        fields.push(source_target(b)?.1.to_owned());
     }
     fields.sort();
     Ok((visual_type.to_string(), fields, title))
@@ -1317,13 +1345,96 @@ fn geometry_ok(correlated: &Value, visual: &Value, tol: &Tolerances) -> Result<b
     Ok(true)
 }
 
-fn bindings_ok(visual_json: &Value, visual: &Value, escapes: &Value) -> Result<(bool, String)> {
+fn source_target(binding: &Value) -> Result<(&str, &str)> {
+    let name = req_str(binding, "field_name")?;
+    let owner = binding["entity"].as_str().unwrap_or_default();
+    if owner.is_empty() {
+        return Ok(name.split_once('.').unwrap_or(("", name)));
+    }
+    Ok((
+        owner,
+        name.strip_prefix(owner)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .unwrap_or(name),
+    ))
+}
+
+fn pbir_role<'a>(intent: &str, role: &'a str) -> &'a str {
+    let role = role
+        .rsplit_once('_')
+        .filter(|(base, n)| {
+            !base.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        })
+        .map_or(role, |(base, _)| base);
+    match (intent, role) {
+        ("table" | "slicer_filter" | "kpi_card" | "heatmap", _) => "Values",
+        ("pivot_matrix", "row" | "y_axis") => "Rows",
+        ("pivot_matrix", "column" | "x_axis") => "Columns",
+        ("pivot_matrix", _) => "Values",
+        ("scatter", "x_axis" | "x") => "X",
+        ("scatter", "size") | ("map", "size" | "value" | "y_axis") => "Size",
+        ("treemap", "detail" | "series") => "Details",
+        ("treemap", "category" | "x_axis" | "row" | "column" | "color") => "Group",
+        ("treemap", "value" | "size" | "y_axis") => "Values",
+        ("waterfall", "series" | "color" | "detail") => "Breakdown",
+        ("pie" | "donut", "color") => "Category",
+        (_, "category" | "x_axis" | "row" | "column" | "detail" | "x") => "Category",
+        (
+            _,
+            "value" | "y_axis" | "y" | "size" | "label" | "comparison_metric" | "target_metric",
+        ) => "Y",
+        (_, "series" | "color" | "legend") => "Series",
+        (_, "tooltip") => "Tooltips",
+        (_, "small_multiple") => "Rows",
+        _ => role,
+    }
+}
+
+fn bindings_ok(
+    visual_json: &Value,
+    visual: &Value,
+    escapes: &Value,
+    index: &ArtifactIndex,
+) -> Result<(bool, String)> {
     let mut source = Vec::new();
-    for b in req_array(visual, "bindings")? {
-        source.push(req_str(b, "field_name")?.to_string());
+    let bindings = req_array(visual, "bindings")?;
+    let projections = native_projections(visual_json);
+    let mut expected = Vec::new();
+    let mut checked_owners = HashSet::new();
+    let mut checked_roles = HashSet::new();
+    let mut ambiguous = false;
+    let intent = req_str(visual, "intent")?;
+    let has_entities = projections.iter().any(|p| !p.entity.is_empty());
+    for b in bindings {
+        let (mut owner, name) = source_target(b)?;
+        let role = b["role"].as_str().unwrap_or_default();
+        if !role.is_empty() {
+            checked_roles.insert(name);
+        }
+        if owner.is_empty()
+            && (has_entities || !role.is_empty())
+            && let Some(found) = index.field_owners.get(name)
+        {
+            ambiguous |= found.is_empty();
+            owner = found;
+        }
+        if !owner.is_empty() {
+            checked_owners.insert(name);
+        }
+        expected.push((
+            name,
+            owner,
+            if role.is_empty() {
+                ""
+            } else {
+                pbir_role(intent, role)
+            },
+        ));
+        source.push(name.to_string());
     }
     source.sort();
-    let emitted = native_visual_fields(visual_json);
+    let mut emitted: Vec<_> = projections.iter().map(|p| p.property.to_owned()).collect();
+    emitted.sort();
     if source != emitted {
         return Ok((
             false,
@@ -1334,12 +1445,98 @@ fn bindings_ok(visual_json: &Value, visual: &Value, escapes: &Value) -> Result<(
             ),
         ));
     }
+    let mut actual: Vec<_> = projections
+        .iter()
+        .map(|p| {
+            (
+                p.property,
+                if checked_owners.contains(p.property) {
+                    p.entity
+                } else {
+                    ""
+                },
+                if checked_roles.contains(p.property) {
+                    p.role
+                } else {
+                    ""
+                },
+            )
+        })
+        .collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    if ambiguous || expected != actual || source.iter().any(String::is_empty) {
+        return Ok((false, "native binding role or entity mismatch".to_owned()));
+    }
     Ok((true, String::new()))
+}
+
+fn match_visuals(
+    sources: &[Value],
+    candidates: &[Value],
+    used: &mut Vec<bool>,
+    tol: &Tolerances,
+) -> Result<Vec<Option<usize>>> {
+    used.resize(candidates.len(), false);
+    let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_signature: HashMap<VisualSig, Vec<usize>> = HashMap::new();
+    for (position, candidate) in candidates.iter().enumerate() {
+        let title = native_visual_title(candidate);
+        if !title.is_empty() {
+            by_title.entry(title).or_default().push(position);
+        }
+        by_signature
+            .entry(visual_signature(candidate))
+            .or_default()
+            .push(position);
+    }
+    let signatures = sources
+        .iter()
+        .map(source_visual_signature)
+        .collect::<Result<Vec<_>>>()?;
+    let mut matches = vec![None; sources.len()];
+    for same_geometry in [true, false] {
+        for (index, source) in sources.iter().enumerate() {
+            if matches[index].is_some() {
+                continue;
+            }
+            matches[index] = by_signature
+                .get(&signatures[index])
+                .into_iter()
+                .flatten()
+                .copied()
+                .find(|&position| {
+                    !used[position]
+                        && (!same_geometry
+                            || matches!(geometry_ok(&candidates[position], source, tol), Ok(true)))
+                });
+            if let Some(position) = matches[index] {
+                used[position] = true;
+            }
+        }
+    }
+    for (index, source) in sources.iter().enumerate() {
+        if matches[index].is_some() {
+            continue;
+        }
+        let title = req_str(source, "title")?;
+        matches[index] = by_title
+            .get(title)
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|&position| !used[position]);
+        if let Some(position) = matches[index] {
+            used[position] = true;
+        }
+    }
+    Ok(matches)
 }
 
 fn assess_visuals(
     page: &Value,
     index: &ArtifactIndex,
+    used_visuals: &mut HashMap<String, Vec<bool>>,
     destination: &str,
     tol: &Tolerances,
     escapes: &Value,
@@ -1362,33 +1559,16 @@ fn assess_visuals(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    let mut by_title: HashMap<String, &Value> = HashMap::new();
-    let mut by_signature: HashMap<VisualSig, &Value> = HashMap::new();
-    for vj in pbir_visuals {
-        let title = native_visual_title(vj);
-        if !title.is_empty() {
-            by_title.entry(title).or_insert(vj);
-        }
-        let sig = visual_signature(vj);
-        by_signature.entry(sig).or_insert(vj);
-    }
+    let sources = req_array(page, "visuals")?;
+    let used = used_visuals.entry(pbir_page_name).or_default();
+    let matches = match_visuals(sources, pbir_visuals, used, tol)?;
 
     let mut verdicts = Vec::new();
-    for visual in req_array(page, "visuals")? {
+    for (visual, position) in sources.iter().zip(matches) {
         let visual_id = req_str(visual, "visual_id")?;
-        let title = req_str(visual, "title")?;
         let intent = req_str(visual, "intent")?;
         let source_id = format!("visual:{page_id}:{visual_id}");
-        let mut correlated = if !title.is_empty() {
-            by_title.get(title).copied()
-        } else {
-            None
-        };
-        if correlated.is_none() {
-            let sig = source_visual_signature(visual)?;
-            correlated = by_signature.get(&sig).copied();
-        }
-        let Some(correlated) = correlated else {
+        let Some(correlated) = position.map(|position| &pbir_visuals[position]) else {
             verdicts.push(non_native_verdict(
                 "visual",
                 visual_id,
@@ -1422,7 +1602,7 @@ fn assess_visuals(
         };
         let is_native_intent = native_intent_flag && actual_type == expected_type;
         let geom_ok = geometry_ok(correlated, visual, tol)?;
-        let (bind_ok, bind_reason) = bindings_ok(correlated, visual, escapes)?;
+        let (bind_ok, bind_reason) = bindings_ok(correlated, visual, escapes, index)?;
         if is_native_intent && geom_ok && bind_ok {
             verdicts.push(native_verdict(
                 "visual",
@@ -1483,6 +1663,7 @@ fn assess_presentation(
     if presentation.is_null() {
         return Ok(verdicts);
     }
+    let mut used_visuals = HashMap::new();
     for page in req_array(presentation, "pages")? {
         let pname = req_str(page, "name")?;
         let display_raw = req_str(page, "display_name")?;
@@ -1563,7 +1744,14 @@ fn assess_presentation(
                 false,
             ));
         }
-        verdicts.extend(assess_visuals(page, index, destination, tol, escapes)?);
+        verdicts.extend(assess_visuals(
+            page,
+            index,
+            &mut used_visuals,
+            destination,
+            tol,
+            escapes,
+        )?);
     }
     Ok(verdicts)
 }
@@ -2113,7 +2301,7 @@ pub(crate) fn assess(request: &Value) -> Result<Value> {
         }));
     }
 
-    let index = build_index(project)?;
+    let index = build_index(project, model)?;
     let mut verdicts = Vec::new();
     verdicts.extend(assess_structure(model, &index, destination, &tol, escapes)?);
     verdicts.extend(assess_filters(model, &index, destination, &tol, escapes)?);

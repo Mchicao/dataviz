@@ -7,6 +7,8 @@ use dataviz_service_core::ServiceResult;
 use crate::settings::MaintenanceIntervals;
 use crate::worker_loop::WorkerClock;
 
+const KNOWLEDGE_SECONDS: f64 = 3600.0;
+
 #[async_trait]
 pub trait MaintenanceStore: Send + Sync {
     async fn prune_terminal_jobs(
@@ -44,6 +46,10 @@ pub trait MaintenanceStore: Send + Sync {
         Ok(0)
     }
 
+    async fn project_missing_knowledge(&self, _tenant_id: &str) -> ServiceResult<u64> {
+        Ok(0)
+    }
+
     async fn clean_abandoned_staging(&self) -> ServiceResult<u64> {
         Ok(0)
     }
@@ -78,6 +84,7 @@ enum Pass {
     Proposals,
     ApiUsage,
     SnapshotGarbage,
+    Knowledge,
 }
 
 impl Pass {
@@ -88,6 +95,7 @@ impl Pass {
             Self::Proposals => "proposals",
             Self::ApiUsage => "api_usage",
             Self::SnapshotGarbage => "gc",
+            Self::Knowledge => "knowledge",
         }
     }
 }
@@ -125,6 +133,7 @@ impl MaintenancePass {
             (Pass::Proposals, intervals.proposals_seconds),
             (Pass::ApiUsage, intervals.api_usage_seconds),
             (Pass::SnapshotGarbage, intervals.gc_seconds),
+            (Pass::Knowledge, Some(KNOWLEDGE_SECONDS)),
         ] {
             let Some(interval) = interval else { continue };
             if interval.is_nan() || interval <= 0.0 {
@@ -160,6 +169,7 @@ impl MaintenancePass {
             match pass {
                 Pass::Purge => self.purge_documents(as_of).await,
                 Pass::SnapshotGarbage => self.collect_garbage(as_of).await,
+                Pass::Knowledge => self.project_missing_knowledge().await,
                 Pass::Jobs | Pass::Proposals | Pass::ApiUsage => {
                     self.prune(pass, interval, as_of).await;
                 }
@@ -194,6 +204,24 @@ impl MaintenancePass {
                 Ok(purged) => tracing::info!(tenant, purged, "maintenance_purge"),
                 Err(error) => {
                     tracing::error!(tenant, error_code = %error.code, "maintenance_purge_failed");
+                }
+            }
+        }
+    }
+
+    async fn project_missing_knowledge(&self) {
+        for tenant in &self.tenants {
+            match self.store.project_missing_knowledge(tenant).await {
+                Ok(0) => {}
+                Ok(projected) => {
+                    tracing::info!(tenant, projected, "maintenance_knowledge_projected");
+                }
+                Err(error) => {
+                    tracing::error!(
+                        tenant,
+                        error_code = %error.code,
+                        "maintenance_knowledge_failed"
+                    );
                 }
             }
         }

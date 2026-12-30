@@ -183,11 +183,16 @@ fn offset_seconds(text: &str) -> Option<i32> {
             };
             let rest = text.get(1..)?;
             let (hours, minutes) = match rest.len() {
-                5 => (rest.get(..2)?, rest.get(3..5)?),
-                4 => (rest.get(..2)?, rest.get(2..4)?),
+                5 => rest.split_once(':')?,
+                4 => rest.split_at_checked(2)?,
                 _ => return None,
             };
-            Some(sign * (hours.parse::<i32>().ok()? * 3600 + minutes.parse::<i32>().ok()? * 60))
+            let pair = |part: &str| -> Option<i32> {
+                let digits = part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit());
+                part.parse().ok().filter(|_| digits)
+            };
+            let minutes = pair(minutes).filter(|minutes| *minutes < 60)?;
+            Some(sign * (pair(hours)? * 3600 + minutes * 60))
         }
     }
 }
@@ -554,6 +559,11 @@ mod tests {
             "2026-10-08",
             "2026-10-08T00:00:00+00",
             "2026-10-08T00:00:00+01:02:03",
+            "2026-10-08T00:00:00+05x30",
+            "2026-10-08T00:00:00+-5:30",
+            "2026-10-08T00:00:00+05:-3",
+            "2026-10-08T00:00:00+05:99",
+            "2026-10-08T00:00:00+0560",
         ] {
             assert_eq!(Timestamp::parse(rejected), None, "{rejected}");
         }

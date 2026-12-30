@@ -1,28 +1,10 @@
 namespace dv.dataviz_server
 
-priv const WORD: str = "18446744073709551616"
-
 priv fn damaged_table() -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal("snapshot column does not match its schema") }
 
 priv fn wide_integer(value: dv.wide.Wide) -> std.bigint.BigInt fails { dv.service_core.ServiceError } {
     if value.to_i64() is .Some(small) { return std.bigint.BigInt.from_i64(small) }
     std.bigint.BigInt.parse(value.text(0)) catch { _ => fail damaged_table() }
-}
-
-@overflow(wrap)
-priv fn negated(value: dv.wide.Wide) -> dv.wide.Wide {
-    let low = ~value.low + 1
-    let carry: u64 = if low == 0 { 1 } else { 0 }
-    dv.wide.Wide { low, high: (~value.high.cast_unsigned() + carry).cast_signed() }
-}
-
-priv fn integer_wide(value: dv.query_runtime.Decimal) -> dv.wide.Wide fails { dv.service_core.ServiceError } {
-    let word = std.bigint.BigInt.parse(WORD) catch { _ => fail damaged_table() }
-    let (high, low) = value.coeff.abs().div_rem(word) catch { std.DivByZero { .. } => fail damaged_table() }
-    let upper = high.to_i64_checked() catch { std.Overflow { .. } => fail damaged_table() }
-    let lower = low.to_u64_checked() catch { std.Overflow { .. } => fail damaged_table() }
-    let magnitude = dv.wide.Wide { low: lower, high: upper }
-    if value.sign { negated(magnitude) } else { magnitude }
 }
 
 priv fn query_field(source: dv.service_sources.PhysicalField) -> dv.service_query.PhysicalField fails { dv.service_core.ServiceError } {
@@ -35,19 +17,6 @@ priv fn query_field(source: dv.service_sources.PhysicalField) -> dv.service_quer
             .None => .None,
         },
         timezone: source.timezone.clone(),
-    }
-}
-
-priv fn source_field(stored: dv.service_query.PhysicalField) -> dv.service_sources.PhysicalField fails { dv.service_core.ServiceError } {
-    dv.service_sources.PhysicalField {
-        name: stored.name.clone(), physical_type: dv.service_sources.PhysicalType.parse(stored.physical_type.text()) ?? fail damaged_table(),
-        nullable: stored.nullable, precision: stored.precision, scale: stored.scale,
-        time_unit: match stored.time_unit {
-            .Some(.Us) => .Some(.Us),
-            .Some(.Ns) => .Some(.Ns),
-            .None => .None,
-        },
-        timezone: stored.timezone.clone(),
     }
 }
 
@@ -80,63 +49,6 @@ pub fn query_dataset(table: dv.service_sources.TypedTable, schema: Vec<dv.servic
     dv.service_query.Dataset { name: table.name.clone(), columns: [stored.name.clone() for stored in schema], rows, window: .None }
 }
 
-@inline
-priv fn column_values<T>(data: dv.service_query.Dataset, at: u64, read: |dv.service_query.Cell| -> Option<T>) -> Vec<Option<T>> fails { dv.service_core.ServiceError } {
-    let out: Vec<Option<T>> = []
-    for row in data.rows {
-        if row[at] is .Scalar(value) && value is .Null {
-            out.push(.None)
-            continue
-        }
-        let found = read(row[at])
-        if found.is_none() { fail damaged_table() }
-        out.push(move found)
-    }
-    out
-}
-
-priv fn stored_ticks(cell: dv.service_query.Cell, stored: dv.service_query.PhysicalField) -> Option<i64> { (try cell.ticks(stored)).ok() }
-
-priv fn stored_integer(cell: dv.service_query.Cell) -> Option<i64> {
-    let .Scalar(.Int(number)) = cell else { return .None }
-    try { .Some(number.to_i64_checked()?) } catch { std.Overflow { .. } => .None }
-}
-
-priv fn stored_decimal(cell: dv.service_query.Cell) -> Option<dv.wide.Wide> {
-    let .Scalar(.Decimal(number)) = cell else { return .None }
-    (try integer_wide(number)).ok()
-}
-
-priv fn stored_day(cell: dv.service_query.Cell) -> Option<i32> {
-    let .Scalar(.Date(days)) = cell else { return .None }
-    if days < std.i32.MIN.to_i64() || days > std.i32.MAX.to_i64() { .None } else { .Some(days.to_i32()) }
-}
-
-priv fn source_column(data: dv.service_query.Dataset, at: u64, stored: dv.service_query.PhysicalField) -> dv.service_sources.ColumnData fails { dv.service_core.ServiceError } {
-    match stored.physical_type {
-        .Boolean => .Boolean { values: column_values<bool>(data, at, |cell: dv.service_query.Cell| -> Option<bool> { if cell is .Scalar(.Bool(flag)) { .Some(flag) } else { .None } })? },
-        .Int64 => .Int64 { values: column_values<i64>(data, at, |cell: dv.service_query.Cell| -> Option<i64> { stored_integer(cell) })? },
-        .Float64 => .Float64 { values: column_values<f64>(data, at, |cell: dv.service_query.Cell| -> Option<f64> { if cell is .Scalar(.Float(number)) { .Some(number) } else { .None } })? },
-        .Decimal => .Decimal { values: column_values<dv.wide.Wide>(data, at, |cell: dv.service_query.Cell| -> Option<dv.wide.Wide> { stored_decimal(cell) })? },
-        .String => .String { values: column_values<str>(data, at, |cell: dv.service_query.Cell| -> Option<str> { if cell is .Scalar(.String(content)) { .Some(content.clone()) } else { .None } })? },
-        .Date => .Date { values: column_values<i32>(data, at, |cell: dv.service_query.Cell| -> Option<i32> { stored_day(cell) })? },
-        .Timestamp => .Timestamp { values: column_values<i64>(data, at, |cell: dv.service_query.Cell| -> Option<i64> { stored_ticks(cell, stored) })? },
-    }
-}
-
-pub fn source_table(data: dv.service_query.Dataset, schema: Vec<dv.service_query.PhysicalField>) -> dv.service_sources.TypedTable fails { dv.service_core.ServiceError } {
-    for row in data.rows { if row.len() != schema.len() { fail damaged_table() } }
-    let fields: Vec<dv.service_sources.PhysicalField> = []
-    let columns: Vec<dv.service_sources.ColumnData> = []
-    for at in 0..schema.len() {
-        fields.push(source_field(schema[at])?)
-        columns.push(source_column(data, at, schema[at])?)
-    }
-    let batches: Vec<dv.service_sources.Batch> = []
-    if !data.rows.is_empty() { batches.push(dv.service_sources.Batch.new(columns)?) }
-    dv.service_sources.TypedTable.from_batches(data.name, fields, batches)?
-}
-
 priv fn unbounded(options: dv.service_query.SnapshotOptions) -> dv.service_query.SnapshotOptions {
     let wide = options.clone()
     wide.limits.max_memory_bytes = std.u64.MAX
@@ -151,8 +63,9 @@ pub layer SourceSnapshots.Live(options: dv.service_query.SnapshotOptions): dv.se
         let data = query_dataset(table, fields)?
         stored_snapshot(dv.service_query.prepare_snapshot(unbounded(options), tenant_id, datasource, data, .Some(fields))?)?
     }
-    fn load(tenant_id: str, manifest: dv.store_platform.DatasetManifest, dataset_name: str, manifest_sha256: str) -> dv.service_sources.TypedTable fails { dv.service_core.ServiceError } {
+    fn stored_digest(tenant_id: str, manifest: dv.store_platform.DatasetManifest, manifest_sha256: str) -> (str, u64) fails { dv.service_core.ServiceError } {
         let parsed = dv.service_query.DatasetManifest.from_value(manifest.to_value())?
-        source_table(dv.service_query.load_snapshot(unbounded(options), tenant_id, parsed, dataset_name, manifest_sha256, false, std.u64.MAX)?, parsed.schema)?
+        let _ = dv.service_query.verify_contents(unbounded(options), tenant_id, parsed, manifest_sha256, std.u64.MAX)?
+        (parsed.logical_content_sha256.clone(), parsed.total_rows)
     }
 }

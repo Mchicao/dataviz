@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 
 import { App } from '../src/app';
 import type { RuntimePayload } from '../src/app';
-import { deriveBookmarkScopeKey } from '../src/report';
+import { deriveBookmarkScopeKey } from '../src/report/bookmarkScope';
 import { loadScopedBookmarks, saveScopedBookmarks } from '../src/report/bookmarks';
 import { RENDER_PLAN_SCHEMA_VERSION } from '../src/runtime/types';
 

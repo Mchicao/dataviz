@@ -12,6 +12,55 @@ test "a control starts with the filter saved in its sheets" {
     assert shown(compile(input)?, "interaction_pages/0/filters/0/values") == "[]"
 }
 
+priv const OTHER: str = "{'name':'other','attributes':['mapping',[]],'fields':[{'name':'[Region]','attributes':['mapping',[[['string','caption'],['string','Zone']]]],'unnamed':[]},{'name':'[City]','attributes':['mapping',[[['string','caption'],['string','Town']]]],'unnamed':[]}]}"
+
+priv fn selection(source: str, second: bool) -> str fails { Fail } {
+    let input = sample("{'columns':['none:Region:nk'],'rows':['sum:Sales:qk'],'datasources':['ds']}", PLACED, "{'operator':'in','values':['East','West']}")?
+    change_text(mut input, "datasources/+", OTHER)?
+    change(mut input, "dashboards/0/attributes", tag("{'controls':[{'field':'Region','datasource':'$source'}]}")?)
+    if second {
+        let sheet = look(input, "worksheets/0")
+        change(mut sheet, "name", text_json("Second"))
+        change_text(mut sheet, "filters", "[1]")?
+        change(mut input, "worksheets/+", sheet)
+        change(mut input, "dashboards/0/zones/+", object_json([("name", text_json("Second")), ("attributes", tag(PLACED)?)]))
+        change(mut input, "filters/+", object_json([("name", text_json("[ds].[none:Region:nk]")), ("attributes", tag("{'operator':'eq','values':['North']}")?), ("top_n", .Null)]))
+    }
+    shown(compile(input)?, "interaction_pages/0/filters/0/values")
+}
+
+test "a control ignores the filter of another source" {
+    assert selection("ds", false)? == "[['string','East'],['string','West']]"
+    assert selection("other", false)? == "[]"
+    assert selection("ds", true)? == "[]"
+}
+
+test "names belong to the source of their sheet" {
+    let input = sheet_request("['sum:Sales:qk']", "{'rows':['none:City:nk']}")?
+    change_text(mut input, "datasources/+", OTHER)?
+    change_text(mut input, "parameters", "[{'name':'[City]','attributes':['mapping',[[['string','value'],['string','1']]]],'secured':false}]")?
+    assert shown(compile(input)?, "visuals/0/data_roles/y_axis") == "'parameter:City'"
+    add_field(mut input, "City")?
+    let output = compile(input)?
+    assert shown(output, "visuals/0/data_roles/y_axis") == "'field:City'"
+    for binding in every(output, "presentation_pages/0/visuals/0/bindings") {
+        if is_text_at(binding, "field_name", "City") { assert is_text_at(binding, "display_name", "City") }
+    }
+}
+
+test "a navigator reads the source of a sheet with parameters" {
+    let input = sample("{'datasources':['ds','Parameters']}", "{}", "{}")?
+    change_text(mut input, "datasources/+", OTHER)?
+    assert datasource_for_reference(build_compiler(read_request(input)?)?, "Sheet")? == "ds"
+}
+
+test "an attribute only stands for a field that groups the sheet" {
+    for field in ["Region", "Customer"] {
+        let notices = sheet_notices(compile(sheet_request("['sum:Sales:qk']", "{'encodings':{'text':['attr:$field:nk']}}")?)?)
+        if field == "Region" { assert notices.is_empty() } else { assert is_only(notices, PILL_AGGREGATION) }
+    }
+}
+
 test "pages keep their size texts and hidden sheets" {
     let input = sample("{'rows':['[ds].[none:Region:nk]'],'datasources':['ds']}", "{'x':50000,'w':50000,'h':100000,'type-v2':'worksheet'}", "{}")?
     change(mut input, "dashboards/0/attributes", tag("{'size':{'width':'1400','height':'800'}}")?)
@@ -31,40 +80,131 @@ test "pages keep their size texts and hidden sheets" {
     assert shown(output, "visuals/1/kind") == "'text_box'"
     assert shown(output, "visuals/1/title") == "'How to read'"
     assert shown(output, "capabilities/1/status") == "'unsupported'"
+    assert is_only(sheet_notices(output), HIDDEN_SHEET)
+    change(mut input, "dashboards/0/zones/+", object_json([("name", text_json("Tooltip")), ("attributes", tag("{'type-v2':'worksheet'}")?)]))
+    assert sheet_notices(compile(input)?).is_empty()
+}
+
+priv fn dashboard_notices(input: std.json.Value) -> Vec<str> fails { Fail } {
+    [
+        text_at(item, "reason") ?? "" for item in every(compile(input)?, "capabilities")
+        if is_text_at(item, "kind", "dashboard") && !is_text_at(item, "status", "supported")
+    ]
+}
+
+test "web pages shown as links are reported" {
+    let input = sample("{'rows':['[ds].[none:Region:nk]'],'datasources':['ds']}", "{'x':50000,'w':50000,'h':100000,'type-v2':'worksheet'}", "{}")?
+    let page = "{'type-v2':'web','dashboard_image':{'alt':'','fit':'contain','href':'https://example.org/'}}"
+    change(mut input, "dashboards/0/zones/+", object_json([("name", text_json("1")), ("attributes", tag(page)?)]))
+    assert is_only(dashboard_notices(input)?, LINKED_PAGE)
+    change(mut input, "dashboards/0/zones/+", object_json([("name", text_json("2")), ("attributes", tag("{'type-v2':'web'}")?)]))
+    assert dashboard_notices(input)? == ["web pages on dashboards are not migrated", LINKED_PAGE]
+}
+
+priv fn navigator(id: str, change_of: str) -> str fails { Fail } {
+    let config = merged("{'type':'flat','parameters':{'fields':[]},'worksheet':{'name':'Sheet','childId':'Region'}}", change_of)?
+    "{'instance_id':'$id','config':$config,'geometry':{'id':'9'}}"
+}
+
+priv fn navigated(entries: str) -> str fails { Fail } {
+    let input = sample("{'datasources':['ds']}", "{}", "{}")?
+    change(mut input, "dashboards/0/attributes", tag("{'hierarchy_navigators':[$entries]}")?)
+    change(mut input, "dashboards/0/zones/+", object_json([("name", text_json("9")), ("attributes", tag("{'type-v2':'dashboard-object','id':'9'}")?)]))
+    let output = compile(input)?
+    let out = ""
+    for item in every(output, "metadata/navigation_contracts") { out.push("${text_at(item, "navigation_id") ?? ""};") }
+    for item in every(output, "capabilities") {
+        if is_text_at(item, "kind", "dashboard") && is_text_at(item, "status", "unsupported") { out.push("${text_at(item, "reason") ?? ""};") }
+    }
+    out
+}
+
+test "colon names take precedence over their suffixes" {
+    assert logical("pcto:cum:sum:Sales:Region:qk:2") == "Sales:Region"
+    assert pill_prefixes("pcto:cum:sum:Sales:Region:qk:2").len() == 3
+    assert logical("[ds].[fVal:sum:Sales:qk]") == "Sales"
+    let input = sheet_request("['[ds].[usr:Goal:Attainment:qk:2]']", "{'rows':['none:Sales:Region:nk']}")?
+    for name in ["Sales:Region", "Goal:Attainment", "Attainment"] { add_field(mut input, name)? }
+    change_text(mut input, "model/metrics", "[{'name':'Goal:Attainment','aggregation':'','entity':'ds'},{'name':'Attainment','aggregation':'','entity':'ds'}]")?
+    let output = compile(input)?
+    assert shown(output, "visuals/0/query/group_by/0/name") == "'Sales:Region'"
+    assert shown(output, "visuals/0/query/select/0/expression/kind") == "'measure_ref'"
+    assert shown(output, "visuals/0/query/select/0/expression/name") == "'Goal:Attainment'"
+}
+
+test "unread navigators and extensions keep a notice" {
+    assert navigated(navigator("A", "{'separator':'/'}")?)? == "A;"
+    for lost in ["{'separator':['|']}", "{'type':'other'}"] { assert navigated(navigator("A", lost)?)? == "$LOST_NAVIGATOR;" }
+    let flat = navigator("", "{}")?
+    let recursive = navigator("", "{'type':'recursive'}")?
+    assert navigated("$flat,$recursive,$flat")? == "Dash::navigator_0;Dash::navigator_1;"
+    let other = flat.replace("'id':'9'", "'id':'10'")
+    let phone = flat.replace("'id':'9'", "'id':'9','x':'20'")
+    assert navigated("$flat,$other,$phone")? == "Dash::navigator_0;Dash::navigator_1;"
+    assert navigated("")? == "$LOST_EXTENSION;"
+}
+
+priv fn drilled(levels: str) -> str fails { Fail } {
+    let input = sheet_request("['sum:Sales:qk']", "{'rows':['none:Region:nk','none:Customer:nk']}")?
+    change(mut input, "datasources/0/attributes", tag("{'drill_paths':[{'name':'Buyers','levels':$levels}]}")?)
+    shown(compile(input)?, "interaction_pages/0/drills/0/hierarchy_levels")
+}
+
+test "declared hierarchies drill the levels on one axis" {
+    assert drilled("['Region','Day','Customer']")? == "['Region','Customer']"
+    assert drilled("['Customer','Region']")? == "null"
 }
 
 test "relative dates and layout normalization" {
-    let input = sample("{'rows':['[ds].[none:Region:nk]'],'datasources':['ds']}", "{'x':50000,'w':100000,'h':100000,'name':'Sheet','z_order':'2'}", "{'relative_date':{'period':'MONTH','first_period':-1,'last_period':'0'},'filter_kind':'relative_date'}")?
+    let input = sample("{'rows':['[ds].[none:Region:nk]'],'datasources':['ds']}", "{'x':50000,'w':100000,'h':100000,'name':'Sheet','z_order':'2'}", "{'relative_date':{'period':'MONTH','first_period':'-1','last_period':'0'},'filter_kind':'relative_date','manual_reason':'relative-date execution pending'}")?
     let output = compile(input)?
     assert shown(output, "visuals/0/geometry/x") == "640.0"
     assert shown(output, "visuals/0/geometry/height") == "720.0"
     assert shown(output, "visuals/0/geometry/z_index") == "2"
-    assert iso(739000)? == "2024-04-24"
-    assert every(output, "visuals/0/query/filters").len() == 2
-    assert shown(output, "visuals/0/query/filters/0/op") == "'gte'"
-    assert shown(output, "visuals/0/query/filters/0/values") == "[['string','2024-03-01']]"
-    assert shown(output, "visuals/0/query/filters/1/op") == "'lt'"
-    assert shown(output, "visuals/0/query/filters/1/values") == "[['string','2024-05-01']]"
+    assert every(output, "visuals/0/query/filters").len() == 1
+    assert shown(output, "visuals/0/query/filters/0/op") == "'relative_date'"
+    assert shown(output, "visuals/0/query/filters/0/values") == "[['string','periods'],['integer','-1'],['string','calendar_month'],['integer','0']]"
     assert shown(output, "capabilities/3/status") == "'supported'"
 }
 
-priv fn is_out_of_range(ordinal: i64, period: str, count: i64) -> bool {
-    let _ = shift_period(ordinal, period, count) catch { Fail { .. } => return true }
-    false
+priv fn week_of(source: str, first: str, last: str) -> str fails { Fail } {
+    let input = sample("{'rows':['[ds].[none:Region:nk]'],'datasources':['ds']}", "{}", "{'relative_date':{'period':'week','first_period':'$first','last_period':'$last'},'filter_kind':'relative_date','manual_reason':'pending'}")?
+    change(mut input, "datasources/0/attributes", tag(source)?)
+    let output = compile(input)?
+    shown(output, "visuals/0/query/filters/0/values")
 }
 
-test "ordinal round trip and bounds" {
-    let ordinals: Vec<i64> = [1, 59, 60, 365, 366, 730120, 739000, MAX_ORDINAL]
-    for ordinal in ordinals {
-        let date = from_ordinal(ordinal)?
-        assert to_ordinal(date.year, date.month, date.day)? == ordinal
+test "relative weeks start on the day the source says" {
+    assert week_of("{}", "0", "0")? == "[['string','periods'],['integer','0'],['string','calendar_week'],['integer','0']]"
+    assert week_of("{'week_start':'monday'}", "-2", "-1")? == "[['string','periods'],['integer','-2'],['string','calendar_week_monday'],['integer','-1']]"
+}
+
+test "filters on a part of a date keep a notice" {
+    for part in ["wd", "wk", "hr", "none"] {
+        let input = sample("{'rows':['none:Region:nk'],'datasources':['ds']}", "{}", "{'operator':'in','values':[2,3]}")?
+        change(mut input, "filters/0/name", text_json("[ds].[$part:Order Date:ok]"))
+        let output = compile(input)?
+        let is_applied = part == "none"
+        let reason = if is_applied { "" } else { DATE_PART_FILTER }
+        assert every(output, "visuals/0/query/filters").is_empty() != is_applied
+        assert notice(output, "filter") == reason
     }
-    assert iso(1)? == "0001-01-01"
-    assert iso(MAX_ORDINAL)? == "9999-12-31"
-    assert is_out_of_range(MAX_ORDINAL, "day", 1)
-    assert is_out_of_range(1, "year", -1)
-    assert is_out_of_range(1, "month", -1)
-    assert is_out_of_range(0, "day", 0)
+}
+
+test "relative quarters keep live offsets or a notice" {
+    for item in [("-2", "datetime", true), ("-1001", "date", false), ("-2", "string", false)] {
+        let first = item.0.clone()
+        let input = sample("{'rows':['none:Region:nk'],'datasources':['ds']}", "{}", "{'filter_kind':'relative_date','relative_date':{'period':'quarter','first_period':'$first','last_period':'0'}}")?
+        change(mut input, "filters/0/name", text_json("[ds].[none:Day:qk]"))
+        change(mut input, "datasources/0/fields/+", object_json([("name", text_json("[Day]")), ("attributes", tag("{'datatype':'${item.1}'}")?), ("unnamed", list_json([]))]))
+        let output = compile(input)?
+        if item.2 {
+            assert shown(output, "visuals/0/query/filters/0/values") == "[['string','periods'],['integer','-2'],['string','calendar_quarter'],['integer','0']]"
+        } else {
+            assert every(output, "visuals/0/query/filters").is_empty()
+            assert notice(output, "filter") == "relative date filters that cannot be read exactly are not applied"
+        }
+    }
 }
 
 test "rejects unsupported coercions and shapes" {
@@ -78,7 +218,7 @@ test "rejects unsupported coercions and shapes" {
     }
 }
 
-test "roles dedupe and axis levels" {
+test "roles dedupe and declared levels keep their order" {
     let roles: Vec<Role> = []
     add_role(mut roles, "x_axis", "field:A")
     add_role(mut roles, "x_axis", "field:A")
@@ -161,4 +301,99 @@ test "titles and names follow the source text" {
     assert lower("ÉİK") == "\u{fffd}i\u{307}k"
     assert upper("ßé") == "SS\u{fffd}"
     assert fold("ßſA") == "sssa"
+}
+
+priv const SHEET_PLACE: str = "{'type-v2':'worksheet','x':0,'y':0,'w':300,'h':200}"
+
+priv fn styled_request(sheet: str, zone: str) -> std.json.Value fails { Fail } {
+    let attrs = merged("{'columns':['[ds].[none:Region:nk]'],'rows':['[ds].[sum:Sales:qk]'],'datasources':['ds'],'title':'Sheet'}", sheet)?
+    sample(attrs, merged(SHEET_PLACE, zone)?, "{}")?
+}
+
+test "a sheet keeps the frame colors and title of its source" {
+    let sheet = "{'title_runs':[{'text':'Sheet','bold':true}],'encodings':{'color':['[ds].[none:Region:nk]']},'style':{'title':{'text_color':'#222222','bold':false},'axis':{'[ds].[sum:Sales:qk]':{'show':false,'title':''}},'color_encodings':[{'field':'[ds].[none:Region:nk]','type':'palette','map':{'East':'#FF0000'}}]}}"
+    let zone = "{'show-title':'false','zone_style':{'background_color':'#DFEDEB','border_width_px':'decimal 1.5','border_color':'#4E79A7','padding':['decimal 0.0','decimal 0.0','decimal 0.0','decimal 2.0'],'margin':['decimal 4.0','decimal 4.0','decimal 4.0','decimal 4.0']}}"
+    let output = compile(styled_request(sheet, zone)?)?
+    let visual = look(output, "presentation_pages/0/visuals/0")
+    assert shown(visual, "style") == "{'background_color':'#DFEDEB','border_color':'#4E79A7','border_width_px':1.5,'card_background_color':'#DFEDEB'}"
+    assert shown(visual, "properties/display_style") == "{'background_color':'#DFEDEB','bold':true,'show_title':false,'text_color':'#222222'}"
+    assert shown(visual, "properties/category_colors") == "{'East':'#FF0000'}"
+    assert shown(visual, "properties/axes") == "{'value':{'show':false,'show_title':false}}"
+    assert shown(visual, "geometry/x") == "4.0" && shown(visual, "geometry/y") == "4.0"
+    assert shown(visual, "geometry/width") == "292.0" && shown(visual, "geometry/height") == "192.0"
+    assert shown(visual, "geometry/padding") == "[0.0,0.0,0.0,2.0]"
+    assert shown(output, "visuals/0/properties") == "{'background_color':'#DFEDEB','text_color':'#222222','bold':true,'show_title':false}"
+    assert look(output, "visuals/0/geometry/padding").is_null()
+}
+
+test "a source without styles adds none" {
+    for zone in ["{}", "{'zone_style':{'background_color':'#FFFFFF'}}", "{'zone_style':{'background_color':'transparent'}}"] {
+        let output = compile(styled_request("{}", zone)?)?
+        assert look(output, "presentation_pages/0/properties").is_null()
+        for key in ["style", "properties"] { assert look(output, "presentation_pages/0/visuals/0/$key").is_null() }
+        assert look(output, "visuals/0/properties").is_null()
+    }
+}
+
+priv fn colored_sheet(pill: str, rest: str) -> str fails { Fail } {
+    let encoding = merged("{'field':'$pill'}", rest)?.replace("\"", "'")
+    "{'encodings':{'color':['$pill']},'style':{'mark_color':'#000000','color_encodings':[$encoding]}}"
+}
+
+test "colors follow the field that paints the marks" {
+    let sales = "[ds].[sum:Sales:qk]"
+    for item in [
+        (colored_sheet("[ds].[none:Segment:nk]", "{'type':'palette','map':{'Home':'#FF0000'}}")?, "{'series_colors':{'Home':'#FF0000'}}"),
+        (colored_sheet(sales, "{'type':'interpolated','palette':'red_gold_10_0'}")?, "{'color_scale':{'min_color':'#F4D166','max_color':'#B71D3E'}}"),
+        (colored_sheet(sales, "{'type':'custom-interpolated','colors':['#111111','#222222','#333333']}")?, "{'color_scale':{'min_color':'#111111','max_color':'#333333','mid_color':'#222222'}}"),
+        ("{'style':{'mark_color':'#D0DBE8'}}", "{'display_style':{'color':'#D0DBE8'}}"),
+        (colored_sheet(sales, "{'type':'interpolated','palette':'unlisted'}")?, "null"),
+    ] {
+        assert shown(compile(styled_request(item.0, "{}")?)?, "presentation_pages/0/visuals/0/properties") == item.1
+    }
+}
+
+test "labels take the text color of the workbook unless the sheet has its own" {
+    for (book, sheet, expected) in [
+        ("{'all':{'text_color':'#111111'}}", "{}", "'#111111'"),
+        ("{'all':{'text_color':'#111111'},'worksheet':{'text_color':'#222222'}}", "{}", "'#222222'"),
+        ("{'worksheet':{'text_color':'#222222'}}", "{'style':{'worksheet':{'text_color':'#B4B4B4'}}}", "'#B4B4B4'"),
+        ("{}", "{}", "null"),
+    ] {
+        let input = styled_request(sheet, "{}")?
+        change(mut input, "workbook_style", tag("{'style':$book}")?)
+        assert shown(compile(input)?, "presentation_pages/0/visuals/0/properties/label_color") == expected
+    }
+}
+
+test "titles and blank zones keep their look" {
+    let input = styled_request("{}", "{}")?
+    change(mut input, "workbook_style", tag("{'style':{'all':{'font_family':'Arial','text_color':'#111111'},'dash_title':{'text_color':'#333333'}}}")?)
+    let page_attrs = "{'style':{'dashboard':{'background_color':'#F0F0F0'},'dash_title':{'text_align':'center'}},'title_runs':[{'text':'Big\\nlow ','font_size_pt':'decimal 36.5'},{'text':'small'}]}"
+    change(mut input, "dashboards/0/attributes", tag(page_attrs)?)
+    let zones: Vec<std.json.Value> = []
+    for attrs in ["{'type-v2':'title','w':100,'h':100}", "{'type-v2':'empty','w':100,'h':100,'zone_style':{'background_color':'#DC561B'}}", "{'type-v2':'empty','w':100,'h':100,'zone_style':{'margin':['decimal 4.0','decimal 4.0','decimal 4.0','decimal 4.0']}}"] {
+        zones.push(object_json([("name", text_json("")), ("attributes", tag(attrs)?)]))
+    }
+    change(mut input, "dashboards/0/zones", list_json(zones))
+    let output = compile(input)?
+    assert shown(output, "presentation_pages/0/properties") == "{'background_color':'#F0F0F0'}"
+    assert every(output, "presentation_pages/0/visuals").len() == 2
+    let title = look(output, "presentation_pages/0/visuals/0")
+    assert look(title, "title").as_str() == .Some("Big\nlow small")
+    assert shown(title, "properties/display_style") == "{'font_family':'Arial','font_size_pt':36.5,'text_align':'center','text_color':'#333333'}"
+    assert shown(title, "properties/paragraphs/0") == "{'align':'center','runs':[{'font_size_pt':36.5,'text':'Big'}]}"
+    assert shown(title, "properties/paragraphs/1") == "{'align':'center','runs':[{'font_size_pt':36.5,'text':'low '},{'text':'small'}]}"
+    let shape = "{'form':'rectangle','fill_opacity':1.0,'stroke_width':0.0,'fill':'#DC561B'}"
+    assert shown(output, "presentation_pages/0/visuals/1/intent") == "'shape'"
+    assert shown(output, "presentation_pages/0/visuals/1/properties/shape") == shape
+    assert shown(output, "visuals/1/shape") == shape
+}
+
+test "layers take the color of their measure" {
+    let roles: Vec<Role> = [Role { name: "y_axis", reference: "measure:Sales" }, Role { name: "y_axis_2", reference: "measure:Profit" }]
+    let colors = std.BTreeMap.new<str, str>()
+    colors.insert("Sales", "#59A14F")
+    let spec = painted_layers(read_sample("{'layers':[{'y_role':'y_axis'},{'y_role':'y_axis_2'},{'y_role':'y_axis','color_role':'color'}]}")?, roles, colors)
+    assert shown(spec, "layers") == "[{'y_role':'y_axis','color':'#59A14F'},{'y_role':'y_axis_2'},{'y_role':'y_axis','color_role':'color'}]"
 }

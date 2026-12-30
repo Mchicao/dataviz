@@ -84,33 +84,21 @@ impl McpSession {
         };
         let source_ids = normalize(&args["source_ids"], 20, 200)?;
         let kinds = normalize(&args["kinds"], 10, 64)?;
-        let mut result = if let Some(service) = &self.services.enterprise_knowledge {
-            let request = PassageSearch {
-                query: search.to_owned(),
-                limit: top_k.unwrap_or(limit.min(25)),
-                source_ids,
-                kinds,
-                include_context,
-            };
-            service
-                .search_passages(&self.principal, &resource, request)
-                .await?
-        } else if let Some(service) = &self.services.enterprise_search {
-            service
-                .search(
-                    &self.principal,
-                    &resource.project_id,
-                    search,
-                    top_k.unwrap_or(limit),
-                )
-                .await?
-        } else if let Some(callback) = &self.services.knowledge_search {
-            callback
-                .search(&self.principal, project, search, top_k.unwrap_or(limit))
-                .await?
-        } else {
-            return Err(search_unavailable());
+        let service = self
+            .services
+            .enterprise_knowledge
+            .as_ref()
+            .ok_or_else(search_unavailable)?;
+        let request = PassageSearch {
+            query: search.to_owned(),
+            limit: top_k.unwrap_or(limit.min(25)),
+            source_ids,
+            kinds,
+            include_context,
         };
+        let mut result = service
+            .search_passages(&self.principal, &resource, request)
+            .await?;
         let bounded = blocking(move || {
             if !result.is_object() {
                 return Err(invalid());

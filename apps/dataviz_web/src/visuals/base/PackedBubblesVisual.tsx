@@ -186,7 +186,7 @@ const PackedBubblesPlot: React.FC<VisualProps> = (props) => {
           </g>
         );
       })}
-      {colors.tint ? <MeasureColorLegend color={colors.tint} fontSize={legendFont} left={8} y={height - 3} /> : renderSeriesLegend(colors.legend, height, legendFont)}
+      {colors.tint ? <MeasureColorLegend color={colors.tint} fontSize={legendFont} left={8} y={height - 3} /> : renderSeriesLegend(colors.legend, height, legendFont, colors.paint)}
     </ChartFrame>
   );
 };

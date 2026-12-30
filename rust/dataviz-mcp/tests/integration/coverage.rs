@@ -32,6 +32,10 @@ const EXPOSED: &[(&str, &str)] = &[
         "versions.get versions.compare export_dashboard.json import_dashboard.validate_result",
     ),
     (
+        "GET /api/projects/{project_id}/versions/{version_id}/power-bi",
+        "export_dashboard.power_bi",
+    ),
+    (
         "POST /api/projects/{project_id}/authoring/operations/validate",
         "validate_operations",
     ),
@@ -41,7 +45,7 @@ const EXPOSED: &[(&str, &str)] = &[
     ),
     (
         "GET /api/projects/{project_id}/agent/proposals",
-        "versions.list_proposals",
+        "versions.list_proposals versions.get_proposal",
     ),
     (
         "POST /api/projects/{project_id}/agent/proposals",
@@ -290,6 +294,10 @@ const EXPOSED: &[(&str, &str)] = &[
         "POST /api/projects/{project_id}/motion/{job_id}/{action}",
         "manage_motion.render manage_motion.cancel manage_motion.retry",
     ),
+    (
+        "GET /api/projects/{project_id}/motion/{job_id}/{action}",
+        "manage_motion.render",
+    ),
 ];
 
 const EXCLUDED: &[(&str, &str)] = &[
@@ -300,6 +308,10 @@ const EXCLUDED: &[(&str, &str)] = &[
     (
         "POST /api/upload-links/file",
         "The file goes straight to DataVIZ with the token of upload_link.",
+    ),
+    (
+        "GET /api/projects/{project_id}/versions/{version_id}/power-bi/file",
+        "export_dashboard.power_bi returns this path. Only the person downloads binary content.",
     ),
     (
         "GET /api/versions/{version_id}/images/{digest}",
@@ -319,7 +331,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     (
         "GET /api/projects/{project_id}/agent/proposals/{proposal_id}",
-        "Full review payload is for human reviewers. Agents receive proposal summaries.",
+        "Full review payload is for human reviewers. Agents read the summary in the proposal list.",
     ),
     (
         "POST /api/projects/{project_id}/agent/proposals/{proposal_id}/{decision}",
@@ -364,10 +376,6 @@ const EXCLUDED: &[(&str, &str)] = &[
     (
         "POST /api/workspaces/{workspace_id}/projects/{project_id}/invitations",
         "The invitation link is a bearer secret shown once to a person.",
-    ),
-    (
-        "GET /api/projects/{project_id}/motion/{job_id}/{action}",
-        "Human media download. Agents receive artifact metadata through status.",
     ),
 ];
 
@@ -431,6 +439,19 @@ fn every_product_operation_has_a_registered_tool_or_an_explicit_exclusion() {
     assert!(routes.is_empty(), "Unmapped HTTP operations: {routes:?}");
     assert!(catalog["analysis_query"].get("queries").is_some());
     assert!(catalog["analysis_query"].get("query").is_some());
+    let detail =
+        dataviz_custom_visual::search_visual_capabilities(None, None, Some("bar"), 1).unwrap();
+    let editing = &detail["editing"];
+    assert!(editing["copy"].as_str().unwrap().contains("copied_from"));
+    let mut page = editing["page"].clone();
+    page["payload"]["visuals"] = json!([
+        {"visual_id":"a","intent":"bar","properties":editing["properties"]},
+        {"visual_id":"b","intent":"column"}
+    ]);
+    Operations::decode(&json!({
+        "presentation_ops":[page],
+        "interaction_ops":[{"kind":"add","target":"page","name":"p","payload":{"page_id":"p","cross_filters":editing["cross_filters"]}}]
+    })).unwrap();
 }
 
 #[test]

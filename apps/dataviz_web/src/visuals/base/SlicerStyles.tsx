@@ -5,9 +5,12 @@ import './slicer.css';
 export interface SlicerItem {
   readonly id: string;
   readonly label: string;
+  readonly detail?: string;
 }
 
 interface ChoiceProps {
+  readonly navigation?: React.ReactNode;
+  readonly remote?: boolean;
   readonly children?: React.ReactNode;
   readonly enabled: boolean;
   readonly items: readonly SlicerItem[];
@@ -31,13 +34,17 @@ function OptionList(props: ChoiceProps) {
   const { children, enabled, items, multi, onChoose, selected, title } = props;
   const group = useId();
   const [needle, setNeedle] = useState('');
+  const [shown, setShown] = useState(MOST_SHOWN);
   const wanted = needle.trim().toLocaleLowerCase();
-  const found = wanted ? items.filter(({ label }) => label.toLocaleLowerCase().includes(wanted)) : items;
+  const found = items.filter(({ id, label }) => selected.has(id) || !wanted || label.toLocaleLowerCase().includes(wanted));
+  const visible = found.length > shown || props.navigation
+    ? [...found.filter(({ id }) => selected.has(id)), ...found.filter(({ id }) => !selected.has(id)).slice(0, shown)] : found;
   const type = multi ? 'checkbox' : 'radio';
-  const search = `${tr('Buscar entre', 'Search')} ${items.length} ${tr('valores', 'values')}`;
+  const search = props.navigation ? tr('Buscar en esta página', 'Search this page') : `${tr('Buscar entre', 'Search')} ${items.length} ${tr('valores', 'values')}`;
   return (
     <>
-      {items.length > SEARCH_FROM && (
+      {props.navigation}
+      {!props.remote && (needle || items.length > SEARCH_FROM) && (
         <input aria-label={`${title}. ${search}`} className="dv-slicer-search" disabled={!enabled} onChange={(event) => setNeedle(event.currentTarget.value)}
           placeholder={search} type="search" value={needle} />
       )}
@@ -45,14 +52,14 @@ function OptionList(props: ChoiceProps) {
         <input checked={selected.size === 0 && !children} disabled={!enabled} name={group} onChange={() => onChoose([])} type={type} />
         <span>{tr('Todos', 'All')}</span>
       </label>
-      {found.slice(0, MOST_SHOWN).map(({ id, label }) => (
+      {visible.map(({ id, label }) => (
         <label className="dv-slicer-option" key={id} title={label}>
           <input checked={selected.has(id)} disabled={!enabled} name={group} onChange={() => onChoose(multi ? toggledIds(props, id) : [id])} type={type} />
           <span>{label}</span>
         </label>
       ))}
-      {found.length > MOST_SHOWN && (
-        <small>{tr(`Hay ${found.length - MOST_SHOWN} valores más: use la búsqueda.`, `${found.length - MOST_SHOWN} more values: use the search.`)}</small>
+      {found.length > visible.length && (
+        <button type="button" onClick={() => setShown(shown + MOST_SHOWN)}>{tr('Mostrar más', 'Show more')}</button>
       )}
     </>
   );
@@ -73,11 +80,12 @@ export function SlicerButtons(props: ChoiceProps) {
   return (
     <div aria-label={title} className="dv-slicer-choices" role="group">
       <span>{title}</span>
+      {props.navigation}
       {children}
       <div className="dv-slicer-buttons">
         <button aria-pressed={selected.size === 0 && !children} disabled={!enabled} onClick={() => onChoose([])} type="button">{tr('Todos', 'All')}</button>
-        {items.map(({ id, label }) => (
-          <button aria-pressed={selected.has(id)} disabled={!enabled} key={id} onClick={() => onChoose(toggledIds(props, id))} title={label} type="button">{label}</button>
+        {items.map(({ detail, id, label }) => (
+          <button aria-pressed={selected.has(id)} disabled={!enabled} key={id} onClick={() => onChoose(toggledIds(props, id))} title={label} type="button">{label}{detail && <><br /><strong>{detail}</strong></>}</button>
         ))}
       </div>
     </div>
@@ -107,7 +115,7 @@ export function SlicerDropdown(props: ChoiceProps) {
     <div aria-label={title} className="dv-slicer" role="group">
       <span title={title}>{title}</span>
       {children}
-      <button aria-label={`${title}: ${summary}`} className="dv-slicer-open" disabled={!enabled} popoverTarget={panel} ref={button} title={names.join(', ')} type="button">
+      <button aria-label={`${title}: ${summary}`} className="dv-slicer-open" disabled={!enabled} popoverTarget={panel} ref={button} title={names.length ? names.join(', ') : summary} type="button">
         <span>{summary}</span><span aria-hidden="true">▾</span>
       </button>
       <div className="dv-slicer-popover" id={panel} onBeforeToggle={(event) => {

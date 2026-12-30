@@ -85,9 +85,7 @@ pub fn validate_display(visual: std.json.Value) fails { Failure } {
     if intent != "shape" || !forms.contains(text(shape, "form")) { fail failure("invalid shape form") }
     for key in ["fill", "stroke"] {
         if shape.get_view(key).is_none() { continue }
-        let color = text(shape, key)
-        if color.len() != 7 || !color.starts_with("#") { fail failure("invalid shape color") }
-        for i in 1..7 { if !std.text.is_ascii_hexdigit(color.byte(i)) { fail failure("invalid shape color") } }
+        if !is_color_code(text(shape, key)) { fail failure("invalid shape color") }
     }
     let bounds: Vec<(str, f64, f64)> = [("fill_opacity", 0.0, 1.0), ("stroke_width", 0.0, 1024.0), ("rotation", -360.0, 360.0)]
     for item in bounds {
@@ -137,7 +135,7 @@ priv fn check_expression(value: std.json.Value, depth: u64) fails { Failure } {
 }
 
 priv fn check_model(model: std.json.Value, mut totals: Totals) fails { Failure } {
-    closed(model, ["schema_version", "name", "entities", "metrics", "parameters", "filters"], ["lookups", "related_lookups", "filter_reach"])?
+    closed(model, ["schema_version", "name", "entities", "metrics", "parameters", "filters"], ["lookups", "related_lookups", "bridged_lookups", "filter_reach"])?
     if text(model, "schema_version") != "2.0.0" { fail failure("model version") }
     require_text(model, ["name"])?
     for entity in items(model, "entities", 4096)? {
@@ -202,17 +200,32 @@ priv fn check_geometry(geometry: std.json.Value) fails { Failure } {
 }
 
 priv fn check_binding(binding: std.json.Value) fails { Failure } {
-    closed(binding, ["field_name", "role", "aggregation", "sort_order", "format_string"], ["binding_id"])?
+    closed(binding, ["field_name", "role", "aggregation", "sort_order", "format_string"], ["binding_id", "display_name"])?
     require_text(binding, ["field_name", "role"])?
-    for key in ["binding_id", "aggregation", "sort_order", "format_string"] {
+    for key in ["binding_id", "aggregation", "sort_order", "format_string", "display_name"] {
         if !is_absent(binding, key) { require_text(binding, [key.clone()])? }
+    }
+}
+
+pub fn fits_native_formatting(entries: std.json.Value) -> bool { entries.len() <= 256 && entries.encode().len() <= 65536 }
+
+priv fn check_native_formatting(entries: std.json.Value) fails { Failure } {
+    if !entries.is_array() || !fits_native_formatting(entries) { fail failure("native formatting") }
+    for i in 0..entries.len() {
+        let .Some(found) = entries.at_view(i) else { continue }
+        let entry = found.to_owned()
+        closed(entry, ["card", "properties"], ["selector"])?
+        require_text(entry, ["card"])?
+        if !member(entry, "properties")?.is_object() { fail failure("native formatting") }
+        if entry.get_view("selector") is .Some(selector) && !selector.is_object() { fail failure("native formatting") }
     }
 }
 
 priv fn check_visual(visual: std.json.Value, filters: u64, filter_bytes: u64, longest_entity: u64, mut totals: Totals) fails { Failure } {
     totals.visuals += 1
     if totals.visuals > 4096 { fail failure("visual bound") }
-    closed(visual, ["visual_id", "intent", "title", "is_visible", "geometry", "bindings", "properties"], [])?
+    closed(visual, ["visual_id", "intent", "title", "is_visible", "geometry", "bindings", "properties"], ["tab_order"])?
+    if visual.get_view("tab_order").is_some() && member_copy(visual, "tab_order").as_i64().is_none() { fail failure("tab_order") }
     require_text(visual, ["visual_id", "intent", "title"])?
     require_bool(visual, "is_visible")?
     check_geometry(member(visual, "geometry")?)?
@@ -220,9 +233,11 @@ priv fn check_visual(visual: std.json.Value, filters: u64, filter_bytes: u64, lo
     closed(properties, [], [
         "query_limit", "data_reduction", "query_unavailable_reason", "pbir_visual_type", "analysis_target",
         "custom_visual_spec", "image", "sort_by_columns", "shape", "map_style", "shown_by_action", "keep_blank_rows", "display_style",
+        "native_formatting",
     ])?
     validate_display(visual)?
     if properties.get_view("display_style") is .Some(style) { check_display_style(style.to_owned())? }
+    if properties.get_view("native_formatting") is .Some(entries) { check_native_formatting(entries.to_owned())? }
     if properties.get_view("keep_blank_rows").is_some() && !is_true(properties, "keep_blank_rows") { fail failure("keep blank rows") }
     if properties.get_view("shown_by_action").is_some() && !is_true(properties, "shown_by_action") { fail failure("shown by action") }
     if properties.get_view("image") is .Some(image) { image_reference(image)? }

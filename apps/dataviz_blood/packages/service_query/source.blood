@@ -23,6 +23,7 @@ priv struct Building {
     conditions: Vec<Vec<str>>
     joins: Vec<str>
     links: Vec<(u64, str)>
+    matches: Vec<str>
 }
 
 priv const DATE_PATTERN: str = r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?)?"
@@ -75,6 +76,40 @@ priv fn is_semi_child(plan: Plan, owner: u64) -> bool {
         if s.child == owner && s.semi { return true }
     }
     false
+}
+
+priv fn grouped_aliases(q: QuerySpec) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in q.group_by { out.append_cloned(field_names(key)) }
+    out
+}
+
+priv fn is_projected(plan: Plan, owner: u64, alias: str) -> bool {
+    if plan.detached.contains(owner) { return false }
+    for s in plan.steps {
+        if s.child == owner && s.semi { return s.expands && listed_in(grouped_aliases(plan.query), alias) }
+    }
+    true
+}
+
+priv fn unmatched_sql(plan: Plan, step: Step, table: u64, on: str) -> str {
+    "EXISTS (SELECT 1 FROM snapshot_rows_${plan.views[table]} t$table WHERE NOT EXISTS (SELECT 1 FROM snapshot_rows_${plan.views[step.parent]} t${step.parent} WHERE $on))"
+}
+
+priv fn expand_groups(plan: Plan, step: Step, model: SemanticModel, manifests: [DatasetManifest], on: str, mut out: Building) fails { dv.service_core.ServiceError } {
+    let c = step.child
+    let grouped = grouped_aliases(plan.query)
+    let columns = std.BTreeSet.new<str>()
+    for key in step.child_keys {
+        let found = key_field(plan, model, manifests, c, key)?
+        let _ = columns.insert(ident(found.1.name)?)
+    }
+    for entry in plan.aliases.entries_cloned() {
+        if entry.0.entity == plan.owners[c] && listed_in(grouped, entry.1) { let _ = columns.insert(ident(entry.0.name)?) }
+    }
+    out.joins.push("JOIN (SELECT DISTINCT ${joined(columns.to_vec_cloned(), ",")} FROM secured_$c) t$c ON $on")
+    let facts = unmatched_sql(plan, step, 0, out.matches[step.parent])
+    out.checks.push(Check { sql: "SELECT 1 WHERE $facts AND ${unmatched_sql(plan, step, c, on)}", message: "Rows without a key in the shared table cannot be grouped exactly." })
 }
 
 priv fn key_field(plan: Plan, model: SemanticModel, manifests: [DatasetManifest], owner: u64, key: str) -> (str, PhysicalField) fails { dv.service_core.ServiceError } {
@@ -152,6 +187,8 @@ priv fn add_step(mut plan: Plan, step: Step, model: SemanticModel, manifests: [D
     for i in 0..pair.0.len() { equal.push("${pair.0[i]}=${pair.1[i]}") }
     let on = joined(equal, " AND ")
     if !step.semi { out.joins.push("LEFT JOIN secured_$c t$c ON $on") }
+    if step.expands { expand_groups(plan, step, model, manifests, on, mut out)? }
+    out.matches[c] = on.clone()
     if step.required { out.links.push((p, "EXISTS (SELECT 1 FROM secured_$c t$c WHERE $on)")) }
     if step.semi { push_semi_filters(mut plan, c, fields, mut out.conditions[c], mut b)? }
 }
@@ -165,7 +202,7 @@ priv fn select_everything(mut plan: Plan, manifest: DatasetManifest) {
 
 priv fn build_source(mut plan: Plan, model: SemanticModel, manifests: [DatasetManifest], access: Access, mut b: Bindings) -> Source fails { dv.service_core.ServiceError } {
     let fields = std.BTreeMap.new<str, PhysicalField>()
-    let out = Building { checks: [], conditions: [], joins: [], links: [] }
+    let out = Building { checks: [], conditions: [], joins: [], links: [], matches: ["" for _ in 0..manifests.len()] }
     let columns: Vec<Vec<str>> = []
     let projections: Vec<str> = []
     for i in 0..manifests.len() {
@@ -180,7 +217,7 @@ priv fn build_source(mut plan: Plan, model: SemanticModel, manifests: [DatasetMa
             fields.insert(entry.1.clone(), f)
             let col = "t$i.${ident(entry.0.name)?} AS ${ident(entry.1)?}"
             own.push(col.clone())
-            if !plan.detached.contains(i) && !is_semi_child(plan, i) { projections.push(col) }
+            if is_projected(plan, i, entry.1) { projections.push(col) }
         }
         columns.push(own)
     }

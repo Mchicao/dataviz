@@ -1,116 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::BufWriter;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use calamine::{Data, Reader, open_workbook_auto};
-use chrono::{NaiveDate, NaiveDateTime, Timelike};
-use csv::{Terminator, WriterBuilder};
+use chrono::{NaiveDate, NaiveDateTime};
 use dataviz_pycompat::{casefold, float_repr};
-use dataviz_service_core::{ServiceError, ServiceResult};
-use serde::{Deserialize, Serialize};
 
-use crate::excel::ExcelConnectorError;
 use crate::model::PackagedDataError;
 use crate::table::{ColumnData, TypedTable};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HyperExport {
-    pub path: PathBuf,
-    pub column_types: BTreeMap<String, String>,
-}
-
 pub fn normalized_table_name(value: &str) -> String {
     casefold(value.trim_matches(['[', ']', '$', '"', '\'']))
-}
-
-pub fn export_excel_table(
-    excel_path: &Path,
-    output_csv: &Path,
-    preferred_sheet: Option<&str>,
-) -> ServiceResult<HyperExport> {
-    if let Some(parent) = output_csv.parent() {
-        std::fs::create_dir_all(parent).map_err(ServiceError::internal)?;
-    }
-    let mut workbook = open_workbook_auto(excel_path).map_err(|err| {
-        ServiceError::bad_request(format!("Failed to open Excel workbook: {err}"))
-    })?;
-    let sheet_names = workbook.sheet_names();
-    if sheet_names.is_empty() {
-        return Err(ServiceError::bad_request(
-            "The workbook contains no data tables",
-        ));
-    }
-    let preferred = normalized_table_name(preferred_sheet.unwrap_or(""));
-    let selected_sheet = sheet_names
-        .iter()
-        .find(|sheet| !preferred.is_empty() && normalized_table_name(sheet) == preferred)
-        .cloned()
-        .or_else(|| (sheet_names.len() == 1).then(|| sheet_names[0].clone()))
-        .ok_or_else(|| {
-            let available = sheet_names.join(", ");
-            ServiceError::bad_request(format!(
-                "No se pudo asociar la hoja '{}' con Excel. Disponibles: {available}",
-                preferred_sheet.unwrap_or("")
-            ))
-        })?;
-
-    let range = workbook
-        .worksheet_range(&selected_sheet)
-        .map_err(|err| ServiceError::bad_request(format!("Failed to read Excel sheet: {err}")))?;
-    let mut row_iter = range.rows();
-    let headers = match row_iter.next() {
-        Some(row) => pandas_headers(row),
-        None => Vec::new(),
-    };
-    let data_rows: Vec<&[Data]> = row_iter.collect();
-
-    let mut column_types = BTreeMap::new();
-    let mut typed_columns = Vec::with_capacity(headers.len());
-    for (col_idx, name) in headers.iter().enumerate() {
-        let kind = infer_pandas_kind(&data_rows, col_idx);
-        let m_type = match kind {
-            InferredKind::Bool => "type logical",
-            InferredKind::Int64 => "Int64.Type",
-            InferredKind::Float64 | InferredKind::Null => "type number",
-            InferredKind::TimestampMicros => "type datetime",
-            InferredKind::Utf8 => "type text",
-        };
-        column_types.insert(name.clone(), m_type.to_owned());
-        typed_columns.push(
-            build_column_for_kind(&data_rows, col_idx, kind, true)
-                .map_err(|err| ServiceError::bad_request(err.message))?,
-        );
-    }
-
-    let file = File::create(output_csv).map_err(ServiceError::internal)?;
-    let mut writer = WriterBuilder::new()
-        .terminator(Terminator::Any(b'\n'))
-        .from_writer(BufWriter::new(file));
-    writer
-        .write_record(&headers)
-        .map_err(ServiceError::internal)?;
-
-    let date_only_cols: Vec<bool> = typed_columns
-        .iter()
-        .map(is_date_only_timestamp_col)
-        .collect();
-    let mut record = Vec::with_capacity(headers.len());
-    for row_idx in 0..data_rows.len() {
-        record.clear();
-        for (col_idx, col) in typed_columns.iter().enumerate() {
-            record.push(format_csv_cell(col, row_idx, date_only_cols[col_idx]));
-        }
-        writer
-            .write_record(&record)
-            .map_err(ServiceError::internal)?;
-    }
-    writer.flush().map_err(ServiceError::internal)?;
-
-    Ok(HyperExport {
-        path: output_csv.to_path_buf(),
-        column_types,
-    })
 }
 
 pub fn load_excel_sheets(
@@ -156,10 +55,7 @@ pub(crate) fn sheet_columns(
 ) -> Result<Vec<ColumnData>, PackagedDataError> {
     positions
         .iter()
-        .map(|&at| {
-            build_column_for_kind(rows, at, infer_pandas_kind(rows, at), true)
-                .map_err(|err| PackagedDataError::new(err.message))
-        })
+        .map(|&at| build_column_for_kind(rows, at, infer_pandas_kind(rows, at)))
         .collect()
 }
 
@@ -170,7 +66,7 @@ pub fn list_excel_sheet_names(path: &Path) -> Result<Vec<String>, PackagedDataEr
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InferredKind {
+enum InferredKind {
     Null,
     Bool,
     Int64,
@@ -273,88 +169,21 @@ fn infer_pandas_kind(rows: &[&[Data]], col_idx: usize) -> InferredKind {
     InferredKind::Utf8
 }
 
-pub(crate) fn infer_column_kind(rows: &[&[Data]], col_idx: usize) -> InferredKind {
-    let mut has_bool = false;
-    let mut has_num = false;
-    let mut all_int = true;
-    let mut has_dt = false;
-    let mut has_str = false;
-
-    for row in rows {
-        let Some(cell) = row.get(col_idx) else {
-            continue;
-        };
-        match cell {
-            Data::Empty => {}
-            Data::Bool(_) => has_bool = true,
-            Data::Int(_) => has_num = true,
-            Data::Float(v) => {
-                if !v.is_nan() {
-                    has_num = true;
-                    if !is_exact_i64(*v) {
-                        all_int = false;
-                    }
-                }
-            }
-            Data::DateTime(_) => has_dt = true,
-            Data::DateTimeIso(s) => {
-                if parse_iso_datetime(s).is_some() {
-                    has_dt = true;
-                } else {
-                    has_str = true;
-                }
-            }
-            Data::DurationIso(_) | Data::String(_) | Data::Error(_) => has_str = true,
-        }
-    }
-
-    if has_str {
-        return InferredKind::Utf8;
-    }
-    if has_dt && !has_num && !has_bool {
-        return InferredKind::TimestampMicros;
-    }
-    if has_bool && !has_num && !has_dt {
-        return InferredKind::Bool;
-    }
-    if has_num && !has_dt && !has_bool {
-        return if all_int {
-            InferredKind::Int64
-        } else {
-            InferredKind::Float64
-        };
-    }
-    InferredKind::Utf8
-}
-
-pub(crate) fn empty_column_for_kind(kind: InferredKind) -> ColumnData {
-    match kind {
-        InferredKind::Null => ColumnData::Null(0),
-        InferredKind::Bool => ColumnData::Bool(Vec::new()),
-        InferredKind::Int64 => ColumnData::Int64(Vec::new()),
-        InferredKind::Float64 => ColumnData::Float64(Vec::new()),
-        InferredKind::TimestampMicros => ColumnData::TimestampMicros(Vec::new()),
-        InferredKind::Utf8 => ColumnData::Utf8(Vec::new()),
-    }
-}
-
-pub(crate) fn build_column_for_kind(
+fn build_column_for_kind(
     rows: &[&[Data]],
     col_idx: usize,
     kind: InferredKind,
-    errors_as_null: bool,
-) -> Result<ColumnData, ExcelConnectorError> {
+) -> Result<ColumnData, PackagedDataError> {
     match kind {
         InferredKind::Null => Ok(ColumnData::Null(rows.len())),
         InferredKind::Bool => {
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let value = match row.get(col_idx) {
-                    None | Some(Data::Empty) => None,
-                    Some(Data::Error(_)) if errors_as_null => None,
+                    None | Some(Data::Empty | Data::Error(_)) => None,
                     Some(Data::Bool(b)) => Some(*b),
                     Some(other) => {
-                        return Err(ExcelConnectorError::new(format!(
+                        return Err(PackagedDataError::new(format!(
                             "cannot cast sheet values to a stable schema: expected bool, got {other}"
                         )));
                     }
@@ -367,12 +196,11 @@ pub(crate) fn build_column_for_kind(
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let value = match row.get(col_idx) {
-                    None | Some(Data::Empty) => None,
-                    Some(Data::Error(_)) if errors_as_null => None,
+                    None | Some(Data::Empty | Data::Error(_)) => None,
                     Some(Data::Int(v)) => Some(*v),
                     Some(Data::Float(v)) if is_exact_i64(*v) => Some(*v as i64),
                     Some(other) => {
-                        return Err(ExcelConnectorError::new(format!(
+                        return Err(PackagedDataError::new(format!(
                             "cannot cast sheet values to a stable schema: expected int, got {other}"
                         )));
                     }
@@ -385,14 +213,13 @@ pub(crate) fn build_column_for_kind(
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let value = match row.get(col_idx) {
-                    None | Some(Data::Empty) => None,
-                    Some(Data::Error(_)) if errors_as_null => None,
+                    None | Some(Data::Empty | Data::Error(_)) => None,
                     Some(Data::Int(v)) => Some(*v as f64),
                     Some(Data::Float(v)) if v.is_nan() => None,
                     Some(Data::Float(v)) => Some(*v),
-                    Some(Data::Bool(b)) if errors_as_null => Some(if *b { 1.0 } else { 0.0 }),
+                    Some(Data::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
                     Some(other) => {
-                        return Err(ExcelConnectorError::new(format!(
+                        return Err(PackagedDataError::new(format!(
                             "cannot cast sheet values to a stable schema: expected float, got {other}"
                         )));
                     }
@@ -405,8 +232,7 @@ pub(crate) fn build_column_for_kind(
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let value = match row.get(col_idx) {
-                    None | Some(Data::Empty) => None,
-                    Some(Data::Error(_)) if errors_as_null => None,
+                    None | Some(Data::Empty | Data::Error(_)) => None,
                     Some(Data::DateTime(dt)) => {
                         dt.as_datetime().map(|v| v.and_utc().timestamp_micros())
                     }
@@ -414,7 +240,7 @@ pub(crate) fn build_column_for_kind(
                         parse_iso_datetime(s).map(|v| v.and_utc().timestamp_micros())
                     }
                     Some(other) => {
-                        return Err(ExcelConnectorError::new(format!(
+                        return Err(PackagedDataError::new(format!(
                             "cannot cast sheet values to a stable schema: expected datetime, got {other}"
                         )));
                     }
@@ -427,8 +253,7 @@ pub(crate) fn build_column_for_kind(
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let value = match row.get(col_idx) {
-                    None | Some(Data::Empty) => None,
-                    Some(Data::Error(_)) if errors_as_null => None,
+                    None | Some(Data::Empty | Data::Error(_)) => None,
                     Some(other) => Some(cell_to_display_string(other)),
                 };
                 out.push(value);
@@ -478,65 +303,10 @@ pub(crate) fn cell_to_display_string(cell: &Data) -> String {
         Data::Bool(false) => "False".to_owned(),
         Data::DateTime(dt) => dt.as_datetime().map_or_else(
             || dt.to_string(),
-            |v| v.format("%Y-%m-%d %H:%M:%S").to_string(),
+            |v| v.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
         ),
         Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
         Data::Error(e) => e.to_string(),
-    }
-}
-
-fn is_date_only_timestamp_col(col: &ColumnData) -> bool {
-    let ColumnData::TimestampMicros(values) = col else {
-        return false;
-    };
-    let mut saw_any = false;
-    for value in values.iter().flatten() {
-        saw_any = true;
-        if let Some(dt) = chrono::DateTime::from_timestamp_micros(*value) {
-            let naive = dt.naive_utc();
-            if naive.hour() != 0
-                || naive.minute() != 0
-                || naive.second() != 0
-                || naive.nanosecond() != 0
-            {
-                return false;
-            }
-        }
-    }
-    saw_any
-}
-
-fn format_csv_cell(col: &ColumnData, row_idx: usize, date_only: bool) -> String {
-    match col {
-        ColumnData::Null(_) => String::new(),
-        ColumnData::Bool(v) => match v[row_idx] {
-            Some(true) => "True".to_owned(),
-            Some(false) => "False".to_owned(),
-            None => String::new(),
-        },
-        ColumnData::Int64(v) => v[row_idx].map_or_else(String::new, |n| n.to_string()),
-        ColumnData::Float64(v) => match v[row_idx] {
-            Some(n) if !n.is_nan() => float_repr(n),
-            _ => String::new(),
-        },
-        ColumnData::Utf8(v) => v[row_idx].clone().unwrap_or_default(),
-        ColumnData::Date32(v) => v[row_idx]
-            .and_then(|days| {
-                NaiveDate::from_ymd_opt(1970, 1, 1).and_then(|epoch| {
-                    epoch.checked_add_signed(chrono::Duration::days(i64::from(days)))
-                })
-            })
-            .map_or_else(String::new, |d| d.format("%Y-%m-%d").to_string()),
-        ColumnData::TimestampMicros(v) => v[row_idx]
-            .and_then(chrono::DateTime::from_timestamp_micros)
-            .map_or_else(String::new, |dt| {
-                let naive = dt.naive_utc();
-                if date_only {
-                    naive.format("%Y-%m-%d").to_string()
-                } else {
-                    naive.format("%Y-%m-%d %H:%M:%S").to_string()
-                }
-            }),
     }
 }
 

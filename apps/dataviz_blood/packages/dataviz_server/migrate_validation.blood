@@ -20,7 +20,23 @@ priv fn schema_dataset(entity: std.json.Value) -> (str, std.json.Value) fails { 
     (table, record_of([("name", dv.service_http.string(table)), ("columns", dv.service_http.list_value(columns)), ("rows", dv.service_http.list_value([]))]).finish())
 }
 
-priv fn schema_only_project(data: dv.service_migration.VersionMaterialization, name: str) -> Vec<(str, str)> fails { Refused } {
+priv fn schema_marker(project: std.json.Value) -> std.json.Value {
+    let notices: Vec<std.json.Value> = []
+    for note in items(project, "approximations") {
+        let category = text(note, "category")
+        if category == "unreadable" || category == "formula_blank" { notices.push(note.clone()) }
+    }
+    record_of([
+        ("status", dv.service_http.string("schema_only")),
+        ("contains_source_data", std.json.Value.Bool { value: false }),
+        ("reason", dv.service_http.string("EXTERNAL_DATA_REQUIRED")),
+        ("notices", dv.service_http.list_value(notices)),
+    ]).finish()
+}
+
+priv fn schema_only_project(
+    data: dv.service_migration.VersionMaterialization, images: std.BTreeMap<str, Vec<u8>>, name: str,
+) -> Vec<dv.service_migration.StagedFile> fails { Refused } {
     let datasets = dv.service_http.Record.new()
     for entity in list_field(data.semantic_model, "entities", "Missing entities")? {
         let (table, content) = schema_dataset(entity)?
@@ -33,20 +49,27 @@ priv fn schema_only_project(data: dv.service_migration.VersionMaterialization, n
         ("display_name", dv.service_http.string(name)),
         ("model", data.semantic_model.clone()),
         ("datasets", datasets.finish()),
-        ("presentation", data.presentation_ir.clone()),
+        ("presentation", dv.service_migration.exported_view(data.presentation_ir, data.render_plan)),
         ("interaction", data.interaction_ir.clone()),
     ]).finish()
     let answer = std.json.Value.parse_bytes(dv.pbip_exporter.run(std.bytes.of_str(request.encode())).view_of()) catch { _ => fail refuse("Schema-only PBIP export failed") }
-    let out: Vec<(str, str)> = []
+    let project: Vec<dv.service_migration.PbipFile> = []
     let has_entry = false
     for file in list_field(field(answer, "project"), "files", "Schema-only PBIP export failed")? {
         let relative = safe_relative_path(field(file, "relative_path").as_str() ?? fail refuse("Invalid project path"))?
         let content = field(file, "content").as_str() ?? fail refuse("Invalid project content")
         if relative.ends_with(".pbip") { has_entry = true }
-        out.push(("pbip/$relative", content))
+        project.push(dv.service_migration.PbipFile { relative_path: relative, content })
     }
     if !has_entry { fail refuse("Missing schema-only PBIP entry point") }
-    out.push(("pbip/schema-only.json", "{\"status\":\"schema_only\",\"contains_source_data\":false,\"reason\":\"EXTERNAL_DATA_REQUIRED\"}"))
+    let marker = schema_marker(field(answer, "project")).encode()
+    let pictures = dv.service_migration.exported_images(project, images)
+    project.push(dv.service_migration.PbipFile { relative_path: "schema-only.json", content: marker })
+    let out: Vec<dv.service_migration.StagedFile> = []
+    for file in project {
+        out.push(dv.service_migration.StagedFile { path: "pbip/${file.relative_path}", content: std.slice.to_vec(std.bytes.of_str(file.content)) })
+    }
+    for file in pictures { out.push(dv.service_migration.StagedFile { path: "pbip/${file.path}", content: file.content.clone() }) }
     out
 }
 

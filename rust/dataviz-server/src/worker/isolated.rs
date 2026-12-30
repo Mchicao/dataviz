@@ -166,8 +166,8 @@ impl IsolatedImports {
         checkpoint: &dyn CheckpointWriter,
     ) -> Result<(), JobFailure> {
         let command = self.command(folder);
-        let (exit, mut exited) = oneshot::channel();
-        let (reported, mut steps) = mpsc::unbounded_channel();
+        let (exit, exited) = oneshot::channel();
+        let (reported, steps) = mpsc::unbounded_channel();
         let group = blocking(move || {
             let (group, output) = sandbox::start(command, move |status| {
                 let _ = exit.send(status);
@@ -182,29 +182,49 @@ impl IsolatedImports {
             Ok(group)
         })
         .await?;
-        let deadline = tokio::time::sleep(self.timeout);
-        tokio::pin!(deadline);
-        let status = loop {
-            tokio::select! {
-                biased;
-                Some(step) = steps.recv() => save_step(checkpoint, step).await?,
-                status = &mut exited => break status,
-                () = &mut deadline => {
-                    group.stop();
-                    return Err(import_timed_out().into());
-                }
-            }
-        };
-        while let Some(step) = steps.recv().await {
-            save_step(checkpoint, step).await?;
-        }
-        let status = status
-            .map_err(ServiceError::internal)?
-            .map_err(ServiceError::internal)?;
+        let status = finish_import(
+            group,
+            wait_for_import(self.timeout, exited, steps, checkpoint),
+        )
+        .await?;
         let work = folder.join(WORK);
         blocking(move || judge(status, &work)).await?;
         Ok(())
     }
+}
+
+async fn wait_for_import(
+    timeout: Duration,
+    mut exited: oneshot::Receiver<std::io::Result<ExitStatus>>,
+    mut steps: mpsc::UnboundedReceiver<&'static str>,
+    checkpoint: &dyn CheckpointWriter,
+) -> Result<ExitStatus, JobFailure> {
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let status = loop {
+        tokio::select! {
+            biased;
+            Some(step) = steps.recv() => save_step(checkpoint, step).await?,
+            status = &mut exited => break status,
+            () = &mut deadline => return Err(import_timed_out().into()),
+        }
+    };
+    while let Some(step) = steps.recv().await {
+        save_step(checkpoint, step).await?;
+    }
+    let status = status
+        .map_err(ServiceError::internal)?
+        .map_err(ServiceError::internal)?;
+    Ok(status)
+}
+
+async fn finish_import<T: Send + 'static, O>(
+    group: T,
+    outcome: impl std::future::Future<Output = O>,
+) -> O {
+    let result = outcome.await;
+    let _ = tokio::task::spawn_blocking(move || drop(group)).await;
+    result
 }
 
 async fn save_step(checkpoint: &dyn CheckpointWriter, step: &str) -> Result<(), JobFailure> {
@@ -311,9 +331,9 @@ impl JobHandler for IsolatedImports {
         let files = Arc::clone(&folder);
         let (mut completion, staged) =
             blocking(move || exchange::read_completion(&work, files)).await?;
-        let staged: Vec<(String, &str)> = staged
+        let staged: Vec<(String, &[u8])> = staged
             .iter()
-            .map(|(path, content)| (path.clone(), content.as_str()))
+            .map(|(path, content)| (path.clone(), content.as_slice()))
             .collect();
         let keys = stage_artifacts(&self.objects, job, &staged).await?;
         checkpoint
@@ -390,6 +410,81 @@ mod tests {
         );
         for value in ["off", "0", "false"] {
             assert!(Sandbox::parse(Some(value)).is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn early_exits_drop_the_import_group_on_a_blocking_thread_before_returning() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct SlowGuard {
+            async_thread: std::thread::ThreadId,
+            dropped_off_async: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for SlowGuard {
+            fn drop(&mut self) {
+                self.dropped_off_async.store(
+                    std::thread::current().id() != self.async_thread,
+                    Ordering::SeqCst,
+                );
+                std::thread::sleep(Duration::from_millis(80));
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct FailCheckpoint;
+
+        #[async_trait]
+        impl CheckpointWriter for FailCheckpoint {
+            async fn checkpoint(&self, _: Value) -> Result<(), JobFailure> {
+                Err(JobFailure::LeaseLost("lost"))
+            }
+        }
+
+        let async_thread = std::thread::current().id();
+        for lost_lease in [true, false] {
+            let dropped_off_async = Arc::new(AtomicBool::new(false));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&ticks);
+            let ticker = tokio::spawn(async move {
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let (_exit, exited) = oneshot::channel();
+            let (reported, steps) = mpsc::unbounded_channel();
+            let timeout = if lost_lease {
+                reported.send("source_ast").unwrap();
+                Duration::from_secs(60)
+            } else {
+                Duration::from_millis(10)
+            };
+            let guard = SlowGuard {
+                async_thread,
+                dropped_off_async: Arc::clone(&dropped_off_async),
+                dropped: Arc::clone(&dropped),
+            };
+            let outcome = finish_import(
+                guard,
+                wait_for_import(timeout, exited, steps, &FailCheckpoint),
+            )
+            .await;
+            if lost_lease {
+                assert!(matches!(outcome, Err(JobFailure::LeaseLost("lost"))));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    Err(JobFailure::Service(ref error)) if error.code == "IMPORT_TIMED_OUT"
+                ));
+            }
+            assert!(dropped.load(Ordering::SeqCst));
+            assert!(dropped_off_async.load(Ordering::SeqCst));
+            assert!(ticks.load(Ordering::SeqCst) > 0);
+            ticker.abort();
         }
     }
 }

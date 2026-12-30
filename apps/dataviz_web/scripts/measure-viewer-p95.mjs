@@ -327,7 +327,7 @@ async function measureFlows(page, options, rows) {
   for (let index = 0; index < total; index++) {
     const zoomIn = index % 2 === 0;
     const viewBox = await page.locator('.dataviz-map-canvas svg').first().getAttribute('viewBox');
-    await run('zoom_step', { viewBox, zoom: zoomIn ? '1.5×' : '1.0×' }, () => page.getByRole('button', { exact: true, name: zoomIn ? 'Acercar mapa' : 'Alejar mapa' }).click());
+    await run('zoom_step', { viewBox, zoom: zoomIn ? '1.5×' : '1.0×' }, () => page.getByRole('button', { exact: true, name: zoomIn ? 'Zoom in map' : 'Zoom out map' }).click());
   }
   const pages = [['Detail', 'Total profit'], ['Trends', ''], ['Overview', 'Total sales']];
   for (let index = 0; index < total; index++) {

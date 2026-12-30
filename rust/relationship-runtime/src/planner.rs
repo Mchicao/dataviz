@@ -130,6 +130,7 @@ pub(super) fn execute(raw: &[u8]) -> Result<Vec<u8>, ()> {
     if protocol != 1 || op != "plan_lookups" || count > LIMIT || base >= count {
         return Err(());
     }
+    let secured = !policies.0.is_empty();
     let mut adjacent = vec![Vec::new(); count];
     for (index, edge) in edges.0.iter().enumerate() {
         if edge.source >= count || edge.target >= count {
@@ -143,8 +144,9 @@ pub(super) fn execute(raw: &[u8]) -> Result<Vec<u8>, ()> {
             edge.cardinality,
             Cardinality::OneToOne | Cardinality::ManyToOne
         );
-        let both = matches!(edge.direction, Direction::Both) || one_source == one_target;
-        if both || one_target {
+        let both = matches!(edge.direction, Direction::Both)
+            || (secured && matches!(edge.cardinality, Cardinality::ManyToMany));
+        if both || one_target || !one_source {
             adjacent[edge.source].push((edge.target, index, one_target));
         }
         if both || one_source {
@@ -155,7 +157,6 @@ pub(super) fn execute(raw: &[u8]) -> Result<Vec<u8>, ()> {
     for owner in references.0 {
         nodes.get_mut(owner).ok_or(())?.selected = true;
     }
-    let secured = !policies.0.is_empty();
     for owner in policies.0 {
         nodes.get_mut(owner).ok_or(())?.secured_path = true;
     }
@@ -254,6 +255,40 @@ mod tests {
         assert_eq!(run(&request)["ambiguous"], true);
         request["base"] = json!(3);
         assert_eq!(run(&request)["status"], "error");
+    }
+
+    #[test]
+    fn single_many_to_many_edges_filter_one_way_unless_a_policy_needs_them() {
+        let run = |base: usize, direction: &str, policies: &[usize]| -> Value {
+            let request = json!({"protocol":1,"op":"plan_lookups","count":2,"base":base,
+                "edges":[{"source":0,"target":1,"cardinality":"many_to_many","direction":direction}],
+                "references":[1 - base],"policies":policies});
+            serde_json::from_slice(&super::super::execute_bytes(
+                &serde_json::to_vec(&request).unwrap(),
+            ))
+            .unwrap()
+        };
+        let cases: [(usize, &str, &[usize], bool); 5] = [
+            (0, "single", &[], true),
+            (1, "single", &[], false),
+            (1, "both", &[], true),
+            (0, "single", &[1], true),
+            (1, "single", &[0], true),
+        ];
+        for (base, direction, policies, reached) in cases {
+            let nodes = &run(base, direction, policies)["nodes"];
+            let label = format!("{base} {direction} {policies:?}");
+            assert_eq!(
+                nodes.as_array().unwrap().len(),
+                usize::from(reached),
+                "{label}"
+            );
+            if reached {
+                assert_eq!(nodes[0]["semijoin"], true, "{label}");
+                assert_eq!(nodes[0]["required"], true, "{label}");
+                assert_eq!(nodes[0]["secured_path"], !policies.is_empty(), "{label}");
+            }
+        }
     }
 
     #[test]

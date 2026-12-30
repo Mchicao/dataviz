@@ -54,7 +54,7 @@ fn flag(value: &Value, key: &str) -> bool {
     value.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn label(item: &Value) -> &str {
+pub fn readable_label(item: &Value) -> &str {
     let name = text(item, "name");
     let source = name
         .split_once('.')
@@ -75,7 +75,7 @@ fn columns(semantic: &Value) -> Vec<Column<'_>> {
         .flat_map(|entity| {
             list(entity, "fields").iter().map(move |field| Column {
                 entity: text(entity, "name"),
-                table: label(entity),
+                table: readable_label(entity),
                 name: text(field, "name"),
                 field,
                 hidden: flag(entity, "hidden") || flag(field, "hidden"),
@@ -177,7 +177,7 @@ pub fn review(semantic: &Value, presentation: &Value, interaction: &Value) -> Ve
         columns
             .iter()
             .filter(|column| keep(column))
-            .map(|column| format!("{}.{}", column.table, label(column.field)))
+            .map(|column| format!("{}.{}", column.table, readable_label(column.field)))
             .collect()
     };
     let unused = chosen(&|column| {
@@ -196,7 +196,7 @@ pub fn review(semantic: &Value, presentation: &Value, interaction: &Value) -> Ve
     let measures: Vec<String> = list(semantic, "metrics")
         .iter()
         .filter(|metric| !flag(metric, "hidden") && undescribed(metric))
-        .map(|metric| label(metric).to_owned())
+        .map(|metric| readable_label(metric).to_owned())
         .collect();
     [
         (

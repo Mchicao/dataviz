@@ -79,6 +79,7 @@ struct Fixture {
     block_output: AtomicBool,
     race: Option<Barrier>,
     history_size: AtomicUsize,
+    history_principals: Mutex<Vec<String>>,
 }
 
 impl Fixture {
@@ -102,6 +103,7 @@ impl Fixture {
             block_output: false.into(),
             race: None,
             history_size: 0.into(),
+            history_principals: Mutex::default(),
         }
     }
     fn services(self: &Arc<Self>) -> Services {
@@ -192,6 +194,27 @@ impl McpStore for Fixture {
         }
         let h = self.head.lock().await.clone();
         Ok(json!({"head":h,"published_version":null,"history":[h]}))
+    }
+    async fn get_authoring_history_summaries(
+        &self,
+        _: &str,
+        principal_id: &str,
+        project: &str,
+    ) -> ServiceResult<Value> {
+        assert_eq!(project, PROJECT);
+        self.history_principals
+            .lock()
+            .await
+            .push(principal_id.to_owned());
+        if self.fail_read.load(SeqCst) {
+            return Err(ServiceError::new(
+                "private diagnostic",
+                500,
+                "INTERNAL_ERROR",
+            ));
+        }
+        let h = self.head.lock().await.clone();
+        Ok(json!({"published_version":null,"history":[h]}))
     }
     async fn get_version(&self, _: &str, id: &str) -> ServiceResult<Version> {
         let project = match id {

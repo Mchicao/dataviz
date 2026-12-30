@@ -1,8 +1,8 @@
 import * as Effect from 'effect/Effect';
 import * as Data from 'effect/Data';
+import * as Predicate from 'effect/Predicate';
 import * as Schema from 'effect/Schema';
 
-import { parseCustomVisualSpec } from '../visuals/custom/spec';
 import type { CustomVisualSpec } from '../visuals/custom/spec';
 import { requestJsonEffect } from './http';
 import type { HttpRequestError, RuntimeFetch } from './http';
@@ -10,8 +10,10 @@ import {
   RENDER_PLAN_SCHEMA_VERSION,
   RUNTIME_RESULTS_SCHEMA_VERSION,
   FIGURE_FORMS,
+  shownPageIds,
 } from './types';
-import type { RemoteBookmarkStatePayload } from './types';
+import type { RemoteBookmarkStatePayload, VisualLook } from './types';
+import { isCellFormats } from './cellFormats';
 import { isVersionRuntimeEndpoint, runtimeEndpointFor } from './endpoints';
 import { tr } from '../uiText';
 
@@ -104,7 +106,10 @@ const FigureSchema = Schema.Struct({
   text: Schema.optional(Schema.NullOr(Schema.String)),
 });
 const VisualSpecSchema = Schema.Struct({
+  cell_formats: Schema.optional(Schema.declare(isCellFormats)),
+  tab_order: Schema.optional(Schema.Finite),
   'shape': Schema.optional(Schema.NullOr(FigureSchema)),
+  look: Schema.optional(Schema.declare((value): value is VisualLook => Predicate.isObject(value))),
   map_style: Schema.optional(Schema.NullOr(Schema.String)),
   image: Schema.optional(Schema.Struct({
     alt: Schema.optional(Schema.String),
@@ -113,14 +118,7 @@ const VisualSpecSchema = Schema.Struct({
     href: Schema.optional(Schema.String),
     sha256: Schema.optional(Schema.String),
   })),
-  custom_spec: Schema.optional(Schema.NullOr(Schema.declare((value): value is CustomVisualSpec => {
-    try {
-      parseCustomVisualSpec(value);
-      return true;
-    } catch {
-      return false;
-    }
-  }))),
+  custom_spec: Schema.optional(Schema.NullOr(Schema.declare((value): value is CustomVisualSpec => Predicate.isObject(value)))),
   data_roles: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   analysis_target: Schema.optional(Schema.NonEmptyString),
   blended_sources: Schema.optional(Schema.Array(Schema.NonEmptyString)),
@@ -151,8 +149,16 @@ const VisualSpecSchema = Schema.Struct({
     })),
   })),
   properties: Schema.optional(Schema.Struct({
+    background_color: Schema.optional(Schema.String),
+    text_color: Schema.optional(Schema.String),
+    font_size_pt: Schema.optional(Schema.Number),
+    bold: Schema.optional(Schema.Boolean),
+    italic: Schema.optional(Schema.Boolean),
+    text_align: Schema.optional(Schema.String),
+    vertical_align: Schema.optional(Schema.String),
     show_category_labels: Schema.optional(Schema.Boolean),
     show_data_labels: Schema.optional(Schema.Boolean),
+    show_title: Schema.optional(Schema.Boolean),
   })),
   query: Schema.optional(Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown))),
   role_formats: Schema.optional(Schema.Record(Schema.String, Schema.String)),
@@ -169,6 +175,12 @@ const VisualSpecSchema = Schema.Struct({
   slicer_style: Schema.optional(Schema.Literals(['buttons', 'dropdown', 'list', 'range'])),
   stacked: Schema.optional(Schema.Boolean),
   title: Schema.optional(Schema.String),
+  totals: Schema.optional(Schema.Struct({
+    columns: Schema.Array(Schema.Number),
+    row_position: Schema.optional(Schema.Literals(['top', 'bottom'])),
+    rows: Schema.Array(Schema.Number),
+    unavailable: Schema.optional(Schema.Boolean),
+  })),
 });
 const InteractionSpecSchema = Schema.Struct({
   data_role: Schema.optional(Schema.String),
@@ -207,6 +219,7 @@ const RemoteBookmarkSchema = Schema.Struct({
   shared_with: Schema.Array(Schema.String),
   state: Schema.Record(Schema.String, Schema.Unknown),
   updated_at: Schema.NonEmptyString,
+  values_withheld: Schema.Boolean,
   version_id: Schema.NonEmptyString,
   visibility: Schema.Literals(['private', 'shared', 'version']),
 });
@@ -332,7 +345,7 @@ export const fetchRuntimeEffect = Effect.fn('DataViz.fetchRuntime')((options: Fe
       signal: options.signal,
     }).pipe(Effect.mapError(runtimeErrorFromHttp));
 
-    const decoded = knownPlan && typeof body === 'object' && body !== null && !('plan' in body)
+    const decoded = knownPlan && Predicate.isObject(body) && !('plan' in body)
       ? decodePageResults(body).pipe(Effect.map((data) => ({ ...data, plan: knownPlan })))
       : decodeRuntimePayload(body);
     const runtime = yield* decoded.pipe(
@@ -344,7 +357,7 @@ export const fetchRuntimeEffect = Effect.fn('DataViz.fetchRuntime')((options: Fe
       })),
     );
     const expectedPage = options.page === 'first'
-      ? runtime.plan.visuals[0] && (runtime.plan.visuals[0].page || 'Overview')
+      ? shownPageIds(runtime.plan, runtime.plan.visuals.map((visual) => visual.page || 'Overview'))[0]
       : options.page?.id;
     if (expectedToken && runtime.materialization_token !== expectedToken) {
       return yield* new RuntimeClientError({
@@ -360,30 +373,6 @@ export const fetchRuntimeEffect = Effect.fn('DataViz.fetchRuntime')((options: Fe
     return runtime;
   }),
 );
-
-export async function fetchDashboardImage(options: FetchRuntimeOptions, digest: string, mime: string): Promise<Blob> {
-  if (!/^[a-f0-9]{64}$/.test(digest) || !/^image\/(png|gif|jpeg|webp|svg\+xml)$/.test(mime)) {
-    throw new Error('Invalid image reference');
-  }
-  const runtime = options.endpoint?.split(/[?#]/, 1)[0] ?? '';
-  const remote = isVersionRuntimeEndpoint(runtime);
-  if (!remote && options.authToken) {throw new Error('Invalid image endpoint');}
-  const endpoint = remote ? runtime.replace(/\/runtime$/, `/images/${digest}`)
-    : `${runtime.slice(0, runtime.lastIndexOf('/') + 1)}images/${digest}`;
-  const response = await Effect.runPromise(requestJsonEffect({
-    endpoint,
-    trustedApiBaseUrl: options.trustedApiBaseUrl ?? options.baseUrl,
-    fetchImpl: options.fetchImpl,
-    headers: { Accept: mime, ...(options.authToken && { Authorization: `Bearer ${options.authToken}` }) },
-    responseType: 'blob',
-    signal: options.signal,
-  }));
-  if (!(response instanceof Blob) || !response.size || response.size > 8 * 1024 * 1024
-    || (remote && response.type.split(';')[0] !== mime)) {
-    throw new Error('Invalid image response');
-  }
-  return remote ? response : response.slice(0, response.size, mime);
-}
 
 export function fetchRuntime(options: FetchRuntimeOptions): Promise<RuntimePayload> {
   return Effect.runPromise(fetchRuntimeEffect(options));
@@ -562,45 +551,6 @@ export function deleteRemoteBookmark(
   bookmarkId: string,
 ): Promise<{ readonly deleted: boolean; readonly id: string }> {
   return Effect.runPromise(deleteRemoteBookmarkEffect(options, bookmarkId));
-}
-
-export interface RuntimeClientConfig {
-  readonly baseUrl?: string;
-  readonly authToken?: string;
-  readonly fetchImpl?: RuntimeFetch;
-  readonly headers?: Record<string, string>;
-}
-
-export interface GetRuntimeOptions {
-  readonly signal?: AbortSignal;
-  readonly endpoint?: string;
-  readonly authToken?: string;
-  readonly page?: RuntimePageSelection;
-}
-
-export class RuntimeClient {
-  private readonly config: RuntimeClientConfig;
-
-  constructor(config: RuntimeClientConfig = {}) {
-    this.config = config;
-  }
-
-  getRuntime(versionId: string, options: GetRuntimeOptions = {}): Promise<RuntimePayload> {
-    return fetchRuntime({
-      authToken: options.authToken ?? this.config.authToken,
-      baseUrl: this.config.baseUrl,
-      endpoint: options.endpoint,
-      fetchImpl: this.config.fetchImpl,
-      headers: this.config.headers,
-      page: options.page,
-      signal: options.signal,
-      versionId,
-    });
-  }
-}
-
-export function isRuntimeAbortedError(error: unknown): boolean {
-  return error instanceof RuntimeClientError && error.code === 'aborted';
 }
 
 export function describeRuntimeError(error: unknown): string {

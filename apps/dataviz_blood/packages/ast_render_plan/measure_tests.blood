@@ -12,6 +12,115 @@ priv fn sheet_request(columns: str, sheet: str) -> std.json.Value fails { Fail }
     input
 }
 
+test "a formula only calls the functions outside its texts and names" {
+    let cases: Vec<(str, str)> = [
+        ("SUM([Sales]) + IF 'a TOTAL(x' = \"RANK(\" THEN 1 END", "SUM"),
+        ("SUM ([LAST(1)]]]) // INDEX()\n+ avg([Cost])", "SUM,AVG"),
+        ("TOTAL /* of ( all */ (SUM([Sales]))", "TOTAL,SUM"),
+        ("'it\\'s SIZE(' + LEFT([Region], 1) + 'FIRST(", "LEFT"),
+        ("A AND (B) + 'x' (1)", "AND"),
+    ]
+    for item in cases {
+        let shown = ""
+        for name in called_functions(item.0) {
+            if !shown.is_empty() { shown.push(",") }
+            shown.push(name)
+        }
+        assert shown == item.1
+    }
+}
+
+test "a fixed value reads names with escaped brackets" {
+    let .Some(lod) = lod_keys("{FIXED [A]]:B], [Region] : SUM([X])}") else { fail refused("keys") }
+    assert lod.kind == "fixed" && lod.keys.len() == 2 && lod.keys[0] == "A]]:B" && lod.keys[1] == "Region"
+    let .Some(total) = lod_keys("{SUM([Sales])}") else { fail refused("total") }
+    assert total.kind == "fixed" && total.keys.is_empty()
+    assert lod_keys("{FIXED [A : SUM([X])}").is_none()
+}
+
+test "names end at their own bracket in one pass" {
+    for item in [("[a]]b] + [c]", "a]]b|c|"), ("[a]] b", "a|"), ("[a[b]]c]", "a[b]]c|"), ("[]]] + [] + [d [e]", "]]|e|"), ("[f", "")] {
+        let shown = ""
+        for name in bracketed(item.0) { shown.push("$name|") }
+        assert shown == item.1
+    }
+    let open = "[a"
+    for _ in 0..18u64 { open = "$open$open" }
+    assert bracketed(open).is_empty() && called_functions(open).is_empty() && qualified_matches(open).is_empty()
+    assert bracketed("$open]").len() == 1
+}
+
+priv fn owned_calculation(name: str, formula: str, owner: str, is_supported: bool) -> std.json.Value fails { Fail } {
+    object_json([
+        ("name", text_json("[$name]")),
+        ("attributes", tag_value(object_json([("formula", text_json(formula)), ("owner", text_json(owner))]))),
+        ("grouped", bool_json(false)),
+        ("classification", object_json([("supported", bool_json(is_supported)), ("reason", text_json(""))])),
+    ])
+}
+
+test "many roles get the next free name" {
+    let roles: Vec<Role> = []
+    for index in 0..2000u64 { add_role(mut roles, "detail", "field:$index") }
+    assert roles[0].name == "detail" && roles[1999].name == "detail_2000"
+}
+
+test "a chain of calculations spends the work budget" {
+    let input = sheet_request("[]", "{}")?
+    for index in 0..200u64 { add_calculation(mut input, "C$index", "[C${index + 1}]")? }
+    add_calculation(mut input, "C200", "TOTAL(SUM([Sales]))")?
+    let c = build_compiler(read_request(input)?)?
+    let work: u64 = 0
+    let is_wide = needs_the_whole_view(c, "C0", "ds", mut work)?
+    assert is_wide && work > 1000
+    let is_sum_wide = needs_the_whole_view(c, "Sales", "ds", mut work)?
+    assert !is_sum_wide
+    assert is_scan_refused(c)
+}
+
+priv fn is_scan_refused(c: Compiler) -> bool {
+    let work: u64 = MAX_WORK
+    let _ = needs_the_whole_view(c, "Sales", "ds", mut work) catch { Fail { .. } => return true }
+    false
+}
+
+test "a dotted calculation is found in its own source" {
+    let input = sheet_request("[]", "{}")?
+    change(mut input, "calculations/0", owned_calculation("A.B", "1", "other", true)?)
+    let c = build_compiler(read_request(input)?)?
+    let work: u64 = 0
+    for item in [("A.B", "other", true), ("A.B", "ds", false), ("other.A.B", "ds", true), ("x.A.B", "ds", false), ("B", "other", false)] {
+        let is_found = is_calculated(c, item.0, item.1, mut work)?
+        assert is_found == item.2
+    }
+}
+
+test "a calculation is read from the source that owns it" {
+    for owner in ["other", "ds"] {
+        let input = sheet_request("['[ds].[sum:By Region:qk]']", "{}")?
+        change(mut input, "calculations/0", owned_calculation("By Region", "{FIXED [Customer]: SUM([Sales])}", owner, true)?)
+        let notices = sheet_notices(compile(input)?)
+        if owner == "other" { assert notices.is_empty() } else { assert is_only(notices, PILL_LOD) }
+    }
+}
+
+test "a plain field ignores a calculation of another source" {
+    for owner in ["other", "ds"] {
+        let input = sheet_request("['sum:Sales:qk']", "{'rows':['none:Day:nk']}")?
+        change(mut input, "calculations/0", owned_calculation("Day", "SCRIPT_STR('x')", owner, false)?)
+        let notices = sheet_notices(compile(input)?)
+        if owner == "other" { assert notices.is_empty() } else { assert is_only(notices, UNREAD_CALCULATION) }
+    }
+}
+
+test "a qualified metric belongs to its own source" {
+    for item in [("other", "'measure:Sales'"), ("ds", "'measure:ds.Sales'")] {
+        let input = sheet_request("['sum:Sales:qk']", "{}")?
+        change_text(mut input, "model/metrics/+", "{'name':'ds.Sales','aggregation':'sum','entity':'${item.0}'}")?
+        assert shown(compile(input)?, "visuals/0/data_roles/x_axis") == item.1
+    }
+}
+
 priv fn listed_sheet(sheet: str, members: str) -> std.json.Value fails { Fail } {
     let base = merged("{'encodings':{'text':['[ds].[Multiple Values]']},'measure_values':$members}", sheet)?
     compile(sheet_request("['[ds].[:Measure Names]']", base)?)?
@@ -25,7 +134,13 @@ test "measure values without a filter show every listed measure" {
     let free = listed_sheet("{'unread_pills':['min:Sales:qk']}", twice)?
     assert sheet_notices(free).is_empty()
     assert shown(free, "visuals/0/data_roles") == "{'y_axis':'field:Region','label':'measure:Sales'}"
-    assert shown(listed_sheet("{'unread_pills':['sum:Sales:qk']}", twice)?, "visuals/0/data_roles/label") == "'measure:Sales'"
+    assert shown(free, "visuals/0/query/select/1/aggregation") == "null"
+    let minimum = listed_sheet("{'unread_pills':['sum:Sales:qk']}", twice)?
+    assert shown(minimum, "visuals/0/data_roles/label") == "'measure:Sales'"
+    assert shown(minimum, "visuals/0/query/select/1/aggregation") == "'min'"
+    let both = listed_sheet("{'unread_pills':['sum:Sales:qk','min:Sales:qk']}", twice)?
+    assert every(both, "visuals/0/query/select").len() == 2
+    assert shown(both, "visuals/0/query/select/1/aggregation") == "null"
     for item in [("{}", "[]"), ("{}", "['[ds].[sum:Missing:qk]']"), ("{}", "['[other].[sum:Sales:qk]']")] {
         assert is_only(sheet_notices(listed_sheet(item.0, item.1)?), LISTED_MEASURES)
     }
@@ -33,6 +148,64 @@ test "measure values without a filter show every listed measure" {
     assert sheet_notices(placed).is_empty()
     assert shown(placed, "visuals/0/data_roles") == "{'y_axis':'field:Region','x_axis':'measure:Sales'}"
     assert is_only(sheet_notices(listed_sheet("{}", "['[ds].[std:Sales:qk]']")?), PILL_AGGREGATION)
+}
+
+priv fn sorted_sheet(rows: str, sort: str) -> std.json.Value fails { Fail } {
+    compile(sheet_request("['sum:Sales:qk']", "{'rows':$rows,'sorts':[$sort]}")?)?
+}
+
+priv fn sorted_by(using: str) -> str { "{'kind':'computed','direction':'DESC','column':'[ds].[none:Region:nk]','using':'[ds].[$using]'}" }
+
+test "sorts read calculations medians years and fixed values" {
+    let one = "['none:Region:nk']"
+    let median = SALES.replace("measure_ref", "agg").replace("Sales", "median").replace("'children':[]", "'children':[${field_text("Sales")}]")
+    for item in [("usr:Without Region:qk", SALES.replace("Sales", "Without Region")), ("med:Sales:qk", median), ("avg:By Region:qk", SALES.replace("Sales", "By Region"))] {
+        let output = sorted_sheet(one, sorted_by(item.0))?
+        assert shown(output, "visuals/0/query/sort_by/0/expression") == item.1
+        assert sheet_notices(output).is_empty()
+    }
+    let by_year = "{'kind':'computed','direction':'DESC','column':'[ds].[yr:Order Date:ok]','using':'[ds].[sum:Sales:qk]'}"
+    for item in [(one.clone(), sorted_by("avg:By Customer:qk")), (one.clone(), sorted_by("cnt:By Region:qk")), (one.clone(), sorted_by("avg:Spread:qk")), (one, sorted_by("std:Sales:qk")), ("['yr:Order Date:ok']", by_year)] {
+        let output = sorted_sheet(item.0, item.1)?
+        assert every(output, "visuals/0/query/sort_by").len() == 1
+        assert shown(output, "visuals/0/query/sort_by/0/direction") == "'asc'"
+        assert is_only(sheet_notices(output), LOST_SORT)
+    }
+    let shelf = "{'kind':'shelf','direction':'DESC','column':'[ds].[none:Region:nk]','using':'[ds].[sum:Sales:qk]'}"
+    let nested = sorted_sheet("['yr:Order Date:ok','none:Region:nk']", shelf)?
+    for item in [("0", "'year'"), ("1", "'Sales'"), ("2", "'Region'")] { assert shown(nested, "visuals/0/query/sort_by/${item.0}/expression/name") == item.1 }
+}
+
+test "hand orders keep the values they can read" {
+    let output = sorted_sheet("['none:Region:nk']", "{'kind':'manual','direction':'ASC','column':'[ds].[none:Region:nk]','values':['~a||b~','#2024-01-01#','~c~']}")?
+    let rank = look(output, "visuals/0/query/sort_by/0/expression/children/0")
+    assert look(rank, "children/0/children/1/value/1").as_str() == .Some("a\\b")
+    let rest = look(rank, "children/2")
+    assert shown(rest, "children/0/children/1/value") == "['string','c']"
+    assert shown(rest, "children/2/value") == "['integer','2']"
+    assert is_only(sheet_notices(output), LOST_SORT)
+}
+
+test "a name that ends like an aggregation is not a value" {
+    for pill in ["[ds].[none:Sales:qk]", "sum:Sales:nk", "sum:Sales"] { assert is_quantitative(pill) }
+    for pill in ["[ds].[none:Admin:nk]", "[ds].[none:Sum: total:nk]"] { assert !is_quantitative(pill) }
+    let shown_text = listed_sheet("{'rows':['[ds].[none:Admin:nk]']}", "['[ds].[sum:Sales:qk]']")?
+    assert shown(shown_text, "visuals/0/data_roles/label") == "'measure:Sales'"
+    let input = sheet_request("[]", "{}")?
+    change_text(mut input, "worksheets/0/mark", "'automatic'")?
+    change(mut input, "worksheets/0/attributes", tag("{'encodings':{'text':['none:Admin:nk']},'datasources':['ds']}")?)
+    assert shown(compile(input)?, "visuals/0/kind") != "'kpi'"
+}
+
+test "constant headers and marks need only one row" {
+    let input = sheet_request("[]", "{'rows':['none:Sales:ok'],'encodings':{'text':['none:Discount:qk']}}")?
+    add_calculation(mut input, "Sales", "34331.336")?
+    add_calculation(mut input, "Discount", "-8156.7777")?
+    let output = compile(input)?
+    assert shown(output, "visuals/0/query/group_by") == "[]"
+    let selections = every(output, "visuals/0/query/select")
+    assert selections.len() == 2
+    for selection in selections { assert shown(selection, "aggregation") == "'min'" }
 }
 
 test "a pill shows its own aggregation" {

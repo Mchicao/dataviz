@@ -52,4 +52,19 @@ describe('analysis role normalization', () => {
     expect(bar.value).toBe('measure:Sales');
     expect(Object.keys(bar).filter((role) => /_\d+$/.test(role))).toEqual([]);
   });
+
+  it('keeps the category and the value of an imported horizontal bar in every other chart', () => {
+    const bar = { color: 'measure:Sign', label: 'measure:Sales', x_axis: 'measure:Sales', y_axis: 'field:region' };
+    const upright = { category: 'field:region', color: 'measure:Sign', label: 'measure:Sales', value: 'measure:Sales' };
+    for (const kind of ['pie', 'column', 'line', 'table']) {
+      expect(rolesForKindChange('bar', kind, bar, dimensions)).toEqual(upright);
+    }
+    expect(rolesForKindChange('bar', 'stacked_bar', bar, dimensions)).toEqual(bar);
+    expect(rolesForKindChange('bar', 'pie', { x_axis: 'field:quantity', y_axis: 'field:region' }, dimensions, ['field:quantity']))
+      .toEqual({ category: 'field:region', value: 'field:quantity' });
+    expect(rolesForKindChange('bar', 'pie', { category: 'field:Sales', y_axis: 'field:region' }, dimensions, ['measure:Sales']))
+      .toEqual({ category: 'field:region', value: 'field:Sales' });
+    expect(rolesForKindChange('bar', 'pie', { x_axis: 'field:region', y_axis: 'measure:Sales' }, dimensions))
+      .toEqual({ x_axis: 'field:region', y_axis: 'measure:Sales' });
+  });
 });

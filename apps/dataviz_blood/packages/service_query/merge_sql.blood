@@ -2,6 +2,7 @@ namespace dv.service_query
 
 priv struct Merging {
     groups: u64
+    disconnected: bool = false
     fields: std.BTreeMap<str, PhysicalField>
     checks: Vec<Check>
     ctes: Vec<str>
@@ -43,8 +44,14 @@ priv fn add_part(mut out: Merging, mut part: Part, index: u64, counted: Vec<u64>
     if out.groups > 0 {
         let driving = source.ctes[place].clone()
         source.ctes[place] = "__groups AS (SELECT $keys,__snapshot_row FROM __merged)"
-        out.ctes.push("groups_$index AS (WITH $rows,$driving SELECT $keys FROM __groups)")
-        out.unions.push("SELECT $keys FROM groups_$index")
+        if !part.foreign {
+            for key in part.plan.query.group_by {
+                if detached_owner(part.plan, key).is_some() { out.disconnected = true }
+            }
+            let read = if part.plan.detached.is_empty() { rows } else { joined(source.ctes[..place], ",") }
+            out.ctes.push("groups_$index AS (WITH $read,$driving SELECT $keys FROM __groups)")
+            out.unions.push("SELECT $keys FROM groups_$index")
+        }
         let equal: Vec<str> = ["p$index.\"__group_$i\" IS NOT DISTINCT FROM m.k$i" for i in 0..out.groups]
         out.joins.push(" JOIN part_$index p$index ON ${joined(equal, " AND ")}")
     } else {
@@ -68,8 +75,13 @@ priv fn compile_facts(mut plan: Plan, model: SemanticModel, manifests: [DatasetM
     }
     for i in 0..plan.parts.len() { add_part(mut out, mut plan.parts[i], i, plan.counted, model, manifests, access, mut b)? }
     let keys = joined(["k$i" for i in 0..groups], ",")
+    let source = "(${joined(out.unions, " UNION ")})"
+    if out.disconnected && out.unions.len() > 1 {
+        out.ctes.push("__combined AS MATERIALIZED $source")
+        source = "__combined WHERE (SELECT CASE WHEN count(*)>$MAX_COMBINATIONS THEN error('$TOO_MANY_COMBINATIONS') ELSE TRUE END FROM __combined)"
+    }
     out.ctes.push(if groups > 0 {
-        "__merged AS (SELECT $keys,row_number() OVER (ORDER BY $keys) AS __snapshot_row FROM (${joined(out.unions, " UNION ")}))"
+        "__merged AS (SELECT $keys,row_number() OVER (ORDER BY $keys) AS __snapshot_row FROM $source)"
     } else {
         "__merged AS (SELECT 0 AS __snapshot_row)"
     })
@@ -80,5 +92,5 @@ priv fn compile_facts(mut plan: Plan, model: SemanticModel, manifests: [DatasetM
     let statement = "WITH ${joined(out.ctes, ",")} $body"
     if statement.len() > MAX_STATEMENT_BYTES { fail too_large("Query compiler output exceeds byte budget.") }
     let used = keep_used(mut b, statement)
-    Compiled { statement: used, columns: names, params: Bindings { items: b.items.clone() }, maps: [], checks: out.checks }
+    Compiled { statement: used, columns: names, params: Bindings { items: b.items.clone() }, maps: [], checks: out.checks, without_lookups: .None }
 }

@@ -70,6 +70,8 @@ pub struct ProjectionResponse {
     pub metric_assets: Vec<PlannedAsset>,
     pub semantic_entities: Vec<PlannedSemanticEntity>,
     pub metric_entries: Vec<PlannedMetricEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<String>,
 }
 
 const REQUEST_KEYS: &[&str] = &[
@@ -88,7 +90,7 @@ const REQUEST_KEYS: &[&str] = &[
     "interaction_ir",
 ];
 
-const SEMANTIC_MODEL_KEYS: &[&str] = &[
+pub const SEMANTIC_MODEL_KEYS: &[&str] = &[
     "schema_version",
     "name",
     "description",
@@ -100,9 +102,9 @@ const SEMANTIC_MODEL_KEYS: &[&str] = &[
     "rls_intents",
 ];
 
-const ENTITY_KEYS: &[&str] = &["name", "fields", "grain", "description", "hidden"];
-const GRAIN_KEYS: &[&str] = &["fields", "description"];
-const FIELD_KEYS: &[&str] = &[
+pub const ENTITY_KEYS: &[&str] = &["name", "fields", "grain", "description", "hidden"];
+pub const GRAIN_KEYS: &[&str] = &["fields", "description"];
+pub const FIELD_KEYS: &[&str] = &[
     "name",
     "data_type",
     "is_key",
@@ -112,7 +114,7 @@ const FIELD_KEYS: &[&str] = &[
     "source_column",
     "expression",
 ];
-const RELATIONSHIP_KEYS: &[&str] = &[
+pub const RELATIONSHIP_KEYS: &[&str] = &[
     "name",
     "from_entity",
     "from_fields",
@@ -124,8 +126,8 @@ const RELATIONSHIP_KEYS: &[&str] = &[
     "description",
     "join_key_mode",
 ];
-const JOIN_KEY_MODES: &[&str] = &["exact", "date_part"];
-const METRIC_KEYS: &[&str] = &[
+pub const JOIN_KEY_MODES: &[&str] = &["exact", "date_part"];
+pub const METRIC_KEYS: &[&str] = &[
     "name",
     "expression",
     "entity",
@@ -134,7 +136,7 @@ const METRIC_KEYS: &[&str] = &[
     "description",
     "hidden",
 ];
-const PARAMETER_KEYS: &[&str] = &[
+pub const PARAMETER_KEYS: &[&str] = &[
     "name",
     "data_type",
     "is_set",
@@ -143,7 +145,7 @@ const PARAMETER_KEYS: &[&str] = &[
     "expression",
     "description",
 ];
-const FILTER_KEYS: &[&str] = &[
+pub const FILTER_KEYS: &[&str] = &[
     "name",
     "target",
     "operator",
@@ -154,8 +156,8 @@ const FILTER_KEYS: &[&str] = &[
     "viewer_locked",
     "context",
 ];
-const RLS_KEYS: &[&str] = &["name", "entity", "expression", "roles", "description"];
-const EXPRESSION_KEYS: &[&str] = &[
+pub const RLS_KEYS: &[&str] = &["name", "entity", "expression", "roles", "description"];
+pub const EXPRESSION_KEYS: &[&str] = &[
     "kind",
     "value",
     "data_type",
@@ -165,7 +167,7 @@ const EXPRESSION_KEYS: &[&str] = &[
     "distinct",
     "children",
 ];
-const PRESENTATION_IR_KEYS: &[&str] = &[
+pub const PRESENTATION_IR_KEYS: &[&str] = &[
     "schema_version",
     "doc_id",
     "title",
@@ -173,7 +175,7 @@ const PRESENTATION_IR_KEYS: &[&str] = &[
     "pages",
     "metadata",
 ];
-const THEME_KEYS: &[&str] = &[
+pub const THEME_KEYS: &[&str] = &[
     "font_family",
     "font_size_pt",
     "primary_color",
@@ -186,14 +188,14 @@ const THEME_KEYS: &[&str] = &[
     "border_radius_px",
     "shadow_enabled",
 ];
-const ACCESSIBILITY_KEYS: &[&str] = &[
+pub const ACCESSIBILITY_KEYS: &[&str] = &[
     "alt_text",
     "aria_label",
     "tab_index",
     "screen_reader_summary",
     "high_contrast_aware",
 ];
-const PRESENTATION_PAGE_KEYS: &[&str] = &[
+pub const PRESENTATION_PAGE_KEYS: &[&str] = &[
     "page_id",
     "name",
     "display_name",
@@ -205,7 +207,7 @@ const PRESENTATION_PAGE_KEYS: &[&str] = &[
     "visuals",
     "properties",
 ];
-const VISUAL_KEYS: &[&str] = &[
+pub const VISUAL_KEYS: &[&str] = &[
     "visual_id",
     "intent",
     "title",
@@ -217,7 +219,7 @@ const VISUAL_KEYS: &[&str] = &[
     "is_visible",
     "properties",
 ];
-const GEOMETRY_KEYS: &[&str] = &[
+pub const GEOMETRY_KEYS: &[&str] = &[
     "x",
     "y",
     "width",
@@ -226,7 +228,7 @@ const GEOMETRY_KEYS: &[&str] = &[
     "layout_mode",
     "padding",
 ];
-const DATA_BINDING_KEYS: &[&str] = &[
+pub const DATA_BINDING_KEYS: &[&str] = &[
     "binding_id",
     "field_name",
     "role",
@@ -235,14 +237,14 @@ const DATA_BINDING_KEYS: &[&str] = &[
     "display_name",
     "sort_order",
 ];
-const INTERACTION_IR_KEYS: &[&str] = &[
+pub const INTERACTION_IR_KEYS: &[&str] = &[
     "schema_version",
     "doc_id",
     "global_filters",
     "pages",
     "metadata",
 ];
-const INTERACTION_PAGE_KEYS: &[&str] = &[
+pub const INTERACTION_PAGE_KEYS: &[&str] = &[
     "page_id",
     "selections",
     "filters",
@@ -251,7 +253,7 @@ const INTERACTION_PAGE_KEYS: &[&str] = &[
     "tooltips",
     "navigations",
 ];
-const SELECTION_KEYS: &[&str] = &[
+pub const SELECTION_KEYS: &[&str] = &[
     "selection_id",
     "source_visual_id",
     "target_field",
@@ -259,7 +261,7 @@ const SELECTION_KEYS: &[&str] = &[
     "selected_values",
     "is_cleared_on_deselect",
 ];
-const INTERACTION_FILTER_KEYS: &[&str] = &[
+pub const INTERACTION_FILTER_KEYS: &[&str] = &[
     "filter_id",
     "name",
     "target_field",
@@ -269,14 +271,14 @@ const INTERACTION_FILTER_KEYS: &[&str] = &[
     "target_visual_ids",
     "is_interactive_slicer",
 ];
-const CROSS_FILTER_KEYS: &[&str] = &[
+pub const CROSS_FILTER_KEYS: &[&str] = &[
     "rule_id",
     "source_visual_id",
     "target_visual_ids",
     "behavior",
     "bidirectional",
 ];
-const DRILL_KEYS: &[&str] = &[
+pub const DRILL_KEYS: &[&str] = &[
     "drill_id",
     "target_visual_id",
     "hierarchy_levels",
@@ -285,7 +287,7 @@ const DRILL_KEYS: &[&str] = &[
     "allow_drill_up",
     "drill_through_page_id",
 ];
-const TOOLTIP_KEYS: &[&str] = &[
+pub const TOOLTIP_KEYS: &[&str] = &[
     "tooltip_id",
     "source_visual_id",
     "kind",
@@ -293,7 +295,7 @@ const TOOLTIP_KEYS: &[&str] = &[
     "target_page_id",
     "trigger",
 ];
-const NAVIGATION_KEYS: &[&str] = &[
+pub const NAVIGATION_KEYS: &[&str] = &[
     "action_id",
     "trigger_source_id",
     "kind",
@@ -577,17 +579,13 @@ fn validate_optional_subobject_keys(
     invalid_code: &'static str,
     unknown_code: &'static str,
     tracker: &mut ResourceTracker,
-) -> Result<Option<&'static str>, ProjectionError> {
-    let Some(val) = parent.get(key) else {
-        return Ok(None);
+) -> Result<(), ProjectionError> {
+    let Some(val) = parent.get(key).filter(|value| !value.is_null()) else {
+        return Ok(());
     };
-    if val.is_null() {
-        return Ok(None);
-    }
     tracker.tick(1)?;
     let obj = require_object(val, invalid_code)?;
-    check_allowed_keys(obj, allowed, unknown_code)?;
-    Ok(Some("ok"))
+    check_allowed_keys(obj, allowed, unknown_code)
 }
 
 fn validate_presentation_ir(
@@ -1202,8 +1200,9 @@ pub fn plan_projection_with_stats(
     let mut tables = Vec::with_capacity(entities.len());
     let mut columns = Vec::with_capacity(total_fields);
     let mut semantic_entities = Vec::with_capacity(num_semantic_entities);
+    let mut omitted = Vec::new();
 
-    for entity_val in entities {
+    for (entity_idx, entity_val) in entities.iter().enumerate() {
         tracker.tick(1)?;
         let entity_obj = require_object(entity_val, "invalid_entity")?;
         let entity_name = require_str(entity_obj, "name", "invalid_entity_name")?;
@@ -1274,12 +1273,11 @@ pub fn plan_projection_with_stats(
         });
 
         let mut seen_fields: HashSet<&str> = HashSet::with_capacity(fields.len());
-        for (field_val, field_fp) in fields.iter().zip(field_fps) {
+        for (field_idx, (field_val, field_fp)) in fields.iter().zip(field_fps).enumerate() {
             tracker.tick(1)?;
             let field_obj = require_object(field_val, "invalid_field")?;
             check_allowed_keys(field_obj, FIELD_KEYS, "unknown_field_property")?;
             let field_name = require_str(field_obj, "name", "invalid_field_name")?;
-            validate_display_name(field_name)?;
             if !seen_fields.insert(field_name) {
                 return Err(ProjectionError::rejected(
                     "duplicate_field",
@@ -1288,11 +1286,12 @@ pub fn plan_projection_with_stats(
             }
             let field_path = format!("entities/{entity_name}/fields/{field_name}");
             if !is_valid_node_path(&field_path) {
-                return Err(ProjectionError::rejected(
-                    "invalid_natural_key",
-                    "natural key node_path contains disallowed characters",
-                ));
+                let position = format!("entities/{entity_idx}/fields/{field_idx}");
+                tracker.reserve_output(position.len())?;
+                omitted.push(position);
+                continue;
             }
+            validate_display_name(field_name)?;
             let raw_desc = optional_description(field_obj, "description")?;
             if let Some(expr_val) = field_obj.get("expression").filter(|value| !value.is_null()) {
                 validate_expression_ast(expr_val, budget.max_ast_depth, &mut tracker)?;
@@ -1376,12 +1375,11 @@ pub fn plan_projection_with_stats(
     let mut seen_metrics: HashSet<&str> = HashSet::with_capacity(metrics.len());
     let mut metric_assets = Vec::with_capacity(metrics.len());
     let mut metric_entries = Vec::with_capacity(metrics.len());
-    for metric_val in metrics {
+    for (metric_idx, metric_val) in metrics.iter().enumerate() {
         tracker.tick(1)?;
         let metric_obj = require_object(metric_val, "invalid_metric")?;
         check_allowed_keys(metric_obj, METRIC_KEYS, "unknown_metric_field")?;
         let metric_name = require_str(metric_obj, "name", "invalid_metric_name")?;
-        validate_display_name(metric_name)?;
         if !seen_metrics.insert(metric_name) {
             return Err(ProjectionError::rejected(
                 "duplicate_metric",
@@ -1394,16 +1392,16 @@ pub fn plan_projection_with_stats(
         validate_expression_ast(metric_expr, budget.max_ast_depth, &mut tracker)?;
         let metric_path = format!("metrics/{metric_name}");
         if !is_valid_node_path(&metric_path) {
-            return Err(ProjectionError::rejected(
-                "invalid_natural_key",
-                "natural key node_path contains disallowed characters",
-            ));
+            let position = format!("metrics/{metric_idx}");
+            tracker.reserve_output(position.len())?;
+            omitted.push(position);
+            continue;
         }
+        validate_display_name(metric_name)?;
         let metric_desc = optional_description(metric_obj, "description")?;
         let metric_key = format!("{semantic_asset_id}:{metric_path}");
         let metric_fp = canonical_sha256_bounded(
             metric_val,
-            false,
             tracker.deadline,
             &mut tracker.work_units,
             tracker.max_work_units,
@@ -1456,22 +1454,8 @@ pub fn plan_projection_with_stats(
         metric_assets,
         semantic_entities,
         metric_entries,
+        omitted,
     })
-}
-
-pub fn plan_projection(
-    root: &Value,
-    budget: &Budget,
-) -> Result<ProjectionResponse, ProjectionError> {
-    plan_projection_with_stats(
-        root,
-        budget,
-        PrescanStats {
-            nodes: 0,
-            estimated_memory_bytes: 0,
-            work_units: 0,
-        },
-    )
 }
 
 #[cfg(test)]

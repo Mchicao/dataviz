@@ -6,7 +6,6 @@ use arrow_array::{Array, Float64Array, Int64Array, StringArray};
 use dataviz_service_pbix::{
     HydrationLimits, PbixImportOptions, PbixRejectionCode, decode_model_cache_sync,
     decode_pbix_model_sync, hash_archive, import_pbix_report_layout_sync,
-    import_pbix_with_security_sync, import_powerbi_pbix_partial_sync,
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
@@ -40,6 +39,14 @@ fn canonical_json_sha256<T: serde::Serialize>(item: &T) -> String {
     let sorted = sort_json_keys(raw_val);
     let encoded = serde_json::to_vec(&sorted).expect("to_vec");
     hex::encode(Sha256::digest(encoded))
+}
+
+fn rows<'a>(item: &'a Value, field: &str) -> &'a [Value] {
+    item[field].as_array().expect("list")
+}
+
+fn file_sha256(path: &Path) -> String {
+    hex::encode(Sha256::digest(std::fs::read(path).expect("parquet")))
 }
 
 fn sum_column_i64(path: &Path, col_name: &str) -> i64 {
@@ -102,22 +109,20 @@ fn revenue_opportunities_matches_python_oracle() {
     );
 
     let out = decode_pbix_model_sync(&path, &HydrationLimits::default(), None).expect("decode");
-    assert_eq!(out.typed_model.tables.len(), 7);
-    assert_eq!(out.typed_model.relationships.len(), 7);
-    assert_eq!(out.typed_model.expressions.len(), 4);
+    assert_eq!(rows(&out.model, "tables").len(), 7);
+    assert_eq!(rows(&out.model, "relationships").len(), 7);
+    assert_eq!(rows(&out.model, "expressions").len(), 4);
     assert_eq!(
-        out.typed_model
-            .relationships
+        rows(&out.model, "relationships")
             .iter()
-            .filter(|r| !r.is_active)
+            .filter(|r| r["isActive"] == false)
             .count(),
         1
     );
     assert_eq!(
-        out.typed_model
-            .tables
+        rows(&out.model, "tables")
             .iter()
-            .map(|t| t.measures.len())
+            .map(|t| rows(t, "measures").len())
             .sum::<usize>(),
         4
     );
@@ -208,14 +213,13 @@ fn supply_chain_matches_python_oracle_and_enforces_budgets() {
     );
 
     let out = decode_pbix_model_sync(&path, &HydrationLimits::default(), None).expect("decode");
-    assert_eq!(out.typed_model.tables.len(), 7);
-    assert_eq!(out.typed_model.relationships.len(), 2);
-    assert_eq!(out.typed_model.expressions.len(), 0);
+    assert_eq!(rows(&out.model, "tables").len(), 7);
+    assert_eq!(rows(&out.model, "relationships").len(), 2);
+    assert_eq!(rows(&out.model, "expressions").len(), 0);
     assert_eq!(
-        out.typed_model
-            .tables
+        rows(&out.model, "tables")
             .iter()
-            .map(|t| t.measures.len())
+            .map(|t| rows(t, "measures").len())
             .sum::<usize>(),
         4
     );
@@ -301,68 +305,6 @@ fn supply_chain_matches_python_oracle_and_enforces_budgets() {
 
 #[test]
 #[ignore = "requires PBIX samples"]
-fn samples_partial_and_layout_match_python_canonical_hashes() {
-    let dir = samples_dir();
-    let cases = [
-        (
-            "Revenue Opportunities.pbix",
-            "cb35bfdf20b6e5f9ee1a73edf8e9c74d9a29c12610e2cc7ab2684a75fe2036dd",
-            "b108a5e25ce2d9b52339e8c42a635c3cab34277f52bba6138b10529a589ce277",
-        ),
-        (
-            "Supply Chain Sample.pbix",
-            "d07e09a2e045cfeffa96691222c267122fe37054b2b333699b83d05ea7a46a20",
-            "3ff252a258923bd1016eaf64614e3435eb4b7ff925db8bccc616e90ef8b9d1ab",
-        ),
-    ];
-    for (name, expected_partial, expected_layout) in cases {
-        let path = dir.join(name);
-        let partial = import_powerbi_pbix_partial_sync(&path, Some(&dir)).expect("partial");
-        assert_eq!(
-            canonical_json_sha256(&partial),
-            expected_partial,
-            "partial={name}"
-        );
-
-        let options = PbixImportOptions {
-            workspace_root: Some(dir.clone()),
-            ..Default::default()
-        };
-        let (layout, _) = import_pbix_report_layout_sync(&path, &options, true).expect("layout");
-        assert_eq!(
-            canonical_json_sha256(&layout),
-            expected_layout,
-            "layout={name}"
-        );
-    }
-}
-
-#[test]
-#[ignore = "requires PBIX samples"]
-fn samples_with_model_match_python_canonical_hashes() {
-    let dir = samples_dir();
-    let cases = [
-        (
-            "Revenue Opportunities.pbix",
-            "f9f9f3a6fd71e399612ec9bcf5326dd62e4eb2490d85390f69b94bc49bc124c0",
-        ),
-        (
-            "Supply Chain Sample.pbix",
-            "1eb3d1a9c991165a20f3ae852ea51a7c5199843d90788330d1d64256e01266c6",
-        ),
-    ];
-    for (name, expected) in cases {
-        let options = PbixImportOptions {
-            workspace_root: Some(dir.clone()),
-            ..Default::default()
-        };
-        let output = import_pbix_with_security_sync(&dir.join(name), &options, None).expect("ast");
-        assert_eq!(canonical_json_sha256(&output.ast), expected, "ast={name}");
-    }
-}
-
-#[test]
-#[ignore = "requires PBIX samples"]
 fn samples_decode_the_same_from_a_raw_model_cache() {
     let folder = tempfile::tempdir().expect("tempdir");
     let cache = folder.path().join("cache.abf");
@@ -377,7 +319,7 @@ fn samples_decode_the_same_from_a_raw_model_cache() {
         let hashes = |output: dataviz_service_pbix::PbixModelOutput| -> BTreeMap<String, String> {
             let datasets = output.hydration.datasets.into_iter();
             datasets
-                .map(|(name, dataset)| (name, dataset.file_sha256))
+                .map(|(name, dataset)| (name, file_sha256(&dataset.parquet_path)))
                 .collect()
         };
         let packed = hashes(decode_pbix_model_sync(&path, &limits, None).expect("pbix"));
@@ -405,7 +347,6 @@ struct ExpectedFloatSum {
 #[derive(Deserialize)]
 struct ExpectedPbixFile {
     path: String,
-    partial_sha256: String,
     layout_sha256: String,
     table_count: usize,
     relationship_count: usize,
@@ -435,10 +376,6 @@ fn private_files_match_expected_values() {
         };
         let workspace_root = path.parent().expect("parent");
 
-        let partial =
-            import_powerbi_pbix_partial_sync(&path, Some(workspace_root)).expect("partial");
-        assert_eq!(canonical_json_sha256(&partial), entry.partial_sha256);
-
         let options = PbixImportOptions {
             workspace_root: Some(workspace_root.to_path_buf()),
             ..Default::default()
@@ -447,17 +384,19 @@ fn private_files_match_expected_values() {
         assert_eq!(canonical_json_sha256(&layout), entry.layout_sha256);
 
         let out = decode_pbix_model_sync(&path, &HydrationLimits::default(), None).expect("decode");
-        assert_eq!(out.typed_model.tables.len(), entry.table_count);
+        assert_eq!(rows(&out.model, "tables").len(), entry.table_count);
         assert_eq!(
-            out.typed_model.relationships.len(),
+            rows(&out.model, "relationships").len(),
             entry.relationship_count
         );
-        assert_eq!(out.typed_model.expressions.len(), entry.expression_count);
         assert_eq!(
-            out.typed_model
-                .tables
+            rows(&out.model, "expressions").len(),
+            entry.expression_count
+        );
+        assert_eq!(
+            rows(&out.model, "tables")
                 .iter()
-                .map(|t| t.measures.len())
+                .map(|t| rows(t, "measures").len())
                 .sum::<usize>(),
             entry.measure_count
         );

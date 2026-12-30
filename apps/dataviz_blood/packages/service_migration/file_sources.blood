@@ -78,6 +78,7 @@ priv struct TableEdge {
     tables: Vec<str>
     fields: Vec<str>
     keys: Vec<str>
+    unique: (bool, bool)
 }
 
 priv struct RelatedFiles {
@@ -255,9 +256,22 @@ priv fn relation_named(doc: dv.tableau_parser.xml.Document, nodes: Vec<u64>, nam
     .None
 }
 
+pub fn unique_ends(doc: dv.tableau_parser.xml.Document, relationship: u64) -> (bool, bool) {
+    let first = xml_children(doc, relationship, "first-end-point")
+    let second = xml_children(doc, relationship, "second-end-point")
+    let is_first = !first.is_empty() && xml_attr(doc, first[0], "unique-key") == "true"
+    let is_second = !second.is_empty() && xml_attr(doc, second[0], "unique-key") == "true"
+    (is_first, is_second)
+}
+
+pub fn many_end(first: str, second: str, unique: (bool, bool)) -> str {
+    if unique.0 == unique.1 { "" } else if unique.0 { second.clone() } else { first.clone() }
+}
+
 priv fn central_table(edges: Vec<TableEdge>, leaf: str) -> Option<str> {
     if edges.is_empty() { return .None }
-    for table in [leaf.clone(), edges[0].tables[0].clone(), edges[0].tables[1].clone()] {
+    let many = if edges.len() == 1 { many_end(edges[0].tables[0], edges[0].tables[1], edges[0].unique) } else { "" }
+    for table in [many, leaf.clone(), edges[0].tables[0].clone(), edges[0].tables[1].clone()] {
         let is_shared = true
         for edge in edges { if !edge.tables.contains(table) { is_shared = false } }
         if is_shared { return .Some(table.clone()) }
@@ -389,7 +403,7 @@ priv fn related_tables(doc: dv.tableau_parser.xml.Document, graph: u64, connecti
             if ends.is_empty() { return .None }
             tables.push(objects.get_cloned(xml_attr(doc, ends[0], "object-id"))?)
         }
-        out.push(TableEdge { tables, fields: sides, keys })
+        out.push(TableEdge { tables, fields: sides, keys, unique: unique_ends(doc, edge) })
     }
     .Some(out)
 }
@@ -470,7 +484,7 @@ priv fn count_rows_as(mut datasource: SourceNode, table: str, formula: str) {
 }
 
 priv fn attach_packaged_files(workbook: str, root: str, mut document: SourceAst) needs { std.sys.Fs } {
-    let doc = parse_workbook(workbook) catch { _ => return }
+    let doc = parse_workbook(workbook) catch { dv.service_core.ServiceError { .. } => return }
     for datasource in workbook_datasources(doc) {
         let name = datasource_name(doc, datasource)
         if name == "Parameters" { continue }
@@ -505,7 +519,7 @@ priv fn is_old_extract(doc: dv.tableau_parser.xml.Document, datasource: u64, roo
 
 priv fn missing_data(workbook: str, root: str, document: SourceAst, datasets: std.BTreeMap<str, MaterializedDataset>) -> Vec<std.json.Value> needs { std.sys.Fs } {
     let out: Vec<std.json.Value> = []
-    let doc = parse_workbook(workbook) catch { _ => return out }
+    let doc = parse_workbook(workbook) catch { dv.service_core.ServiceError { .. } => return out }
     let old: Vec<str> = []
     let unclear: Vec<str> = []
     let unreadable: Vec<str> = []
@@ -532,7 +546,7 @@ priv fn missing_data(workbook: str, root: str, document: SourceAst, datasets: st
         }
     }
     if !old.is_empty() {
-        out.push(not_migrated("Not migrated from Tableau: data in the old .tde extract format (${listed_names(old)}${and_more(old)}). Open the workbook in a current version of Tableau, refresh the extracts, save it and import it again."))
+        out.push(warning(OLD_EXTRACT, "Not migrated from Tableau: data in the old .tde extract format (${listed_names(old)}${and_more(old)}). Open the workbook in a current version of Tableau, refresh the extracts, save it and import it again."))
     }
     if !unclear.is_empty() {
         out.push(not_migrated("Not migrated from Tableau: data sources with several packaged extracts where the workbook does not name one (${listed_names(unclear)}${and_more(unclear)}). Their visuals show no data."))

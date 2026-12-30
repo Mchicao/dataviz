@@ -1,12 +1,11 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import LocalViewerEntry from '../src/authoring/LocalViewerEntry';
-import {
-  VisualAuthoringEditor,
-  createAuthoringDocument,
-  getHeadVersion,
-  loadDraft,
-} from '../src/authoring';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { createAuthoringDocument } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
+import { readDraft } from '../src/authoring/draftReader';
+import { loadDraft } from '../src/authoring/storage';
 
 afterEach(() => {
   cleanup();
@@ -16,6 +15,23 @@ afterEach(() => {
 const inspector = () => screen.getByRole('complementary', { name: 'Propiedades y modelo' });
 
 describe('Barra de páginas estilo Power BI', () => {
+  it('converts a legacy draft only when needed and preserves corrupt draft recovery', async () => {
+    const key = 'legacy-viewer';
+    const document = createAuthoringDocument();
+    localStorage.setItem(key, JSON.stringify(document));
+    expect(readDraft(localStorage, key)).toEqual(loadDraft(localStorage, key));
+    const legacy = JSON.stringify(document, (name, value) => name === 'presentation_ir' ? undefined : value);
+    localStorage.setItem(key, legacy);
+    expect(readDraft(localStorage, key)).toBe('legacy');
+    render(<LocalViewerEntry storageKey={key} />);
+    await expect(screen.findByText('Sin visuales.')).resolves.toBeTruthy();
+    expect(localStorage.getItem(key)).toBe(legacy);
+    expect(localStorage.getItem(`${key}.corrupt`)).toBeNull();
+    localStorage.setItem(key, '{');
+    expect(readDraft(localStorage, key)).toBeNull();
+    expect(localStorage.getItem(`${key}.corrupt`)).toBe('{');
+  });
+
   it('opens every saved page in the local viewer, including an empty page', async () => {
     const storageKey = 'pages-viewer';
     const editor = render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} storageKey={storageKey} />);

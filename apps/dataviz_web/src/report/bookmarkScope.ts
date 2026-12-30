@@ -2,10 +2,6 @@ import type { RenderPlan } from '../runtime/types';
 
 const REPORT_BOOKMARK_STORAGE_PREFIX = 'dataviz.report.bookmarks.v1';
 
-export function bookmarkPersistenceEnabled(authenticated: boolean, requested?: boolean): boolean {
-  return !authenticated && (requested ?? true);
-}
-
 function fnv1aHex(input: string): string {
   let hash = 0x811c9dc5;
   for (let i = 0; i < input.length; i += 1) {
@@ -35,15 +31,7 @@ export function defaultBookmarkStorage(): Storage | null {
   return window.localStorage ?? null;
 }
 
-export function hasScopedBookmarks(scopeKey: string): boolean {
-  try {
-    return Boolean(scopeKey && defaultBookmarkStorage()?.getItem(scopeKey));
-  } catch {
-    return false;
-  }
-}
-
-interface BookmarkScopeInput {
+export interface BookmarkScopeInput {
   readonly plan: RenderPlan;
   readonly versionId?: string;
   readonly endpoint?: string;

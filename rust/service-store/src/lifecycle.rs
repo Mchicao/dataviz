@@ -27,7 +27,7 @@ impl LifecycleLease {
         &self.tenant_id
     }
 
-    async fn confirm(&self) -> ServiceResult<()> {
+    pub(crate) async fn confirm(&self) -> ServiceResult<()> {
         match &self.connection {
             Some(connection) if self.exclusive => Ok(connection.batch_execute("SELECT 1").await?),
             _ => Err(runtime_materialization(
@@ -112,7 +112,7 @@ impl PostgresStore {
             .ok_or_else(maintenance_active)
     }
 
-    async fn acquire_lease(
+    pub(crate) async fn acquire_lease(
         &self,
         tenant_id: &str,
         publication_version: Option<&str>,
@@ -294,6 +294,8 @@ impl PostgresStore {
                      SELECT jsonb_path_query(render_plan, '$.visuals[*].image.sha256') AS digest
                      UNION ALL
                      SELECT jsonb_path_query(presentation_ir, '$.pages[*].visuals[*].properties.image.sha256')
+                     UNION ALL
+                     SELECT jsonb_path_query(presentation_ir, '$.pages[*].properties.image.sha256')
                  ) AS refs
                  WHERE tenant_id=$1 AND jsonb_typeof(digest)='string'",
                 &[&tenant],

@@ -1,4 +1,5 @@
 import type { FetchRuntimeOptions, RuntimeErrorCode } from './client';
+import type { RefreshVisualsResult } from './query';
 import type { AnalysisRequest, AnalysisTarget } from '../visuals/advanced/analysisClient';
 
 export class RuntimeLoadError extends Error {
@@ -12,6 +13,14 @@ export class RuntimeLoadError extends Error {
 
 export const loadRuntimeClient = () => import('./client');
 export const loadQueryClient = () => import('./query');
+
+export function completeTotals({ updates, failures }: RefreshVisualsResult, windows: WeakMap<object, boolean>) {
+  if (failures.length) {throw new Error('Invalid detail query');}
+  return updates.map(([, data]) => {
+    if (windows.get(data) !== false) {throw new Error('Incomplete totals');}
+    return data;
+  });
+}
 
 export async function fetchRuntime(options: FetchRuntimeOptions) {
   const client = await loadRuntimeClient();

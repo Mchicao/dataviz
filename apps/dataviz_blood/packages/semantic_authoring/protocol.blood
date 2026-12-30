@@ -12,6 +12,7 @@ pub struct BatchRequest {
 }
 
 pub struct Batch {
+    pub presentation_ops: Vec<PresentationOperation>
     pub semantic: SemanticModel
     pub presentation: Option<std.json.Value>
     pub interaction: Option<std.json.Value>
@@ -192,16 +193,34 @@ priv fn changes_value(changes: Vec<Change>) -> std.json.Value {
 }
 
 pub fn materialize_batch(request: BatchRequest, budget: Budget) -> Batch fails { EngineError } {
+    apply_batch(request, budget, false)?
+}
+
+pub fn materialize_agent_batch(request: BatchRequest, budget: Budget) -> Batch fails { EngineError } {
+    apply_batch(request, budget, true)?
+}
+
+priv fn apply_batch(request: BatchRequest, budget: Budget, agent: bool) -> Batch fails { EngineError } {
     check_operation_count(
         request.semantic_ops.len() + request.presentation_ops.len() + request.interaction_ops.len(), budget,
     )?
     let semantic = materialize(request.semantic, request.semantic_ops, budget)?
     let presentation = request.presentation.clone()
+    let presentation_ops: Vec<PresentationOperation> = []
     if !request.presentation_ops.is_empty() {
         let .Some(document) = request.presentation else {
             fail EngineError.rejected("missing_document", "presentation_ops require a PresentationIR on the document head")
         }
-        presentation = .Some(materialize_presentation(document, request.presentation_ops, budget)?)
+        let metrics: Option<std.BTreeMap<str, ()>> = .None
+        if agent {
+            let names = std.BTreeMap.new<str, ()>()
+            for metric in request.semantic.section(.Metric) { names.insert(text(metric, "name").to_owned(), ()) }
+            metrics = .Some(names)
+        }
+        let (result, applied) = apply_presentation(document, request.presentation_ops, budget, metrics)?
+        prune_deleted_scopes(mut semantic, document, result)
+        presentation = .Some(result)
+        presentation_ops = applied
     }
     let interaction = request.interaction.clone()
     if !request.interaction_ops.is_empty() {
@@ -210,11 +229,18 @@ pub fn materialize_batch(request: BatchRequest, budget: Budget) -> Batch fails {
         }
         interaction = .Some(materialize_interactions(document, request.interaction_ops, budget)?)
     }
+    if !presentation_ops.is_empty() {
+        if request.presentation is .Some(before) {
+            if presentation is .Some(after) {
+                if interaction is .Some(doc) { interaction = .Some(prune_slicer_conditions(doc, before, after)) }
+            }
+        }
+    }
     let checked: Option<std.json.Value> = .None
     if presentation.is_some() || interaction.is_some() {
         checked = .Some(validate_coherence(semantic, presentation, interaction)?)
     }
-    Batch { semantic, presentation, interaction, checked }
+    Batch { semantic, presentation, interaction, checked, presentation_ops }
 }
 
 priv fn answer_batch(object: std.json.Value, budget: Budget, mut response: Record) fails { EngineError } {

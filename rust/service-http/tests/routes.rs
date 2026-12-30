@@ -17,10 +17,12 @@ use dataviz_service_core::{
 use dataviz_service_http::*;
 use futures_util::stream;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tower_service::Service;
 
 mod auxiliary;
 mod csv_imports;
+mod motion;
 mod upload_links;
 
 const ORIGIN: &str = "https://app.dataviz.test";
@@ -48,6 +50,7 @@ struct Fake {
     links: Mutex<Vec<upload_links::Row>>,
     tools: Mutex<Vec<String>>,
     tool_failure: Mutex<Option<ServiceError>>,
+    export_gate: Mutex<Option<Arc<Semaphore>>>,
 }
 
 #[async_trait]
@@ -226,6 +229,13 @@ impl RuntimeStore for Fake {
             created_at: Utc::now(),
         })
     }
+    async fn published_version_id(
+        &self,
+        tenant: &str,
+        project: &str,
+    ) -> ServiceResult<Option<String>> {
+        Ok((tenant == "tenant-alpha" && project == "p1").then(|| "v1".to_owned()))
+    }
     async fn get_version_image(
         &self,
         tenant: &str,
@@ -241,6 +251,37 @@ impl RuntimeStore for Fake {
             "image/svg+xml",
             br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#.to_vec(),
         ))
+    }
+    async fn power_bi_project(
+        &self,
+        p: &Principal,
+        project: &str,
+        version: &str,
+        include_data: bool,
+    ) -> ServiceResult<PowerBiProject> {
+        assert_eq!((p.id.as_str(), project), ("user-1", "p1"));
+        let gate = self.export_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            drop(gate.acquire().await.unwrap());
+        }
+        if version != "v1" {
+            let mut refused = ServiceError::new(
+                "This dashboard limits rows.",
+                409,
+                "POWER_BI_EXPORT_ROW_SECURITY",
+            );
+            refused.correlation_id.clear();
+            return Err(refused);
+        }
+        Ok(PowerBiProject {
+            file_name: "Sales.zip".into(),
+            content: if include_data {
+                b"PK-content".to_vec()
+            } else {
+                Vec::new()
+            },
+            notices: json!([{"code":"POWER_BI_EXPORT_NOTE","message":"2 filters"}]),
+        })
     }
     async fn get_runtime_payload(
         &self,
@@ -296,7 +337,9 @@ impl RuntimeStore for Fake {
         Ok(Box::pin(stream::iter(rows)))
     }
     async fn get_authoring_state(&self, _: &str, _: &str) -> ServiceResult<Value> {
-        Ok(json!({"head":2}))
+        Ok(
+            json!({"head":{"id":"v2","version_number":2,"checksum":"sum","semantic":{"metrics":[]},"presentation":{},"interaction":{}},"history":[1,2]}),
+        )
     }
     async fn apply_authoring_operations_to_draft(
         &self,
@@ -329,10 +372,14 @@ impl RuntimeStore for Fake {
         assert_eq!(input.job_type, "POWER_BI_IMPORT");
         assert_eq!(input.input_payload["source_name"], "demo.pbix");
         assert_eq!(input.idempotency_key, "once");
-        Ok((
-            self.get_job(input.tenant_id, "job-1").await?,
-            self.writes.fetch_add(1, SeqCst) == 0,
-        ))
+        let mut job = self.get_job(input.tenant_id, "job-1").await?;
+        if input.input_payload["source_key"]
+            .as_str()
+            .is_some_and(|key| key.ends_with("/imported.pbix"))
+        {
+            job.version_id = "import-job-1".into();
+        }
+        Ok((job, self.writes.fetch_add(1, SeqCst) == 0))
     }
     async fn get_job(&self, tenant: &str, id: &str) -> ServiceResult<Job> {
         if id != "job-1" {
@@ -633,7 +680,11 @@ async fn trusted_host_and_cors_precede_authentication() {
         .status,
         400
     );
-    for (origin, status) in [(ORIGIN, 200), ("https://other.test", 400)] {
+    for (origin, method, status) in [
+        (ORIGIN, "POST", 200),
+        (ORIGIN, "PATCH", 200),
+        ("https://other.test", "POST", 400),
+    ] {
         let res = send(
             &app,
             "OPTIONS",
@@ -642,7 +693,7 @@ async fn trusted_host_and_cors_precede_authentication() {
             "",
             &[
                 ("origin", origin),
-                ("access-control-request-method", "POST"),
+                ("access-control-request-method", method),
                 (
                     "access-control-request-headers",
                     "authorization, content-type",
@@ -909,6 +960,73 @@ async fn image_delivery_requires_version_access_and_limits_browser_execution() {
 }
 
 #[tokio::test]
+async fn a_power_bi_file_is_for_authors_and_comes_with_what_it_leaves_out() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    let summary = "/api/projects/p1/versions/v1/power-bi";
+    let file = "/api/projects/p1/versions/v1/power-bi/file";
+    let told = get(&app, summary, "reader").await;
+    assert_eq!(told.status, 200);
+    let told = told.json();
+    assert_eq!(told["file_name"], "Sales.zip");
+    assert!(told.get("size_bytes").is_none());
+    assert_eq!(told["api_path"], file);
+    assert_eq!(told["notices"][0]["message"], "2 filters");
+    assert!(told["next_step"].as_str().unwrap().contains("Refresh"));
+    let download = get(&app, file, "reader").await;
+    assert_eq!(
+        (download.status, download.text.as_str()),
+        (200, "PK-content")
+    );
+    assert_eq!(download.headers["content-type"], "application/zip");
+    assert_eq!(download.headers["x-content-type-options"], "nosniff");
+    assert_eq!(
+        download.headers["content-disposition"],
+        "attachment; filename=\"Sales.zip\""
+    );
+    for path in [summary, file] {
+        fake.revoke_at
+            .store(fake.grant_reads.load(SeqCst) + 2, SeqCst);
+        get(&app, path, "reader").await.error(403, "ACCESS_DENIED");
+        get(&app, &path.replace("/p1/", "/p2/"), "reader")
+            .await
+            .error(403, "ACCESS_DENIED");
+        get(&app, path, "foreign").await.error(403, "ACCESS_DENIED");
+        assert_eq!(get(&app, path, "").await.status, 401);
+        let refused = get(&app, &path.replace("/v1/", "/v2/"), "reader").await;
+        refused.error(409, "POWER_BI_EXPORT_ROW_SECURITY");
+        assert_eq!(refused.json()["detail"], "This dashboard limits rows.");
+    }
+}
+
+#[tokio::test]
+async fn power_bi_files_are_built_one_at_a_time_even_when_a_reader_leaves() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    let path = "/api/projects/p1/versions/v1/power-bi";
+    let gate = Arc::new(Semaphore::new(0));
+    *fake.export_gate.lock().unwrap() = Some(gate.clone());
+    let left = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        get(&app, path, "reader"),
+    );
+    assert!(left.await.is_err());
+    let busy = get(&app, path, "reader").await;
+    busy.error(429, "POWER_BI_EXPORT_BUSY");
+    assert!(busy.json()["detail"].is_string());
+    gate.add_permits(1);
+    let mut again = get(&app, path, "reader").await;
+    for _ in 0..100 {
+        if again.status != 429 {
+            break;
+        }
+        tokio::task::yield_now().await;
+        again = get(&app, path, "reader").await;
+    }
+    assert_eq!(again.status, 200);
+}
+
+#[tokio::test]
 async fn missing_runtime_page_is_not_reported_as_denied() {
     let (state, _) = setup();
     let app = build_router(state);
@@ -1052,6 +1170,31 @@ async fn scoped_history_cursor_and_access_rechecks_guard_each_page() {
 }
 
 #[tokio::test]
+async fn semantic_response_omits_history_and_rechecks_delivery() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    let path = "/api/projects/p1/authoring";
+    let full = get(&app, path, "reader").await.json();
+    assert_eq!(full["history"], json!([1, 2]));
+    assert_eq!(full["head"]["presentation"], json!({}));
+    let semantic = format!("{path}?part=semantic");
+    for query in ["part=unknown", "part=semantic&part=semantic"] {
+        get(&app, &format!("{path}?{query}"), "reader")
+            .await
+            .error(400, "INVALID_AUTHORING_READ");
+    }
+    assert_eq!(
+        get(&app, &semantic, "reader").await.json(),
+        json!({"head":{"id":"v2","version_number":2,"checksum":"sum","semantic":{"metrics":[]}}})
+    );
+    fake.revoke_at
+        .store(fake.grant_reads.load(SeqCst) + 2, SeqCst);
+    get(&app, &semantic, "reader")
+        .await
+        .error(403, "ACCESS_DENIED");
+}
+
+#[tokio::test]
 async fn authoring_requires_scope_and_project_permission_and_parses_operations() {
     let (state, fake) = setup();
     let app = build_router(state);
@@ -1064,9 +1207,12 @@ async fn authoring_requires_scope_and_project_permission_and_parses_operations()
             "project_id": "p1",
             "project_name": "Project",
             "principal": {"id": "user-1", "tenant_id": "tenant-alpha", "organization_id": "tenant-alpha"},
-            "permissions": ["consume", "read"]
+            "permissions": ["consume", "read"],
+            "published_version_id": "v1"
         })
     );
+    let unpublished = get(&app, "/api/projects/p2/access", "reader").await.json();
+    assert!(unpublished.get("published_version_id").is_none());
     for (project, token) in [("p1", "foreign"), ("missing", "reader")] {
         let denied = get(&app, &format!("/api/projects/{project}/access"), token).await;
         assert_eq!(denied.status, 403);
@@ -1087,7 +1233,13 @@ async fn authoring_requires_scope_and_project_permission_and_parses_operations()
     post(&app, DRAFT, "writer", malformed)
         .await
         .error(400, "INVALID_AUTHORING_REQUEST");
-    assert_eq!(post(&app, DRAFT, "writer", input).await.status, 201);
+    let reads = fake.grant_reads.load(SeqCst);
+    assert_eq!(post(&app, DRAFT, "writer", input.clone()).await.status, 201);
+    assert_eq!(fake.grant_reads.load(SeqCst), reads + 1);
+    fake.revoke_at.store(reads + 2, SeqCst);
+    post(&app, DRAFT, "writer", input)
+        .await
+        .error(403, "ACCESS_DENIED");
     assert_eq!(fake.writes.load(SeqCst), 1);
 }
 
@@ -1125,5 +1277,40 @@ async fn jobs_restrict_uploads_to_the_project_and_keep_replay_and_cancel_idempot
         let res = post(&app, "/api/jobs/job-1/cancel", "runner", json!({})).await;
         assert_eq!(res.json()["status"], "CANCELLED");
         assert!(res.json().get("jobs_ahead").is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_import_is_found_after_it_moved_to_its_new_version() {
+    let own = "c6c289e49e9c05b2145860387b73bcb18df43fb09a1e4a4a9713c76c88bb541b";
+    let input =
+        |key: String| json!({"source_name":"demo.pbix","source_kind":"power_bi","source_key":key});
+    let moved = input(format!("tenant-alpha/uploads/p1/{own}/imported.pbix"));
+    let shared = input("tenant-alpha/uploads/p1/imported.pbix".to_owned());
+    let (state, _) = setup();
+    let app = build_router(state);
+    post(&app, SUBMIT, "runner", moved.clone())
+        .await
+        .error(403, "ACCESS_DENIED");
+    let replayed = post(&app, SUBMIT, "runner", moved.clone()).await;
+    assert_eq!(replayed.status, 200);
+    assert_eq!(replayed.json()["id"], "job-1");
+    assert_eq!(replayed.json()["version_id"], "import-job-1");
+    post(&app, SUBMIT, "runner", shared)
+        .await
+        .error(403, "ACCESS_DENIED");
+    post(&app, "/api/projects/p1/versions/v2/jobs", "runner", moved)
+        .await
+        .error(403, "ACCESS_DENIED");
+}
+
+#[tokio::test]
+async fn data_sources_answer_head_like_get() {
+    let (state, _) = setup();
+    let app = build_router(state);
+    let path = "/api/projects/p1/data-sources";
+    for method in ["GET", "HEAD"] {
+        let answer = send(&app, method, path, "reader", "", &[]).await;
+        assert_eq!(answer.status, 503, "{method}");
     }
 }

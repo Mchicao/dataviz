@@ -127,6 +127,9 @@ impl QueryPlanner {
                 if let Some(default_limit) = self.policy.default_limit {
                     rewritten.limit = Some(default_limit);
                     applied.push(format!("default_limit applied: {default_limit}"));
+                } else if let Some(max_limit) = self.policy.max_limit {
+                    rewritten.limit = Some(max_limit);
+                    applied.push(format!("max_limit applied: {max_limit}"));
                 }
             }
             Some(limit) => {

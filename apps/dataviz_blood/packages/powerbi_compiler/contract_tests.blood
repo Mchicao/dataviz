@@ -32,11 +32,12 @@ test "native and extension visuals keep their data and reject executable specs" 
     assert projection_role("play", "scatter") == .Some("play")
     assert projection_role("gradient", "scatter") == .Some("tooltip")
     assert projection_role("gradient", "bar").is_none()
+    assert projection_role("gradient", "column") == .Some("color")
     assert mapped_role("dataset", "table", .Null) == .Some("value")
     let shape = shape_spec(read(r#"{"visual":{"objects":{"shape":[{"properties":{"tileShape":{"expr":{"Literal":{"Value":"'rectangleRounded'"}}}}}],"rotation":[{"properties":{"shapeAngle":{"expr":{"Literal":{"Value":"45L"}}}}}]}}}"#)?)
     assert text_at(shape, ["form"]) == .Some("rounded_rectangle")
     assert at(shape, ["rotation"]).as_f64() == .Some(45.0)
-    let roles: Vec<RoleRef> = [RoleRef { role: "value", reference: "field:Month", aggregate: .None }, RoleRef { role: "value_2", reference: "measure:Sales", aggregate: .None }]
+    let roles: Vec<RoleRef> = [RoleRef { role: "value", reference: "field:Month", aggregate: .None, label: .None }, RoleRef { role: "value_2", reference: "measure:Sales", aggregate: .None, label: .None }]
     let spec = r#"{"encoding":{"x":{"field":"Month"},"y":{"field":"Sales"}},"layer":[{"mark":"bar"},{"mark":"line"}]}"#
     assert deneb("deneb7E15", object_json([("deneb_spec", text_json(spec))]), mut roles).is_some()
     assert roles[0].role == "x_axis" && roles[1].role == "y_axis"
@@ -122,4 +123,116 @@ test "only a sort by a field outside the visual is dropped" {
     assert !is_not_shown(amount, shown)
     assert !is_not_shown(read("{\"GroupRef\":{}}")?, shown)
     assert !is_not_shown(sortable("Geo", "City")?, [read("{\"HierarchyLevel\":{}}")?])
+}
+
+priv fn compiled_theme(doc: std.json.Value) -> ReportTheme {
+    let node = Node {
+        kind: "datasource",
+        tag: "report",
+        name: "R",
+        id: "r",
+        visual_type: "",
+        visual_id: "",
+        page_id: "",
+        width: 0.0,
+        height: 0.0,
+        format: .None,
+        sort_by: .None,
+        projections: .Null,
+        raw: object_json([("pbix_theme", doc.clone())]),
+        level_columns: [],
+        kids: [],
+    }
+    let nodes: Vec<Node> = [node]
+    report_theme(nodes)
+}
+
+test "imported text overrides theme per property and resolves palette colors" {
+    let theme = compiled_theme(read(r##"{"data_colors":["#000000"],"visual_text":{"*":{"text_color":"#FFFFFF","font_size_pt":14},"card":{"bold":true}}}"##)?)
+    let raw = read(r#"{"pbix_style":{"text_color":{"ColorId":2,"Percent":0.5},"bold":false}}"#)?
+    let style = display_style("card", raw, theme)
+    assert text_at(style, ["text_color"]) == .Some("#808080")
+    assert at(style, ["font_size_pt"]).as_f64() == .Some(14.0)
+    assert at(style, ["bold"]).as_bool() == .Some(false)
+    assert !has(display_style("textbox", .Null, theme), "text_color")
+}
+
+test "runs of a text box keep their own look with colors as shown" {
+    let theme = compiled_theme(read(r##"{"data_colors":["#000000"]}"##)?)
+    let raw = read(r##"{"pbix_style":{"paragraphs":[{"align":"center","runs":[{"text":"Big","bold":true,"font_size_pt":18.0,"color":"#aabbcc"},{"text":" small","font_size_pt":10.5,"color":"none of these"}]}]}}"##)?
+    let lines = items_of(text_paragraphs(raw, theme))
+    let runs = items_of(at(lines[0], ["runs"]))
+    assert text_at(lines[0], ["align"]) == .Some("center") && runs.len() == 2
+    assert text_at(runs[0], ["color"]) == .Some("#AABBCC") && at(runs[0], ["bold"]).as_bool() == .Some(true)
+    assert text_at(runs[1], ["text"]) == .Some(" small") && !has(runs[1], "color")
+    assert items_of(text_paragraphs(.Null, theme)).is_empty()
+}
+
+test "background properties resolve independently and keep palette indices" {
+    let theme = compiled_theme(read(r##"{"data_colors":[null,"#000000"],"visual_backgrounds":{"*":{"show":true},"actionButton":{"show":false}}}"##)?)
+    let own = read(r#"{"pbix_background":{"transparency":"0L"}}"#)?
+    let hidden = compiled_theme(read(r#"{"visual_backgrounds":{"actionButton":{"show":true,"transparency":100}}}"#)?)
+    assert visual_background("actionButton", own, hidden) == .Some("#FFFFFF")
+    assert visual_background("textbox", own, theme) == .Some("#FFFFFF")
+    assert visual_background("slicer", own, theme) == .Some("#FFFFFF")
+    assert visual_background("actionButton", own, theme) == .Some("transparent")
+    assert visual_background("card", read(r#"{"pbix_background":{"color":{"ColorId":3,"Percent":0.5}}}"#)?, theme) == .Some("#808080")
+    assert visual_background("visualGroup", read(r##"{"visualGroup":{"objects":{"background":[{"properties":{"show":true,"color":"#123456"}}]}}}"##)?, theme) == .Some("#123456")
+    assert page_background(read(r##"{"pbix_outspace":{"color":"#000000","transparency":"50L"}}"##)?, theme) == "#808080"
+}
+
+priv fn pictured(page: str, outspace: str, pictures: str) -> str fails { Fail } {
+    let raw = read("{\"pbix_background\":$page,\"pbix_outspace\":$outspace,\"page_pictures\":$pictures}")?
+    if page_picture(raw, report_theme([])) is .Some(found) { found.encode() } else { "" }
+}
+
+test "a page picture follows the transparency of the page and its wallpaper" {
+    let own = r#"{"background":{"sha256":"own"},"outspace":{"sha256":"wall"}}"#
+    let wall = r#"{"outspace":{"sha256":"wall"}}"#
+    let clear = r#"{"transparency":"100D"}"#
+    let solid = r#"{"transparency":"0D"}"#
+    assert pictured(solid, "null", own)? == r#"{"sha256":"own","opacity":1.0}"#
+    assert pictured(r#"{"transparency":"30D"}"#, "null", own)? == r#"{"sha256":"own","opacity":0.7}"#
+    assert pictured(clear, "null", own)? == r#"{"sha256":"wall","opacity":1.0}"#
+    assert pictured(r#"{"transparency":"50D"}"#, r#"{"transparency":"50D"}"#, wall)? == r#"{"sha256":"wall","opacity":0.25}"#
+    assert pictured(solid, "null", wall)? == ""
+    assert pictured(clear, clear, wall)? == ""
+    assert page_picture(read(r#"{"pbix_background":{"transparency":"0D"}}"#)?, report_theme([])).is_none()
+}
+
+test "named Fluent scales follow the version and allow overrides" {
+    let early = compiled_theme(read(r#"{"base_name":"Fluent2-CY26SU03"}"#)?)
+    assert early.colors.get_cloned("minimum") == .Some("#DEEFFF")
+    let later = compiled_theme(read(r##"{"base_name":"Fluent2-CY26SU11","colors":{"center":"#123456"}}"##)?)
+    assert later.colors.get_cloned("minimum") == .Some("#FCE4D6")
+    assert later.colors.get_cloned("center") == .Some("#123456")
+    assert later.colors.get_cloned("maximum") == .Some("#D4EDFC")
+    let unknown = compiled_theme(read(r#"{"base_name":"Fluent2-CY26SU13"}"#)?)
+    assert !unknown.colors.contains("minimum")
+}
+
+test "visual and page backgrounds follow visual then theme then confirmed defaults" {
+    let empty = report_theme([])
+    assert visual_background("card", .Null, empty).is_none()
+    assert visual_background("shape", .Null, empty) == .Some("transparent")
+    assert visual_background("visualGroup", .Null, empty) == .Some("transparent")
+    assert visual_background("image", .Null, empty) == .Some("transparent")
+    assert visual_background("actionButton", read(r#"{"pbix_background":{"show":"false"}}"#)?, empty) == .Some("transparent")
+    assert visual_background("textbox", read(r#"{"pbix_background":{"show":"true"}}"#)?, empty) == .Some("#FFFFFF")
+    assert visual_background("card", read(r##"{"pbix_background":{"show":"true","color":"#E6E6E6","transparency":"70D"}}"##)?, empty) == .Some("#E6E6E64D")
+    assert visual_background("card", read(r##"{"pbix_background":{"show":"true","color":"#E6E6E6","transparency":"100D"}}"##)?, empty) == .Some("transparent")
+
+    let classic = compiled_theme(read(r##"{"colors":{"background":"#FFFFFF","foreground":"#252423"},"data_colors":["#118DFF","#12239E","#E66C37","#6B007B","#E044A7","#744EC2","#D9B300","#EEEEEE"],"visual_backgrounds":{"*":{"show":true,"transparency":0},"actionButton":{"show":false}}}"##)?)
+    assert visual_background("actionButton", .Null, classic) == .Some("transparent")
+    assert visual_background("actionButton", read(r#"{"pbix_background":{"show":"true","color":{"ColorId":9,"Percent":0.0}}}"#)?, classic) == .Some("#EEEEEE")
+    assert visual_background("card", read(r#"{"visual":{"visualContainerObjects":{"background":[{"properties":{"show":{"expr":{"Literal":{"Value":"true"}}},"color":{"solid":{"color":{"expr":{"ThemeDataColor":{"ColorId":0,"Percent":-0.5}}}}},"transparency":{"expr":{"Literal":{"Value":"0D"}}}}}]}}}"#)?, classic) == .Some("#808080")
+
+    let soft_dark = compiled_theme(read(r##"{"base_name":"Fluent2-CY26SU08","colors":{"background":"#292929","backgroundDark":"#1F1F1F"},"visual_backgrounds":{"*":{"color":"background","show":true,"transparency":0},"slicer":{"color":"#292929","show":true},"cardVisual":{"show":false,"transparency":100},"page":{"color":"#242424","transparency":14},"page_outspace":{"color":"backgroundDark"}}}"##)?)
+    assert visual_background("clusteredBarChart", .Null, soft_dark) == .Some("#292929")
+    assert visual_background("slicer", .Null, soft_dark) == .Some("#292929")
+    assert visual_background("textbox", .Null, soft_dark) == .Some("transparent")
+    assert visual_background("actionButton", .Null, soft_dark) == .Some("transparent")
+    assert visual_background("cardVisual", .Null, soft_dark) == .Some("transparent")
+    assert page_background(.Null, soft_dark) == "#232323"
+    assert page_background(read(r##"{"pbix_background":{"color":"#222431","transparency":"0D"}}"##)?, soft_dark) == "#222431"
 }

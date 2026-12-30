@@ -1,5 +1,4 @@
 use serde::Serialize;
-use std::fmt;
 use std::io;
 
 pub const PROTOCOL: u32 = 1;
@@ -39,7 +38,6 @@ pub const DEFAULT_BUDGET: Budget = Budget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrescanStats {
-    pub nodes: usize,
     pub estimated_memory_bytes: usize,
     pub work_units: usize,
 }
@@ -103,20 +101,6 @@ impl ProjectionError {
         }
     }
 }
-
-impl fmt::Display for ProjectionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{}:{}: {}",
-            self.status.as_str(),
-            self.code,
-            self.message
-        )
-    }
-}
-
-impl std::error::Error for ProjectionError {}
 
 #[derive(Serialize)]
 struct ErrorEnvelope<'a> {
@@ -242,14 +226,9 @@ pub fn prescan_json_with_stats(
     }
 
     Ok(PrescanStats {
-        nodes,
         estimated_memory_bytes,
         work_units,
     })
-}
-
-pub fn prescan_json(input: &[u8], budget: &Budget) -> Result<(), ProjectionError> {
-    prescan_json_with_stats(input, budget).map(|_| ())
 }
 
 pub struct BoundedWriter {
@@ -290,14 +269,4 @@ impl io::Write for BoundedWriter {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-pub fn bounded_output(encoded: Vec<u8>, budget: &Budget) -> Vec<u8> {
-    if encoded.len() > budget.max_output_bytes {
-        return error_response(&ProjectionError::bounds(
-            "output_bytes",
-            "response exceeds max_output_bytes",
-        ));
-    }
-    encoded
 }

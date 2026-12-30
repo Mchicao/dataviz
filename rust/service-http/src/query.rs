@@ -73,7 +73,7 @@ fn predicate(v: &Value, at: &str) -> Checked {
             .ok_or("exactly two values"),
         Some("relative_date") => relative(values)
             .then_some(())
-            .ok_or("[direction, count, unit, include_today]"),
+            .ok_or("[direction, count, unit, include_today] or [periods, first, unit, last]"),
         _ => {
             return Err(format!(
                 "{at}.op must be one of eq, ne, gt, gte, lt, lte, in, not_in, between, contains, not_contains, starts_with, not_starts_with, ends_with, not_ends_with, is_null, is_not_null, relative_date"
@@ -92,15 +92,19 @@ fn relative(values: &[Value]) -> bool {
     let [direction, count, unit, today] = values else {
         return false;
     };
-    let (Some(direction), Some(count), Some(unit), Some(today)) = (
-        direction.as_str(),
-        count.as_i64(),
-        unit.as_str(),
-        today.as_bool(),
-    ) else {
+    let (Some(direction), Some(count), Some(unit)) =
+        (direction.as_str(), count.as_i64(), unit.as_str())
+    else {
         return false;
     };
-    dataviz_relative_date::parse(direction, count, unit, today).is_ok()
+    let end = match today {
+        Value::Bool(today) => dataviz_relative_date::End::IncludeToday(*today),
+        value => match value.as_i64() {
+            Some(last) => dataviz_relative_date::End::LastPeriod(last),
+            None => return false,
+        },
+    };
+    dataviz_relative_date::parse_range(direction, count, unit, end).is_ok()
 }
 
 fn header(raw: &Value) -> Checked {
@@ -599,6 +603,21 @@ mod tests {
             (400, "INVALID_QUERY")
         );
         failure.message
+    }
+
+    #[test]
+    fn relative_dates_require_matching_endpoint_types() {
+        let accepted = |values: Value| relative(values.as_array().unwrap());
+        assert!(accepted(json!(["periods", -2, "calendar_quarter", 0])));
+        assert!(accepted(json!(["last", 1, "calendar_week_monday", false])));
+        for values in [
+            json!(["periods", 0, "day", true]),
+            json!(["last", 1, "day", 0]),
+            json!(["periods", 0, "day", 1.5]),
+            json!(["periods", 1, "day", 0]),
+        ] {
+            assert!(!accepted(values));
+        }
     }
 
     #[test]

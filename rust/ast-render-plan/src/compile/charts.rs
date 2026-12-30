@@ -4,7 +4,7 @@ use super::{
 };
 use crate::Result;
 use crate::py::{EMPTY, Py, as_list, fold, lower, strip, upper};
-use crate::text::{self, logical};
+use crate::text::{self, lists_measures, logical};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -37,11 +37,11 @@ const LAYER_ROLES: [&str; 4] = ["y_axis", "comparison_metric", "target_metric", 
 const LAYER_POINTS: usize = 5000;
 
 #[derive(Clone)]
-struct Shelved {
+pub(super) struct Shelved {
     pill: String,
-    name: String,
-    is_measure: bool,
-    is_continuous: bool,
+    pub(super) name: String,
+    pub(super) is_measure: bool,
+    pub(super) is_continuous: bool,
     is_date: bool,
     is_bin: bool,
 }
@@ -113,10 +113,6 @@ pub(super) struct Sheet {
     pub(super) is_bar: bool,
 }
 
-fn lists_measures(name: &str) -> bool {
-    matches!(name, "Multiple Values" | "Measure Values")
-}
-
 fn is_continuous(pill: &str) -> bool {
     let clean = pill.rsplit("].[").next().unwrap_or(pill);
     clean
@@ -168,24 +164,45 @@ fn with_key(attrs: &Py, key: &str, value: Py) -> Py {
     Py::Map(pairs)
 }
 
-fn running_total(formula: &str) -> Option<String> {
-    let formula = strip(formula);
-    let (function, body) = formula.strip_suffix(')')?.split_once('(')?;
-    if upper(strip(function)) != "RUNNING_SUM" {
-        return None;
-    }
-    let body = strip(body);
+fn measure_pill(text: &str, own_prefix: &str) -> Option<String> {
     let field = |text: &str| {
         let name = text.strip_prefix('[')?.strip_suffix(']')?;
         (!name.is_empty() && !name.contains(['[', ']'])).then(|| name.to_owned())
     };
-    if let Some(name) = field(body) {
-        return Some(format!("usr:{name}:qk"));
+    let text = strip(text);
+    if let Some(name) = field(text) {
+        return Some(format!("{own_prefix}:{name}:qk"));
     }
-    let (function, inner) = body.strip_suffix(')')?.split_once('(')?;
+    let (function, inner) = text.strip_suffix(')')?.split_once('(')?;
     let prefix = lower(strip(function));
     pill_operation(&prefix)?;
     Some(format!("{prefix}:{}:qk", field(strip(inner))?))
+}
+
+fn total_of(function: &str, formula: &str) -> Option<String> {
+    let (name, body) = strip(formula).strip_suffix(')')?.split_once('(')?;
+    if upper(strip(name)) != function {
+        return None;
+    }
+    measure_pill(body, "usr")
+}
+
+fn running_total(formula: &str) -> Option<String> {
+    total_of("RUNNING_SUM", formula)
+}
+
+fn negated(formula: &str) -> Option<&str> {
+    let formula = strip(formula);
+    if let Some((value, factor)) = formula.rsplit_once('*')
+        && strip(factor) == "-1"
+    {
+        return Some(value);
+    }
+    let value = strip(formula.strip_prefix('-')?);
+    let factored = value
+        .strip_prefix('1')
+        .and_then(|rest| strip(rest).strip_prefix('*'));
+    Some(factored.unwrap_or(value))
 }
 
 fn is_value(projections: &Projections, reference: &str) -> bool {
@@ -335,7 +352,12 @@ impl Marks {
         let (rows, columns) = (names(&self.rows), names(&self.columns));
         (rows.contains("latitude") && columns.contains("longitude"))
             || (rows.contains("longitude") && columns.contains("latitude"))
-            || !self.encoded(&["geometry"]).is_empty()
+    }
+
+    fn is_map(&self, mark: &str) -> bool {
+        let has_shape = mark == "multipolygon" || !self.encoded(&["geometry"]).is_empty();
+        let has_one_value_axis = self.values(true).is_empty() != self.values(false).is_empty();
+        self.is_geographic() || (has_shape && !has_one_value_axis)
     }
 
     fn automatic(&self) -> &'static str {
@@ -369,10 +391,10 @@ impl Marks {
     }
 
     fn resolved<'a>(&self, mark: &'a str) -> &'a str {
-        if mark == "automatic" {
-            self.automatic()
-        } else {
-            mark
+        match mark {
+            "automatic" => self.automatic(),
+            "multipolygon" => "circle",
+            _ => mark,
         }
     }
 }
@@ -418,6 +440,20 @@ impl Chart {
 
     pub(super) fn draw(mut self, bindings: &mut Bindings) -> Drawing {
         let kind = self.arranged(bindings);
+        if matches!(kind, Some("line" | "area")) {
+            bindings.roles = renamed(&bindings.roles, |family, reference| {
+                (family == "label"
+                    && reference.starts_with("field:")
+                    && !bindings.roles.iter().any(|(role, other)| {
+                        other == reference
+                            && matches!(
+                                role_family(role),
+                                "x_axis" | "y_axis" | "color" | "series" | "detail"
+                            )
+                    }))
+                .then_some("detail")
+            });
+        }
         let is_circles = kind == Some("circle_view");
         let connect_by = self
             .connector
@@ -496,10 +532,14 @@ impl Chart {
             "bullet" => {
                 let targets = references(self.target.as_slice());
                 let flat = flattened(roles, projections, "y_axis", self.is_horizontal);
-                renamed(&flat, |family, reference| {
+                let mut marked = renamed(&flat, |family, reference| {
                     (family == "detail" && targets.iter().any(|target| target == reference))
                         .then_some("target_metric")
-                })
+                });
+                for target in targets {
+                    add_role(&mut marked, "target_metric", target);
+                }
+                marked
             }
             "gantt" => {
                 let upright = if self.is_horizontal {
@@ -725,7 +765,7 @@ impl Compiler<'_> {
         })
     }
 
-    fn shelved(&self, pill: &str, datasource: Option<&str>, bins: &[String]) -> Shelved {
+    pub(super) fn shelved(&self, pill: &str, datasource: Option<&str>, bins: &[String]) -> Shelved {
         let name = logical(pill);
         let prefixes = text::pill_prefixes(pill);
         let is_list = lists_measures(&name);
@@ -799,13 +839,15 @@ impl Compiler<'_> {
                 if let Py::Str(extension) = layer.attr("extension") {
                     marks.extension.get_or_insert_with(|| lower(extension));
                 }
+                let mut channels = channels(layer.attr("encodings"))?;
+                channels.retain(|(channel, _)| channel != "geometry");
                 marks.layers.push(Layer {
                     mark: lower(&layer.attr("mark").or(&EMPTY).text()?),
                     axis: match layer.attr("axis") {
                         Py::Str(axis) => Some(axis.clone()),
                         _ => None,
                     },
-                    channels: channels(layer.attr("encodings"))?,
+                    channels,
                 });
             }
         }
@@ -837,7 +879,7 @@ impl Compiler<'_> {
             return Ok(chart);
         }
         let marks = self.marks(attrs, datasource)?;
-        if raw == "multipolygon" || marks.is_geographic() {
+        if marks.is_map(raw) {
             chart.kind = Some("map");
             chart.map_style = (raw == "heatmap").then_some("density");
             return Ok(chart);
@@ -1067,10 +1109,27 @@ impl Compiler<'_> {
         running_total(&self.formula(&pill.name)?)
     }
 
+    fn measures_the_steps(&self, size: &Shelved, plain: &str) -> bool {
+        if instance_name(&size.pill) == instance_name(plain) {
+            return true;
+        }
+        let prefixes = text::pill_prefixes(&size.pill);
+        let [prefix] = prefixes.as_slice() else {
+            return false;
+        };
+        self.formula(&size.name)
+            .and_then(|formula| measure_pill(negated(&formula)?, prefix))
+            .is_some_and(|step| instance_name(&step) == instance_name(plain))
+    }
+
     fn gantt_chart(&self, chart: &mut Chart, marks: &Marks) {
         let values = marks.values(!chart.is_horizontal);
         if let [value] = values.as_slice()
             && let Some(plain) = self.plain_total(value)
+            && marks
+                .encoded(&["size"])
+                .iter()
+                .all(|size| self.measures_the_steps(size, &plain))
         {
             let running = value.pill.clone();
             chart.change_shelves(|pill| {
@@ -1115,13 +1174,13 @@ impl Compiler<'_> {
         let Some((total, whole)) = formula.split_once('/') else {
             return false;
         };
-        let whole = strip(whole);
-        let is_whole = whole
-            .split_once('(')
-            .is_some_and(|(function, _)| upper(strip(function)) == "TOTAL");
-        is_whole
-            && running_total(total)
-                .is_some_and(|inner| instance_name(&inner) == instance_name(&bar.pill))
+        let bar = instance_name(&bar.pill);
+        let is_bar = |pill: Option<String>| pill.is_some_and(|pill| instance_name(&pill) == bar);
+        ["sum:", "cnt:", "usr:"]
+            .iter()
+            .any(|prefix| bar.starts_with(prefix))
+            && is_bar(running_total(total))
+            && is_bar(total_of("TOTAL", whole))
     }
 
     fn ranked_chart(&self, chart: &mut Chart, marks: &Marks, axes: &[Shelved]) -> bool {

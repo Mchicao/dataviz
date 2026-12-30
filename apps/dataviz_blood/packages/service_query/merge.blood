@@ -2,6 +2,7 @@ namespace dv.service_query
 
 priv struct Part {
     plan: Plan
+    foreign: bool
     columns: Vec<u64>
 }
 
@@ -41,7 +42,7 @@ priv const FILTER_CALLS: [str; 8] = [
 
 priv fn owned_name(entity: str, owner: str) -> str { if entity.is_empty() { owner.clone() } else { entity.clone() } }
 
-priv fn reached_tables(model: SemanticModel, fact: str, lookups: bool) -> Vec<str> {
+priv fn reached_tables(model: SemanticModel, fact: str, lookups: bool, two_way: bool) -> Vec<str> {
     let found = std.BTreeSet.new<str>()
     let _ = found.insert(fact.clone())
     let pending: Vec<str> = [fact.clone()]
@@ -50,8 +51,8 @@ priv fn reached_tables(model: SemanticModel, fact: str, lookups: bool) -> Vec<st
             if !edge.active { continue }
             let one_source = edge.cardinality is "one_to_one" | "one_to_many"
             let one_target = edge.cardinality is "one_to_one" | "many_to_one"
-            let both = edge.cross_filter == "both" || one_source == one_target
-            let forward = (both || one_target) && (one_target || !lookups)
+            let both = edge.cross_filter == "both" || (two_way && edge.cardinality == "many_to_many")
+            let forward = (both || one_target || !one_source) && (one_target || !lookups)
             let backward = (both || one_source) && (one_source || !lookups)
             if edge.from_entity == entity && forward && found.insert(edge.to_entity.clone()) { pending.push(edge.to_entity.clone()) }
             if edge.to_entity == entity && backward && found.insert(edge.from_entity.clone()) { pending.push(edge.from_entity.clone()) }
@@ -114,6 +115,23 @@ priv fn home_fact(s: Splitter, read: [str]) -> Option<u64> {
         if found.is_none() { found = .Some(i) }
     }
     found
+}
+
+priv fn sums_another_fact(mut s: Splitter, e: Expression, owner: str, fact: u64, depth: u64) -> bool fails { dv.service_core.ServiceError } {
+    if depth > MAX_DEPTH || s.resolver.budget == 0 { fail exhausted() }
+    s.resolver.budget -= 1
+    if e.kind == "measure_ref" {
+        let metric = named_metric(s, e.name)?
+        return sums_another_fact(mut s, metric.expression, owned_name(metric.entity, owner), fact, depth + 1)?
+    }
+    if e.kind == "agg" {
+        let read = tables_of(mut s, e, owner)?
+        return home_fact(s, read) is .Some(home) && home != fact && listed_in(read, s.facts[home])
+    }
+    for child in e.children {
+        if sums_another_fact(mut s, child, owner, fact, depth + 1)? { return true }
+    }
+    false
 }
 
 priv fn qualified(s: Splitter, e: Expression, owner: str, fact: u64) -> Expression fails { dv.service_core.ServiceError } {
@@ -181,7 +199,9 @@ priv fn part_column(mut s: Splitter, e: Expression, owner: str, fact: u64, wraps
 priv fn split_facts(mut s: Splitter, e: Expression, owner: str, mut wraps: Vec<Wrap>, depth: u64) -> Expression fails { dv.service_core.ServiceError } {
     let read = tables_of(mut s, e, owner)?
     if read.is_empty() { return resolve(mut s.resolver, e, owner, depth, false)? }
-    if home_fact(s, read) is .Some(fact) { return part_column(mut s, e, owner, fact, wraps)? }
+    if home_fact(s, read) is .Some(fact) {
+        if !sums_another_fact(mut s, e, owner, fact, depth)? { return part_column(mut s, e, owner, fact, wraps)? }
+    }
     if e.kind == "measure_ref" {
         let metric = named_metric(s, e.name)?
         return split_facts(mut s, metric.expression, owned_name(metric.entity, owner), mut wraps, depth + 1)?
@@ -231,16 +251,54 @@ priv fn unrelated_tables(model: SemanticModel, facts: [str]) -> Vec<str> {
     [e.name.clone() for e in model.entities if !listed_in(facts, e.name) && !related.contains(e.name)]
 }
 
-priv fn check_grouping(mut s: Splitter, q: QuerySpec) fails { dv.service_core.ServiceError } {
+priv fn is_plain_column(model: SemanticModel, key: Expression, entity: str) -> bool {
+    key.kind == "field_ref" && find_field(model, entity, key.name) is .Some(field) && field.expression.is_none()
+}
+
+priv fn unreached_group(entity: str, fact: str) -> dv.service_core.ServiceError {
+    refused("grouping by a field of '$entity' needs one active many-to-one path from '$fact'")
+}
+
+priv fn bridged_groups(mut s: Splitter, q: QuerySpec, mut foreign: Vec<Vec<str>>) -> Vec<Vec<str>> fails { dv.service_core.ServiceError } {
+    let out: Vec<Vec<str>> = [[] for _ in s.facts]
     for key in q.group_by {
         let read = tables_of(mut s, key, q.from_datasource)?
         for i in 0..s.facts.len() {
             for entity in read {
-                if !listed_in(s.reach[i].lookups, entity) {
-                    fail refused("grouping by a field of '$entity' needs one active many-to-one path from '${s.facts[i]}'")
+                if listed_in(s.reach[i].lookups, entity) || listed_in(s.alone, entity) { continue }
+                if !is_plain_column(s.resolver.model, key, entity) { fail unreached_group(entity, s.facts[i]) }
+                if is_bridged(s.resolver.model, s.facts[i], entity) {
+                    out[i].push(entity.clone())
+                    continue
                 }
+                if listed_in(s.reach[i].filters, entity) { fail unreached_group(entity, s.facts[i]) }
+                if !listed_in(foreign[i], entity) { foreign[i].push(entity.clone()) }
             }
         }
+    }
+    out
+}
+
+priv fn changes_filters(e: Expression) -> bool {
+    if e.kind is "lod" | "window" || (e.kind == "modify" && !listed_in(COMBINATIONS, e.name)) { return true }
+    for child in e.children {
+        if changes_filters(child) { return true }
+    }
+    false
+}
+
+priv fn check_foreign(mut s: Splitter, q: QuerySpec, foreign: Vec<Vec<str>>) fails { dv.service_core.ServiceError } {
+    let limited = false
+    for p in q.filters {
+        if p.op != "is_not_null" || !(p.expression.kind is "measure_ref" | "agg") { continue }
+        let read = tables_of(mut s, p.expression, q.from_datasource)?
+        let resolved = resolve(mut s.resolver, p.expression, q.from_datasource, 1, false)?
+        if changes_filters(resolved) { continue }
+        if home_fact(s, read) is .Some(home) && listed_in(read, s.facts[home]) && foreign[home].is_empty() { limited = true }
+    }
+    if limited { return }
+    for i in 0..s.facts.len() {
+        if !foreign[i].is_empty() { fail unreached_group(foreign[i][0], s.facts[i]) }
     }
 }
 
@@ -277,12 +335,13 @@ priv fn part_filters(mut s: Splitter, rows: Vec<RowFilter>, base: str, fact: u64
     out
 }
 
-priv fn plan_part(mut s: Splitter, q: QuerySpec, rows: Vec<RowFilter>, fact: u64, move columns: Vec<u64>, now: std.time.Timestamp) -> Part fails { dv.service_core.ServiceError } {
+priv fn plan_part(mut s: Splitter, q: QuerySpec, rows: Vec<RowFilter>, fact: u64, move columns: Vec<u64>, bridged: [str], foreign: [str], now: std.time.Timestamp) -> Part fails { dv.service_core.ServiceError } {
     let found = std.BTreeSet.new<str>()
     for i in columns {
         let e = s.columns[i].expression.clone()
         collect_tables(mut s, e, s.facts[fact].clone(), mut found, 1)?
     }
+    for key in q.group_by { collect_tables(mut s, key, q.from_datasource, mut found, 1)? }
     let part = QuerySpec.new(s.facts[fact])
     part.parameters = q.parameters.clone()
     part.filters = part_filters(mut s, rows, q.from_datasource, fact, found.to_vec_cloned())?
@@ -292,9 +351,14 @@ priv fn plan_part(mut s: Splitter, q: QuerySpec, rows: Vec<RowFilter>, fact: u64
         part.group_by.push(key)
     }
     for i in columns { part.select.push(SelectItem { expression: s.columns[i].expression.clone(), alias: "__part_$i" }) }
-    let plan = plan_relationships(s.resolver.model, move part, now)?
+    let plan = plan_across(s.resolver.model, move part, bridged, foreign, false, now)?
+    for item in plan.query.select {
+        if !bridged.is_empty() && changes_filters(item.expression) {
+            fail refused("A measure of '${s.facts[fact]}' that changes filters cannot be grouped exactly across a shared table.")
+        }
+    }
     plan.context = true
-    Part { plan, columns }
+    Part { plan, foreign: !foreign.is_empty(), columns }
 }
 
 priv fn view_index(mut owners: Vec<str>, move name: str) -> u64 {
@@ -305,7 +369,7 @@ priv fn view_index(mut owners: Vec<str>, move name: str) -> u64 {
 
 priv fn plan_facts(model: SemanticModel, move q: QuerySpec, now: std.time.Timestamp) -> Plan fails { dv.service_core.ServiceError } {
     q.sort_by_outputs()
-    check_sort_names(q)?
+    check_sort_names(model, q)?
     let base = q.from_datasource.clone()
     for fact in q.facts {
         if find_entity(model, fact).is_none() { fail unsupported() }
@@ -316,11 +380,13 @@ priv fn plan_facts(model: SemanticModel, move q: QuerySpec, now: std.time.Timest
     let s = Splitter {
         resolver: Resolver { model: model.clone(), parameters: q.parameters.clone(), now, budget: MAX_NODES },
         facts: q.facts.clone(),
-        reach: [Reach { lookups: reached_tables(model, fact, true), filters: reached_tables(model, fact, false) } for fact in q.facts],
+        reach: [Reach { lookups: reached_tables(model, fact, true, false), filters: reached_tables(model, fact, false, false) } for fact in q.facts],
         alone: unrelated_tables(model, q.facts),
         columns: [],
     }
-    check_grouping(mut s, q)?
+    let foreign: Vec<Vec<str>> = [[] for _ in q.facts]
+    let bridged = bridged_groups(mut s, q, mut foreign)?
+    check_foreign(mut s, q, foreign)?
     let select: Vec<SelectItem> = []
     let measures: Vec<Expression> = []
     for item in q.select {
@@ -361,7 +427,7 @@ priv fn plan_facts(model: SemanticModel, move q: QuerySpec, now: std.time.Timest
     for fact in 0..s.facts.len() {
         let own: Vec<u64> = [i for i in 0..s.columns.len() if s.columns[i].fact == fact]
         if own.is_empty() { continue }
-        let part = plan_part(mut s, q, rows, fact, move own, now)?
+        let part = plan_part(mut s, q, rows, fact, move own, bridged[fact], foreign[fact], now)?
         let views: Vec<u64> = []
         for owner in part.plan.owners { views.push(view_index(mut owners, move owner.clone())) }
         part.plan.views = views

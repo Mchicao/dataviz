@@ -265,23 +265,6 @@ fn value_to_dataset_result(value: Value) -> ServiceResult<DatasetResult> {
 
 #[async_trait]
 impl AuthoringStore for RuntimeAuthoringStoreAdapter {
-    async fn get_authoring_state(
-        &self,
-        tenant_id: &str,
-        project_id: &str,
-    ) -> ServiceResult<Map<String, Value>> {
-        let state = self
-            .runtime
-            .store
-            .get_authoring_state(tenant_id, project_id)
-            .await?;
-        let value = serde_json::to_value(state).map_err(ServiceError::internal)?;
-        value
-            .as_object()
-            .cloned()
-            .ok_or_else(|| ServiceError::internal("authoring state must be a JSON object"))
-    }
-
     async fn get_authoring_head(
         &self,
         principal: &Principal,

@@ -1,0 +1,116 @@
+namespace dv.service_query_check
+
+priv const PERIOD_FORMULAS: [(str, str); 4] = [
+    ("mom", "VAR _LastYear = MAX('Date'[Year]) VAR _LastMonth = MAXX(FILTER('Date', 'Date'[Year] = _LastYear), 'Date'[Month Number]) VAR _PrevYear = IF(_LastMonth = 1, _LastYear - 1, _LastYear) VAR _PrevMonth = IF(_LastMonth = 1, 12, _LastMonth - 1) VAR _Exists = CALCULATE([Total], REMOVEFILTERS(), 'Date'[Year] = _PrevYear, 'Date'[Month Number] = _PrevMonth) VAR _Curr = CALCULATE([Total], REMOVEFILTERS('Date'), 'Date'[Year] = _LastYear, 'Date'[Month Number] = _LastMonth) + 0 VAR _Prev = CALCULATE([Total], REMOVEFILTERS('Date'), 'Date'[Year] = _PrevYear, 'Date'[Month Number] = _PrevMonth) + 0 RETURN IF(ISBLANK(_Exists), BLANK(), _Curr - _Prev)"),
+    ("mom_share", "VAR _LastYear = MAX('Date'[Year]) VAR _LastMonth = MAXX(FILTER('Date', 'Date'[Year] = _LastYear), 'Date'[Month Number]) VAR _PrevYear = IF(_LastMonth = 1, _LastYear - 1, _LastYear) VAR _PrevMonth = IF(_LastMonth = 1, 12, _LastMonth - 1) VAR _Exists = CALCULATE([Total], REMOVEFILTERS(), 'Date'[Year] = _PrevYear, 'Date'[Month Number] = _PrevMonth) VAR _Curr = CALCULATE([Total], REMOVEFILTERS('Date'), 'Date'[Year] = _LastYear, 'Date'[Month Number] = _LastMonth) + 0 VAR _Prev = CALCULATE([Total], REMOVEFILTERS('Date'), 'Date'[Year] = _PrevYear, 'Date'[Month Number] = _PrevMonth) + 0 RETURN IF(ISBLANK(_Exists), BLANK(), DIVIDE(_Curr - _Prev, _Prev))"),
+    ("yoy", "VAR _Shown = [Total] VAR _Months = SUMMARIZE('Date', 'Date'[Year], 'Date'[Month Number]) VAR _Result = SUMX(_Months, VAR _Year = 'Date'[Year] VAR _Month = 'Date'[Month Number] VAR _Curr = CALCULATE([Total], REMOVEFILTERS('Date'), 'Date'[Year] = _Year, 'Date'[Month Number] = _Month) VAR _Prior = CALCULATE([Total], REMOVEFILTERS('Date'), 'Date'[Year] = _Year - 1, 'Date'[Month Number] = _Month) RETURN IF(NOT ISBLANK(_Curr) && NOT ISBLANK(_Prior), _Curr - _Prior, BLANK())) RETURN IF(ISBLANK(_Shown), BLANK(), _Result)"),
+    ("yoy_share", "VAR _Shown = [Total] VAR _Months = SUMMARIZE('Date', 'Date'[Year], 'Date'[Month Number]) VAR _Now = SUMX(_Months, VAR _Year = 'Date'[Year] VAR _Month = 'Date'[Month Number] VAR _Curr = CALCULATE([Total], REMOVEFILTERS('Date'), 'Date'[Year] = _Year, 'Date'[Month Number] = _Month) VAR _Prior = CALCULATE([Total], REMOVEFILTERS('Date'), 'Date'[Year] = _Year - 1, 'Date'[Month Number] = _Month) RETURN IF(NOT ISBLANK(_Curr) && NOT ISBLANK(_Prior), _Curr, BLANK())) VAR _Before = SUMX(_Months, VAR _Year = 'Date'[Year] VAR _Month = 'Date'[Month Number] VAR _Curr = CALCULATE([Total], REMOVEFILTERS('Date'), 'Date'[Year] = _Year, 'Date'[Month Number] = _Month) VAR _Prior = CALCULATE([Total], REMOVEFILTERS('Date'), 'Date'[Year] = _Year - 1, 'Date'[Month Number] = _Month) RETURN IF(NOT ISBLANK(_Curr) && NOT ISBLANK(_Prior), _Prior, BLANK())) RETURN IF(ISBLANK(_Shown), BLANK(), DIVIDE(_Now - _Before, _Before))"),
+]
+priv const PERIOD_MODEL: str = "{'entities':[{'name':'Sales','fields':[{'name':'Day','data_type':'date'},{'name':'Item'},{'name':'Amount'}]},{'name':'Date','fields':[{'name':'Day','data_type':'date'},{'name':'Year','data_type':'integer'},{'name':'Month Number','data_type':'integer'}]}],'metrics':[{'name':'Total','entity':'Sales','expression':{'kind':'agg','name':'sum','children':[{'kind':'field_ref','entity':'Sales','name':'Amount'}]}}],'relationships':[{'from_entity':'Sales','to_entity':'Date','from_fields':['Day'],'to_fields':['Day']}],'rls_intents':[POLICIES]}"
+priv const PERIOD_SALES: [(str, u64, u64); 7] = [
+    ("2022-11", 1, 10), ("2022-11", 2, 5), ("2022-12", 1, 20), ("2023-01", 1, 30), ("2023-01", 2, 7), ("2023-03", 1, 8), ("2023-11", 1, 16),
+]
+
+priv fn dated_rows(columns: str, rows: [str]) -> str {
+    let types: Vec<str> = ["'$i':{'Day':'date'}" for i in 0..rows.len]
+    "{'columns':[$columns],'rows':[${listed(rows)}],'scalar_encoding_version':1,'scalar_types':{${listed(types)}}}"
+}
+
+priv fn periods_with_ytd() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, text) in PERIOD_FORMULAS { out.push((name.clone(), text.clone())) }
+    out.push(("ytd", "TOTALYTD([Total], 'Date'[Day])"))
+    out
+}
+
+priv fn period_measures(list: [(str, str)]) -> Vec<str> {
+    let texts: Vec<str> = []
+    for (name, text) in list { texts.push("{\"entity\":\"Sales\",\"name\":\"$name\",\"text\":\"$text\"}") }
+    let fields = "[[\"Sales\",\"Item\",\"integer\"],[\"Sales\",\"Amount\",\"integer\"],[\"Date\",\"Day\",\"date\"],[\"Date\",\"Year\",\"integer\"],[\"Date\",\"Month Number\",\"integer\"]]"
+    let request = "{\"protocol\":\"dataviz.dax_context.v1\",\"expressions\":[${listed(texts)}],\"measures\":[\"Total\"],\"fields\":$fields}"
+    let answer = j(dv.dax_parser.dax_lowering.respond(std.bytes.of_str(request)).to_str() ?? "")
+    let out: Vec<str> = []
+    let .Some(results) = answer.get_view("results") else { return out }
+    for i in 0..results.len() {
+        if results.at_view(i) is .Some(found) { out.push(picked(list[i].0.clone(), canon(found.to_owned()))) }
+    }
+    out
+}
+
+priv fn compared(root: str, groups: [str], chosen: str, policies: str, list: [(str, str)]) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let sales: Vec<str> = []
+    for (month, item, amount) in PERIOD_SALES { sales.push("{'Day':'$month-01','Item':$item,'Amount':$amount}") }
+    let days: Vec<str> = []
+    for year in 2022..2024 {
+        for month in 1..13 {
+            let shown = if month < 10 { "0$month" } else { "$month" }
+            days.push("{'Day':'$year-$shown-01','Year':$year,'Month Number':$month}")
+        }
+    }
+    let select: Vec<str> = [picked("key$i", groups[i]) for i in 0..groups.len]
+    for measure in period_measures(list) { select.push(measure.clone()) }
+    let sorts: Vec<str> = ["{'expression':$group,'direction':'asc'}" for group in groups]
+    let snapshots: Vec<dv.service_query.PreparedSnapshot> = [stored(root, "Sales", dated_rows("'Day','Item','Amount'", sales))?, stored(root, "Date", dated_rows("'Day','Year','Month Number'", days))?]
+    let q = spec("{'from_datasource':'Sales','group_by':[${listed(groups)}],'filters':[$chosen],'select':[${listed(select)}],'sort_by':[${listed(sorts)}],'omit_blank_rows':true}")?
+    ask(root, 200, 200, canned(PERIOD_MODEL.replace("POLICIES", policies), snapshots), q)?
+}
+
+priv fn expect_periods(name: str, groups: u64, outcome: Result<dv.service_query.Dataset, dv.service_core.ServiceError>, wanted: str, list: [(str, str)]) needs { Report } {
+    let data = match outcome {
+        .Ok(found) => found.clone(),
+        .Err(problem) => {
+            Report.check(name, false, "stopped: ${shown(problem)}")
+            return
+        }
+    }
+    let names: Vec<str> = ["key$i" for i in 0..groups]
+    for (measure, _) in list { names.push(measure.clone()) }
+    let lines: Vec<str> = []
+    let value: Option<std.json.Value> = try data.to_value()
+    if value is .Some(found) && found.get_view("rows") is .Some(rows) {
+        for i in 0..rows.len() {
+            let cells: Vec<str> = []
+            if rows.at_view(i) is .Some(row) {
+                for key in names { if row.get_view(key) is .Some(cell) { cells.push(millionths(cell.to_owned())) } }
+            }
+            lines.push("[${listed(cells)}]")
+        }
+    }
+    let expected: Vec<str> = []
+    let given = j("[$wanted]")
+    for i in 0..given.len() {
+        let cells: Vec<str> = []
+        if given.at_view(i) is .Some(row) {
+            for at in 0..row.len() { if row.at_view(at) is .Some(cell) { cells.push(millionths(cell.to_owned())) } }
+        }
+        expected.push("[${listed(cells)}]")
+    }
+    expect_text(name, listed(lines), listed(expected))
+}
+
+priv fn in_2023(month: u64) -> str {
+    "{'op':'eq','expression':${field("Date", "Year")},'values':[2023]},{'op':'eq','expression':${field("Date", "Month Number")},'values':[$month]}"
+}
+
+priv fn only_item(item: u64) -> str {
+    "{'entity':'Sales','roles':['owners'],'expression':${bin("eq", field("Sales", "Item"), "{'kind':'literal','value':$item,'data_type':'integer'}")}}"
+}
+
+pub fn period_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let months: Vec<str> = [field("Date", "Year"), field("Date", "Month Number")]
+    expect_periods("months without a previous one stay blank", 2, try compared(root, months, "", "", PERIOD_FORMULAS), "[2022,12,5,0.333333,null,null],[2023,1,17,0.85,null,null],[2023,11,null,null,1,0.066667]", PERIOD_FORMULAS)
+    expect_periods("an unfinished year is compared on the months both years have", 1, try compared(root, [field("Date", "Year")], "", "", PERIOD_FORMULAS), "[2022,5,0.333333,null,null],[2023,-16,-1,1,0.066667]", PERIOD_FORMULAS)
+    expect_periods("the total follows its last month", 0, try compared(root, [], "", "", PERIOD_FORMULAS), "[-16,-1,1,0.066667]", PERIOD_FORMULAS)
+    expect_periods("a member without rows in the previous month counts as zero", 1, try compared(root, [field("Sales", "Item")], in_2023(1), "", PERIOD_FORMULAS), "[1,10,0.5,null,null],[2,7,null,null,null]", PERIOD_FORMULAS)
+    expect_periods("members share the calendar but only count their own sales", 1, try compared(root, [field("Sales", "Item")], "", "", PERIOD_FORMULAS), "[1,-16,-1,6,0.6],[2,0,null,null,null]", PERIOD_FORMULAS)
+    expect_periods("a member keeps its own year over year in a chosen month", 1, try compared(root, [field("Sales", "Item")], in_2023(11), "", PERIOD_FORMULAS), "[1,null,null,6,0.6]", PERIOD_FORMULAS)
+    expect_periods("a policy limits sales without changing the calendar", 1, try compared(root, [field("Sales", "Item")], "", only_item(1), PERIOD_FORMULAS), "[1,-16,-1,6,0.6]", PERIOD_FORMULAS)
+    expect_periods("a chosen month without rows is compared", 0, try compared(root, [], in_2023(2), "", PERIOD_FORMULAS), "[-37,-1,null,null]", PERIOD_FORMULAS)
+    expect_periods("a month after one without rows stays blank", 0, try compared(root, [], in_2023(3), "", PERIOD_FORMULAS), "[null,null,null,null]", PERIOD_FORMULAS)
+    expect_periods("a policy still hides rows from cleared filters", 2, try compared(root, months, "", only_item(1), PERIOD_FORMULAS), "[2022,12,10,1,null,null],[2023,1,10,0.5,null,null],[2023,11,null,null,6,0.6]", PERIOD_FORMULAS)
+    expect_periods("a previous month a policy hides does not exist", 0, try compared(root, [], in_2023(1), only_item(2), PERIOD_FORMULAS), "[null,null,null,null]", PERIOD_FORMULAS)
+    let year_to_date = periods_with_ytd()
+    expect_periods("a year to date measure accumulates from january by month", 2, try compared(root, months, "", "", year_to_date), "[2022,11,null,null,null,null,15],[2022,12,5,0.333333,null,null,35],[2023,1,17,0.85,null,null,37],[2023,3,null,null,null,null,45],[2023,11,null,null,1,0.066667,61]", year_to_date)
+    expect_periods("a year to date measure accumulates from january by member", 1, try compared(root, [field("Sales", "Item")], "", "", year_to_date), "[1,-16,-1,6,0.6,54],[2,0,null,null,null,7]", year_to_date)
+    expect_periods("a year to date measure accumulates from january in total", 0, try compared(root, [], "", "", year_to_date), "[-16,-1,1,0.066667,61]", year_to_date)
+}

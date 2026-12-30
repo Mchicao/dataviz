@@ -113,7 +113,6 @@ pub fn materialize_tableau_datasets(
                     omitted: Vec::new(),
                 }
             };
-            let mut is_engine = false;
             let file_rows = options.max_rows.min(MAX_FILE_ROWS);
             let files = federation.filter(|_| is_file_relation(federation));
             let loaded: Result<HyperRows, PackagedDataError> = if let Some(files) = files {
@@ -124,7 +123,6 @@ pub fn materialize_tableau_datasets(
                         Ok(HyperRows { omitted, ..rows })
                     })
             } else if ext == ".hyper" {
-                is_engine = true;
                 column_bindings = find_extract_bindings(datasource, &package.data_root, &member);
                 let graph = datasource
                     .children
@@ -170,9 +168,7 @@ pub fn materialize_tableau_datasets(
                     if options.skip_oversized && is_oversized {
                         continue;
                     }
-                    let is_fatal =
-                        is_oversized || (is_engine && err.message.starts_with("Failed to "));
-                    if !is_fatal {
+                    if err.kind == PackagedErrorKind::Other {
                         tracing::warn!(reason = %err.message, "a packaged datasource was left out");
                         continue;
                     }
@@ -214,14 +210,11 @@ pub fn materialize_tableau_datasets(
             let row_count = if oversized {
                 row_count
             } else {
-                write_parquet_stream(&parquet_path, Arc::clone(&schema), batches)?
+                write_parquet_stream(&parquet_path, Arc::clone(&schema), batches, remaining_cells)?
             };
 
             let dataset_cells = row_count.saturating_mul(schema.fields().len());
-            if let Some(limit) = options.max_cells
-                && used_cells.saturating_add(dataset_cells) > limit
-            {
-                let _ = std::fs::remove_file(&parquet_path);
+            if remaining_cells.is_some_and(|limit| dataset_cells > limit) {
                 if options.skip_oversized {
                     continue;
                 }
@@ -581,19 +574,11 @@ fn coerce_csv_column(values: &[Option<String>], datatype: &str) -> ColumnData {
             }
             ColumnData::Int64(parsed)
         }
-        "boolean" => {
-            let mut parsed = Vec::with_capacity(values.len());
-            for item in values {
-                let text = item.as_deref().map(strip).unwrap_or("");
-                if text.is_empty() {
-                    parsed.push(None);
-                    continue;
-                }
-                let lower = py_lower(text);
-                parsed.push(Some(matches!(lower.as_str(), "true" | "1" | "yes")));
-            }
-            ColumnData::Bool(parsed)
-        }
+        "boolean" => crate::text_table::coerce_text(
+            &values.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            datatype,
+            "",
+        ),
         _ => fallback_csv_utf8(values),
     }
 }
@@ -750,6 +735,31 @@ fn is_extension(path: &Path, ext: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_flags_do_not_turn_unknown_values_into_false() {
+        let values = ["Y", "t", "N", "unknown", ""].map(|value| Some(value.to_owned()));
+        let ColumnData::Bool(flags) = coerce_csv_column(&values, "boolean") else {
+            panic!("expected flags")
+        };
+        assert_eq!(flags, [Some(true), Some(true), Some(false), None, None]);
+        let ColumnData::Utf8(raw) = coerce_csv_column(&values[3..], "boolean") else {
+            panic!("expected text")
+        };
+        assert_eq!(raw, [Some("unknown".to_owned()), None]);
+    }
+
+    #[test]
+    fn hyper_failure_classification_is_independent_of_wording() {
+        assert_eq!(
+            PackagedDataError::hyper_engine("unavailable".into()).kind,
+            PackagedErrorKind::HyperEngine
+        );
+        assert_eq!(
+            PackagedDataError::new("Failed to map a field").kind,
+            PackagedErrorKind::Other
+        );
+    }
 
     #[test]
     fn whole_numbers_accept_every_exponent() {

@@ -1,5 +1,4 @@
-import { Effect } from 'effect';
-import { requestJsonEffect } from '../../runtime/http';
+import { mapError, requestJsonEffect, runPromise } from '../../runtime/queryRuntime';
 import type { RuntimeFetch } from '../../runtime/http';
 import type { AnalysisScalar, QuestionContext } from './analysisState';
 
@@ -44,7 +43,7 @@ export function requestAnalysis(target: AnalysisTarget, request: AnalysisRequest
   const base = analysisEndpointForRuntime(target.runtimeEndpoint);
   const endpoint = target.materializationToken
     ? `${base}?${new URLSearchParams({ materialization_token: target.materializationToken })}` : base;
-  return Effect.runPromise(requestJsonEffect({
+  return runPromise(requestJsonEffect({
     body: JSON.stringify(request),
     endpoint,
     fetchImpl: target.fetchImpl,
@@ -53,7 +52,7 @@ export function requestAnalysis(target: AnalysisTarget, request: AnalysisRequest
     method: 'POST',
     signal,
     trustedApiBaseUrl: target.baseUrl,
-  }).pipe(Effect.mapError((error) => new AnalysisRequestError(error.message, error.status, target.authorDetails ? error.errorDetail : undefined)))).then((body) => {
+  }).pipe(mapError((error) => new AnalysisRequestError(error.message, error.status, target.authorDetails ? error.errorDetail : undefined)))).then((body) => {
     if (!body || typeof body !== 'object' || Array.isArray(body) || (body as Record<string, unknown>).operation !== request.operation) {
       throw new AnalysisRequestError('invalid analysis response');
     }

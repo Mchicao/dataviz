@@ -42,12 +42,46 @@ priv layer DaxLowering.Recorded: DaxLowering needs { DaxProbe } {
     }
 }
 
-priv fn sales_document(measure: str, mode: str) -> SourceAst fails { BadSource, BadJson } {
-    let model = parse_json("{\"tables\":[{\"name\":\"Sales\",\"columns\":[{\"name\":\"Amount\",\"dataType\":\"double\",\"summarizeBy\":\"none\"}],\"measures\":[{\"name\":\"Total\",\"expression\":[\"SUM(\",\"$measure\",\")\"]}]}]}")?
+priv layer DaxLowering.Resolving: DaxLowering needs { DaxProbe } {
+    fn compile_batch(batch: DaxBatch) -> Vec<Option<std.json.Value>> fails { dv.service_core.ServiceError } {
+        DaxProbe.record(batch.formulas)
+        let out: Vec<Option<std.json.Value>> = []
+        for _ in batch.formulas { out.push(.None) }
+        out
+    }
+
+    fn lower_context(compiled: CompiledModel, culture: Option<str>) -> CompiledModel fails { dv.service_core.ServiceError } {
+        DaxProbe.count_context()
+        DaxProbe.record([culture.clone() ?? "no culture"])
+        let CompiledModel { model, notes } = compiled
+        let metrics: Vec<std.json.Value> = []
+        for metric in items_of(model, "metrics") {
+            metrics.push(if text_of(metric, "name") == "Total" { with_member(metric, "expression", lowered_total()) } else { metric.clone() })
+        }
+        let kept: Vec<str> = [note.clone() for note in notes if !note.contains("'Total':")]
+        CompiledModel { model: with_member(model, "metrics", json_list(move metrics)), notes: kept }
+    }
+}
+
+priv fn lowered_total() -> std.json.Value {
+    let out = Members.new()
+    out.push("kind", json_text("agg"))
+    out.push("name", json_text("sum"))
+    out.finish()
+}
+
+priv fn measures_document(measures: Vec<(str, str)>, mode: str) -> SourceAst fails { BadSource, BadJson } {
+    let declared: Vec<str> = []
+    for (name, formula) in measures { declared.push("{\"name\":\"$name\",\"expression\":[\"SUM(\",\"$formula\",\")\"]}") }
+    let model = parse_json("{\"tables\":[{\"name\":\"Sales\",\"columns\":[{\"name\":\"Amount\",\"dataType\":\"double\",\"summarizeBy\":\"none\"}],\"measures\":[${std.text.join(declared, ",")}]}]}")?
     let root = SourceNode.power_bi("sn_root", "document", "pbit", "source")
     if !mode.is_empty() { root.attributes = single("mode", json_text(mode)) }
     root.children = [tom_model_node(model, "pbit", "source")?]
     SourceAst { origin_kind: POWER_BI, root, provenance: .None, metadata: empty_object() }
+}
+
+priv fn sales_document(measure: str, mode: str) -> SourceAst fails { BadSource, BadJson } {
+    measures_document([("Total", measure.clone())], mode)?
 }
 
 test "a model keeps the declared tables and measures" {
@@ -57,7 +91,28 @@ test "a model keeps the declared tables and measures" {
         assert text_of(compiled.model, "name") == "source"
         assert names_of(items_of(compiled.model, "entities")) == ["Sales"]
         assert names_of(items_of(compiled.model, "metrics")) == ["Total"]
+        assert compiled.notes == ["measure 'Total': its DAX formula could not be converted, so visuals that use it show no data"]
+        assert text_of(compiled.model, "description") == "Compiled from Power BI Source AST (best-effort). Approximations:\n - measure 'Total': its DAX formula could not be converted, so visuals that use it show no data"
         assert DaxProbe.contexts() == 0
+    }
+}
+
+test "lowered measures leave the model description" {
+    provide { DaxProbe.Memory, DaxLowering.Resolving } {
+        let compiled = compile_powerbi_ast(measures_document([("Total", "Sales[Amount]"), ("Other", "Sales[Amount]")], "vertipaq")?)?
+        assert compiled.notes == ["measure 'Other': its DAX formula could not be converted, so visuals that use it show no data"]
+        assert text_of(compiled.model, "description") == "Compiled from Power BI Source AST (best-effort). Approximations:\n - measure 'Other': its DAX formula could not be converted, so visuals that use it show no data"
+        let metrics = items_of(compiled.model, "metrics")
+        assert text_of(member(metrics[0], "expression"), "kind") == "agg"
+        assert text_of(member(metrics[1], "expression"), "kind") == "opaque"
+    }
+}
+
+test "a fully lowered model lists no approximations" {
+    provide { DaxProbe.Memory, DaxLowering.Resolving } {
+        let compiled = compile_powerbi_ast(sales_document("Sales[Amount]", "vertipaq")?)?
+        assert compiled.notes.is_empty()
+        assert text_of(compiled.model, "description") == "Compiled from Power BI Source AST (best-effort)."
     }
 }
 

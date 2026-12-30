@@ -7,6 +7,7 @@ import {
   upsertRelationshipOperation,
 } from './relationships';
 import { preflightModelOperations } from './expression';
+import { jsonEqual } from '../jsonEqual';
 import { tr } from '../../uiText';
 
 interface FieldPair {
@@ -69,6 +70,8 @@ export const RelationshipSection: React.FC<RelationshipSectionProps> = ({
     };
   }, [active, cardinality, crossFilter, draftRef, editingName, error, fromEntity, name, pairs, toEntity]);
 
+  const submitted = useRef<{ base: SemanticModel; draft: RelationshipDraft; isCleared: boolean; relationship: Relationship } | null>(null);
+
   const editing = editingName === null ? null : model.relationships.find((r) => r.name === editingName) ?? null;
 
   useEffect(() => {
@@ -104,6 +107,30 @@ export const RelationshipSection: React.FC<RelationshipSectionProps> = ({
     setActive(true);
     setError('');
   };
+
+  useEffect(() => {
+    const pending = submitted.current;
+    if (!pending || pending.base === model) {return;}
+    const found = model.relationships.find((item) => item.name === pending.relationship.name);
+    const isSaved = found !== undefined && jsonEqual({ ...found, ...pending.relationship }, found);
+    if (isSaved && pending.isCleared) {submitted.current = null;}
+    else if (isSaved) {
+      submitted.current = { ...pending, base: model, isCleared: true };
+      if (jsonEqual(latestDraft.current, pending.draft)) {resetForm();}
+    } else if (pending.isCleared) {
+      submitted.current = null;
+      if (name || editingName !== null) {return;}
+      const { draft } = pending;
+      setEditingName(draft.editingName);
+      setName(draft.name);
+      setFromEntity(draft.fromEntity);
+      setToEntity(draft.toEntity);
+      setPairs(draft.pairs);
+      setCardinality(draft.cardinality);
+      setCrossFilter(draft.crossFilter);
+      setActive(draft.active);
+    }
+  }, [model]);
 
   const changeFromEntity = (entity: string) => {
     setFromEntity(entity);
@@ -159,7 +186,8 @@ export const RelationshipSection: React.FC<RelationshipSectionProps> = ({
       return;
     }
     if (apply(ops, tr(`${editing ? 'Actualizar' : 'Crear'} relación ${relationship.name}`, `${editing ? 'Update' : 'Create'} relationship ${relationship.name}`))) {
-      resetForm();
+      setError('');
+      submitted.current = { base: model, draft: { ...latestDraft.current, error: '' }, isCleared: false, relationship };
     }
   };
 

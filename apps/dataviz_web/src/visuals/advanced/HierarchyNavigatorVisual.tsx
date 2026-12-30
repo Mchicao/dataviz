@@ -2,8 +2,13 @@ import React, { useMemo, useState } from 'react';
 import './hierarchy.css';
 
 import type { QueryResults, Scalar } from '../../runtime/types';
-import type { HierarchyNavigatorSpec } from '../../interactions';
+import type { NavigationContract } from '../../interactions/navigation';
+import { navigatorFromContract } from './navigatorContract';
+import type { HierarchyNavigatorSpec } from './navigatorContract';
+
 import { tr } from '../../uiText';
+
+export { navigatorEffect, selectionFromRow } from './navigatorContract';
 
 export interface HierarchyNavigatorSelection {
   id: string;
@@ -166,6 +171,7 @@ export const HierarchyNavigatorVisual: React.FC<Props> = ({ navigator, results, 
             aria-current={selectedId === node.id ? 'true' : undefined}
             className="dv-hierarchy-label"
             onClick={() => onSelect({ id: node.id, label: node.label, path: node.path })}
+            title={node.label}
             type="button"
           >{node.label}</button>
         </div>
@@ -193,3 +199,7 @@ export const HierarchyNavigatorVisual: React.FC<Props> = ({ navigator, results, 
   );
 };
 
+export default function HierarchyNavigator({ contract, ...props }: Omit<Props, 'navigator'> & { contract: NavigationContract }) {
+  const navigator = useMemo(() => navigatorFromContract(contract), [contract]);
+  return navigator ? <HierarchyNavigatorVisual {...props} navigator={navigator} /> : null;
+}

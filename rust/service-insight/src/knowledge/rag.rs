@@ -302,7 +302,3 @@ pub fn rank_and_snippet(
     }
     Ok(hits)
 }
-
-pub fn fuse_rrf(lists: &[Vec<String>]) -> Vec<(String, f64)> {
-    dataviz_knowledge_rag::fuse_rrf(lists)
-}

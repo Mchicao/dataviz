@@ -1,7 +1,7 @@
 import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AuthCallbackPage, AuthProvider, RequireAuth, SignOutButton, useWorkspaceIdentity } from '../src/auth/AuthProvider';
+import { AuthCallbackPage, AuthProvider, RequireAuth, SignOutButton, useAuth } from '../src/auth/AuthProvider';
 import { parseAuthBootstrap } from '../src/auth/config';
 import type { AuthCallbackResult, AuthController, AuthSnapshot } from '../src/auth/controller';
 
@@ -29,8 +29,13 @@ function stubController(initial: AuthSnapshot, callback: AuthCallbackResult = { 
 }
 
 function Identity() {
-  const identity = useWorkspaceIdentity();
-  return <output>{identity?.kind === 'oidc' ? identity.subject : identity?.kind ?? 'none'}</output>;
+  const { snapshot } = useAuth();
+  const label = snapshot.status === 'authenticated'
+    ? snapshot.identity.subject
+    : snapshot.status === 'local-demo'
+      ? 'local-demo'
+      : 'none';
+  return <output>{label}</output>;
 }
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });

@@ -5,15 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::array::{
-    Date32Array, Float64Array, Int16Array, Int32Array, Int64Array, StringArray,
+    Date32Array, Decimal128Array, Float64Array, Int16Array, Int32Array, Int64Array, StringArray,
     TimestampMicrosecondArray,
 };
 use arrow_array::{Array, RecordBatch};
 use chrono::NaiveDate;
 use dataviz_service_hydration::{
-    HyperConfig, MaterializeOptions, MaterializedDataset, NodeKind, SOURCE_AST_SCHEMA_VERSION,
-    SourceAst, SourceNode, TableauPackage, export_hyper_table, export_hyper_table_to_parquet,
-    materialize_tableau_datasets,
+    MaterializeOptions, MaterializedDataset, NodeKind, SOURCE_AST_SCHEMA_VERSION, SourceAst,
+    SourceNode, TableauPackage, materialize_tableau_datasets,
 };
 use hyperdb_api::{Connection, CreateMode, HyperProcess, Parameters};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -273,6 +272,7 @@ fn superstore_totals(spill_above: usize) {
             .downcast_ref::<Float64Array>()
             .unwrap();
         let quantity_col = batch.column(schema.index_of("Quantity").unwrap());
+        assert_eq!(quantity_col.null_count(), 0);
 
         for idx in 0..batch.num_rows() {
             rows += 1;
@@ -302,27 +302,6 @@ fn superstore_totals(spill_above: usize) {
     assert_eq!(quantity_sum, 37_873);
     assert_eq!(returned_yes, 800);
     assert_eq!(returned_order_ids.len(), 296);
-
-    let hyper_file = extract_dir.join("Data/Extracts/Sample _ Superstore.hyper");
-    let config = HyperConfig::new(hyperd_path());
-    let csv_export = export_hyper_table(
-        &config,
-        &hyper_file,
-        &temp.path().join("orders.csv"),
-        Some("Orders"),
-    )
-    .expect("export hyper csv");
-    assert!(csv_export.path.is_file());
-    assert!(csv_export.column_types.contains_key("Order ID"));
-
-    let pq_export = export_hyper_table_to_parquet(
-        &config,
-        &hyper_file,
-        &temp.path().join("orders.parquet"),
-        Some("Orders"),
-    )
-    .expect("export hyper parquet");
-    assert!(pq_export.path.is_file());
 }
 
 fn create_extract(path: &Path, logs: &Path, statements: &[&str]) {
@@ -498,6 +477,40 @@ fn unusual_types_are_stored_and_binary_columns_are_left_out() {
             .downcast_ref::<TimestampMicrosecondArray>()
             .expect("moment");
         assert_eq!((zoned.value(0), zoned.is_null(1)), (1_000_000, true));
+    }
+}
+
+#[test]
+#[ignore = "requires hyperd"]
+fn decimals_keep_their_digits_and_scale() {
+    let temp = TempDir::new().expect("temp dir");
+    create_extract(
+        &temp.path().join("kinds.hyper"),
+        temp.path(),
+        &[
+            "CREATE TABLE \"Kinds\" (\"amount\" NUMERIC(18, 2))",
+            "INSERT INTO \"Kinds\" VALUES (-900719925474099.30), (0.01), (NULL)",
+        ],
+    );
+    for spill_above in [0, usize::MAX] {
+        let (dataset, rows) = materialized(temp.path(), spill_above);
+        assert_eq!(dataset.schema[0].data_type, "decimal(18,2)");
+        let amounts = rows
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("decimal");
+        let found: Vec<_> = (0..amounts.len())
+            .map(|row| amounts.is_valid(row).then(|| amounts.value_as_string(row)))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                Some("-900719925474099.30".to_owned()),
+                Some("0.01".to_owned()),
+                None
+            ]
+        );
     }
 }
 

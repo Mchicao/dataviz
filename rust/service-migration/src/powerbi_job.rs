@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -33,6 +34,9 @@ use crate::worker::{
 };
 
 const REPLACED_SECURITY_NOTE: &str = "source security role ";
+const MAX_SHOWN_TITLE: usize = 60;
+const NO_PAGES: &str =
+    "The Power BI file has no report pages that can be read. Only its data model was imported.";
 
 #[derive(Clone)]
 pub struct PowerBiDependencies {
@@ -121,6 +125,7 @@ impl PowerBiMigrationHandler {
         }
         let importer = PowerBiImporter {
             archives: Arc::clone(&self.dependencies.archives),
+            pbix: Arc::clone(&self.dependencies.pbix),
             projects: Arc::clone(&self.dependencies.projects),
             diagnosis: Arc::clone(&self.dependencies.diagnosis),
             limits: archive,
@@ -155,6 +160,36 @@ impl PowerBiMigrationHandler {
     }
 }
 
+fn visual_places(presentation: &Value) -> HashMap<&str, String> {
+    let mut places = HashMap::new();
+    for page in items(presentation, "pages") {
+        let page_name = match text(page, "display_name") {
+            "" => text(page, "name"),
+            name => name,
+        };
+        for visual in items(page, "visuals") {
+            let title = match text(visual, "title") {
+                "" => text(&visual["properties"], "pbir_visual_type"),
+                title => title,
+            };
+            let first_line = title.lines().next().unwrap_or_default();
+            let mut shown: String = first_line.chars().take(MAX_SHOWN_TITLE).collect();
+            if shown.len() < title.len() {
+                shown.push('…');
+            }
+            let place = format!("{page_name} · {shown}");
+            places.insert(text(visual, "visual_id"), place);
+        }
+    }
+    places
+}
+
+fn located(note: &str, places: &HashMap<&str, String>) -> String {
+    note.split_once(": ")
+        .and_then(|(id, rest)| Some(format!("{}: {rest}", places.get(id)?)))
+        .unwrap_or_else(|| note.to_owned())
+}
+
 fn left_out_notes(source_ast: &SourceAst) -> Vec<String> {
     let note = |key: &str, what: &str, effect: &str| {
         let names: Vec<&str> = source_ast
@@ -171,11 +206,17 @@ fn left_out_notes(source_ast: &SourceAst) -> Vec<String> {
             )
         })
     };
+    let has_pages = source_ast
+        .root
+        .walk()
+        .into_iter()
+        .any(|node| node.kind == "page");
     [
+        (!has_pages).then(|| NO_PAGES.to_owned()),
         note(
             "calculation_groups",
             "calculation groups",
-            "Measures that use them are unavailable, and slicers or filters on them do not change the other visuals.",
+            "Measures that apply one of their items are converted when the item can be written into them; the others are unavailable. Slicers or filters on them do not change the other visuals.",
         ),
         note(
             "visual_calculations",
@@ -328,12 +369,14 @@ impl JobHandler for PowerBiMigrationHandler {
             .await?;
 
         let left_out = left_out_notes(&source_ast);
+        let places = visual_places(&compilation.presentation_ir);
         let diagnostics: Vec<Value> = left_out
             .iter()
             .chain(&compilation.notes)
             .filter(|note| !note.starts_with(REPLACED_SECURITY_NOTE))
             .map(|note| {
-                json!({"code": "POWER_BI_IMPORT_NOTE", "severity": "warning", "message": note})
+                let message = located(note, &places);
+                json!({"code": "POWER_BI_IMPORT_NOTE", "severity": "warning", "message": message})
             })
             .chain(items(&runtime_results, "diagnostics").iter().cloned())
             .collect();
@@ -368,9 +411,9 @@ impl JobHandler for PowerBiMigrationHandler {
                 sorted_json(&credential_scan, ASCII_JSON)?,
             ),
         ];
-        let files: Vec<(String, &str)> = neutral
+        let files: Vec<(String, &[u8])> = neutral
             .iter()
-            .map(|(name, content)| (format!("neutral/{name}"), content.as_str()))
+            .map(|(name, content)| (format!("neutral/{name}"), content.as_bytes()))
             .collect();
         let keys = stage_artifacts(&self.objects, job, &files).await?;
         checkpoint
@@ -425,7 +468,10 @@ mod tests {
             "origin_kind": "power_bi",
             "root": {
                 "node_id": "n", "kind": "document", "origin_kind": "power_bi",
-                "origin_tag": "pbix", "name": "r", "attributes": {}, "children": [],
+                "origin_tag": "pbix", "name": "r", "attributes": {}, "children": [{
+                    "node_id": "p", "kind": "page", "origin_kind": "power_bi",
+                    "origin_tag": "page", "name": "p", "attributes": {}, "children": [],
+                }],
             },
             "metadata": {},
         }))
@@ -440,10 +486,37 @@ mod tests {
         assert_eq!(
             left_out_notes(&document),
             [
-                "Not migrated from Power BI: calculation groups (Time). Measures that use them are unavailable, and slicers or filters on them do not change the other visuals.",
+                "Not migrated from Power BI: calculation groups (Time). Measures that apply one of their items are converted when the item can be written into them; the others are unavailable. Slicers or filters on them do not change the other visuals.",
                 "Not migrated from Power BI: visual calculations (Moving average). Their visuals show the other fields.",
             ]
         );
+        document.metadata.clear();
+        document.root.children.clear();
+        assert_eq!(left_out_notes(&document), [NO_PAGES]);
+    }
+
+    #[test]
+    fn notes_name_the_page_and_the_visual() {
+        let presentation = json!({"pages": [
+            {"page_id": "p1", "name": "p1", "display_name": "Overview", "visuals": [
+                {"visual_id": "p1::a", "title": "Sales"},
+                {"visual_id": "p1::b", "title": "", "properties": {"pbir_visual_type": "pivotTable"}},
+                {"visual_id": "p1::c", "title": "Rates\nAll of them"},
+                {"visual_id": "p1::d", "title": "é".repeat(61)},
+            ]},
+        ]});
+        let long = format!("Overview · {}…: lost", "é".repeat(60));
+        let places = visual_places(&presentation);
+        for (note, shown) in [
+            ("p1::a: lost: here", "Overview · Sales: lost: here"),
+            ("p1::b: lost", "Overview · pivotTable: lost"),
+            ("p1::c: lost", "Overview · Rates…: lost"),
+            ("p1::d: lost", &long),
+            ("measure 'X': lost", "measure 'X': lost"),
+            ("p1::a", "p1::a"),
+        ] {
+            assert_eq!(located(note, &places), shown);
+        }
     }
 
     #[test]

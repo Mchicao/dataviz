@@ -1,4 +1,5 @@
-import { datasetFingerprint, semanticModelForDataset } from './csv';
+import { datasetFingerprint } from './dataset';
+import { semanticModelForDataset } from './csv';
 import { clinicLabels, createClinicDataset } from '../demos/clinicData';
 import type { ClinicLang } from '../demos/clinicData';
 import { createVisual } from './seed';

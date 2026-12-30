@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { usePanelFocus } from '../usePanelFocus';
+import { useReturnFocus } from '../useReturnFocus';
 import { DataRoles } from './DataRoles';
 import type { InvitableRole, Invitation, IssuedInvitation, Member, MemberTarget, WorkspaceApi, WorkspaceRole } from './api';
 import { errorMessage, formatDate, roleName, workspaceCopy } from './copy';
@@ -23,8 +24,10 @@ function MemberRow({ member, t, busy, onSave, onRemove }: {
 }) {
   const [role, setRole] = useState<WorkspaceRole | ''>(member.role ?? '');
   const [confirming, setConfirming] = useState(false);
+  const [row, returnFocus] = useReturnFocus<HTMLTableRowElement>();
   const selectId = useId();
-  return <tr>
+  const confirm = (next: boolean) => { setConfirming(next); returnFocus(`[data-focus="${next ? 'cancel' : 'remove'}"]`); };
+  return <tr ref={row}>
     <th scope="row"><span className="dv-ws-id">{member.principal_id}</span> {member.is_self && <span>{t.you}</span>}
       {member.permissions.length > 0 && <div className="dv-ws-muted">{t.directPermissions(member.permissions.join(', '))}</div>}</th>
     <td data-label={t.inviteRole}>
@@ -38,9 +41,9 @@ function MemberRow({ member, t, busy, onSave, onRemove }: {
       {role !== '' && role !== member.role && <button type="button" disabled={busy} onClick={() => onSave(member, role)}>{busy ? t.saving : t.save}</button>}
       {confirming
         ? <><button type="button" className="dv-ws-danger" disabled={busy} onClick={() => onRemove(member)} aria-label={t.confirmRemove(member.principal_id)}>{t.remove}</button>
-          <button type="button" disabled={busy} onClick={() => setConfirming(false)}>{t.cancel}</button></>
-        : <button type="button" disabled={busy} onClick={() => setConfirming(true)}>{t.remove}</button>}
-      {confirming && <p className="dv-ws-muted" role="note">{t.confirmRemove(member.principal_id)}</p>}
+          <button type="button" data-focus="cancel" aria-describedby={`${selectId}-confirm`} disabled={busy} onClick={() => confirm(false)}>{t.cancel}</button></>
+        : <button type="button" data-focus="remove" disabled={busy} onClick={() => confirm(true)}>{t.remove}</button>}
+      {confirming && <p className="dv-ws-muted" role="note" id={`${selectId}-confirm`}>{t.confirmRemove(member.principal_id)}</p>}
     </td>
   </tr>;
 }

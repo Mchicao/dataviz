@@ -18,9 +18,11 @@ import {
   chartSummary,
   tr,
 } from './chartPrimitives';
+import { MUTED_OPACITY, markSelection } from './markPrimitives';
 
 interface Stage {
   label: string;
+  row: number;
   value: number;
 }
 
@@ -34,7 +36,8 @@ export const FunnelVisual = withRowTotals((props: VisualProps) => <FunnelPlot {.
   return { area: true, keys: [categoryRole], values: categoryRole?.ref.startsWith('field:') ? [valueRole] : [] };
 });
 
-const FunnelPlot: React.FC<VisualProps> = ({ visual }) => {
+const FunnelPlot: React.FC<VisualProps> = (props) => {
+  const { visual } = props;
   const frame = useVisualMeta(visual);
   const { sid, title, typeScale } = frame;
 
@@ -43,8 +46,8 @@ const FunnelPlot: React.FC<VisualProps> = ({ visual }) => {
   const values = roleColumn(valueRole);
   const roles = Object.values(visual.roles);
   const stages: Stage[] = (roles.every(({ ref }) => ref.startsWith('measure:'))
-    ? roles.map((role) => ({ label: roleLabel(visual, role.ref), value: numericOf(roleColumn(role)[0] ?? 0) }))
-    : labels.map((label, index) => ({ label: String(label ?? index), value: numericOf(values[index] ?? 0) })))
+    ? roles.map((role) => ({ label: roleLabel(visual, role.ref), row: -1, value: numericOf(roleColumn(role)[0] ?? 0) }))
+    : labels.map((label, row) => ({ label: String(label ?? row), row, value: numericOf(values[row] ?? 0) })))
     .filter((stage) => stage.value > 0)
     .sort((a, b) => b.value - a.value);
 
@@ -65,6 +68,7 @@ const FunnelPlot: React.FC<VisualProps> = ({ visual }) => {
   const format = roleFormat(visual, valueRole?.ref);
   const valueRef = valueRole?.ref ?? '';
   const fontSz = Math.max(7, 10 * typeScale);
+  const selection = markSelection(props);
 
   return (
     <ChartFrame
@@ -85,15 +89,17 @@ const FunnelPlot: React.FC<VisualProps> = ({ visual }) => {
         const halfTop = (stage.value / max) * funnelMaxHalf;
         const halfBottom = (Math.max(nextValue, 0) / max) * funnelMaxHalf;
         const share = stage.value / max;
+        const muted = stage.row >= 0 && selection.muted(stage.row);
         return (
           <polygon
             className="dv-funnel-stage"
             data-funnel-stage={stage.label}
             fill={ACCENT_COLOR}
-            fillOpacity={0.8 + 0.2 * share}
-            key={stage.label}
+            fillOpacity={muted ? MUTED_OPACITY : 0.8 + 0.2 * share}
+            key={`${stage.label}-${stage.row}`}
             points={`${funnelCenter - halfTop},${yTop} ${funnelCenter + halfTop},${yTop} ${funnelCenter + halfBottom},${yBottom} ${funnelCenter - halfBottom},${yBottom}`}
             rx="2"
+            {...(stage.row >= 0 ? selection.attrs(categoryRole, stage.row, stage.label) : {})}
           >
             <title>{`${stage.label}: ${formatDetail(stage.value, valueRef, format)} (${Math.round(share * 100)}% ${tr('de', 'of')} ${formatScalar(max, valueRef, format)})`}</title>
           </polygon>

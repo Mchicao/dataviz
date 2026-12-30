@@ -1,0 +1,126 @@
+namespace dv.powerbi_compiler
+
+priv const MAX_REFERENCE_LINES: u64 = 16
+
+priv struct AnalyticsLines {
+    lines: Vec<std.json.Value>
+    has_lost: bool
+}
+
+priv fn draws_reference_lines(kind: str) -> bool {
+    match kind {
+        "area" | "bar" | "column" | "combo" | "line" | "scatter" | "stacked_area" | "stacked_bar" | "stacked_column" => true,
+        _ => false,
+    }
+}
+
+priv fn only_measure(spec: Spec) -> str {
+    let fields: u64 = 0
+    let measures: Vec<str> = []
+    for entry in spec.roles {
+        if entry.role.starts_with("tooltip") { continue }
+        if entry.reference.starts_with("measure:") || entry.aggregate.is_some() { measures.push(entry.reference.clone()) } else { fields += 1 }
+    }
+    if measures.len() != 1 || fields != 1 || spec.kind == "scatter" { return "" }
+    let uses: u64 = 0
+    for entry in spec.roles { if entry.reference == measures[0] { uses += 1 } }
+    if uses == 1 { measures[0].clone() } else { "" }
+}
+
+priv fn line_property(field: std.json.Value) -> str {
+    let inner = at(field, ["Aggregation", "Expression"])
+    let shown = if inner.is_object() { inner } else { field.clone() }
+    text_at(shown, ["Measure", "Property"]) ?? text_at(shown, ["Column", "Property"]) ?? ""
+}
+
+priv fn line_measure(spec: Spec, field: std.json.Value) -> str {
+    let measure = only_measure(spec)
+    let has_other = false
+    for entry in spec.roles {
+        if entry.role.starts_with("tooltip") && (entry.reference.starts_with("measure:") || entry.aggregate.is_some()) { has_other = true }
+    }
+    if !field.is_object() || (has_other && !measure.ends_with(":${line_property(field)}")) { "" } else { measure }
+}
+
+priv fn line_literal(properties: std.json.Value, name: str) -> str { text_at(properties, [name.clone(), "expr", "Literal", "Value"]) ?? "" }
+
+priv fn line_text(properties: std.json.Value, name: str) -> str {
+    let raw = line_literal(properties, name)
+    if raw.len() < 2 || !raw.starts_with("'") || !raw.ends_with("'") { return "" }
+    raw[1..raw.len() - 1].clone().replace("''", "'")
+}
+
+priv fn line_number(properties: std.json.Value) -> Option<f64> {
+    let source = line_literal(properties, "value")
+    let end = source.len()
+    while end > 0 && (source.byte(end - 1) == 'D' || source.byte(end - 1) == 'L' || source.byte(end - 1) == 'M') { end -= 1 }
+    let parsed: Option<f64> = try std.num.parse_f64(source[0..end])
+    if parsed is .Some(number) && std.f64.is_finite(number) { .Some(number) } else { .None }
+}
+
+priv fn line_axis(card: str, kind: str) -> str {
+    match card {
+        "y1AxisReferenceLine" => "value",
+        "y2AxisReferenceLine" => if kind == "combo" { "second" } else { "" },
+        "xAxisReferenceLine" => if kind == "scatter" { "x" } else { "" },
+        _ => "",
+    }
+}
+
+priv fn computed_name(function: std.json.Value) -> str {
+    match function.as_i64() ?? -1 {
+        1 => "average",
+        3 => "min",
+        4 => "max",
+        6 => "median",
+        _ => "",
+    }
+}
+
+priv fn analytics_line(card: str, properties: std.json.Value, spec: Spec) -> Option<std.json.Value> {
+    let out = members()
+    put(mut out, "native", bool_json(true))
+    put_text(mut out, "scope", "table")
+    if card == "referenceLine" {
+        let aggregation = at(properties, ["value", "expr", "Aggregation"])
+        let compute = computed_name(at(aggregation, ["Function"]))
+        let measure = line_measure(spec, at(aggregation, ["Expression", "SelectRef", "Field"]))
+        if compute.is_empty() || measure.is_empty() { return .None }
+        put_text(mut out, "axis", "value")
+        put_text(mut out, "compute", compute)
+        put_text(mut out, "measure", measure)
+    } else {
+        let axis = line_axis(card, spec.kind)
+        if axis.is_empty() { return .None }
+        let value = line_number(properties)?
+        put_text(mut out, "axis", axis)
+        put_text(mut out, "compute", "constant")
+        put(mut out, "value", float_json(value))
+    }
+    let is_labelled = line_literal(properties, "dataLabelShow") == "true"
+    put(mut out, "show_label", bool_json(is_labelled))
+    if is_labelled {
+        let name = line_text(properties, "displayName")
+        put_text(mut out, "label", match line_text(properties, "dataLabelText") {
+            "Name" => name,
+            "ValueAndName" => "$name <Value>",
+            _ => "<Value>",
+        })
+    }
+    let color = (text_at(properties, ["lineColor", "solid", "color", "expr", "Literal", "Value"]) ?? "").replace("'", "")
+    if color.starts_with("#") { put_text(mut out, "color", color) }
+    let style = line_text(properties, "style")
+    put_text(mut out, "style", if style == "solid" || style == "dotted" { style } else { "dashed" })
+    .Some(finish(move out))
+}
+
+priv fn reference_lines(entries: Vec<std.json.Value>, spec: Spec) -> AnalyticsLines {
+    let out = AnalyticsLines { lines: [], has_lost: false }
+    for entry in entries {
+        let card = text_at(entry, ["card"]) ?? ""
+        if !is_analytics_card(card) { continue }
+        let found: Option<std.json.Value> = if draws_reference_lines(spec.kind) && out.lines.len() < MAX_REFERENCE_LINES { analytics_line(card, at(entry, ["properties"]), spec) } else { .None }
+        if found is .Some(line) { out.lines.push(line.clone()) } else { out.has_lost = true }
+    }
+    out
+}

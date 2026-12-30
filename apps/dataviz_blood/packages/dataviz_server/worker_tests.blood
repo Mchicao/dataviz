@@ -49,7 +49,8 @@ priv fn sample() -> SourceCompilation fails { std.json.Bad } {
             "navigations": [
               {"action_id": "n1", "trigger_source_id": "Main::Overview", "target_page_id": "Detail"},
               {"action_id": "n2", "trigger_source_id": "Main::Overview", "target_page_id": "Main"},
-              {"action_id": "n3", "trigger_source_id": "Main::Overview", "target_page_id": null, "target_url": "example.test"}]},
+              {"action_id": "n3", "trigger_source_id": "Main::Overview", "target_page_id": null, "target_url": "example.test"},
+              {"action_id":"saved", "kind":"bookmark", "trigger_source_id":"Main::Overview", "target_page_id":"Detail"}]},
            {"page_id": "Résumé", "selections": []},
            {"page_id": "Straße", "selections": []},
            {"page_id": "Detail", "selections": []}]}
@@ -77,6 +78,12 @@ priv fn selected(pages: Vec<str>) -> SourceCompilation fails { std.json.Bad, dv.
     let compilation = sample()?
     filter_compilation(mut compilation, pages)?
     compilation
+}
+
+test "schema marker retains omission notices" {
+    let project = json(r#"{"approximations":[{"category":"unreadable","source":"v","detail":"unsupported calculation"},{"category":"pbip_entry"}]}"#)?
+    let notices = items(schema_marker(project), "notices")
+    assert notices.len() == 1 && text(notices[0], "detail") == "unsupported calculation"
 }
 
 test "selected pages keep their source order without duplicates" {
@@ -120,7 +127,8 @@ test "references to other pages are dropped" {
     assert field(items(page, "drills")[0], "drill_through_page_id").is_null()
     assert text(items(page, "drills")[1], "drill_through_page_id") == "Main"
     assert ids(page, "tooltips", "tooltip_id") == "t1" && field(items(page, "tooltips")[0], "target_page_id").is_null()
-    assert ids(page, "navigations", "action_id") == "n2,n3"
+    assert ids(page, "navigations", "action_id") == "n2,n3,saved"
+    assert text(items(page, "navigations")[2], "target_page_id") == "Detail"
     assert ids(found.render_plan, "interactions", "name") == "a,d"
     let metadata = field(found.render_plan, "metadata")
     assert ids(metadata, "navigation_contracts", "navigation_id") == "nav-main"
@@ -149,7 +157,7 @@ test "empty blank and unmatched selections are refused" {
     for (pages, message) in cases {
         let compilation = sample()?
         assert (try filter_compilation(mut compilation, pages)) is .Err(problem) && problem.status == 422
-            && problem.code == "INVALID_MIGRATION_INPUT" && problem.message.contains(message)
+            && dv.service_migration.is_migration_input(problem.code) && problem.message.contains(message)
         assert compilation.presentation_ir == sample()?.presentation_ir
     }
     let empty = sample()?
@@ -161,7 +169,7 @@ priv fn opaque(name: str, formula: str) -> str {
     "{\"name\":\"$name\",\"entity\":\"Sales\",\"expression\":{\"kind\":\"opaque\",\"name\":\"dax\",\"value\":${quoted(formula).encode()},\"children\":[]}}"
 }
 
-priv fn note(name: str) -> str { "measure '$name': DAX not representable in neutral grammar; preserved as opaque DAX" }
+priv fn note(name: str) -> str { "measure '$name': its DAX formula could not be converted, so visuals that use it show no data" }
 
 test "opaque measures are replaced only when every dependency is known" {
     let label = "{\"name\":\"Label\",\"entity\":\"Sales\",\"expression\":{\"kind\":\"agg\",\"name\":\"max\",\"children\":[{\"kind\":\"field_ref\",\"entity\":\"Sales\",\"name\":\"Kind\",\"children\":[]}]}}"
@@ -183,6 +191,54 @@ test "opaque measures are replaced only when every dependency is known" {
     let kinds = [text(field(metric, "expression"), "kind") for metric in items(lowered.semantic_model, "metrics")]
     assert kinds == ["agg", "modify", "opaque", "opaque", "agg", "binary", "binary"]
     assert lowered.notes == [note("Broken")]
+}
+
+priv fn tagged(prefix: str, index: u64) -> str { if index < 10 { "${prefix}0$index" } else { "$prefix$index" } }
+
+priv fn lowered_chain(prefix: str, ascending: bool) -> Vec<bool> needs { std.Log } fails { std.json.Bad } {
+    let metrics: Vec<str> = []
+    for i in 0..35u64 {
+        let name = if ascending { tagged(prefix, i) } else { tagged(prefix, 34 - i) }
+        let formula = if i == 34 {
+            "SUM(Sales[Amount])"
+        } else {
+            let next = if ascending { tagged(prefix, i + 1) } else { tagged(prefix, 33 - i) }
+            "[$next]"
+        }
+        metrics.push(opaque(name, formula))
+    }
+    let joined = std.text.join(metrics, ",")
+    let model = json("{\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Amount\",\"expression\":null}]}],\"metrics\":[$joined]}")?
+    let lowered = lower_context(model, [], .None)
+    [text(field(metric, "expression"), "kind") != "opaque" for metric in items(lowered.semantic_model, "metrics")]
+}
+
+test "measure lowering is order independent and bounded on deep and branching chains" {
+    let (forward, reverse) = provide { std.sys.Stdio.Capture } {
+        provide { ServiceLog.Stderr } { (lowered_chain("M", true)?, lowered_chain("A", false)?) }
+    }
+    assert forward == reverse
+    for i in 0..35u64 { assert forward[i] == (i >= 3) }
+    let diamond: Vec<str> = []
+    for i in 0..25u64 {
+        let next = tagged("B", i + 1)
+        diamond.push(opaque(tagged("B", i), "[$next] + [$next]"))
+    }
+    diamond.push(opaque("B25", "[C00] + 1"))
+    for i in 0..35u64 {
+        let formula = if i == 34 { "SUM(Sales[Amount])" } else { "[${tagged("C", i + 1)}]" }
+        diamond.push(opaque(tagged("C", i), formula))
+    }
+    diamond.push(opaque("CycleA", "[CycleB] + 1"))
+    diamond.push(opaque("CycleB", "[CycleA] + 1"))
+    let joined = std.text.join(diamond, ",")
+    let model = json("{\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Amount\",\"expression\":null}]}],\"metrics\":[$joined]}")?
+    let lowered = provide { std.sys.Stdio.Capture } {
+        provide { ServiceLog.Stderr } { lower_context(model, [], .None) }
+    }
+    let kept = [text(field(metric, "expression"), "kind") != "opaque" for metric in items(lowered.semantic_model, "metrics")]
+    assert kept.len() == 63
+    for i in 0..63u64 { assert kept[i] == (i >= 29 && i < 61) }
 }
 
 priv fn calendar_link(column: str, calendar: str, active: bool) -> str {

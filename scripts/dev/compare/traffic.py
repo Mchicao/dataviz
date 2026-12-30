@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from differences import leaves, shown, spread
+from differences import Number, leaves, parsed, shown, spread
 from programs import HYPERD, MCP, SERVERS, demos, require, show_load
 from service import Api, api, free_port, stop, wait_for
 
@@ -157,6 +157,8 @@ def load(port: int, call: Call, clients: int) -> Load:
 
 
 def opened(value: Any) -> Any:
+    if isinstance(value, Number):
+        return value
     if isinstance(value, dict):
         return {
             key: "<varies>" if key == "materialization_token" else opened(item)
@@ -166,7 +168,7 @@ def opened(value: Any) -> Any:
         return [opened(item) for item in value]
     if isinstance(value, str) and value[:1] in ("{", "["):
         try:
-            return opened(json.loads(value))
+            return opened(parsed(value.encode()))
         except ValueError:
             return value
     return VARYING.sub("<varies>", value) if isinstance(value, str) else value
@@ -177,7 +179,7 @@ def answer(port: int, call: Call) -> Any:
     status, body = call.send(connection)
     connection.close()
     try:
-        return {"status": status, "body": opened(json.loads(body))}
+        return {"status": status, "body": opened(parsed(body))}
     except ValueError:
         return {"status": status, "body": body.decode(errors="replace")}
 

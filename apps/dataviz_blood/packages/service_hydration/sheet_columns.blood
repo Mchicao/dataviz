@@ -28,12 +28,11 @@ priv fn is_exact_i64(value: f64) -> bool {
     std.f64.is_finite(value) && value.trunc() == value && value >= -9223372036854775808.0 && value < 9223372036854775808.0
 }
 
-priv fn scan_column(sheet: Sheet, rows: RowSpan, column: u64, errors_as_null: bool) -> CellMix {
+priv fn scan_column(sheet: Sheet, rows: RowSpan, column: u64) -> CellMix {
     let mix = CellMix {}
     for row in rows.from..rows.to {
         match sheet.cell(row, column) {
-            .Empty => mix.has_null = true
-            .Fault { .. } => if errors_as_null { mix.has_null = true } else { mix.has_text = true }
+            .Empty | .Fault { .. } => mix.has_null = true
             .Bool { .. } => mix.has_bool = true
             .Int { .. } => mix.has_number = true
             .Float { value } => {
@@ -53,7 +52,7 @@ priv fn scan_column(sheet: Sheet, rows: RowSpan, column: u64, errors_as_null: bo
 }
 
 priv fn infer_pandas_kind(sheet: Sheet, rows: RowSpan, column: u64) -> InferredKind {
-    let mix = scan_column(sheet, rows, column, true)
+    let mix = scan_column(sheet, rows, column)
     if mix.has_text { return .Utf8 }
     if mix.has_moment && !mix.has_number && !mix.has_bool { return .TimestampMicros }
     if mix.has_bool && !mix.has_number && !mix.has_moment { return if mix.has_null { .Float64 } else { .Bool } }
@@ -62,72 +61,40 @@ priv fn infer_pandas_kind(sheet: Sheet, rows: RowSpan, column: u64) -> InferredK
     .Utf8
 }
 
-priv fn infer_column_kind(sheet: Sheet, rows: RowSpan, column: u64) -> InferredKind {
-    let mix = scan_column(sheet, rows, column, false)
-    if mix.has_text { return .Utf8 }
-    if mix.has_moment && !mix.has_number && !mix.has_bool { return .TimestampMicros }
-    if mix.has_bool && !mix.has_number && !mix.has_moment { return .Bool }
-    if mix.has_number && !mix.has_moment && !mix.has_bool { return if mix.all_whole { .Int64 } else { .Float64 } }
-    .Utf8
+priv fn unstable(expected: str, cell: Cell) -> PackagedDataError {
+    packaged("cannot cast sheet values to a stable schema: expected $expected, got ${cell_shown(cell)}")
 }
 
-priv fn empty_column(kind: InferredKind) -> ColumnData {
-    match kind {
-        .Null => .Null { rows: 0 }
-        .Bool => .Bool { values: [] }
-        .Int64 => .Int64 { values: [] }
-        .Float64 => .Float64 { values: [] }
-        .TimestampMicros => .TimestampMicros { values: [] }
-        .Utf8 => .Utf8 { values: [] }
-    }
-}
-
-@derive(Eq)
-pub struct ExcelConnectorError {
-    pub message: str
-}
-
-pub fn ExcelConnectorError.new(message: str) -> ExcelConnectorError { ExcelConnectorError { message: message.clone() } }
-
-pub fn ExcelConnectorError.service(e: ExcelConnectorError) -> dv.service_core.ServiceError {
-    dv.service_core.ServiceError.new(e.message, 400, "EXCEL_CONNECTOR_ERROR")
-}
-
-priv fn unstable(expected: str, cell: Cell) -> ExcelConnectorError {
-    ExcelConnectorError.new("cannot cast sheet values to a stable schema: expected $expected, got ${cell_shown(cell)}")
-}
-
-priv fn present(cell: Cell, errors_as_null: bool) -> bool {
+priv fn present(cell: Cell) -> bool {
     match cell {
-        .Empty => false
-        .Fault { .. } => !errors_as_null
+        .Empty | .Fault { .. } => false
         _ => true
     }
 }
 
-priv fn cell_bool(cell: Cell) -> Option<bool> fails { ExcelConnectorError } {
+priv fn cell_bool(cell: Cell) -> Option<bool> fails { PackagedDataError } {
     match cell {
         .Bool { value } => .Some(value)
         _ => fail unstable("bool", cell)
     }
 }
 
-priv fn cell_whole(cell: Cell) -> Option<i64> fails { ExcelConnectorError } {
+priv fn cell_whole(cell: Cell) -> Option<i64> fails { PackagedDataError } {
     if cell is .Int { value } { return .Some(value) }
     if cell is .Float { value } && is_exact_i64(value) { return .Some(value.to_i64()) }
     fail unstable("int", cell)
 }
 
-priv fn cell_real(cell: Cell, bools: bool) -> Option<f64> fails { ExcelConnectorError } {
-    if cell is .Bool { value } && bools { return .Some(if value { 1.0 } else { 0.0 }) }
+priv fn cell_real(cell: Cell) -> Option<f64> fails { PackagedDataError } {
     match cell {
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 })
         .Int { value } => .Some(value.to_f64())
         .Float { value } => if std.f64.is_nan(value) { .None } else { .Some(value) }
         _ => fail unstable("float", cell)
     }
 }
 
-priv fn cell_micros(cell: Cell) -> Option<i64> fails { ExcelConnectorError } {
+priv fn cell_micros(cell: Cell) -> Option<i64> fails { PackagedDataError } {
     match cell {
         .Moment { value, from_1904 } => serial_micros(value, from_1904)
         .IsoMoment { value } => iso_micros(value)
@@ -135,7 +102,7 @@ priv fn cell_micros(cell: Cell) -> Option<i64> fails { ExcelConnectorError } {
     }
 }
 
-priv fn build_column(sheet: Sheet, rows: RowSpan, column: u64, kind: InferredKind, errors_as_null: bool) -> ColumnData fails { ExcelConnectorError } {
+priv fn build_column(sheet: Sheet, rows: RowSpan, column: u64, kind: InferredKind) -> ColumnData fails { PackagedDataError } {
     let bools: Vec<Option<bool>> = []
     let wholes: Vec<Option<i64>> = []
     let reals: Vec<Option<f64>> = []
@@ -143,12 +110,12 @@ priv fn build_column(sheet: Sheet, rows: RowSpan, column: u64, kind: InferredKin
     if kind == InferredKind.Null { return .Null { rows: rows.to - rows.from } }
     for row in rows.from..rows.to {
         let cell = sheet.cell(row, column)
-        let filled = present(cell, errors_as_null)
+        let filled = present(cell)
         match kind {
             .Bool => bools.push(if filled { cell_bool(cell)? } else { Option<bool>.None })
             .Int64 => wholes.push(if filled { cell_whole(cell)? } else { Option<i64>.None })
             .TimestampMicros => wholes.push(if filled { cell_micros(cell)? } else { Option<i64>.None })
-            .Float64 => reals.push(if filled { cell_real(cell, errors_as_null)? } else { Option<f64>.None })
+            .Float64 => reals.push(if filled { cell_real(cell)? } else { Option<f64>.None })
             .Utf8 | .Null => texts.push(if filled { Option<str>.Some(cell_text(cell)) } else { Option<str>.None })
         }
     }
@@ -169,7 +136,14 @@ priv fn cell_text(cell: Cell) -> str {
         .Int { value } => "$value"
         .Float { value } => if is_exact_i64(value) { "${value.to_i64()}" } else { dv.pycompat.float_repr(value) }
         .Bool { value } => if value { "True" } else { "False" }
-        .Moment { value, from_1904 } => if serial_micros(value, from_1904) is .Some(micros) { moment_text(micros) } else { plain_float(value) }
+        .Moment { value, from_1904 } => {
+            if serial_micros(value, from_1904) is .Some(micros) {
+                let shown = moment_text(micros)
+                if shown.is_empty() { "" } else { "$shown${fraction_text(micros)}" }
+            } else {
+                plain_float(value)
+            }
+        }
     }
 }
 

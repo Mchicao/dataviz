@@ -2,8 +2,9 @@ import React from 'react';
 import type { InterpretedRole, InterpretedVisual } from '../../runtime/types';
 import type { VisualProps } from './types';
 import { maxOf, minOf, roleColumn, tr } from './chartPrimitives';
-import { familyRoles, isBlank, isField, isNumber, textOf } from './markPrimitives';
+import { MUTED_OPACITY, activeSelectedFields, familyRoles, isBlank, isField, isNumber, textOf } from './markPrimitives';
 import { useMeasuredSize } from './measuredSize';
+import { settledLines } from './referenceLines';
 import { displayTitle } from './title';
 
 const ROW = /^row(?:_\d+)?$/;
@@ -20,13 +21,13 @@ function sharedAxes(visual: InterpretedVisual): Partial<InterpretedVisual> {
   if (across.length !== 1 || down.length !== 1) {return {};}
   const [xs, ys] = [across[0], down[0]].map((column) => (column.every((value) => isBlank(value) || isNumber(value)) ? column.filter(isNumber) : []));
   return {
-    ...(ys.length > 0 && { value_range: [minOf(ys, 0), maxOf(ys, 0)] as const }),
+    ...(ys.length > 0 && { value_range: [minOf(ys), maxOf(ys)] as const }),
     ...(xs.length > 0 && { x_range: [minOf(xs), maxOf(xs)] as const }),
   };
 }
 
 function reach(roles: readonly InterpretedRole[], groups: readonly number[][], stacks: ((row: number) => string) | null): [number, number] {
-  let [low, high] = [0, 0];
+  let [low, high] = [Infinity, -Infinity];
   const include = (value: number) => { low = Math.min(low, value); high = Math.max(high, value); };
   const columns = roles.map(roleColumn);
   for (const rows of groups) {
@@ -42,14 +43,20 @@ function reach(roles: readonly InterpretedRole[], groups: readonly number[][], s
       }
     }
   }
-  return [low, high];
+  return low > high ? [0, 0] : [low, high];
 }
 
-export function SmallMultiples({ chart: Chart, ...props }: VisualProps & { chart: React.FC<VisualProps> }) {
-  const { visual, onDataSelect } = props;
+export function SmallMultiples({ chart: Chart, ...received }: VisualProps & { chart: React.FC<VisualProps> }) {
+  const { onDataSelect } = received;
+  const visual = React.useMemo(() => settledLines(received.visual, false), [received.visual]);
+  const props = { ...received, visual };
   const { ref, width, height } = useMeasuredSize();
   const roles = Object.fromEntries(Object.entries(visual.roles).filter(([name]) => !ROW.test(name)));
-  const splits = familyRoles(visual, ['row']).map(roleColumn);
+  const rowRoles = familyRoles(visual, ['row']);
+  const splits = rowRoles.map(roleColumn);
+  const rowChecks = activeSelectedFields(props)
+    .map(({ fieldRef, value }) => ({ column: roleColumn(rowRoles.find((role) => role.ref === fieldRef)), value }))
+    .filter(({ column }) => column.length > 0);
   const names = splits.length > 1 ? splits[0].map((_, row) => splits.map((column) => textOf(column[row])).join(' · ')) : splits[0] ?? [];
   const groups = new Map<string, number[]>();
   names.forEach((name, row) => {
@@ -85,21 +92,25 @@ export function SmallMultiples({ chart: Chart, ...props }: VisualProps & { chart
         role={lineCount * MIN_PANEL_HEIGHT > height ? 'group' : undefined}
         aria-label={lineCount * MIN_PANEL_HEIGHT > height ? tr(`${panels.length} paneles`, `${panels.length} panels`) : undefined}
       >
-        {panels.map(([name, own]) => (
-          <div key={name} style={{ minHeight: 0, minWidth: 0 }}>
-            <Chart
-              {...props}
-              onDataSelect={onDataSelect && ((_, fieldRef, value, row) => onDataSelect(visual, fieldRef, value, row === undefined ? undefined : own[row]))}
-              visual={{
-                ...visual,
-                ...shared,
-                name: `${visual.name}::${name}`,
-                roles: Object.fromEntries(Object.entries(roles).map(([role, data]) => [role, rowsAt(data, own)])),
-                title: textOf(name),
-              }}
-            />
-          </div>
-        ))}
+        {panels.map(([name, own]) => {
+          const panelMuted = rowChecks.some(({ column, value }) => String(column[own[0]]) !== String(value));
+          const panelProps = panelMuted ? { ...props, selectedFieldRef: undefined, selectedFields: undefined, selectedValue: undefined } : props;
+          return (
+            <div key={name} style={{ minHeight: 0, minWidth: 0, opacity: panelMuted ? MUTED_OPACITY : undefined }}>
+              <Chart
+                {...panelProps}
+                onDataSelect={onDataSelect && ((_, fieldRef, value, row, ...extra) => onDataSelect(visual, fieldRef, value, row === undefined ? undefined : own[row], ...extra))}
+                visual={{
+                  ...visual,
+                  ...shared,
+                  name: `${visual.name}::${name}`,
+                  roles: Object.fromEntries(Object.entries(roles).map(([role, data]) => [role, rowsAt(data, own)])),
+                  title: textOf(name),
+                }}
+              />
+            </div>
+          );
+        })}
       </div>
     </section>
   );

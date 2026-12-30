@@ -99,20 +99,6 @@ impl DocumentSearch for Knowledge {
     }
 }
 
-#[async_trait]
-impl LegacySearch for Knowledge {
-    async fn search(
-        &self,
-        _: &Principal,
-        project: &str,
-        query: &str,
-        limit: usize,
-    ) -> ServiceResult<Value> {
-        assert_eq!((project, query, limit), (PROJECT, "ok", 7));
-        Ok(json!({"items":[{"id":"legacy-1"}]}))
-    }
-}
-
 fn configured(store: &Arc<Fixture>) -> McpSession {
     let mut services = store.services();
     services.knowledge = Some(Arc::new(Knowledge));
@@ -200,16 +186,13 @@ async fn filters_passages_before_budgeting_and_reauthorizes_delivery() {
     assert_eq!(store.quota.load(SeqCst), 2);
     store.deny_at.store(6, SeqCst);
     failure(&s, name, request, "MCP_ACCESS_DENIED").await;
-    let mut services = fixture().services();
-    services.knowledge_search = Some(Arc::new(Knowledge));
-    let legacy = DataVizMcpAdapter::new(services).session(&principal());
-    assert_eq!(
-        legacy
-            .call(PROJECT, name, json!({"search":"ok","limit":7}))
-            .await
-            .unwrap()["items"][0]["id"],
-        "legacy-1"
-    );
+    failure(
+        &fixture().session(),
+        name,
+        json!({"search":"ok"}),
+        "MCP_KNOWLEDGE_UNAVAILABLE",
+    )
+    .await;
 }
 
 #[tokio::test]

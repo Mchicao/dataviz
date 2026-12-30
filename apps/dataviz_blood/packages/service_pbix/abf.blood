@@ -63,7 +63,7 @@ priv fn decode_group_chunk(
     let plain = sizes & 0xffffffff
     let packed = sizes >> 32
     if packed > data.len - at { fail invalid("data_model_truncated") }
-    if plain > std.u64.saturating_sub(budget.memory_cap(), out.len()) { fail memory_error() }
+    budget.reserve(plain)?
     budget.reserve(packed)?
     if packed > 0 { budget.check_deadline()? }
     decoder.decode_chunk(data[at..at + packed], plain, mut out)?
@@ -100,7 +100,6 @@ priv fn decompress_stream(move data: Vec<u8>, mut budget: DecodeBudget) -> Vec<u
         .Uncompressed => {
             budget.reserve(input.len)?
             budget.check_deadline()?
-            budget.release(input.len)
             data
         }
         .SingleThreaded => {
@@ -121,14 +120,15 @@ pub fn AbfDataModel.from_bytes(move data: Vec<u8>, mut budget: DecodeBudget) -> 
     parse_abf_container(move buffer)?
 }
 
-pub fn AbfDataModel.has_file(model: AbfDataModel, file_name: str) -> bool { model.file_index.contains(file_name) }
-
 pub fn AbfDataModel.member(model: AbfDataModel, file_name: str, mut budget: DecodeBudget) -> Vec<u8> needs { std.sys.Clock } fails { PbixModelError } {
     budget.check_deadline()?
     let index = model.file_index.get_cloned(file_name) ?? fail invalid("missing_abf_member")
     let entry: view FileLogEntry = model.file_log[index]
     let raw = checked_member(model.buffer.view_of(), entry.offset_header, entry.size, model.error_code, "abf_member_truncated", "abf_member_out_of_bounds")?
-    if !model.apply_compression { return raw.to_vec() }
+    if !model.apply_compression {
+        budget.reserve(raw.len)?
+        return raw.to_vec()
+    }
     xpress8_decompress_chunked(raw, entry.size_from_log, mut budget)?
 }
 

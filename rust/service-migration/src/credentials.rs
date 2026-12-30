@@ -180,7 +180,8 @@ impl Sanitizer {
         fields
             .iter()
             .map(|(key, child)| {
-                if self.sensitive.contains(key) && !blank(child) {
+                if self.sensitive.contains(key) && !blank(child) && child.as_str() != Some(REDACTED)
+                {
                     report.redactions += 1;
                     report.findings.push(Finding {
                         kind: "sensitive_field",

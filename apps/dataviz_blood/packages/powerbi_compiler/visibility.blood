@@ -37,6 +37,10 @@ priv fn is_hidden(visual: std.json.Value) -> bool {
     (at(visual, ["pbix_hidden"]).as_bool() ?? false) || (at(visual, ["isHidden"]).as_bool() ?? false)
 }
 
+priv fn is_hidden_page(page: std.json.Value) -> bool {
+    text_at(page, ["visibility"]) == .Some("HiddenInViewMode")
+}
+
 priv fn authored_hidden(visual: std.json.Value, siblings: std.BTreeMap<str, std.json.Value>) -> bool {
     let current = visual.clone()
     for _ in 0..siblings.len() + 1 {
@@ -45,6 +49,20 @@ priv fn authored_hidden(visual: std.json.Value, siblings: std.BTreeMap<str, std.
         current = parent
     }
     false
+}
+
+priv fn page_geometry(raw: std.json.Value, groups: std.BTreeMap<str, std.json.Value>) -> Geometry fails { Fail } {
+    let geometry = read_geometry(raw, authored_hidden(raw, groups))?
+    if !at(raw, ["position"]).is_object() { return geometry }
+    let current = raw.clone()
+    for _ in 0..groups.len() {
+        let .Some(parent) = groups.get_cloned(text_at(current, ["parentGroupName"]) ?? "") else { break }
+        let place = position_of(parent)
+        geometry.x += position_number(place, "x")?
+        geometry.y += position_number(place, "y")?
+        current = parent
+    }
+    geometry
 }
 
 priv fn visual_actions(raw: std.json.Value) -> Vec<(u64, std.json.Value)> {
@@ -155,9 +173,19 @@ priv fn read_toggles(request: Request, pages: Vec<u64>, mut work: Work) -> Toggl
     out
 }
 
-priv fn bookmark_parameters(toggles: Toggles, trigger: (u64, u64), label: Option<str>) -> std.json.Value fails { Refusal } {
+priv fn bookmark_parameters(toggles: Toggles, trigger: (u64, u64), action: std.json.Value, opened: str) -> std.json.Value fails { Refusal } {
     let out = members()
-    if label is .Some(found) { put_text(mut out, "label", found) }
+    if at(action, ["resets_data"]).as_bool() ?? false {
+        put(mut out, "resets_data", .Bool { value: true })
+        if at(action, ["reset_visuals"]).is_array() {
+            let names: Vec<str> = []
+            for item in items_of(at(action, ["reset_visuals"])) {
+                if item.as_str() is .Some(name) { names.push("$opened::$name") }
+            }
+            put(mut out, "reset_visuals", text_list(names))
+        }
+    }
+    if text_at(action, ["label"]) is .Some(found) { put_text(mut out, "label", found) }
     let .Some(changes) = toggles.actions.get_cloned(trigger) else { return finish(move out) }
     if changes.ambiguous { fail refused(AMBIGUOUS) }
     let show: Vec<str> = []

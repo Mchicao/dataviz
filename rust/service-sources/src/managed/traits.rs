@@ -55,13 +55,13 @@ pub trait SnapshotStorage: Send + Sync {
         schema: &[PhysicalField],
     ) -> ServiceResult<PreparedSnapshot>;
 
-    async fn load(
+    async fn stored_digest(
         &self,
         tenant_id: &str,
         manifest: &DatasetManifest,
-        dataset_name: &str,
         manifest_sha256: &str,
-    ) -> ServiceResult<TypedTable>;
+        schema: &[PhysicalField],
+    ) -> ServiceResult<(String, usize)>;
 }
 
 #[async_trait]
@@ -149,7 +149,8 @@ pub trait SourceFreshness: Send + Sync {
         &self,
         tenant_id: &str,
         project_id: &str,
-        version: &Version,
+        version_id: &str,
+        checked_at: DateTime<Utc>,
         datasources: &[String],
     );
 }
@@ -163,7 +164,8 @@ impl SourceFreshness for UnrecordedFreshness {
         &self,
         _tenant_id: &str,
         _project_id: &str,
-        _version: &Version,
+        _version_id: &str,
+        _checked_at: DateTime<Utc>,
         _datasources: &[String],
     ) {
     }

@@ -42,18 +42,20 @@ priv fn default_page(model: SemanticModel) -> Page {
 
 priv fn Export.field_binding(mut x: Export, binding: Binding, source: str, mut out: Vec<ResolvedBinding>) {
     let name = binding.field_name.clone()
-    let shown = dv.pycompat.repr(name)
     let owners = x.owners(name)
+    if x.qualified_field(name) is .Some(found) {
+        owners = [found.0.clone()]
+        name = found.1.clone()
+    }
+    let shown = dv.pycompat.repr(name)
     if owners.is_empty() {
-        x.approximate("binding", source, "binding $shown no resuelto contra el modelo")
+        x.approximate("missing_field", source, "binding $shown no resuelto contra el modelo")
         out.push(ResolvedBinding { role: binding.role.clone(), kind: "unresolved", table: "", name, aggregation: binding.aggregation.clone() })
         return
     }
     let table = owners[0].clone()
-    if binding.role == "color" && x.data_type(table, name) == "boolean" {
-        x.approximate("binding", source, "campo booleano $shown omitido como categoría de color PBIR")
-        return
-    }
+    let shown_name = shown_as(binding, name)
+    let data_type = x.data_type(table, name)
     if x.surrogates.get_cloned(pair_key(table, name)) is .Some(surrogate) {
         x.approximate("binding", source, "campo $shown usa surrogate case-sensitive oculto ${dv.pycompat.repr(surrogate)} en PBIR")
         name = surrogate
@@ -64,10 +66,60 @@ priv fn Export.field_binding(mut x: Export, binding: Binding, source: str, mut o
             "campo ${dv.pycompat.repr(name)} presente en ${owners.len()} tablas; resuelto a ${dv.pycompat.repr(table)}",
         )
     }
-    out.push(ResolvedBinding { role: binding.role.clone(), kind: "column", table, name, aggregation: binding.aggregation.clone() })
+    let aggregation = binding.aggregation ?? ""
+    let is_aggregated = aggregate_function(aggregation).is_some()
+    let is_lost = !aggregation.is_empty() && !is_aggregated
+    if is_lost { x.lose_aggregation(source, aggregation, shown_name) }
+    out.push(ResolvedBinding {
+        role: binding.role.clone(), kind: if is_aggregated { "aggregation" } else { "column" }, table, name, display_name: shown_name,
+        aggregation: binding.aggregation.clone(), sort_order: binding.sort_order.clone(), format_string: if is_lost { "" } else { binding.format_string.clone() },
+        is_numeric: holds_numbers(data_type, aggregation), is_flag: aggregation.is_empty() && data_type == "boolean", position: binding.position,
+    })
 }
 
-priv fn Export.data_type(x: Export, entity: str, name: str) -> str {
+priv fn Export.lose_aggregation(mut x: Export, source: str, aggregation: str, field: str) {
+    x.approximate(
+        "aggregation", source,
+        "${dv.pycompat.repr(aggregation)} aggregation of ${dv.pycompat.repr(field)} has no PBIR equivalent; exported without it",
+    )
+}
+
+priv fn Export.aggregated_column(x: Export, metric: Metric, aggregation: str) -> Option<FilterTarget> {
+    let body = metric.expression
+    if aggregate_function(aggregation).is_none() || body.kind != "agg" || body.children.len() != 1 { return .None }
+    let field = body.children[0].clone()
+    if field.kind != "field_ref" { return .None }
+    if field.entity.is_empty() { field.entity = metric.entity.clone() }
+    x.semantic_target(field)
+}
+
+priv fn holds_numbers(data_type: str, function: str) -> bool {
+    function.starts_with("count") || data_type == "integer" || data_type == "decimal"
+}
+
+priv fn Export.metric_binding(mut x: Export, binding: Binding, metric: Metric, source: str) -> ResolvedBinding {
+    let function = if metric.expression.kind == "agg" { metric.expression.name.clone() } else { "" }
+    let out = ResolvedBinding {
+        role: binding.role.clone(), kind: "measure", table: x.metric_home(metric), name: metric.name.clone(), display_name: shown_as(binding, metric.name),
+        aggregation: binding.aggregation.clone(), sort_order: binding.sort_order.clone(), format_string: binding.format_string.clone(),
+        is_numeric: holds_numbers(metric.data_type, function), position: binding.position,
+    }
+    let aggregation = binding.aggregation ?? ""
+    if aggregation.is_empty() || (metric.expression.kind == "agg" && metric.expression.name == aggregation) { return out }
+    if x.aggregated_column(metric, aggregation) is .Some(target) {
+        out.kind = "aggregation"
+        out.table = target.entity.clone()
+        out.name = target.property.clone()
+        out.is_numeric = holds_numbers(metric.data_type, aggregation)
+    } else {
+        x.lose_aggregation(source, aggregation, metric.name)
+    }
+    out
+}
+
+priv fn shown_as(binding: Binding, name: str) -> str { if binding.display_name.is_empty() { name.clone() } else { binding.display_name.clone() } }
+
+pub fn Export.data_type(x: Export, entity: str, name: str) -> str {
     for candidate in x.model.entities {
         if candidate.name != entity { continue }
         for field in candidate.fields {
@@ -77,14 +129,12 @@ priv fn Export.data_type(x: Export, entity: str, name: str) -> str {
     ""
 }
 
-priv fn Export.resolve_bindings(mut x: Export, visual: Visual) -> Vec<ResolvedBinding> {
+pub fn Export.resolve_bindings(mut x: Export, visual: Visual) -> Vec<ResolvedBinding> {
     let out: Vec<ResolvedBinding> = []
     for binding in visual.bindings {
         let name = binding.field_name.clone()
         if x.metric_named(name) is .Some(metric) {
-            out.push(ResolvedBinding {
-                role: binding.role.clone(), kind: "measure", table: x.metric_home(metric), name, aggregation: binding.aggregation.clone(),
-            })
+            out.push(x.metric_binding(binding, metric, visual.visual_id))
             continue
         }
         let is_parameter = false
@@ -94,9 +144,12 @@ priv fn Export.resolve_bindings(mut x: Export, visual: Visual) -> Vec<ResolvedBi
         if !is_parameter {
             x.field_binding(binding, visual.visual_id, mut out)
         } else if binding.role == "color" {
-            x.approximate("binding", visual.visual_id, "parámetro ${dv.pycompat.repr(name)} omitido como categoría de color PBIR")
+            x.approximate("color", visual.visual_id, "parámetro ${dv.pycompat.repr(name)} omitido como categoría de color PBIR")
         } else {
-            out.push(ResolvedBinding { role: binding.role.clone(), kind: "column", table: "_Parameter_$name", name: "Value" })
+            out.push(ResolvedBinding {
+                role: binding.role.clone(), kind: "column", table: "_Parameter_$name", name: "Value", display_name: shown_as(binding, name),
+                sort_order: binding.sort_order.clone(), format_string: binding.format_string.clone(), position: binding.position,
+            })
         }
     }
     out
@@ -123,17 +176,17 @@ priv fn Export.cross_filter_edges(mut x: Export, page_name: str, rule: CrossFilt
     }
     let category = "interaction_cross_filter"
     if !known.seen.contains(rule.source_visual_id) || kind.is_empty() {
-        x.approximate(category, rule.rule_id, "source visual missing or interaction behavior unsupported; not emitted")
+        x.approximate(category, rule.source_visual_id, "source visual missing or interaction behavior unsupported; not emitted")
         return
     }
     if rule.target_visual_ids.is_empty() {
-        x.approximate(category, rule.rule_id, "no target visuals declared; default PBIR interaction remains in effect")
+        x.approximate(category, rule.source_visual_id, "no target visuals declared; default PBIR interaction remains in effect")
         return
     }
     let source = visual_hash(page_name, rule.source_visual_id)
     for id in rule.target_visual_ids {
         if !known.seen.contains(id) {
-            x.approximate(category, rule.rule_id, "target visual ${dv.pycompat.repr(id)} missing; edge not emitted")
+            x.approximate(category, rule.source_visual_id, "target visual ${dv.pycompat.repr(id)} missing; edge not emitted")
             continue
         }
         let target = visual_hash(page_name, id)
@@ -143,7 +196,8 @@ priv fn Export.cross_filter_edges(mut x: Export, page_name: str, rule: CrossFilt
 }
 
 priv fn Export.slicer_edges(mut x: Export, page_name: str, condition: Condition, known: Names, mut edges: Edges) {
-    if !known.seen.contains(condition.filter_id) {
+    let slicers = [id.clone() for id in known.seen.keys_cloned() if is_selection_of(condition, id)]
+    if slicers.is_empty() {
         x.approximate(
             "interaction_slicer", condition.filter_id,
             "interactive slicer source visual missing; target edges not emitted",
@@ -156,9 +210,9 @@ priv fn Export.slicer_edges(mut x: Export, page_name: str, condition: Condition,
     if !missing.is_empty() {
         x.approximate("interaction_slicer", condition.filter_id, "target visual(s) missing: ${repr_list(missing)}")
     }
-    let source = visual_hash(page_name, condition.filter_id)
+    let source = visual_hash(page_name, slicers[0])
     for id in known.seen.keys_cloned() {
-        if id == condition.filter_id { continue }
+        if id == slicers[0] { continue }
         let target = visual_hash(page_name, id)
         if !edges.pairs.claim("$source$target") { continue }
         let kind = if requested.seen.contains(id) { "DataFilter" } else { "NoFilter" }
@@ -182,7 +236,7 @@ priv fn Export.interaction_edges(mut x: Export, page: Page, interaction: Vec<Pag
 
 priv fn Export.note_unemitted(mut x: Export, page_id: str, source: PageInteraction) {
     let counts: Vec<(str, u64)> = [
-        ("selection", source.selections), ("drill", source.drills), ("tooltip", source.tooltips), ("navigation", source.navigations),
+        ("selection", source.selections), ("drill", source.drills), ("tooltip", source.tooltips),
     ]
     for item in counts {
         if item.1 == 0 { continue }
@@ -202,47 +256,133 @@ priv fn page_interaction(interaction: Vec<Interaction>, page_id: str) -> Vec<Pag
     []
 }
 
-priv fn Export.page_files(mut x: Export, folder: str, page: Page, index: u64, interaction: Vec<PageInteraction>) fails { ExportError } {
+priv fn Export.page_files(
+    mut x: Export, folder: str, pages: Vec<Page>, index: u64, interaction: Vec<PageInteraction>, shows_totals: bool,
+    mut saved: Vec<SavedPage>, mut bookmarks: Vec<Bookmark>,
+) fails { ExportError } {
+    let page = pages[index - 1].clone()
     let id = page_hash(page.name)
+    let fixed = fixed_scan()
     let filters = x.page_filters(page, index, interaction)
     let edges = x.interaction_edges(page, interaction)
     for source in interaction { x.note_unemitted(page.page_id, source) }
-    x.write_json("$folder/pages/$id/page.json", page_document(page, id, filters, edges)?, "pbir_json")?
-    for visual in page.visuals {
+    let written = with_page_picture(page_document(page, id, filters, edges)?, page)
+    x.write_json("$folder/pages/$id/page.json", written, "pbir_json")?
+    let state = SavedPage.new(written)
+    let orders = tab_orders(page.visuals)
+    let linked = Names.new()
+    for i in 0..page.visuals.len() {
+        let visual = page.visuals[i].clone()
         let bindings = x.resolve_bindings(visual)
         let visual_filters = x.visual_filters(visual.visual_id, interaction)
-        if x.visual_has_context_filter(page, index, visual.visual_id) && x.visual_uses_fixed(visual) {
+        if has_text(["slicer", "slicer_filter"], visual.intent) && visual.bindings.len() == 1
+            && bindings.len() == 1 && bindings[0].kind == "column" {
+            x.parameter_selection(mut visual, bindings[0], mut visual_filters)
+        }
+        if x.visual_has_context_filter(page, index, visual.visual_id) && x.visual_uses_fixed(mut fixed, visual) {
             x.approximate(
                 "context_filter",
                 visual.visual_id,
                 "context filter exported as a regular PBIR filter; FIXED totals can differ from Tableau",
             )
         }
-        let document = visual_document(page.name, visual, bindings, visual_filters)?
-        for note in document.notes { x.approximate("visual", visual.visual_id, note) }
+        let document = visual_document(page.name, with_label_color(page, visual), bindings, visual_filters)?
+        document.content = with_tab_order(document.content, orders[i])
+        let is_moved = has_moved_middle(document.content)
+        let is_shaded = has_shaded_cells(document.content)
+        let unavailable = !text(visual.properties, "query_unavailable_reason", "").is_empty()
+        if !unavailable && linked_document(document.content, visual, interaction, page, pages) is .Some(button) {
+            document.content = button.document.clone()
+            for slot in button.slots { let _ = linked.claim("$slot") }
+            for bookmark in button.bookmarks { bookmarks.push(bookmark.clone()) }
+        }
+        if !unavailable {
+            document.content = if shows_totals { with_totals(document.content, visual) } else { with_hidden_totals(document.content) }
+            for category in x.write_formatting(mut document.content, visual) {
+                x.approximate(category, visual.visual_id, "this formatting names a field or a visual type that the exported visual does not have; not emitted")
+            }
+        }
+        let kind = text(any_value(document.content, "visual"), "visualType", "")
+        if kind != "actionButton" && kind != "bookmarkNavigator" {
+            for note in document.notes { x.approximate(if unavailable { "unreadable" } else { "visual" }, visual.visual_id, note) }
+        }
+        if loses_labels(kind, bindings) {
+            x.approximate("label", visual.visual_id, "data labels show another field in the source; exported as a tooltip")
+        }
+        if !unavailable && loses_sort(document.content, visual) {
+            x.approximate("hidden_sort", visual.visual_id, "sorted by a value that the exported visual does not show; exported without it")
+        }
+        if !unavailable {
+            for (category, reason) in lost_looks(document.content, visual) { x.approximate(category, visual.visual_id, reason) }
+        }
+        if lost_measure_color(document.content, bindings) is .Some(reason) {
+            x.approximate("measure_color", visual.visual_id, reason)
+        } else if is_moved {
+            x.approximate("measure_color", visual.visual_id, MIDDLE_COLOR)
+        } else if !text(visual.properties, LOST_SCALE, "").is_empty() {
+            x.approximate("measure_color", visual.visual_id, DEFAULT_SCALE)
+        }
+        if is_shaded { x.approximate("cell_text", visual.visual_id, CELL_TEXT) }
+        if kind == "slicer" && !bindings.any(|binding| binding.kind == "column") {
+            x.approximate("interaction_slicer", visual.visual_id, "a Power BI slicer needs a column; this one shows a measure")
+        }
         let visual_folder = visual_hash(page.name, visual.visual_id)
+        state.add(visual.visual_id, visual_folder, document.content)
         x.write_json("$folder/pages/$id/visuals/$visual_folder/visual.json", document.content, "pbir_json")?
     }
+    for source in interaction {
+        for slot in 0..source.navigations.len() {
+            if linked.seen.contains("$slot") { continue }
+            let category = match text(source.navigations[slot], "kind", "") {
+                "bookmark" => "interaction_bookmark",
+                "clear_filters" | "apply_filters" => "interaction_slicer_button",
+                _ => "interaction_navigation",
+            }
+            x.approximate(category, page.page_id, "this action has no equivalent on the exported visual; not emitted")
+        }
+    }
+    saved.push(state)
+}
+
+priv fn picture_names(pages: Vec<Page>) -> Vec<str> {
+    let names = std.BTreeMap.new<str, ()>()
+    for page in pages {
+        if picture_resource(any_value(page.properties, "image")) is .Some(name) { names.insert(name, ()) }
+        for visual in page.visuals {
+            if picture_name(visual) is .Some(name) { names.insert(name, ()) }
+        }
+    }
+    names.keys_cloned()
 }
 
 pub fn Export.report(mut x: Export, request: ExportRequest, folder: str, display_name: str) fails { ExportError } {
     let definition = "$folder/definition"
     let pages: Vec<Page> = []
+    let presentation_theme = std.json.Value.Null
+    let shows_totals = request.presentation.any(|view| view.origin == "power_bi")
     if request.presentation.is_empty() {
         pages.push(default_page(x.model))
         let name = x.model.name.clone()
         x.approximate("presentation", name, "sin PresentationIR: layout por defecto derivado del modelo")
     } else {
         pages = request.presentation[0].pages.clone()
+        presentation_theme = request.presentation[0].theme.clone()
     }
     let filters = x.report_filters(pages, request.interaction)
+    let custom_theme = custom_theme_document(presentation_theme)
     x.write_json("$definition/version.json", version_document(), "pbir_json")?
-    x.write_json("$definition/report.json", report_document(filters), "pbir_json")?
-    for i in 0..pages.len() {
-        x.page_files(definition, pages[i], i + 1, page_interaction(request.interaction, pages[i].page_id))?
+    let report_content = report_document_with_theme(filters, picture_names(pages), custom_theme.is_some())
+    x.write_json("$definition/report.json", report_content, "pbir_json")?
+    if custom_theme is .Some(theme_doc) {
+        x.write_json("$folder/StaticResources/RegisteredResources/$CUSTOM_THEME_NAME", theme_doc, "pbir_json")?
     }
-    let ids = [page_hash(page.name) for page in pages]
-    x.write_json("$definition/pages/pages.json", pages_document(ids), "pbir_json")?
+    let saved: Vec<SavedPage> = []
+    let bookmarks: Vec<Bookmark> = []
+    for i in 0..pages.len() {
+        x.page_files(definition, pages, i + 1, page_interaction(request.interaction, pages[i].page_id), shows_totals, mut saved, mut bookmarks)?
+    }
+    x.bookmark_files("$definition/bookmarks", bookmarks, pages, saved, report_content)?
+    x.write_json("$definition/pages/pages.json", pages_document(pages), "pbir_json")?
     let path = object_value([("path", string_value("../${safe_stem(display_name)}.SemanticModel"))])
     x.write_json("$folder/definition.pbir", object_value([
         ("$$schema", schema_url("item/report/definitionProperties/2.0.0")),

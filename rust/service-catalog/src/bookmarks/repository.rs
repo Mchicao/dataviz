@@ -55,6 +55,7 @@ pub trait BookmarkRepository: Send + Sync {
 struct InMemoryBookmarkState {
     records: BTreeMap<(String, String), BookmarkRecord>,
     versions: BTreeMap<(String, String), String>,
+    version_row_security: BTreeMap<(String, String), Option<bool>>,
     readable: BTreeSet<(String, String, String)>,
     suspended_tenants: BTreeSet<String>,
 }
@@ -79,6 +80,13 @@ impl InMemoryBookmarkState {
         self.versions
             .get(&(tenant_id.to_owned(), version_id.to_owned()))
             .cloned()
+    }
+
+    fn version_has_row_security(&self, tenant_id: &str, version_id: &str) -> Option<bool> {
+        self.version_row_security
+            .get(&(tenant_id.to_owned(), version_id.to_owned()))
+            .copied()
+            .flatten()
     }
 
     fn require_readable_recipients(
@@ -122,9 +130,28 @@ impl InMemoryBookmarkRepository {
         version_id: impl Into<String>,
     ) {
         if let Ok(mut guard) = self.state.lock() {
+            let tenant = tenant_id.into();
+            let version = version_id.into();
             guard
                 .versions
-                .insert((tenant_id.into(), version_id.into()), project_id.into());
+                .insert((tenant.clone(), version.clone()), project_id.into());
+            guard
+                .version_row_security
+                .entry((tenant, version))
+                .or_insert(Some(false));
+        }
+    }
+
+    pub fn set_version_row_security(
+        &self,
+        tenant_id: impl Into<String>,
+        version_id: impl Into<String>,
+        has_row_security: Option<bool>,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard
+                .version_row_security
+                .insert((tenant_id.into(), version_id.into()), has_row_security);
         }
     }
 
@@ -174,6 +201,7 @@ impl BookmarkRepository for InMemoryBookmarkRepository {
         else {
             return Err(ServiceError::access_denied());
         };
+        let row_security = guard.version_has_row_security(tenant_id, version_id);
         let mut matches: Vec<BookmarkRecord> = guard
             .records
             .values()
@@ -188,6 +216,10 @@ impl BookmarkRepository for InMemoryBookmarkRepository {
                                     && record.shared_with.iter().any(|r| r == principal_id)))))
             })
             .cloned()
+            .map(|mut record| {
+                record.version_has_row_security = row_security;
+                record
+            })
             .collect();
         matches.sort_by(|a, b| {
             b.updated_at
@@ -224,7 +256,9 @@ impl BookmarkRepository for InMemoryBookmarkRepository {
             || (record.visibility == BookmarkVisibility::Shared
                 && record.shared_with.iter().any(|r| r == principal_id));
         if visible {
-            Ok(Some(record.clone()))
+            let mut found = record.clone();
+            found.version_has_row_security = guard.version_has_row_security(tenant_id, version_id);
+            Ok(Some(found))
         } else {
             Ok(None)
         }
@@ -276,6 +310,7 @@ impl BookmarkRepository for InMemoryBookmarkRepository {
         if existing_count >= params.max_per_owner {
             return Err(default_bookmark_limit_error());
         }
+        let row_security = guard.version_has_row_security(tenant_id, &params.version_id);
         let record = BookmarkRecord {
             id: params.bookmark_id,
             tenant_id: tenant_id.to_owned(),
@@ -287,6 +322,7 @@ impl BookmarkRepository for InMemoryBookmarkRepository {
             visibility: clean_visibility,
             shared_with: clean_recipients,
             state: params.state,
+            version_has_row_security: row_security,
             created_at: params.now,
             updated_at: params.now,
         };
@@ -351,6 +387,7 @@ impl BookmarkRepository for InMemoryBookmarkRepository {
             guard.require_readable_recipients(tenant_id, &params.version_id, &next_recipients)?;
         }
         let effective_now = params.now.max(existing.created_at).max(existing.updated_at);
+        let row_security = guard.version_has_row_security(tenant_id, &params.version_id);
         let updated = BookmarkRecord {
             id: existing.id,
             tenant_id: existing.tenant_id,
@@ -362,6 +399,7 @@ impl BookmarkRepository for InMemoryBookmarkRepository {
             visibility: next_visibility,
             shared_with: next_recipients,
             state: next_state,
+            version_has_row_security: row_security,
             created_at: existing.created_at,
             updated_at: effective_now,
         };

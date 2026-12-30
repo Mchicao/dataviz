@@ -108,15 +108,18 @@ impl WorkerClock for Clock {
 }
 
 #[derive(Default)]
-struct Recorder(Mutex<Vec<String>>);
+struct Recorder {
+    events: Mutex<Vec<String>>,
+    knowledge: Mutex<Vec<String>>,
+}
 
 impl Recorder {
     fn record(&self, event: String) {
-        self.0.lock().unwrap().push(event);
+        self.events.lock().unwrap().push(event);
     }
 
     fn take(&self) -> Vec<String> {
-        std::mem::take(&mut self.0.lock().unwrap())
+        std::mem::take(&mut self.events.lock().unwrap())
     }
 }
 
@@ -179,6 +182,14 @@ impl MaintenanceStore for Recorder {
         Ok(2)
     }
 
+    async fn project_missing_knowledge(&self, tenant_id: &str) -> ServiceResult<u64> {
+        self.knowledge.lock().unwrap().push(tenant_id.to_owned());
+        if tenant_id == "tenant-a" {
+            return Err(ServiceError::internal("unreachable"));
+        }
+        Ok(1)
+    }
+
     async fn clean_abandoned_staging(&self) -> ServiceResult<u64> {
         self.record("staging_gc".into());
         Ok(1)
@@ -228,6 +239,34 @@ async fn maintenance_runs_only_configured_passes_when_they_are_due() {
     *clock.0.lock().unwrap() = 60.0;
     maintenance.run_due().await;
     assert_eq!(recorder.take(), ["jobs:tenant-a:60", "jobs:tenant-b:60"]);
+}
+
+#[tokio::test]
+async fn missing_knowledge_is_projected_without_any_configured_pass() {
+    let recorder = Arc::new(Recorder::default());
+    let clock = Arc::new(Clock::default());
+    let maintenance = MaintenancePass::new(
+        recorder.clone(),
+        recorder.clone(),
+        None,
+        vec!["tenant-a".into(), "tenant-b".into()],
+        MaintenanceIntervals::default(),
+        clock.clone(),
+        Arc::new(SystemUtcClock),
+    )
+    .unwrap();
+
+    maintenance.run_due().await;
+    assert_eq!(
+        *recorder.knowledge.lock().unwrap(),
+        ["tenant-a", "tenant-b"]
+    );
+    *clock.0.lock().unwrap() = 3599.0;
+    maintenance.run_due().await;
+    assert_eq!(recorder.knowledge.lock().unwrap().len(), 2);
+    *clock.0.lock().unwrap() = 3600.0;
+    maintenance.run_due().await;
+    assert_eq!(recorder.knowledge.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]

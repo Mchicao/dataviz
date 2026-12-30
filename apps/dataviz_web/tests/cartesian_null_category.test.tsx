@@ -26,13 +26,16 @@ describe('CartesianVisual — explicit null category', () => {
       <CartesianVisual onDataSelect={onDataSelect} variant="column" visual={columnVisual(['West', null, 'East'], [10, 5, 7])} />,
     );
 
-    const blank = container.querySelector('[aria-label="Seleccionar (En blanco)"]');
-    expect(blank).not.toBeNull();
-    expect(blank?.textContent).toContain('(En blanco)');
-    expect(blank?.textContent).toContain('5');
+    const bars = [...container.querySelectorAll('.dv-bar')];
+    expect(bars).toHaveLength(3);
+    const blankGroup = bars[1].closest('g')!;
+    expect(blankGroup.getAttribute('role')).toBeNull();
+    expect(blankGroup.getAttribute('tabindex')).toBeNull();
+    expect(blankGroup.textContent).toContain('(En blanco)');
+    expect(blankGroup.textContent).toContain('5');
     expect(container.querySelector('[aria-label="Seleccionar 1"]')).toBeNull();
 
-    fireEvent.click(blank!);
+    fireEvent.click(blankGroup);
     expect(onDataSelect).not.toHaveBeenCalled();
 
     fireEvent.click(container.querySelector('[aria-label="Seleccionar West"]')!);
@@ -52,8 +55,10 @@ describe('CartesianVisual — explicit null category', () => {
         },
       }} />,
     );
-    const marks = container.querySelectorAll('[aria-label^="Seleccionar "]');
+    const marks = container.querySelectorAll('circle');
     expect(marks).toHaveLength(2);
+    expect(marks[1].getAttribute('role')).toBeNull();
+    expect(marks[1].getAttribute('tabindex')).toBeNull();
     marks.forEach((mark) => fireEvent.click(mark));
     expect(onDataSelect).toHaveBeenCalledExactlyOnceWith(expect.anything(), 'field:Customer', 'A', 0);
   });
@@ -308,5 +313,19 @@ describe('CartesianVisual — negative baselines and migrated number formats', (
     act(() => resize(900, 300));
     const wideRows = new Set(legendSwatches().map((node) => node.getAttribute('y')));
     expect(wideRows.size).toBeLessThan(narrowRows.size);
+  });
+});
+
+describe('CartesianVisual — keyboard selection', () => {
+  it.each(['line', 'area', 'lollipop', 'scatter'] as const)('selects a %s mark with Enter and Space', (variant) => {
+    const onDataSelect = vi.fn();
+    const { container } = render(
+      <CartesianVisual onDataSelect={onDataSelect} variant={variant} visual={columnVisual(['West', 'East'], [10, 5])} />,
+    );
+    const mark = container.querySelector('[aria-label="Seleccionar West"]')!;
+    fireEvent.keyDown(mark, { key: 'Enter' });
+    fireEvent.keyDown(mark, { key: ' ' });
+    expect(onDataSelect).toHaveBeenCalledTimes(2);
+    expect(onDataSelect).toHaveBeenLastCalledWith(expect.objectContaining({ name: 'sales_by_region' }), 'field:Region', 'West', 0);
   });
 });

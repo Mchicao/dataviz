@@ -1,0 +1,183 @@
+namespace dv.powerbi_compiler
+
+priv const ANALYTICS_CARDS: [str; 8] = [
+    "referenceLine", "xAxisReferenceLine", "y1AxisReferenceLine", "y2AxisReferenceLine", "trend", "ratioLine", "forecast", "error",
+]
+priv const COMPUTED_FORMATS: [str; 5] = ["FillRule", "Conditional", "Measure", "Aggregation", "Column"]
+
+priv struct Formatting {
+    entries: Vec<std.json.Value>
+    is_partial: bool
+    ambiguous_fields: bool = false
+}
+
+priv struct FormatSource {
+    fields: std.BTreeMap<str, std.json.Value>
+    levels: std.BTreeMap<str, Option<Column>>
+    theme: ReportTheme
+}
+
+priv fn is_computed(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                for name in COMPUTED_FORMATS { if keys.get(i) == name { return true } }
+                if is_computed(values.get(i)) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if is_computed(items.get(i)) { return true } }
+            false
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => false,
+    }
+}
+
+priv fn is_analytics_card(card: str) -> bool {
+    for name in ANALYTICS_CARDS { if card == name { return true } }
+    false
+}
+
+priv fn is_ruled(card: str, name: str) -> bool {
+    match card {
+        "values" | "rowHeaders" => name == "backColor" || name == "fontColor" || name == "icon" || name == "webURL",
+        "columnFormatting" => name == "dataBars",
+        "dataPoint" => name == "fill",
+        _ => false,
+    }
+}
+
+priv fn is_off(properties: std.json.Value) -> bool {
+    if properties.len() == 0 { return true }
+    for key in ["show", "enabled"] { if text_at(properties, [key.clone(), "expr", "Literal", "Value"]) == .Some("false") { return true } }
+    false
+}
+
+priv fn one_member(key: str, move value: std.json.Value) -> std.json.Value {
+    let out = members()
+    put(mut out, key, move value)
+    finish(move out)
+}
+
+priv fn level_column(level: std.json.Value, source: FormatSource) -> Option<std.json.Value> {
+    let entity = text_at(level, ["Expression", "Hierarchy", "Expression", "SourceRef", "Entity"])?
+    let hierarchy = text_at(level, ["Expression", "Hierarchy", "Hierarchy"])?
+    let known: Option<Column> = source.levels.get_cloned(level_key([entity, hierarchy, text_at(level, ["Level"])?])) ?? .None
+    let column = known?
+    let out = members()
+    put(mut out, "Expression", one_member("SourceRef", one_member("Entity", text_json(column.entity))))
+    put(mut out, "Property", text_json(column.name))
+    .Some(one_member("Column", finish(move out)))
+}
+
+priv fn format_color(value: std.json.Value, theme: ReportTheme) -> Option<str> {
+    if has(value, "ThemeDataColor") { return resolve_theme_data_color(at(value, ["ThemeDataColor"]), theme) }
+    match text_at(value, ["Literal", "Value"])? {
+        "'minColor'" => theme.colors.get_cloned("minimum"),
+        "'midColor'" => theme.colors.get_cloned("center"),
+        "'maxColor'" => theme.colors.get_cloned("maximum"),
+        _ => .None,
+    }
+}
+
+priv fn portable(value: std.json.Value, source: FormatSource) -> Option<std.json.Value> {
+    match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(portable(items.get(i), source)?) }
+            .Some(list_json(move out))
+        }
+        .Object { keys, values } => {
+            if has(value, "SelectRef") {
+                let field = source.fields.get_cloned(text_at(value, ["SelectRef", "ExpressionName"])?)?
+                return .Some(one_member("SelectRef", one_member("Field", portable(field, source)?)))
+            }
+            if level_column(at(value, ["HierarchyLevel"]), source) is .Some(column) { return .Some(column.clone()) }
+            if format_color(value, source.theme) is .Some(color) { return .Some(one_member("Literal", one_member("Value", text_json("'$color'")))) }
+            let out = members()
+            for i in 0..keys.len() { put(mut out, keys.get(i), portable(values.get(i), source)?) }
+            .Some(finish(move out))
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => .Some(value.clone()),
+    }
+}
+
+priv fn portable_selector(selector: std.json.Value, source: FormatSource) -> Option<std.json.Value> {
+    let out = members()
+    for key in keys_of(selector) {
+        let value = at(selector, [key.clone()])
+        if key == "metadata" {
+            put(mut out, "field", portable(source.fields.get_cloned(value.as_str()?)?, source)?)
+        } else {
+            put(mut out, key, portable(value, source)?)
+        }
+    }
+    .Some(finish(move out))
+}
+
+priv fn format_fields(raw: std.json.Value, mut kept: Formatting) -> std.BTreeMap<str, std.json.Value> {
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    let saved = at(raw, ["pbix_format", "fields"])
+    if saved.is_object() {
+        for name in keys_of(saved) { out.insert(name.clone(), at(saved, [name.clone()])) }
+        return out
+    }
+    let roles = at(raw, ["visual", "query", "queryState"])
+    for role in keys_of(roles) {
+        for item in items_of(at(roles, [role.clone(), "projections"])) {
+            if text_at(item, ["queryRef"]) is .Some(name) && has(item, "field") {
+                if out.contains(name) { kept.ambiguous_fields = true }
+                out.insert(name.clone(), at(item, ["field"]))
+            }
+        }
+    }
+    out
+}
+
+priv fn format_entry(card: str, entry: std.json.Value, source: FormatSource, mut kept: Formatting) {
+    let properties = at(entry, ["properties"])
+    let is_line = is_analytics_card(card)
+    if !properties.is_object() || (is_line && is_off(properties)) { return }
+    let written = members()
+    for name in keys_of(properties) {
+        let value = at(properties, [name.clone()])
+        if !is_line && name != "dataBars" && !is_computed(value) { continue }
+        let is_kept = is_line || is_ruled(card, name)
+        if is_kept && portable(value, source) is .Some(found) {
+            put(mut written, name, found.clone())
+        } else if is_kept || is_computed(at(value, ["solid", "color"])) {
+            kept.is_partial = true
+        }
+    }
+    if written.keys.len() == 0 { return }
+    let out = members()
+    put_text(mut out, "card", card)
+    put(mut out, "properties", finish(move written))
+    let selector = at(entry, ["selector"])
+    if !selector.is_null() {
+        let .Some(found) = portable_selector(selector, source) else {
+            kept.is_partial = true
+            return
+        }
+        put(mut out, "selector", found)
+    }
+    kept.entries.push(finish(move out))
+}
+
+priv fn native_formatting(raw: std.json.Value, levels: std.BTreeMap<str, Option<Column>>, theme: ReportTheme) -> Formatting {
+    let kept = Formatting { entries: [], is_partial: false }
+    let objects = if at(raw, ["pbix_format"]).is_object() { at(raw, ["pbix_format", "objects"]) } else { at(raw, ["visual", "objects"]) }
+    if !objects.is_object() { return kept }
+    let source = FormatSource { fields: format_fields(raw, mut kept), levels: levels.clone(), theme: theme.clone() }
+    let cards = keys_of(objects)
+    cards.sort_by { a, b => a.cmp(b) }
+    for card in cards {
+        for entry in items_of(at(objects, [card.clone()])) { format_entry(card, entry, source, mut kept) }
+    }
+    if !dv.render_plan.fits_native_formatting(list_json(kept.entries.clone())) {
+        kept.entries = []
+        kept.is_partial = true
+    }
+    kept
+}

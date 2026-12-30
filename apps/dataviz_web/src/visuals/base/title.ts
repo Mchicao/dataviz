@@ -61,6 +61,10 @@ export function fieldLabel(ref: string): string {
   return ref.slice(ref.indexOf(':') + 1).replace(/^[^.]{2,}\.(?=\S)/, '');
 }
 
+export function labelOf(spec: { role_labels?: Readonly<Record<string, string>> }, ref: string): string {
+  return spec.role_labels?.[ref] ?? fieldLabel(ref);
+}
+
 function readableType(title: string): string {
   const words = visualTypeName(title).replace(/(?:Visual|Ex)$/, '').replaceAll(/([a-z])([A-Z])/g, (_match, end: string, start: string) => `${end} ${start.toLowerCase()}`);
   return words.charAt(0).toUpperCase() + words.slice(1);
@@ -85,7 +89,7 @@ export function importedVisualTitle(
   const roles = spec.data_roles ?? {};
   if (spec.kind === 'card' || spec.kind === 'kpi') {
     const primary = CARD_VALUE_ROLES.map((role) => roles[role]).find(Boolean) ?? Object.values(roles)[0];
-    return primary ? fieldLabel(primary) : readableType(title);
+    return primary ? labelOf(spec, primary) : readableType(title);
   }
   const refs = [...new Set(Object.entries(roles)
     .filter(([role]) => !/^tooltip(?:_\d+)?$/.test(role))
@@ -93,6 +97,6 @@ export function importedVisualTitle(
   const measures = refs.filter((ref) => ref.startsWith('measure:'));
   const fields = refs.filter((ref) => ref.startsWith('field:'));
   return [...measures.slice(0, 2), ...fields.slice(0, measures.length ? 1 : 2)]
-    .map(fieldLabel)
+    .map((ref) => labelOf(spec, ref))
     .join(' · ') || readableType(title);
 }

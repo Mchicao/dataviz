@@ -421,6 +421,44 @@ fn reject_calculated_cycles(fields: &[FieldOut], tables: &Tables, work: &mut Wor
     Ok(())
 }
 
+fn opaque_measure_reason(raw: &str) -> &'static str {
+    match raw {
+        r#"ERROR("pbix_invalid_measure:measure_state_semantic_error")"# => {
+            "the source model reports a semantic error"
+        }
+        r#"ERROR("pbix_invalid_measure:measure_invalid_expression")"# => {
+            "the source measure has no usable expression"
+        }
+        r#"ERROR("pbix_invalid_measure:measure_calculation_group")"# => {
+            "the measure depends on an unsupported calculation group"
+        }
+        r#"ERROR("pbix_invalid_measure:measure_state_dependency_error")"# => {
+            "the measure depends on an invalid source measure"
+        }
+        _ if raw.starts_with(r#"ERROR("pbix_invalid_measure:"#) => {
+            "the source model reports an invalid measure"
+        }
+        _ => "its DAX formula could not be converted, so visuals that use it show no data",
+    }
+}
+
+#[test]
+fn pbix_measure_placeholders_keep_their_reason() {
+    for (code, reason) in [
+        ("state_semantic_error", "semantic error"),
+        ("invalid_expression", "no usable expression"),
+        ("calculation_group", "calculation group"),
+        ("state_dependency_error", "invalid source measure"),
+        ("state_syntax_error", "invalid measure"),
+    ] {
+        assert!(
+            opaque_measure_reason(&format!(r#"ERROR("pbix_invalid_measure:measure_{code}")"#))
+                .contains(reason)
+        );
+    }
+    assert!(opaque_measure_reason(r#"ERROR("other")"#).contains("its DAX formula"));
+}
+
 fn build_metric(
     node: &AstNode,
     expressions: &HashMap<usize, Option<Expr>>,
@@ -446,8 +484,9 @@ fn build_metric(
         lowered.clone()
     } else {
         notes.push(format!(
-            "measure {}: DAX not representable in neutral grammar; preserved as opaque DAX",
-            tables.repr(&node.name)
+            "measure {}: {}",
+            tables.repr(&node.name),
+            opaque_measure_reason(&raw)
         ));
         Expr {
             kind: "opaque".to_owned(),
@@ -708,7 +747,7 @@ pub fn compile(req: &Request, work: &mut Work) -> Res<(Value, Vec<String>)> {
                                 return Err(err);
                             }
                             notes.push(format!(
-                                "calculated column {}.{}: DAX is preserved as opaque; dependent queries are unavailable",
+                                "calculated column {}.{}: its DAX formula could not be converted, so visuals that use it show no data",
                                 node.name, child.name
                             ));
                             expression = Some(Expr {
@@ -1049,9 +1088,8 @@ pub fn compile(req: &Request, work: &mut Work) -> Res<(Value, Vec<String>)> {
         };
         if !kind_token.is_empty() && kind_token != "parameter" {
             notes.push(format!(
-                "expression {}: kind={} not a parameter; skipped",
-                req.tables.repr(&node.name),
-                req.tables.repr(&kind_token)
+                "expression {}: it is not a parameter, so it is not imported",
+                req.tables.repr(&node.name)
             ));
             continue;
         }

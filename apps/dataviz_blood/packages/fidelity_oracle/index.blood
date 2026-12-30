@@ -11,19 +11,26 @@ priv struct Page {
     data: std.json.Value
 }
 
+priv struct Projection {
+    role: str
+    entity: str
+    property: str
+}
+
 priv struct PbirVisual {
     page_name: str
     name: Option<str>
     kind: str
     fields: Vec<str>
+    projections: Vec<Projection>
     title: str
     position: std.json.Value
 }
 
 priv struct Index {
+    field_owners: std.BTreeMap<str, str>
     tables: Vec<Table>
-    measures: std.BTreeMap<str, ()>
-    measure_file: str
+    measures: std.BTreeMap<str, str>
     links: Vec<Link>
     model_file: str
     relationship_file: str
@@ -108,30 +115,35 @@ priv fn extend_labels(mut groups: Vec<NamedLabels>, page_name: str, labels: Vec<
     }
 }
 
-priv fn projected_field(projection: std.json.Value) -> Option<str> {
-    let .Some(owner) = projection.get_view("field") else { return .None }
-    for key in ["Measure", "Column"] {
-        let .Some(expression) = owner.get_view(key) else { continue }
-        if !py_truthy(expression) { continue }
-        let .Some(property) = expression.get_view("Property") else { return .None }
-        return if py_truthy(property) { .Some(py_text(property)) } else { .None }
-    }
-    .None
+priv fn projection_reference(field: std.json.Value) -> std.json.Value {
+    if at_path(field, ["Aggregation", "Expression"]) is .Some(inner) { return projection_reference(inner) }
+    if field.get_view("Expression") is .Some(inner) { return projection_reference(inner) }
+    if field.get_view("Measure") is .Some(measure) { return measure.to_owned() }
+    at_path(field, ["Column"]) ?? std.json.Value.Null
 }
 
-priv fn pbir_fields(data: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = []
+priv fn projection_text(value: std.json.Value, path: Vec<str>) -> str {
+    let .Some(found) = at_path(value, path) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn pbir_projections(data: std.json.Value) -> Vec<Projection> {
+    let out: Vec<Projection> = []
     let .Some(state) = at_path(data, ["visual", "query", "queryState"]) else { return out }
-    let .Object { values, .. } = state else { return out }
+    let .Object { keys, values } = state else { return out }
     for i in 0..values.len() {
         let .Some(projections) = values.get(i).get_view("projections") else { continue }
         if !projections.is_array() { continue }
         for j in 0..projections.len() {
             let .Some(projection) = projections.at_view(j) else { continue }
-            if projected_field(projection) is .Some(name) { out.push(name.clone()) }
+            let reference = projection_reference(at_path(projection, ["field"]) ?? std.json.Value.Null)
+            out.push(Projection {
+                role: keys.get(i).clone(),
+                entity: projection_text(reference, ["Expression", "SourceRef", "Entity"]),
+                property: projection_text(reference, ["Property"]),
+            })
         }
     }
-    out.sort()
     out
 }
 
@@ -149,11 +161,15 @@ priv fn pbir_title(data: std.json.Value) -> str {
 
 priv fn pbir_visual(page_name: str, data: std.json.Value) -> PbirVisual {
     let name = at_path(data, ["name"])
+    let projections = pbir_projections(data)
+    let fields = [p.property.clone() for p in projections]
+    fields.sort()
     PbirVisual {
         page_name: page_name.clone(),
         name: if name is .Some(value) { .Some(py_text(value)) } else { .None },
         kind: text_or_empty(at_path(data, ["visual", "visualType"])),
-        fields: pbir_fields(data),
+        fields,
+        projections,
         title: pbir_title(data),
         position: at_path(data, ["position"]) ?? std.json.Value.Null,
     }
@@ -191,10 +207,11 @@ priv fn add_tmdl(mut index: Index, path: str, content: str, patterns: Patterns) 
         for link in parse_links(content) { index.links.push(link.clone()) }
     } else if path.contains("/tables/") || path.ends_with(".tmdl") {
         let .Some(table) = parse_table(path, content, patterns) else { return }
+        for name in parse_measures(content, patterns) {
+            if !index.field_owners.contains(name) { index.field_owners.insert(name.clone(), table.name.clone()) }
+            if !index.measures.contains(name) { index.measures.insert(name.clone(), path.clone()) }
+        }
         index.tables.push(table)
-        let measures = parse_measures(content, patterns)
-        if !measures.is_empty() { index.measure_file = path.clone() }
-        for name in measures { index.measures.insert(name.clone(), ()) }
     }
 }
 
@@ -210,12 +227,25 @@ priv fn add_artifact(mut index: Index, path: str, content: str) fails { dv.fidel
     }
 }
 
-priv fn build_index(project: std.json.Value) -> Index fails { dv.fidelity_corpus.Failure } {
+priv fn build_index(project: std.json.Value, model: std.json.Value) -> Index fails { dv.fidelity_corpus.Failure } {
     let patterns = compile_patterns()?
+    let field_owners = std.BTreeMap.new<str, str>()
+    for entity in listed(model, "entities")? {
+        let owner = text(entity, "name")?
+        for field in listed(entity, "fields")? {
+            let name = text(field, "name")?
+            let known = field_owners.get_cloned(name) ?? owner.clone()
+            field_owners.insert(name, if known == owner { owner.clone() } else { "" })
+        }
+    }
+    for metric in listed(model, "metrics")? {
+        let owner = projection_text(metric, ["entity"])
+        if !owner.is_empty() { field_owners.insert(text(metric, "name")?, owner) }
+    }
     let index = Index {
+        field_owners,
         tables: [],
-        measures: std.BTreeMap.new<str, ()>(),
-        measure_file: "",
+        measures: std.BTreeMap.new<str, str>(),
         links: [],
         model_file: "",
         relationship_file: "",

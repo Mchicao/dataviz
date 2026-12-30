@@ -30,108 +30,38 @@ test "directed paths and parallel edges" {
     assert text(bad, "status")? == "error"
 }
 
+priv fn many_to_many(base: u64, direction: str, policies: str) -> std.json.Value fails { std.json.Bad } {
+    let link = edge(0, 1, direction).replace("many_to_one", "many_to_many")
+    call("""
+    {"protocol":1,"op":"plan_lookups","count":2,"base":$base,"edges":[$link],"references":[${1 - base}],"policies":[$policies]}
+    """)?
+}
+
+test "single many-to-many edges filter one way unless a policy needs them" {
+    let cases = [
+        (0u64, "single", "", true), (1u64, "single", "", false), (1u64, "both", "", true),
+        (0u64, "single", "1", true), (1u64, "single", "0", true),
+    ]
+    for (base, direction, policies, reached) in cases {
+        let nodes = many_to_many(base, direction, policies)?.get("nodes")?
+        assert nodes.len() == (if reached { 1 } else { 0 })
+        if !reached { continue }
+        let node = nodes.at(0)?
+        assert node.get("semijoin")?.as_bool() is .Some(true) && node.get("required")?.as_bool() is .Some(true)
+        assert node.get("secured_path")?.as_bool() == .Some(!policies.is_empty())
+    }
+}
+
 test "unique lookups win over detours and unused ambiguous paths are ignored" {
     let edges = std.text.join([edge(0,1,"both"),edge(3,1,"both"),edge(3,2,"single"),edge(1,2,"single")], ",")
     let result = planned(edges, "2", "")?
     assert result.get("ambiguous")?.as_bool() is .Some(false)
     let child = result.get("nodes")?.at(1)?
     assert number(child, "child")? == 2 && number(child, "edge")? == 3
-    assert !flag(child, "semijoin", true)?
+    assert child.get("semijoin")?.as_bool() is .Some(false)
     assert planned(edges, "", "2")?.get("ambiguous")?.as_bool() is .Some(true)
     let diamond = std.text.join([edge(0,1,"single"),edge(0,2,"single"),edge(1,3,"single"),edge(2,3,"single")], ",")
     assert planned(diamond, "1,2", "")?.get("ambiguous")?.as_bool() is .Some(false)
     assert planned(diamond, "3", "")?.get("ambiguous")?.as_bool() is .Some(true)
     assert planned(diamond, "3", "1")?.get("ambiguous")?.as_bool() is .Some(true)
-}
-
-priv fn cell(kind: str, value: str) -> str { "{\"type\":\"$kind\",\"value\":\"$value\"}" }
-priv fn int(n: u64) -> str { cell("int", "$n") }
-priv fn label(s: str) -> str { cell("string", s) }
-priv fn table(width: u64, rows: str) -> str { "{\"width\":$width,\"rows\":[$rows]}" }
-priv fn projection(t: u64, c: u64, i: u64) -> str { "{\"table\":$t,\"column\":$c,\"alias\":\"__lookup_$i\"}" }
-priv fn lookup(tables: str, joins: str, columns: str) -> std.json.Value fails { std.json.Bad } {
-    call("""
-    {"protocol":1,"op":"materialize_lookups","tables":[$tables],"joins":[$joins],"projections":[$columns]}
-    """)?
-}
-
-priv const SEMI: str = r#"{"table":1,"from":[0],"to":[0],"one_to_one":false,"secured":true,"semijoin":true,"child_unique":false}"#
-priv const LOOKUP: str = r#"{"table":1,"from":[0],"to":[0],"one_to_one":false,"secured":true}"#
-priv const BLANK: str = r#"{"type":"null"}"#
-
-test "many to many semijoin avoids fanout and drops unmatched rows" {
-    let facts = table(2, "[${int(1)},${int(10)}],[${int(1)},${int(20)}],[${int(2)},${int(30)}],[$BLANK,${int(40)}]")
-    let child = table(1, "[${int(1)}],[${int(1)}],[$BLANK]")
-    let reply = lookup("$facts,$child", SEMI, projection(0, 1, 0))?
-    assert text(reply, "status")? == "ok"
-    assert reply.get("rows")?.encode() == r#"[{"fact":0,"sources":[0,null],"values":[{"type":"int","value":"10"}]},{"fact":1,"sources":[1,null],"values":[{"type":"int","value":"20"}]}]"#
-}
-
-test "one to many semijoin enforces parent uniqueness" {
-    let north = label("North")
-    let south = label("South")
-    let parent = table(2, "[${int(1)},$north],[${int(2)},$south]")
-    let child = table(1, "[${int(1)}],[${int(1)}]")
-    let join = SEMI.replace("one_to_one\":false", "one_to_one\":true")
-    let reply = lookup("$parent,$child", join, projection(0, 1, 0))?
-    assert reply.get("rows")?.encode() == r#"[{"fact":0,"sources":[0,null],"values":[{"type":"string","value":"North"}]}]"#
-    let dup = parent.replace(int(2), int(1))
-    assert text(lookup("$dup,$child", join, projection(0, 1, 0))?, "status")? == "error"
-}
-
-test "multi hop lookup with semijoin propagates bottom up" {
-    let facts = table(2, "[${int(1)},${int(10)}],[${int(2)},${int(20)}],[${int(99)},${int(30)}]")
-    let parent = table(2, "[${int(1)},${label("North")}],[${int(2)},${label("South")}]")
-    let child = table(1, "[${int(1)}],[${int(1)}]")
-    let join = SEMI.replace("\"table\":1", "\"table\":2,\"parent\":1")
-    let cols = "${projection(1,1,0)},${projection(0,1,1)}"
-    let reply = lookup("$facts,$parent,$child", "$LOOKUP,$join", cols)?
-    assert reply.get("rows")?.encode() == r#"[{"fact":0,"sources":[0,0,null],"values":[{"type":"string","value":"North"},{"type":"int","value":"10"}]}]"#
-}
-
-test "rejects semijoin projection and invalid join flags" {
-    let t = table(1, "[${int(1)}]")
-    let input = "$t,$t"
-    assert text(lookup(input, SEMI, projection(1,0,0))?, "status")? == "error"
-    let unsecured = SEMI.replace("\"secured\":true", "\"secured\":false")
-    assert text(lookup(input, unsecured, projection(0,0,0))?, "status")? == "error"
-    assert text(lookup(input, unsecured.replace("true", "false"), projection(0,0,0))?, "status")? == "error"
-}
-
-priv fn dates(facts: str, calendar: str, part: bool, secured: bool) -> std.json.Value fails { std.json.Bad } {
-    let join = LOOKUP.replace("\"secured\":true", "\"secured\":$secured,\"date_part\":$part")
-    lookup("${table(2, facts)},${table(2, calendar)}", join, "${projection(1,1,0)},${projection(0,1,1)}")?
-}
-
-priv fn sources(result: std.json.Value) -> str fails { NotFound } {
-    let rows = result.get("rows")?
-    let out: Vec<str> = []
-    for i in 0..rows.len() { out.push(rows.at(i)?.get("sources")?.encode()) }
-    std.text.join(out, ",")
-}
-
-test "calendar day join handles nulls duplicates and secured unmatched dates" {
-    let facts = std.text.join([
-        "[${label("2024-02-28T12:00:00")},${int(2)}]",
-        "[${cell("datetime","2024-02-29T23:59:59.999999")},${int(3)}]",
-        "[${label("2024-03-01T12:00:00")},${int(5)}]",
-        "[${label("2024-03-02T00:00:00")},${int(7)}]",
-        "[$BLANK,${int(11)}]",
-        "[${label("2024-03-03T00:00:00")},${int(13)}]"], ",")
-    let feb = "[${label("2024-02-28T00:00:00")},${label("Feb")}],[${cell("date","2024-02-29")},${label("Feb")}]"
-    let cal = "$feb,[${label("2024-03-01T00:00:00")},${label("Mar")}],[${label("2024-03-02T00:00:00")},${label("Mar")}]"
-    let result = dates(facts, cal, true, false)?
-    assert sources(result)? == "[0,0],[1,1],[2,2],[3,3],[4,null],[5,null]"
-    assert result.get("rows")?.at(2)?.get("values")?.encode() == "[${label("Mar")},${int(5)}]"
-    assert sources(dates(facts, cal, false, false)?)? == "[0,null],[1,null],[2,null],[3,3],[4,null],[5,null]"
-    assert sources(dates(facts, feb, true, true)?)? == "[0,0],[1,1]"
-    let duplicate = "$cal,[${label("2024-03-01T08:00:00")},${label("Dup")}]"
-    assert text(dates(facts, duplicate, true, false)?, "status")? == "error"
-    assert text(dates(facts, duplicate, false, false)?, "status")? == "ok"
-    assert text(dates(facts, "$cal,[$BLANK,${label("Blank")}]", true, false)?, "status")? == "error"
-    let invalid: Vec<str> = [label("2023-02-29T00:00:00"), label("2024-03-01T00:00:00+00:00"), label("2024-03-01 00:00:00"),
-        cell("datetime", "2024-03-01T00:00:00+00:00"), int(20240301)]
-    for bad in invalid {
-        assert text(dates("$facts,[$bad,${int(1)}]", cal, true, false)?, "status")? == "error"
-    }
 }

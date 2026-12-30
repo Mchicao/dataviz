@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use crate::ir_compiler::{items, text};
 use crate::source_ast::SourceAst;
 
+const MAX_TITLE: usize = 120;
 const TITLED_KINDS: [&str; 3] = ["field", "calculation", "parameter"];
 
 #[derive(Default)]
@@ -29,6 +31,24 @@ impl FieldTitles {
                     .titles
                     .entry(bare(&node.name).to_owned())
                     .or_insert_with(|| title.to_owned());
+            }
+        }
+        found
+    }
+
+    pub(crate) fn described(semantic_model: &Value) -> Self {
+        let mut found = Self::default();
+        let entities = items(semantic_model, "entities");
+        found.datasources = entities
+            .iter()
+            .map(|entity| format!("{}.", text(entity, "name")))
+            .collect();
+        let fields = entities.iter().flat_map(|entity| items(entity, "fields"));
+        for field in fields.chain(items(semantic_model, "metrics")) {
+            let (name, title) = (text(field, "name"), text(field, "description").trim());
+            if name.starts_with("Calculation_") && (1..=MAX_TITLE).contains(&title.chars().count())
+            {
+                found.titles.insert(name.to_owned(), title.to_owned());
             }
         }
         found

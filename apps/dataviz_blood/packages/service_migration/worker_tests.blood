@@ -113,12 +113,14 @@ priv struct StoreScript {
     persisted: Option<std.json.Value> = .None
     cancel_at_checkpoint: u64 = 0
     lose_lease_on_complete: bool = false
+    lose_lease_on_failure: bool = false
+    expired_failures: i64 = 0
 }
 
 priv layer DurableJobStore.Scripted(script: StoreScript): DurableJobStore needs { Journal } {
     fn recover_expired_jobs(tenant_id: str) -> dv.store_platform.Recovered fails { dv.service_core.ServiceError } {
         Journal.note("events", "recover:$tenant_id")
-        dv.store_platform.Recovered { requeued: 0, failed: 0 }
+        dv.store_platform.Recovered { requeued: 0, failed: script.expired_failures }
     }
     fn claim_job(tenant_id: str, lease_seconds: u32) -> Option<dv.store_platform.Claim> fails { dv.service_core.ServiceError } {
         Journal.note("events", "claim:$tenant_id:$lease_seconds")
@@ -159,7 +161,7 @@ priv layer DurableJobStore.Scripted(script: StoreScript): DurableJobStore needs 
         let _ = tenant_id.len() + job_id.len() + lease_token.len()
         Journal.note("events", "fail:${failure.code}:${failure.retryable}")
         Journal.note("failures", failure.message)
-        Journal.held()
+        !script.lose_lease_on_failure && Journal.held()
     }
 }
 
@@ -179,7 +181,7 @@ priv layer JobHandler.Scripted(checkpoints: u64, outcome: HandlerOutcome): JobHa
         match outcome {
             .Succeeds => JobCompletion.Result { value: single("ok", json_flag(true)) },
             .Breaks => fail dv.service_core.ServiceError.internal("secret detail"),
-            .Rejects => fail invalid_migration_input("Wrong file."),
+            .Rejects => fail migration_input_error("FORMAT", "Wrong file."),
         }
     }
 }
@@ -282,8 +284,29 @@ test "sanitized failures are not retried" {
         Journal.enqueue("job-1", "tenant-a", "compile")
         assert run_outcome("tenant-a") == "job-1"
         let events = Journal.notes("events")
-        assert events[events.len() - 1] == "fail:INVALID_MIGRATION_INPUT:false"
+        assert events[events.len() - 1] == "fail:MIGRATION_INPUT_FORMAT:false"
         assert Journal.notes("failures") == ["Wrong file."]
+    }
+}
+
+test "a rejected failure write reports lease loss" {
+    for outcome in [HandlerOutcome.Breaks, HandlerOutcome.Rejects] {
+        let script = StoreScript { lose_lease_on_failure: true }
+        provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, WorkerShutdown.Scripted, DurableJobStore.Scripted(script), CheckpointWriter.Leased, JobHandler.Scripted(0, outcome), ClaimRunner.InProcess } {
+            Journal.enqueue("job-1", "tenant-a", "compile")
+            assert run_outcome("tenant-a") == "lease lost"
+            assert Journal.notes("failures").len() == 1
+        }
+    }
+}
+
+test "expired final attempts are reported even with no claim" {
+    let script = StoreScript { expired_failures: 2 }
+    provide { std.sys.Host, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, WorkerShutdown.Scripted, DurableJobStore.Scripted(script), CheckpointWriter.Leased, JobHandler.Scripted(0, .Succeeds), ClaimRunner.InProcess } {
+        provide { std.sys.Stdio.Capture } {
+            provide { PlanLog.Recorded } { assert run_outcome("tenant-a") == "nothing" }
+            assert std.sys.Stdio.Capture.stderr_text()?.trim() == "error job_retry_budget_exhausted"
+        }
     }
 }
 
@@ -471,6 +494,14 @@ priv layer ExpiredDocuments.Recorded: ExpiredDocuments needs { Journal } {
     }
 }
 
+priv layer PublishedKnowledge.Recorded: PublishedKnowledge needs { Journal } {
+    fn project_missing_knowledge(tenant_id: str) -> u64 fails { dv.service_core.ServiceError } {
+        Journal.note("knowledge", tenant_id)
+        if tenant_id == "tenant-a" { fail dv.service_core.ServiceError.internal("unreachable") }
+        1
+    }
+}
+
 priv layer RefreshScheduler.Failing: RefreshScheduler needs { Journal } {
     fn enqueue_due(tenant_id: str) fails { dv.service_core.ServiceError } {
         Journal.note("refreshes", tenant_id)
@@ -503,7 +534,7 @@ priv fn check_due_passes() needs { BeforePoll, Journal } fails { dv.service_core
 
 priv fn run_maintenance(maintenance: MaintenancePass) needs { Journal, std.Log, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
     provide {
-        WorkerClock.Scripted(false), MaintenanceStore.Recorded, ExpiredDocuments.Recorded, ExpiredAnalyses.Absent, RefreshScheduler.Failing,
+        WorkerClock.Scripted(false), MaintenanceStore.Recorded, ExpiredDocuments.Recorded, PublishedKnowledge.Recorded, ExpiredAnalyses.Absent, RefreshScheduler.Failing,
         TabularRefreshPoller.Absent, BeforePoll.Tick(maintenance)
     } {
         check_due_passes()?
@@ -525,6 +556,25 @@ test "maintenance runs only the configured passes when they are due" {
     }
 }
 
+test "missing knowledge is projected without any configured pass" {
+    let maintenance = MaintenancePass.new(["tenant-a", "tenant-b"], MaintenanceIntervals { jobs_seconds: .None })?
+    provide { std.sys.Host, Journal.Memory, std.Log.Null } {
+        provide {
+            WorkerClock.Scripted(false), MaintenanceStore.Recorded, ExpiredDocuments.Recorded, PublishedKnowledge.Recorded, ExpiredAnalyses.Absent, RefreshScheduler.Failing,
+            TabularRefreshPoller.Absent, BeforePoll.Tick(maintenance)
+        } {
+            BeforePoll.before_poll("tenant-a")?
+            assert Journal.notes("knowledge") == ["tenant-a", "tenant-b"]
+            let _ = Journal.advance(3599.0)
+            BeforePoll.before_poll("tenant-a")?
+            assert Journal.notes("knowledge").len() == 2
+            let _ = Journal.advance(1.0)
+            BeforePoll.before_poll("tenant-b")?
+            assert Journal.notes("knowledge").len() == 4
+        }
+    }
+}
+
 test "api usage is purged after seven days unless the environment overrides it" {
     let cases: Vec<(str, f64, str)> = [
         ("DATAVIZ_WORKER_IDLE_SECONDS", 604800.0, "api_usage:tenant-a:604800000000000"),
@@ -535,7 +585,7 @@ test "api usage is purged after seven days unless the environment overrides it" 
             let settings = given(with_tenants(name, "60"))?
             let maintenance = MaintenancePass.new(settings.tenants, settings.maintenance)?
             provide {
-                WorkerClock.Scripted(false), MaintenanceStore.Recorded, ExpiredDocuments.Recorded, ExpiredAnalyses.Absent, RefreshScheduler.Failing,
+                WorkerClock.Scripted(false), MaintenanceStore.Recorded, ExpiredDocuments.Recorded, PublishedKnowledge.Recorded, ExpiredAnalyses.Absent, RefreshScheduler.Failing,
                 TabularRefreshPoller.Absent, BeforePoll.Tick(maintenance)
             } {
                 BeforePoll.before_poll("tenant-a")?
@@ -560,7 +610,7 @@ test "gc maintenance runs abandoned upload and staging cleanup per tenant" {
     let maintenance = MaintenancePass.new(["tenant-a", "tenant-b"], MaintenanceIntervals { gc_seconds: .Some(30.0) })?
     provide { std.sys.Host, Journal.Memory, std.Log.Null } {
         provide {
-            WorkerClock.Scripted(false), MaintenanceStore.Recorded, ExpiredDocuments.Recorded, ExpiredAnalyses.Absent, RefreshScheduler.Failing,
+            WorkerClock.Scripted(false), MaintenanceStore.Recorded, ExpiredDocuments.Recorded, PublishedKnowledge.Recorded, ExpiredAnalyses.Absent, RefreshScheduler.Failing,
             TabularRefreshPoller.Absent, BeforePoll.Tick(maintenance)
         } {
             BeforePoll.before_poll("tenant-a")?

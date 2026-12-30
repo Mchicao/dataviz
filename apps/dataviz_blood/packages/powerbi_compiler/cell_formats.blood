@@ -1,0 +1,130 @@
+namespace dv.powerbi_compiler
+
+priv fn cell_only(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !object_of_size(value, 1) || !has(value, key) { return .None }
+    .Some(at(value, [key.clone()]))
+}
+
+priv fn cell_reference(field: std.json.Value, index: Index, roles: Vec<RoleRef>) -> Option<str> {
+    let aggregate: Option<str> = .None
+    let body = if has(field, "Aggregation") {
+        let agg = cell_only(field, "Aggregation")?
+        if !object_of_size(agg, 2) { return .None }
+        aggregate = .Some(aggregate_name(at(agg, ["Function"]))?)
+        cell_only(at(agg, ["Expression"]), "Column")?
+    } else {
+        cell_only(field, "Measure")?
+    }
+    let name = text_at(body, ["Property"])?
+    let source = cell_only(at(body, ["Expression"]), "SourceRef")?
+    let entity = cell_only(source, "Entity")?.as_str()?
+    if !object_of_size(body, 2) || entity.is_empty() || name.is_empty() { return .None }
+    let key = if aggregate.is_some() {
+        let token = field_token(index.tokens, entity, name, true)?
+        "field:$token"
+    } else {
+        if index.measures.get_cloned(name)? != entity { return .None }
+        "measure:$name"
+    }
+    if key.contains("\r") || key.contains("\n") { return .None }
+    let found = false
+    for entry in roles {
+        if entry.reference != key { continue }
+        if found || entry.aggregate != aggregate || (entry.role != "value" && !entry.role.starts_with("value_")) { return .None }
+        found = true
+    }
+    if found { .Some(key) } else { .None }
+}
+
+priv fn cell_color(expr: std.json.Value) -> Option<str> {
+    let token = cell_only(cell_only(expr, "Literal")?, "Value")?.as_str()?
+    if token.len() != 9 || !token.starts_with("'#") || !token.ends_with("'") { return .None }
+    for i in 2..8 { if !bg_hex_digit(token.byte(i)) { return .None } }
+    .Some(token[1..8].clone())
+}
+
+priv fn cell_solid(value: std.json.Value) -> Option<std.json.Value> {
+    cell_only(cell_only(cell_only(value, "solid")?, "color")?, "expr")
+}
+
+priv fn cell_bars(value: std.json.Value) -> Option<std.json.Value> {
+    let out = members()
+    put_text(mut out, "positive", cell_color(cell_solid(at(value, ["positiveColor"]))?)?)
+    for key in keys_of(value) {
+        let option = at(value, [key.clone()])
+        if key == "positiveColor" { continue }
+        if key == "negativeColor" {
+            put_text(mut out, "negative", cell_color(cell_solid(option)?)?)
+        } else if key == "reverseDirection" && equal(option, pbir_bool_literal(true)) {
+            put(mut out, "reverse", bool_json(true))
+        } else if (key == "reverseDirection" || key == "hideText") && equal(option, pbir_bool_literal(false)) {
+            continue
+        } else if key == "totalMatchingOption" && equal(option, pbir_integer_literal(1)) {
+            continue
+        } else if key == "axisColor" && (cell_color(cell_solid(option)?).is_some() || equal(option, pbir_solid_color("foreground"))) {
+            continue
+        } else {
+            return .None
+        }
+    }
+    .Some(finish(move out))
+}
+
+priv fn cell_scale(value: std.json.Value, field: std.json.Value) -> Option<std.json.Value> {
+    let rule = cell_only(cell_solid(value)?, "FillRule")?
+    let input = at(rule, ["Input"])
+    if !object_of_size(rule, 2) { return .None }
+    if !equal(input, field) {
+        let selected = cell_only(cell_only(input, "SelectRef")?, "Field")?
+        if !equal(selected, field) { return .None }
+    }
+    let gradient = cell_only(at(rule, ["FillRule"]), "linearGradient2")?
+    let out = members()
+    for key in ["min", "max"] {
+        let expr = cell_only(at(gradient, [key.clone()]), "color")?
+        put_text(mut out, key, cell_color(expr)?)
+    }
+    if gradient.len() == 3 {
+        let strategy = one_member("strategy", at(pbir_text_literal("asZero"), ["expr"]))
+        if !equal(at(gradient, ["nullColoringStrategy"]), strategy) { return .None }
+        put(mut out, "null_as_zero", bool_json(true))
+    } else if gradient.len() != 2 { return .None }
+    .Some(finish(move out))
+}
+
+priv fn cell_formats(entries: Vec<std.json.Value>, index: Index, roles: Vec<RoleRef>) -> std.json.Value {
+    let bars = std.BTreeMap.new<str, std.json.Value>()
+    let scales = std.BTreeMap.new<str, std.json.Value>()
+    let seen = std.BTreeMap.new<str, ()>()
+    let totals = list_json([one_member("dataViewWildcard", one_member("matchingOption", count_json(2)))])
+    let detail = list_json([one_member("dataViewWildcard", one_member("matchingOption", count_json(1)))])
+    for entry in entries {
+        let card = text_at(entry, ["card"]) ?? ""
+        let properties = at(entry, ["properties"])
+        if card != "columnFormatting" && (card != "values" || !has(properties, "backColor")) { continue }
+        let selector = at(entry, ["selector"])
+        if equal(at(selector, ["data"]), totals) { continue }
+        let field = at(selector, ["field"])
+        let .Some(key) = cell_reference(field, index, roles) else { continue }
+        let identity = "$card:$key"
+        if seen.contains(identity) {
+            if card == "columnFormatting" { let _ = bars.remove(key) } else { let _ = scales.remove(key) }
+            continue
+        }
+        seen.insert(identity, ())
+        if selector.len() != 1 && (selector.len() != 2 || !equal(at(selector, ["data"]), detail)) { continue }
+        if card == "columnFormatting" {
+            if cell_bars(at(properties, ["dataBars"])) is .Some(value) { bars.insert(key.clone(), value.clone()) }
+        } else if cell_scale(at(properties, ["backColor"]), field) is .Some(value) {
+            scales.insert(key.clone(), value.clone())
+        }
+    }
+    let cells = members()
+    for entry in roles {
+        let cell = members()
+        if bars.get_cloned(entry.reference) is .Some(value) { put(mut cell, "bars", value.clone()) }
+        if scales.get_cloned(entry.reference) is .Some(value) { put(mut cell, "scale", value.clone()) }
+        if cell.keys.len() > 0 { put(mut cells, entry.reference, finish(move cell)) }
+    }
+    finish(move cells)
+}

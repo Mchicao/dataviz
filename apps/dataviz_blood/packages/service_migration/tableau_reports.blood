@@ -101,14 +101,17 @@ priv fn report_omitted_columns(datasets: std.BTreeMap<str, MaterializedDataset>,
     }
     if found.is_empty() { return results.clone() }
     let names = found.keys_cloned()
-    with_diagnostics(results, [not_migrated("Not migrated from Tableau: binary, spatial or ambiguous columns (${listed_names(names)}${and_more(names)}).")])
+    with_diagnostics(results, [not_migrated("Not migrated from Tableau: columns with images, map shapes or repeated names (${listed_names(names)}${and_more(names)}).")])
 }
 
 priv fn report_unmigrated(capability_report: std.json.Value, titles: FieldTitles, results: std.json.Value) -> std.json.Value {
     let names_by_reason = std.BTreeMap.new<str, Vec<str>>()
+    let codes = std.BTreeMap.new<str, str>()
     for capability in items_of(capability_report, "capabilities") {
         if text_of(capability, "status") == "supported" || text_of(capability, "kind") == "source_security_policy" { continue }
-        let reason = text_of(capability, "reason")
+        let code = unmigrated_code(text_of(capability, "kind"))
+        let reason = "${text_of(capability, "reason")}\n$code"
+        codes.insert(reason.clone(), code)
         let names = names_by_reason.get_cloned(reason) ?? []
         let name = reference_title(titles, text_of(capability, "name"))
         if !names.contains(name) { names.push(name) }
@@ -116,9 +119,34 @@ priv fn report_unmigrated(capability_report: std.json.Value, titles: FieldTitles
     }
     let warnings: Vec<std.json.Value> = []
     for (reason, names) in names_by_reason.entries_cloned() {
-        warnings.push(not_migrated("Not migrated from Tableau: $reason (${listed_names(names)}${and_more(names)})."))
+        let code = codes.get_cloned(reason) ?? FEATURE_NOT_MIGRATED.clone()
+        let shown = reason[0..reason.len() - code.len() - 1].clone()
+        warnings.push(warning(code, "Not migrated from Tableau: $shown (${listed_names(names)}${and_more(names)})."))
     }
     with_diagnostics(results, warnings)
+}
+
+priv fn report_unformatted(document: SourceAst, semantic_model: std.json.Value, titles: FieldTitles, results: std.json.Value) -> std.json.Value {
+    let unformatted = std.BTreeSet.new<str>()
+    for metric in items_of(semantic_model, "metrics") {
+        if text_of(metric, "format_string").is_empty() { let _ = unformatted.insert("${text_of(metric, "entity")}\n${text_of(metric, "name")}") }
+    }
+    let found = std.BTreeSet.new<str>()
+    for source in document.root.children {
+        if source.kind != "datasource" { continue }
+        let entity = bare_name(source.name)
+        for field in source.children {
+            let aggregation = dv.pycompat.casefold(dv.pycompat.strip(text_of(field.attributes, "aggregation")))
+            if text_of(field.attributes, "default-format").is_empty() || aggregation.starts_with("count") { continue }
+            let name = bare_name(field.name)
+            if unformatted.contains("${entity}\n${name}") || unformatted.contains("${entity}\n${entity}.${name}") {
+                let _ = found.insert(field_title(titles, name))
+            }
+        }
+    }
+    let names = found.to_vec_cloned()
+    if names.is_empty() { return results.clone() }
+    with_diagnostics(results, [not_migrated("Not migrated from Tableau: the default format of ${names.len()} measures (${listed_names(names)}${and_more(names)}).")])
 }
 
 priv fn report_unrecognized(document: SourceAst, results: std.json.Value) -> std.json.Value {
@@ -127,7 +155,7 @@ priv fn report_unrecognized(document: SourceAst, results: std.json.Value) -> std
     for element in items_of(document.root.attributes, "unrecognized_elements") {
         if element.as_str() is .Some(name) { elements.push(name) }
     }
-    with_diagnostics(results, [not_migrated("Not migrated from Tableau: workbook settings this version does not know (${listed_names(elements)}).")])
+    with_diagnostics(results, [warning(SETTINGS_NOT_KEPT, lost_settings(elements))])
 }
 
 priv fn is_blended(expression: std.json.Value) -> bool {
@@ -153,80 +181,146 @@ priv fn calculated_field_expression(semantic_model: std.json.Value, entity: str,
     .None
 }
 
-priv fn expression_uses_fixed(
-    expression: std.json.Value,
-    semantic_model: std.json.Value,
-    blended: std.BTreeSet<str>,
-    mut seen_metrics: std.BTreeSet<str>,
-    mut seen_fields: std.BTreeSet<str>,
-) -> bool {
-    if text_of(expression, "kind") == "lod" && text_of(expression, "name") == "fixed" { return true }
-    if text_of(expression, "kind") == "measure_ref" {
-        let name = text_of(expression, "name")
-        if !blended.contains(name) {
-            for metric in items_of(semantic_model, "metrics") {
-                if text_of(metric, "name") != name { continue }
-                if seen_metrics.insert(name.clone()) {
-                    let found = expression_uses_fixed(member(metric, "expression"), semantic_model, blended, mut seen_metrics, mut seen_fields)
-                    let _ = seen_metrics.remove(name)
-                    if found { return true }
-                }
-                break
-            }
-        }
+priv struct FixedScan {
+    semantic_model: std.json.Value
+    blended: std.BTreeSet<str>
+    found: std.BTreeMap<str, bool>
+    cyclic: std.BTreeSet<str>
+    reading: std.BTreeSet<str>
+}
+
+priv fn fixed_scan(semantic_model: std.json.Value, blended: std.BTreeSet<str>) -> FixedScan {
+    FixedScan {
+        semantic_model: semantic_model.clone(),
+        blended: blended.clone(),
+        found: std.BTreeMap.new<str, bool>(),
+        cyclic: std.BTreeSet.new<str>(),
+        reading: std.BTreeSet.new<str>(),
     }
-    if text_of(expression, "kind") == "field_ref" {
-        let name = text_of(expression, "name")
-        if calculated_field_expression(semantic_model, text_of(expression, "entity"), name) is .Some(found_field) {
-            let key = "${found_field.0}\x00$name"
-            if seen_fields.insert(key.clone()) {
-                let found = expression_uses_fixed(found_field.1, semantic_model, blended, mut seen_metrics, mut seen_fields)
-                let _ = seen_fields.remove(key)
-                if found { return true }
-            }
-        }
-    }
-    for child in items_of(expression, "children") {
-        if expression_uses_fixed(child, semantic_model, blended, mut seen_metrics, mut seen_fields) { return true }
+}
+
+priv fn has_metric(semantic_model: std.json.Value, name: str) -> bool {
+    for metric in items_of(semantic_model, "metrics") {
+        if text_of(metric, "name") == name { return true }
     }
     false
 }
 
-priv fn visual_uses_fixed(visual: std.json.Value, semantic_model: std.json.Value, blended: std.BTreeSet<str>) -> bool {
-    let seen_metrics = std.BTreeSet.new<str>()
-    let seen_fields = std.BTreeSet.new<str>()
-    for binding in items_of(visual, "bindings") {
-        let field_name = text_of(binding, "field_name")
-        let matched_metric = false
-        for metric in items_of(semantic_model, "metrics") {
-            if text_of(metric, "name") != field_name { continue }
-            matched_metric = true
-            if !blended.contains(field_name) {
-                let _ = seen_metrics.insert(field_name.clone())
-                let found = expression_uses_fixed(member(metric, "expression"), semantic_model, blended, mut seen_metrics, mut seen_fields)
-                let _ = seen_metrics.remove(field_name)
-                if found { return true }
+priv fn metric_expression(semantic_model: std.json.Value, name: str) -> Option<std.json.Value> {
+    for metric in items_of(semantic_model, "metrics") {
+        if text_of(metric, "name") == name { return .Some(member(metric, "expression")) }
+    }
+    .None
+}
+
+priv fn memo_uses_fixed(mut scan: FixedScan, key: str, expression: Option<std.json.Value>) -> Option<bool> {
+    if !scan.reading.insert(key.clone()) {
+        let _ = scan.cyclic.insert(key.clone())
+        return .None
+    }
+    if scan.cyclic.contains(key.clone()) {
+        let _ = scan.reading.remove(key)
+        return .None
+    }
+    let cached = scan.found.get_cloned(key.clone())
+    let found: Option<bool> = match cached {
+        .Some(remembered) => .Some(remembered)
+        .None => {
+            let walked: Option<bool> = match expression {
+                .Some(expression) => fixed_in_expression(mut scan, expression),
+                .None => .Some(false),
             }
-            break
-        }
-        if matched_metric { continue }
-        let target: Option<(str, std.json.Value)> = .None
-        let dot = std.text.find_byte_in(field_name, 0, field_name.len(), '.')
-        if dot < field_name.len() {
-            target = calculated_field_expression(semantic_model, field_name[0..dot], field_name[dot + 1..])
-        }
-        if target.is_none() {
-            target = calculated_field_expression(semantic_model, "", field_name)
-        }
-        if target is .Some(found_field) {
-            let key = "${found_field.0}\x00$field_name"
-            let _ = seen_fields.insert(key.clone())
-            let found = expression_uses_fixed(found_field.1, semantic_model, blended, mut seen_metrics, mut seen_fields)
-            let _ = seen_fields.remove(key)
-            if found { return true }
+            match walked {
+                .Some(fresh) => { let _ = scan.found.insert(key.clone(), fresh) }
+                .None => { let _ = scan.cyclic.insert(key.clone()) }
+            }
+            walked
         }
     }
-    false
+    let _ = scan.reading.remove(key.clone())
+    found
+}
+
+priv fn metric_uses_fixed(mut scan: FixedScan, name: str) -> Option<bool> {
+    let expression = metric_expression(scan.semantic_model, name.clone())
+    memo_uses_fixed(mut scan, "m\x00$name", expression)
+}
+
+priv fn field_uses_fixed(mut scan: FixedScan, owner: str, name: str) -> Option<bool> {
+    let expression: Option<std.json.Value> = .None
+    if calculated_field_expression(scan.semantic_model, owner.clone(), name.clone()) is .Some(found_field) { expression = .Some(found_field.1.clone()) }
+    memo_uses_fixed(mut scan, "f\x00$owner\x00$name", expression)
+}
+
+priv fn fixed_in_expression(mut scan: FixedScan, expression: std.json.Value) -> Option<bool> {
+    if text_of(expression, "kind") == "lod" && text_of(expression, "name") == "fixed" { return .Some(true) }
+    let kind = text_of(expression, "kind")
+    let name = text_of(expression, "name")
+    let cyclic = false
+    if kind == "measure_ref" && !scan.blended.contains(name.clone()) && has_metric(scan.semantic_model, name.clone()) {
+        match metric_uses_fixed(mut scan, name) {
+            .Some(true) => { return .Some(true) }
+            .None => { cyclic = true }
+            .Some(false) => {}
+        }
+    }
+    if kind == "field_ref" {
+        if calculated_field_expression(scan.semantic_model, text_of(expression, "entity"), name.clone()) is .Some(found_field) {
+            match field_uses_fixed(mut scan, found_field.0, name) {
+                .Some(true) => { return .Some(true) }
+                .None => { cyclic = true }
+                .Some(false) => {}
+            }
+        }
+    }
+    for child in items_of(expression, "children") {
+        match fixed_in_expression(mut scan, child) {
+            .Some(true) => { return .Some(true) }
+            .None => { cyclic = true }
+            .Some(false) => {}
+        }
+    }
+    if cyclic { .None } else { .Some(false) }
+}
+
+priv fn qualified_calculation(semantic_model: std.json.Value, name: str) -> Option<(str, str)> {
+    for entity in items_of(semantic_model, "entities") {
+        let owner = text_of(entity, "name")
+        let prefix = "$owner."
+        if !name.starts_with(prefix) { continue }
+        let field = name[prefix.len()..].clone()
+        if calculated_field_expression(semantic_model, owner, field).is_some() { return .Some((owner, field)) }
+    }
+    .None
+}
+
+priv fn visual_uses_fixed(mut scan: FixedScan, visual: std.json.Value) -> bool {
+    let cyclic = false
+    for binding in items_of(visual, "bindings") {
+        let field_name = text_of(binding, "field_name")
+        if has_metric(scan.semantic_model, field_name.clone()) {
+            if !scan.blended.contains(field_name.clone()) {
+                match metric_uses_fixed(mut scan, field_name) {
+                    .Some(true) => { return true }
+                    .None => { cyclic = true }
+                    .Some(false) => {}
+                }
+            }
+            continue
+        }
+        let target = qualified_calculation(scan.semantic_model, field_name)
+        if target.is_none() && calculated_field_expression(scan.semantic_model, "", field_name.clone()) is .Some(found_field) {
+            target = .Some((found_field.0.clone(), field_name.clone()))
+        }
+        if target is .Some(owner_field) {
+            match field_uses_fixed(mut scan, owner_field.0.clone(), owner_field.1.clone()) {
+                .Some(true) => { return true }
+                .None => { cyclic = true }
+                .Some(false) => {}
+            }
+        }
+    }
+    cyclic
 }
 
 priv fn filter_applies_to_visual(filter: std.json.Value, page: std.json.Value, page_index: u64, visual_id: str) -> bool {
@@ -256,7 +350,7 @@ priv fn filter_applies_to_visual(filter: std.json.Value, page: std.json.Value, p
     false
 }
 
-priv fn report_unexported(semantic_model: std.json.Value, presentation: std.json.Value, results: std.json.Value) -> std.json.Value {
+priv fn unexported(semantic_model: std.json.Value, presentation: std.json.Value) -> Vec<std.json.Value> {
     let names: Vec<str> = []
     let blended = std.BTreeSet.new<str>()
     for metric in items_of(semantic_model, "metrics") {
@@ -266,9 +360,10 @@ priv fn report_unexported(semantic_model: std.json.Value, presentation: std.json
             let _ = blended.insert(name)
         }
     }
+    let scan = fixed_scan(semantic_model.clone(), blended.clone())
     let warnings: Vec<std.json.Value> = []
     if !names.is_empty() {
-        warnings.push(not_migrated("Not exported to Power BI: ${names.len()} measures that blend two data sources (${listed_names(names)})."))
+        warnings.push(export_warning("blend", names.len(), names, "Not exported to Power BI: ${names.len()} measures that blend two data sources (${listed_names(names)})."))
     }
     let context_filters: Vec<std.json.Value> = []
     for filter in items_of(semantic_model, "filters") {
@@ -286,7 +381,7 @@ priv fn report_unexported(semantic_model: std.json.Value, presentation: std.json
                 } else {
                     false
                 }
-                if has_context && visual_uses_fixed(visual, semantic_model, blended) {
+                if has_context && visual_uses_fixed(mut scan, visual) {
                     let label = text_of(visual, "title")
                     let shown = if label.is_empty() { visual_id } else { label }
                     if !affected.contains(shown) { affected.push(shown) }
@@ -294,10 +389,10 @@ priv fn report_unexported(semantic_model: std.json.Value, presentation: std.json
             }
         }
         if !affected.is_empty() {
-            warnings.push(not_migrated("Not exported to Power BI: context filters before FIXED totals on ${affected.len()} visuals (${listed_names(affected)})."))
+            warnings.push(export_warning("context_filter", affected.len(), affected, "Not exported to Power BI: context filters before FIXED totals on ${affected.len()} visuals (${listed_names(affected)})."))
         }
     }
-    with_diagnostics(results, warnings)
+    warnings
 }
 
 priv struct ModelFields {
@@ -398,21 +493,24 @@ priv fn detach_visual(fields: ModelFields, lost_filters: LostFilters, visual: st
     let bindings = items_of(visual, "bindings")
     let kept: Vec<std.json.Value> = []
     let lost = false
+    let ambiguous = false
     for binding in bindings {
         let name = text_of(binding, "field_name")
         let count = fields.uses.get_cloned(name) ?? 0
-        if name.is_empty() || fields.named.contains(name) || count == 1 {
+        let known = name.is_empty() || fields.named.contains(name) || count == 1
+        if known {
             kept.push(binding.clone())
         } else if count == 0 {
             let _ = missing.insert(name)
             lost = true
         }
+        ambiguous = ambiguous || (!known && count > 1)
     }
     if kept.len() == bindings.len() { return visual.clone() }
     if lost { hidden += 1 }
     let out = with_member(visual, "bindings", json_list(move kept))
     if has_member(member(visual, "properties"), "query_unavailable_reason") { return out }
-    unavailable_visual(out, LOST_FIELD)
+    unavailable_visual(out, if ambiguous { AMBIGUOUS_FIELD } else { LOST_FIELD })
 }
 
 priv struct ModelNames {
@@ -443,6 +541,7 @@ priv fn names_resolve(names: ModelNames, expression: std.json.Value) -> bool {
         "measure_ref" => names.measures.contains(name)
         "lookup_map" => names.fields.contains(name)
         "field_ref" => if entity.is_empty() { names.fields.contains(name) } else { names.entity_fields.contains("$entity\0$name") }
+        "set_membership" => names.fields.contains(entity) && (names.parameters.contains(name) || names.measures.contains(name))
         _ => true
     }
     if !is_known { return false }
@@ -496,6 +595,11 @@ priv fn detach_unknown_fields(semantic_model: std.json.Value, presentation: std.
         let filters: Vec<std.json.Value> = []
         for condition in items_of(page, "filters") {
             let name = text_of(condition, "target_field")
+            if name.starts_with("measure:") {
+                if fields.named.to_vec_cloned().any(|measure| name.ends_with(".$measure")) { filters.push(condition.clone()) }
+                continue
+            }
+            if dv.render_plan.aggregate_filter(name) is .Some(aggregate) { name = aggregate.field.clone() }
             if name.is_empty() || fields.named.contains(name) || (fields.uses.get_cloned(name) ?? 0) > 0 { filters.push(condition.clone()) }
         }
         filtered.push(if has_member(page, "filters") { with_member(page, "filters", json_list(move filters)) } else { page.clone() })
@@ -504,7 +608,8 @@ priv fn detach_unknown_fields(semantic_model: std.json.Value, presentation: std.
     if hidden > 0 {
         let names = std.BTreeSet.new<str>()
         for name in missing.to_vec_cloned() { let _ = names.insert(field_title(titles, name)) }
-        let message = "$hidden visuals or filters use fields that their data source no longer has (${listed_names(names.to_vec_cloned())})."
+        let shown = names.to_vec_cloned()
+        let message = "$hidden visuals or filters use fields that their data source no longer has (${listed_names(shown)}${and_more(shown)})."
         reported = with_diagnostics(results, [not_migrated(message)])
     }
     DetachedReport {
@@ -521,6 +626,11 @@ priv struct FilterReport {
 }
 
 priv fn with_unsupported_filter(report: std.json.Value, column: str, reason: str) -> std.json.Value {
+    let carrying: u64 = 0
+    for capability in items_of(report, "capabilities") {
+        if text_of(capability, "kind") == "filter" && text_of(capability, "name") == column { carrying += 1 }
+    }
+    if carrying != 1 { return report.clone() }
     let capabilities: Vec<std.json.Value> = []
     let changed = false
     for capability in items_of(report, "capabilities") {

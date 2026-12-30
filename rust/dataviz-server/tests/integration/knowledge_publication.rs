@@ -168,22 +168,115 @@ async fn publishing_a_version_governs_its_assets_and_metrics()
         .await?
         .get(0);
     transaction.commit().await?;
-    let described = registry.describe_metric(&tenant, &metric).await?;
+    let described = registry
+        .describe_metric_for_scope(&tenant, &metric, Some(&project), Some(&first), 101)
+        .await?;
     assert_eq!(described["metric"]["display_name"], "Token count/total");
     assert_eq!(described["metric"]["owner"], "bob");
-    assert!(registry.describe_metric("foreign", &metric).await.is_err());
+    for (tenant, project, version) in [
+        ("foreign", None, None),
+        (tenant.as_str(), Some("other"), None),
+        (tenant.as_str(), Some(project.as_str()), Some("other")),
+    ] {
+        assert!(
+            registry
+                .describe_metric_for_scope(tenant, &metric, project, version, 101)
+                .await
+                .is_err()
+        );
+    }
 
     let requested = runtime.request_publication(&alice, &resource, 2).await?;
     let (record, _) = publish(&runtime, requested, &bob).await?;
     assert_eq!(record["target_version"], 2);
-    assert!(listed(second, None).await?.is_empty());
+    let kept = listed(second, None).await?;
+    let names: BTreeSet<_> = kept
+        .iter()
+        .map(|asset| asset.display_name.as_str())
+        .collect();
+    assert_eq!(kept.len(), 4);
+    assert_eq!(
+        names,
+        ["Sales", "Sales Model", "Token count", "Token count/total"].into()
+    );
+    let partial = registry
+        .project_published_version(&tenant, &project, 2)
+        .await?;
+    assert_eq!(partial.omitted, ["entities/0/fields/1"]);
 
     let undo = runtime.request_rollback(&bob, &resource, 1).await?;
     publish(&runtime, undo, &alice).await?;
-    assert_eq!(listed(first, None).await?, assets);
+    assert_eq!(listed(first.clone(), None).await?, assets);
     registry
         .project_published_version(&tenant, &project, 1)
         .await?;
+
+    assert_eq!(registry.project_missing_versions(&tenant).await?, 0);
+    let transaction = owner.transaction(&tenant).await?;
+    for statement in [
+        "DELETE FROM knowledge_metric_registry WHERE tenant_id=$1",
+        "DELETE FROM knowledge_semantic_entities WHERE tenant_id=$1",
+        "DELETE FROM knowledge_assets WHERE tenant_id=$1",
+    ] {
+        transaction.execute(statement, &[&tenant]).await?;
+    }
+    transaction.commit().await?;
+    assert!(listed(first.clone(), None).await?.is_empty());
+    assert_eq!(registry.project_missing_versions(&tenant).await?, 1);
+    assert_eq!(listed(first.clone(), None).await?.len(), assets.len());
+    assert_eq!(registry.project_missing_versions(&tenant).await?, 0);
+
+    let other = format!("other_{run}");
+    owner
+        .create_project(Project {
+            id: other.clone(),
+            tenant_id: tenant.clone(),
+            name: "Other".into(),
+            description: None,
+            created_at: now,
+        })
+        .await?;
+    let foreign = insert_version(&owner, &tenant, &other, 1, &NAMES).await?;
+    let transaction = owner.transaction(&tenant).await?;
+    let metric: String = transaction
+        .query_one(
+            "SELECT metric_id FROM knowledge_metric_registry WHERE canonical_version_id=$1",
+            &[&first],
+        )
+        .await?
+        .get(0);
+    transaction
+        .execute(
+            "INSERT INTO knowledge_assets(schema_version, asset_id, tenant_id, asset_kind, \
+                 natural_key, display_name, content_fingerprint, origin_kind, \
+                 canonical_version_id, first_seen_at, last_seen_at, created_by) \
+             SELECT schema_version, gen_random_uuid()::text, tenant_id, asset_kind, \
+                 natural_key || '/other', display_name, content_fingerprint, origin_kind, \
+                 $1, first_seen_at, last_seen_at, created_by \
+             FROM knowledge_assets WHERE tenant_id=$2 AND asset_kind='column' \
+                 AND display_name='Create Date' AND canonical_version_id=$3",
+            &[&foreign, &tenant, &first],
+        )
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO knowledge_lineage_edges(schema_version, edge_id, tenant_id, \
+                 from_asset_id, to_asset_id, edge_kind, observed_at, evidence_ref) \
+             SELECT '1.0.0', gen_random_uuid()::text, a.tenant_id, a.asset_id, m.asset_id, \
+                 'references', now(), repeat('a', 64) \
+             FROM knowledge_assets a JOIN knowledge_metric_registry m ON m.tenant_id=a.tenant_id \
+             WHERE a.tenant_id=$1 AND m.metric_id=$2 AND a.asset_kind='column' \
+                 AND a.canonical_version_id IN ($3, $4)",
+            &[&tenant, &metric, &first, &foreign],
+        )
+        .await?;
+    transaction.commit().await?;
+    for (scope, expected) in [(None, 4), (Some(project.as_str()), 3)] {
+        let described = registry
+            .describe_metric_for_scope(&tenant, &metric, scope, None, 101)
+            .await?;
+        assert_eq!(described["used_by"].as_array().unwrap().len(), expected);
+    }
     runtime.store.close().await;
     owner.close().await;
     Ok(())

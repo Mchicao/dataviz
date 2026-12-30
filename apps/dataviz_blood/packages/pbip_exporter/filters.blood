@@ -15,7 +15,17 @@ pub fn Export.owners(x: Export, field: str) -> Vec<str> {
     [entity.name.clone() for entity in x.model.entities if x.has_field(entity.name, field)]
 }
 
-priv fn Export.semantic_target(x: Export, target: Expression) -> Option<FilterTarget> {
+pub fn Export.qualified_field(x: Export, name: str) -> Option<(str, str)> {
+    for entity in x.model.entities {
+        let prefix = "${entity.name}."
+        if !name.starts_with(prefix) { continue }
+        let field = name[prefix.len()..].clone()
+        if x.has_field(entity.name, field) { return .Some((entity.name.clone(), field)) }
+    }
+    .None
+}
+
+pub fn Export.semantic_target(x: Export, target: Expression) -> Option<FilterTarget> {
     if target.kind == "measure_ref" {
         let .Some(metric) = x.metric_named(target.name) else { return .None }
         return .Some(FilterTarget { kind: "measure", entity: x.metric_home(metric), property: metric.name.clone() })
@@ -29,9 +39,7 @@ priv fn Export.semantic_target(x: Export, target: Expression) -> Option<FilterTa
 }
 
 priv fn Export.interaction_target(x: Export, name: str) -> Option<FilterTarget> {
-    if split_pair(name, ".") is .Some(parts) {
-        if x.has_field(parts.0, parts.1) { return .Some(column_target(parts.0, parts.1)) }
-    }
+    if x.qualified_field(name) is .Some(parts) { return .Some(column_target(parts.0, parts.1)) }
     let owners = x.owners(name)
     let metric = x.metric_named(name)
     let is_parameter = false
@@ -51,13 +59,31 @@ priv fn Export.filter_note(mut x: Export, source: str, detail: str) {
     x.approximate("filter", if source.is_empty() { "unnamed_filter" } else { source }, detail)
 }
 
+priv fn Export.holds_moments(x: Export, target: FilterTarget) -> bool {
+    if !(target.kind is "column" | "min" | "max") { return false }
+    let types: Vec<str> = []
+    for entity in x.model.entities {
+        if entity.name != target.entity { continue }
+        for field in entity.fields {
+            if field.name == target.property { types.push(field.data_type.clone()) }
+        }
+    }
+    for parameter in x.model.parameters {
+        if types.is_empty() && target.entity == "_Parameter_${parameter.name}" { types.push(parameter.data_type.clone()) }
+    }
+    !types.is_empty() && types[0] is "date" | "datetime" | "time"
+}
+
 priv fn Export.native(mut x: Export, request: FilterRequest, target: Option<FilterTarget>) -> Option<std.json.Value> {
     let source = if request.display_name.is_empty() { request.stable_key.clone() } else { request.display_name.clone() }
     let .Some(found) = target else {
         x.filter_note(source, "target field/measure is missing or ambiguous; filter not emitted to PBIR")
         return .None
     }
-    let outcome = filter_container(request, found) catch {
+    let typed = FilterTarget {
+        kind: found.kind.clone(), entity: found.entity.clone(), property: found.property.clone(), is_moment: x.holds_moments(found),
+    }
+    let outcome = filter_container(request, typed) catch {
         ExportError { message, .. } => {
             x.filter_note(source, "invalid PBIR filter literal: $message")
             return .None
@@ -79,12 +105,68 @@ priv fn condition_label(condition: Condition) -> str {
     if condition.name.is_empty() { condition.filter_id.clone() } else { condition.name.clone() }
 }
 
+fn Export.value_target(x: Export, name: str) -> Option<FilterTarget> {
+    for metric in x.model.metrics {
+        if name == "measure:${metric.entity}.${metric.name}" {
+            return .Some(FilterTarget { kind: "measure", entity: x.metric_home(metric), property: metric.name.clone() })
+        }
+    }
+    let .Some(aggregate) = dv.render_plan.aggregate_filter(name) else { return .None }
+    let .Some(found) = x.interaction_target(aggregate.field) else { return .None }
+    if found.kind != "column" { return .None }
+    .Some(FilterTarget { kind: aggregate.function.clone(), entity: found.entity.clone(), property: found.property.clone() })
+}
+
+priv fn Export.ranking_condition(x: Export, request: FilterRequest, condition: Condition) -> Option<std.json.Value> {
+    if condition.operator != "top_n" { return .None }
+    let .Some(ranking) = dv.render_plan.ranking_args(condition.scope, condition.values) else { return .None }
+    let .Some(ranked) = x.value_target(condition.values[1].as_str() ?? "") else { return .None }
+    let .Some(target) = x.interaction_target(condition.target_field) else { return .None }
+    if target.kind != "column" { return .None }
+    .Some(ranking_filter(request, target, ranking.count, ranked))
+}
+
 priv fn Export.interaction_filter(mut x: Export, condition: Condition, scope: str) -> Option<std.json.Value> {
     let request = FilterRequest {
         stable_key: "interaction:${condition.filter_id}:$scope", display_name: condition_label(condition),
         operator: condition.operator.clone(), values: condition.values.clone(),
     }
-    x.native(request, x.interaction_target(condition.target_field))
+    if x.ranking_condition(request, condition) is .Some(ranking) { return .Some(ranking) }
+    let target: Option<FilterTarget> = if condition.scope == "visual" { x.value_target(condition.target_field) } else { .None }
+    if target.is_none() { target = x.interaction_target(condition.target_field) }
+    if target is .Some(found) {
+        if found.kind == "measure" && x.metric_named(found.property) is .Some(metric) && !metric.written.is_empty() {
+            let source = if condition.target_visual_ids.is_empty() { condition_label(condition) } else { condition.target_visual_ids[0].clone() }
+            x.filter_note(source, "a filter on a table calculation would change the rows that the calculation reads; not emitted")
+            return .None
+        }
+    }
+    x.native(request, target)
+}
+
+pub fn is_selection_of(condition: Condition, visual_id: str) -> bool {
+    if !condition.is_interactive_slicer || !condition.filter_id.starts_with(visual_id) { return false }
+    let rest = condition.filter_id[visual_id.len()..].clone()
+    if rest.is_empty() { return true }
+    if !rest.starts_with("::") || rest.len() == 2 { return false }
+    for i in 2..rest.len() {
+        if rest.byte(i) < '0' || rest.byte(i) > '9' { return false }
+    }
+    true
+}
+
+priv fn add_selection(mut items: Vec<std.json.Value>, native: std.json.Value) {
+    let filter = any_value(native, "filter")
+    let field = any_value(native, "field")
+    for i in 0..items.len() {
+        if !flag(items[i], "selection", false) || compact_json(any_value(items[i], "field")) != compact_json(field) { continue }
+        let earlier = any_value(items[i], "filter")
+        let clauses = values(earlier, "Where")
+        clauses.push(values(filter, "Where")[0].clone())
+        items[i] = with_entry(items[i], "filter", with_entry(earlier, "Where", list_value(clauses)))
+        return
+    }
+    items.push(object_value([("field", field), ("filter", filter), ("selection", bool_value(true))]))
 }
 
 priv fn scope_tokens(applies_to: Vec<str>) -> Vec<str> {
@@ -172,7 +254,10 @@ pub fn Export.page_filters(mut x: Export, page: Page, index: u64, interaction: V
 }
 
 priv fn Export.condition_applies(mut x: Export, condition: Condition, visual_id: str) -> bool {
-    if condition.is_interactive_slicer { return visual_id == condition.filter_id && !condition.values.is_empty() }
+    if condition.is_interactive_slicer {
+        let is_chosen = !condition.values.is_empty() || condition.operator == "is_null" || condition.operator == "is_not_null"
+        return is_chosen && is_selection_of(condition, visual_id)
+    }
     if has_text(condition.target_visual_ids, visual_id) { return true }
     if condition.scope == "visual" && condition.target_visual_ids.is_empty() {
         x.filter_note(
@@ -181,6 +266,25 @@ priv fn Export.condition_applies(mut x: Export, condition: Condition, visual_id:
         )
     }
     false
+}
+
+pub fn Export.parameter_selection(mut x: Export, mut visual: Visual, binding: ResolvedBinding, mut items: Vec<std.json.Value>) {
+    for parameter in x.model.parameters.clone() {
+        if parameter.is_set || parameter.name != visual.bindings[0].field_name { continue }
+        if parameter.default_value.is_null() || parameter.default_value is .List(_) { return }
+        let style = with_entry(any_value(visual.properties, "display_style"), "selection_mode", string_value("single"))
+        visual.properties = with_entry(visual.properties, "display_style", style)
+        if items.any(|item| flag(item, "selection", false)) { return }
+        let request = FilterRequest {
+            stable_key: visual.visual_id.clone(), display_name: parameter.name.clone(),
+            operator: "eq", values: [parameter.default_value.clone()],
+        }
+        let target = column_target(binding.table, binding.name)
+        if x.native(request, .Some(target)) is .Some(native) {
+            add_selection(mut items, native)
+        }
+        return
+    }
 }
 
 pub fn Export.visual_filters(mut x: Export, visual_id: str, interaction: Vec<PageInteraction>) -> Vec<std.json.Value> {
@@ -198,7 +302,7 @@ pub fn Export.visual_filters(mut x: Export, visual_id: str, interaction: Vec<Pag
             if !x.condition_applies(condition, visual_id) { continue }
             let .Some(native) = x.interaction_filter(condition, scope) else { continue }
             if condition.is_interactive_slicer {
-                items.push(object_value([("filter", any_value(native, "filter")), ("selection", bool_value(true))]))
+                add_selection(mut items, native)
             } else {
                 items.push(native)
             }
@@ -222,63 +326,115 @@ priv fn Export.calculated_field_expression(x: Export, entity: str, field_name: s
     .None
 }
 
-priv fn Export.expression_uses_fixed(
-    x: Export,
-    expr: Expression,
-    mut seen_metrics: std.BTreeSet<str>,
-    mut seen_fields: std.BTreeSet<str>,
-) -> bool {
-    if expr.kind == "lod" && expr.name == "fixed" { return true }
-    if expr.kind == "measure_ref" {
-        if x.metric_named(expr.name) is .Some(metric) && seen_metrics.insert(metric.name.clone()) {
-            let found = x.expression_uses_fixed(metric.expression, mut seen_metrics, mut seen_fields)
-            let _ = seen_metrics.remove(metric.name)
-            if found { return true }
+priv struct FixedScan {
+    found: std.BTreeMap<str, bool>
+    cyclic: std.BTreeSet<str>
+    reading: std.BTreeSet<str>
+}
+
+priv fn fixed_scan() -> FixedScan {
+    FixedScan { found: std.BTreeMap.new<str, bool>(), cyclic: std.BTreeSet.new<str>(), reading: std.BTreeSet.new<str>() }
+}
+
+priv fn metric_expression(x: Export, name: str) -> Option<Expression> {
+    for metric in x.model.metrics {
+        if metric.name == name { return .Some(metric.expression.clone()) }
+    }
+    .None
+}
+
+priv fn memo_uses_fixed(mut scan: FixedScan, x: Export, key: str, expression: Option<Expression>) -> Option<bool> {
+    if !scan.reading.insert(key.clone()) {
+        let _ = scan.cyclic.insert(key.clone())
+        return .None
+    }
+    if scan.cyclic.contains(key.clone()) {
+        let _ = scan.reading.remove(key)
+        return .None
+    }
+    let cached = scan.found.get_cloned(key.clone())
+    let found: Option<bool> = match cached {
+        .Some(remembered) => .Some(remembered)
+        .None => {
+            let walked: Option<bool> = match expression {
+                .Some(expression) => fixed_in_expression(mut scan, x, expression),
+                .None => .Some(false),
+            }
+            match walked {
+                .Some(fresh) => { let _ = scan.found.insert(key.clone(), fresh) }
+                .None => { let _ = scan.cyclic.insert(key.clone()) }
+            }
+            walked
+        }
+    }
+    let _ = scan.reading.remove(key.clone())
+    found
+}
+
+priv fn metric_uses_fixed(mut scan: FixedScan, x: Export, name: str) -> Option<bool> {
+    let expression = metric_expression(x, name.clone())
+    memo_uses_fixed(mut scan, x, "m\x00$name", expression)
+}
+
+priv fn field_uses_fixed(mut scan: FixedScan, x: Export, owner: str, name: str) -> Option<bool> {
+    let expression: Option<Expression> = .None
+    if x.calculated_field_expression(owner.clone(), name.clone()) is .Some(found_field) { expression = .Some(found_field.1.clone()) }
+    memo_uses_fixed(mut scan, x, "f\x00$owner\x00$name", expression)
+}
+
+priv fn fixed_in_expression(mut scan: FixedScan, x: Export, expr: Expression) -> Option<bool> {
+    if expr.kind == "lod" && expr.name == "fixed" { return .Some(true) }
+    let cyclic = false
+    if expr.kind == "measure_ref" && x.metric_named(expr.name.clone()).is_some() {
+        match metric_uses_fixed(mut scan, x, expr.name.clone()) {
+            .Some(true) => { return .Some(true) }
+            .None => { cyclic = true }
+            .Some(false) => {}
         }
     }
     if expr.kind == "field_ref" {
-        if x.calculated_field_expression(expr.entity, expr.name) is .Some(found_field) {
-            let key = pair_key(found_field.0, expr.name)
-            if seen_fields.insert(key.clone()) {
-                let found = x.expression_uses_fixed(found_field.1, mut seen_metrics, mut seen_fields)
-                let _ = seen_fields.remove(key)
-                if found { return true }
+        if x.calculated_field_expression(expr.entity.clone(), expr.name.clone()) is .Some(found_field) {
+            match field_uses_fixed(mut scan, x, found_field.0, expr.name.clone()) {
+                .Some(true) => { return .Some(true) }
+                .None => { cyclic = true }
+                .Some(false) => {}
             }
         }
     }
     for child in expr.children {
-        if x.expression_uses_fixed(child, mut seen_metrics, mut seen_fields) { return true }
+        match fixed_in_expression(mut scan, x, child) {
+            .Some(true) => { return .Some(true) }
+            .None => { cyclic = true }
+            .Some(false) => {}
+        }
     }
-    false
+    if cyclic { .None } else { .Some(false) }
 }
 
-pub fn Export.visual_uses_fixed(x: Export, visual: Visual) -> bool {
-    let seen_metrics = std.BTreeSet.new<str>()
-    let seen_fields = std.BTreeSet.new<str>()
+pub fn Export.visual_uses_fixed(x: Export, mut fixed: FixedScan, visual: Visual) -> bool {
+    let cyclic = false
     for binding in visual.bindings {
-        if x.metric_named(binding.field_name) is .Some(metric) {
-            let _ = seen_metrics.insert(metric.name.clone())
-            let found = x.expression_uses_fixed(metric.expression, mut seen_metrics, mut seen_fields)
-            let _ = seen_metrics.remove(metric.name)
-            if found { return true }
+        if x.metric_named(binding.field_name.clone()).is_some() {
+            match metric_uses_fixed(mut fixed, x, binding.field_name.clone()) {
+                .Some(true) => { return true }
+                .None => { cyclic = true }
+                .Some(false) => {}
+            }
             continue
         }
-        let target: Option<(str, Expression)> = .None
-        if split_pair(binding.field_name, ".") is .Some(parts) {
-            target = x.calculated_field_expression(parts.0, parts.1)
+        let target = x.qualified_field(binding.field_name)
+        if target.is_none() && x.calculated_field_expression("", binding.field_name.clone()) is .Some(found_field) {
+            target = .Some((found_field.0.clone(), binding.field_name.clone()))
         }
-        if target.is_none() {
-            target = x.calculated_field_expression("", binding.field_name)
-        }
-        if target is .Some(found_field) {
-            let key = pair_key(found_field.0, binding.field_name)
-            let _ = seen_fields.insert(key.clone())
-            let found = x.expression_uses_fixed(found_field.1, mut seen_metrics, mut seen_fields)
-            let _ = seen_fields.remove(key)
-            if found { return true }
+        if target is .Some(owner_field) {
+            match field_uses_fixed(mut fixed, x, owner_field.0, owner_field.1) {
+                .Some(true) => { return true }
+                .None => { cyclic = true }
+                .Some(false) => {}
+            }
         }
     }
-    false
+    cyclic
 }
 
 pub fn Export.visual_has_context_filter(x: Export, page: Page, index: u64, visual_id: str) -> bool {

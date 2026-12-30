@@ -36,12 +36,12 @@ test "manifest conversion preserves digest and rejects tampering" {
     assert (try stored_snapshot(snapshot)).is_err()
 }
 
-priv shareable service CardCalls {
+pub shareable service CardCalls {
     fn bump(name: str) -> u64;
     fn count(name: str) -> u64;
 }
 
-priv layer CardCalls.Memory: CardCalls {
+pub layer CardCalls.Memory: CardCalls {
     let counts: std.sync.Mutex<std.BTreeMap<str, u64>> = std.sync.Mutex.new<std.BTreeMap<str, u64>>(std.BTreeMap.new<str, u64>())
 
     fn bump(name: str) -> u64 {
@@ -132,7 +132,14 @@ test "partial load keeps independent cards and propagates denials" {
         let recovered = run_cards("UNSUPPORTED_QUERY", 11, true)?
         assert field(recovered, "Other") == field(recovered, "a") && field(field(recovered, "Other"), "field:amount") == whole(17)
         assert field(run_cards("", 1)?, "Other") == json(r#"{"field:amount":17}"#)?
-        assert (try run_cards("SEMANTIC_RLS_UNAVAILABLE", 12)) is .Err(problem) && problem.code == "SEMANTIC_RLS_UNAVAILABLE"
+        for code in ["BAD_REQUEST", "QUERY_EXECUTION_ERROR", "QUERY_INPUT_TOO_LARGE", "QUERY_RESULT_TOO_LARGE"] {
+            let kept = run_cards(code, 5)?
+            assert field(field(kept, "j"), "field:amount") == whole(17)
+            assert text(field(kept, "Other"), "reason") == "query_execution_unavailable"
+        }
+        for code in ["SEMANTIC_RLS_UNAVAILABLE", "QUERY_DEADLINE_EXCEEDED", "RUNTIME_MATERIALIZATION_ERROR"] {
+            assert (try run_cards(code, 12)) is .Err(problem) && problem.code == code
+        }
     }
 }
 
@@ -147,6 +154,31 @@ test "typed timestamps aggregate distinct nanosecond instants" {
     provide { std.sys.Clock.Fixed, dv.service_query.VisualQueryRunner.Memory(model, datasets, parameters, limits) } {
         let result = dv.service_query.VisualQueryRunner.execute_visual(query)?
         assert dv.json.same(field(result.to_value()?, "rows"), json(r#"[{"day":"2017-11-08T00:00:00","total":5},{"day":"2017-11-08T00:00:00.000000001","total":6}]"#)?)
+    }
+}
+
+test "clock parts group across dates" {
+    let input = json(r#"{"columns":["Stamp","Sales"],"rows":[{"Stamp":"2025-01-01T08:07:59","Sales":2},{"Stamp":"2025-01-02T08:12:03","Sales":3},{"Stamp":"2025-01-03T19:07:03","Sales":6}],"scalar_encoding_version":1,"scalar_types":{"0":{"Stamp":"timestamp"},"1":{"Stamp":"timestamp"},"2":{"Stamp":"timestamp"}}}"#)?
+    let cases: Vec<(str, str, (u64, u64), (u64, u64))> = [("hr", "hour", (8, 5), (19, 6)), ("mi", "minute", (7, 8), (12, 3)), ("sc", "second", (3, 9), (59, 2))]
+    for (prefix, part, first, last) in cases {
+        let xml = "<workbook><datasources><datasource name='ds'><column name='[Stamp]' datatype='datetime' role='dimension' type='ordinal'/><column name='[Sales]' datatype='integer' role='measure' type='quantitative'/></datasource></datasources><worksheets><worksheet name='Clock'><table><view><datasource-dependencies datasource='ds'/></view><rows>[ds].[${prefix}:Stamp:ok]</rows><cols>[ds].[sum:Sales:qk]</cols></table></worksheet></worksheets></workbook>"
+        let provenance = dv.service_migration.Provenance.new("book.twb", "a".repeat(64), "tableau")
+        let request = "{\"protocol\":\"dataviz.tableau_import.v1\",\"xml\":${quoted(xml).encode()},\"workbook_name\":\"book\",\"source_name\":\"book.twb\",\"provenance\":${provenance.to_value().encode()}}"
+        let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, dv.dataviz_worker.SourceAstCompiler.Live } {
+            let imported = dv.service_migration.TableauImport.import_request(std.bytes.of_str(request))?
+            dv.service_migration.SourceAstCompiler.compile_source_ast(dv.service_migration.SourceAst.from_value(imported)?)?
+        }
+        let model = query_model(output.semantic_model)?
+        let query = query_spec(field(items(output.render_plan, "visuals")[0], "query"))?
+        let datasets = std.BTreeMap.new<str, dv.service_query.Dataset>()
+        datasets.insert("ds", typed_dataset(dv.service_query.decode_dataset(input, "ds")?)?)
+        let parameters = std.BTreeMap.new<str, std.json.Value>()
+        let limits = test_limits()
+        provide { std.sys.Clock.Fixed, dv.service_query.VisualQueryRunner.Memory(model, datasets, parameters, limits) } {
+            let result = dv.service_query.VisualQueryRunner.execute_visual(query)?
+            let expected = json("[{\"Stamp ($part)\":${first.0},\"Sales\":${first.1}},{\"Stamp ($part)\":${last.0},\"Sales\":${last.1}}]")?
+            assert dv.json.same(field(result.to_value()?, "rows"), expected)
+        }
     }
 }
 

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { App, interactionIRFromPlan } from '../src/app';
 import type { RuntimePayload } from '../src/app';
-import { highlightedMarks, markActions } from '../src/interactions/markActions';
+import { highlightedMarks, markActions } from '../src/interactions/markRules';
 import { RENDER_PLAN_SCHEMA_VERSION } from '../src/runtime/types';
 import type { InterpretedVisual } from '../src/runtime/types';
 
@@ -88,11 +88,12 @@ describe('mark actions', () => {
     expect(highlightedMarks(plan, visual, picked)).toEqual({ cities: mark, sales: mark });
   });
 
-  it('opens a safe link when a row is selected and nothing when it is deselected', () => {
+  it('opens a safe link when a row is selected and nothing when it is deselected', async () => {
     const open = vi.fn();
     vi.stubGlobal('open', open);
     render(<App initialPayload={payloadWith(rule('open_url', ['Open', 'select', 'https://example.test/', 'encoded:field:City', '']))} />);
     fireEvent.click(screen.getByRole('row', { name: /São Paulo/ }));
+    await waitFor(() => expect(open).toHaveBeenCalledOnce());
     expect(open).toHaveBeenCalledExactlyOnceWith('https://example.test/S%C3%A3o%20Paulo', '_blank', 'noopener,noreferrer');
     fireEvent.click(screen.getByRole('row', { name: /São Paulo/ }));
     expect(open).toHaveBeenCalledOnce();

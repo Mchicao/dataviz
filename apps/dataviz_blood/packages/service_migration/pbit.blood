@@ -52,43 +52,40 @@ priv fn payload_of(value: std.json.Value) -> Option<std.json.Value> {
     if value.is_object() && value.len() > 0 { .Some(value.clone()) } else { .None }
 }
 
-pub fn import_pbit(source: str, workspace_root: str, limits: ArchiveLimits) -> SourceAst needs { ArchiveReader, ArtifactPaths, std.sys.Fs } fails { dv.service_core.ServiceError } {
+pub fn import_pbit(source: str, workspace_root: str, limits: ArchiveLimits) -> SourceAst
+    needs { ArchiveReader, ArtifactPaths, PbixImporter, std.sys.Fs } fails { dv.service_core.ServiceError } {
     let unreadable = "PBIT archive could not be read"
     let directory = ArchiveReader.directory(source, UNLIMITED, UNLIMITED) catch { _ => fail internal(unreadable) }
     let schema: Option<u64> = .None
-    let layout: Option<u64> = .None
     for i in 0..directory.entries.len() {
-        if directory.entries[i].is_dir { continue }
-        let name = dv.pycompat.lower(std.text.replace(directory.entries[i].name, "\\", "/"))
-        let repeated = name == "datamodelschema" && schema.is_some() || name == "report/layout" && layout.is_some()
-        if repeated { fail internal("PBIT archive contains duplicate member") }
-        if name == "datamodelschema" { schema = .Some(i) }
-        if name == "report/layout" { layout = .Some(i) }
+        if directory.entries[i].is_dir || dv.pycompat.lower(directory.entries[i].name) != "datamodelschema" { continue }
+        if schema.is_some() { fail internal("PBIT archive contains duplicate member") }
+        schema = .Some(i)
     }
     let name = stem(file_name(source))
-    let remaining = limits.max_expanded_bytes
+    let metadata = single("source_name", json_text(name))
+    let model: Option<SourceNode> = .None
     let children: Vec<SourceNode> = []
     if schema is .Some(at) {
+        let remaining = limits.max_expanded_bytes
         let raw = ArchiveReader.read(source, at, remaining) catch { _ => fail internal(unreadable) }
         let text = member_text(raw, "DataModelSchema", mut remaining) catch { error => fail internal(error.message) }
-        children.push(schema_node(text, name) catch { error => fail internal(error.message) })
+        let (node, groups) = schema_node(text, name) catch { error => fail internal(error.message) }
+        if !groups.is_empty() { metadata = with_member(metadata, "calculation_groups", json_texts(groups)) }
+        model = .Some(node.clone())
+        children.push(node)
     }
-    if layout is .Some(at) {
-        let raw = ArchiveReader.read(source, at, remaining) catch { _ => fail internal(unreadable) }
-        let text = member_text(raw, "Report/Layout", mut remaining) catch { error => fail internal(error.message) }
-        children.push(layout_node(text, name) catch { error => fail internal(error.message) })
+    let report = PbixImporter.read_template_report(source, limits, model)?
+    if report is .Some(found) {
+        if !found.visual_calculations.is_empty() { metadata = with_member(metadata, "visual_calculations", json_texts(found.visual_calculations)) }
+        children.push(found.report.clone())
     }
     let artifact_path = sanitize_artifact_path(source, workspace_root) ?? fail internal("artifact path could not be sanitized")
     let identity = file_identity(source)?
     let root = power_bi_node(["pbit", name.clone()], "document", "pbit", name) catch { error => fail internal(error.message) }
     root.attributes = single("format", json_text("pbit"))
     root.children = move children
-    SourceAst {
-        origin_kind: POWER_BI,
-        root,
-        provenance: .Some(Provenance.new(artifact_path, identity.sha256, POWER_BI)),
-        metadata: single("source_name", json_text(name)),
-    }
+    SourceAst { origin_kind: POWER_BI, root, provenance: .Some(Provenance.new(artifact_path, identity.sha256, POWER_BI)), metadata }
 }
 
 priv fn single(key: str, move value: std.json.Value) -> std.json.Value {
@@ -113,7 +110,73 @@ priv fn member_text(raw: Vec<u8>, part: str, mut remaining: u64) -> str fails { 
     decoded.text.clone()
 }
 
-priv fn schema_node(text: str, name: str) -> SourceNode fails { BadSource } {
+priv fn formula_text(fields: std.json.Value, key: str) -> Option<str> { joined_lines(member(fields, key)) }
+
+priv fn calculation_group(table: std.json.Value) -> CalculationGroup {
+    let group = member(table, "calculationGroup")
+    let out = CalculationGroup.empty()
+    out.table = formula_text(table, "name") ?? ""
+    for column in items_of(table, "columns") {
+        if formula_text(column, "name") is .Some(name) { out.columns.push(CalculationColumn { name: name.clone(), source: formula_text(column, "sourceColumn") }) }
+    }
+    for item in items_of(group, "calculationItems") {
+        let .Some(name) = formula_text(item, "name") else { continue }
+        if formula_text(item, "expression") is .Some(body) { out.items.push((name, body.clone())) }
+    }
+    for key in ["noSelectionExpression", "multipleOrEmptySelectionExpression"] {
+        if group.get_view(key) is .Some(selection) { out.selections.push(formula_text(selection.to_owned(), "expression") ?? "") }
+    }
+    out
+}
+
+priv fn with_calculation_items(move tables: Vec<std.json.Value>, groups: Vec<CalculationGroup>) -> Vec<std.json.Value> {
+    if groups.is_empty() { return tables }
+    let names: Vec<str> = []
+    for table in tables {
+        for measure in items_of(table, "measures") {
+            if member(measure, "name").as_str() is .Some(name) { names.push(name.clone()) }
+        }
+    }
+    let items = CalculationItems.new(groups, names)
+    let out: Vec<std.json.Value> = []
+    for table in tables {
+        let changed = false
+        let measures: Vec<std.json.Value> = []
+        for measure in items_of(table, "measures") {
+            let inlined: Option<str> = if formula_text(measure, "expression") is .Some(expression) { items.inlined(expression) } else { .None }
+            if inlined is .Some(expression) {
+                changed = true
+                measures.push(with_member(measure, "expression", json_text(expression)))
+            } else {
+                measures.push(measure.clone())
+            }
+        }
+        out.push(if changed { with_member(table, "measures", json_list(move measures)) } else { table.clone() })
+    }
+    out
+}
+
+priv fn without_calculation_groups(model: std.json.Value, mut groups: Vec<str>) -> std.json.Value {
+    let found = member(model, "tables")
+    if !found.is_array() { return model.clone() }
+    let tables: Vec<std.json.Value> = []
+    let taken: Vec<CalculationGroup> = []
+    for table in list_items(found) {
+        if !member(table, "calculationGroup").is_object() {
+            tables.push(table.clone())
+            continue
+        }
+        if member(table, "name").as_str() is .Some(name) { groups.push(name.clone()) }
+        taken.push(calculation_group(table))
+        if items_of(table, "measures").is_empty() { continue }
+        let kept = table.clone()
+        for part in ["calculationGroup", "columns", "hierarchies", "partitions"] { kept = without_member(kept, part) }
+        tables.push(kept)
+    }
+    with_member(model, "tables", json_list(with_calculation_items(move tables, taken)))
+}
+
+priv fn schema_node(text: str, name: str) -> (SourceNode, Vec<str>) fails { BadSource } {
     let document = json_document(text)?
     let model = if !document.is_object() {
         empty_object()
@@ -122,7 +185,9 @@ priv fn schema_node(text: str, name: str) -> SourceNode fails { BadSource } {
     } else {
         document
     }
-    tom_model_node(model, "pbit", name)?
+    let groups: Vec<str> = []
+    let kept = without_calculation_groups(model, mut groups)
+    (tom_model_node(kept, "pbit", name)?, groups)
 }
 
 pub fn tom_model_node(model: std.json.Value, format: str, name: str) -> SourceNode fails { BadSource } {

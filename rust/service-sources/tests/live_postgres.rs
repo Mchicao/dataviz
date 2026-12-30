@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -7,7 +6,7 @@ use arrow_array::array::{
     Array, Date32Array, Decimal128Array, Int64Array, StringArray, TimestampMicrosecondArray,
 };
 use async_trait::async_trait;
-use dataviz_service_core::{Database, ServiceError, ServiceResult};
+use dataviz_service_core::{Database, ServiceResult};
 use dataviz_service_sources::{
     AlwaysAuthorized, AuthorizeGuard, CredentialRef, EXTRACT_BATCH_SIZE, NeverCancelled,
     PgTabularRefreshRepository, PhysicalField, PhysicalType, PostgresConfig,
@@ -16,8 +15,8 @@ use dataviz_service_sources::{
     TimestampUnit, TokioPostgresSession, VerifiedTlsPostgresFactory, quote_column,
 };
 use dataviz_tabular_ingest::MAX_IMPORT_BYTES;
-use tokio_postgres::config::Host;
-use tokio_postgres::{Client, Config, NoTls};
+use tokio_postgres::Client;
+use tokio_postgres::config::{Host, SslMode};
 use uuid::Uuid;
 
 struct EnvSecret(String);
@@ -30,21 +29,19 @@ impl SecretResolver for EnvSecret {
 }
 
 struct LiveTestFactory {
-    dsn: String,
+    database: Database,
     verified: Option<VerifiedTlsPostgresFactory>,
 }
 
 impl LiveTestFactory {
     fn new(dsn: &str) -> Self {
-        let verified = if dsn.contains("sslmode=verify-full") {
+        let database = Database::new(dsn, 1).expect("test database");
+        let verified = if database.listener_config().0.get_ssl_mode() == SslMode::Require {
             Some(VerifiedTlsPostgresFactory::new().expect("verified tls factory"))
         } else {
             None
         };
-        Self {
-            dsn: dsn.to_owned(),
-            verified,
-        }
+        Self { database, verified }
     }
 }
 
@@ -58,50 +55,23 @@ impl PostgresConnectionFactory for LiveTestFactory {
         if let Some(factory) = &self.verified {
             return factory.connect(config, password).await;
         }
-        let pg_cfg =
-            Config::from_str(&self.dsn).map_err(|_| ServiceError::bad_request("invalid dsn"))?;
-        let (client, connection) = pg_cfg
-            .connect(NoTls)
-            .await
-            .map_err(|_| ServiceError::new("connect failed", 502, "SOURCE_READ_ERROR"))?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
+        let client = self.database.dedicated().await?;
         Ok(Box::new(TokioPostgresSession::new(client)))
     }
 }
 
 async fn connect_admin(dsn: &str) -> Client {
-    let supported = dsn.replace("sslmode=verify-full", "sslmode=require");
-    let cfg = Config::from_str(&supported).expect("admin dsn");
-    if dsn.contains("sslmode=verify-full") || dsn.contains("sslmode=require") {
-        let native = rustls_native_certs::load_native_certs();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add_parsable_certificates(native.certs);
-        let provider = rustls::crypto::ring::default_provider();
-        let tls_cfg = rustls::ClientConfig::builder_with_provider(provider.into())
-            .with_safe_default_protocol_versions()
-            .expect("tls protocol versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);
-        let (client, connection) = cfg.connect(tls).await.expect("admin tls connect");
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        client
-    } else {
-        let (client, connection) = cfg.connect(NoTls).await.expect("admin connect");
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        client
-    }
+    Database::new(dsn, 1)
+        .expect("admin dsn")
+        .dedicated()
+        .await
+        .expect("admin connect")
 }
 
 fn config_from_dsn(dsn: &str) -> (PostgresConfig, String) {
-    let supported = dsn.replace("sslmode=verify-full", "sslmode=require");
-    let cfg = Config::from_str(&supported).expect("restricted dsn");
+    let (cfg, _) = Database::new(dsn, 1)
+        .expect("restricted dsn")
+        .listener_config();
     let host = match cfg.get_hosts().first() {
         Some(Host::Tcp(name)) => name.clone(),
         _ => "127.0.0.1".into(),

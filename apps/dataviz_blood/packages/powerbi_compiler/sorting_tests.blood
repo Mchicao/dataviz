@@ -61,6 +61,21 @@ test "visuals follow the sort columns and the stacking of the source" {
     }
 }
 
+test "sorting by a column does not move it" {
+    let output = sorted_answer("tableEx", "Values=Kind Values=Total Values=Other", "2 desc")?
+    let shown: Vec<str> = []
+    for page in items_of(at(output, ["presentation", "pages"])) {
+        for visual in items_of(at(page, ["visuals"])) {
+            for binding in items_of(at(visual, ["bindings"])) {
+                let parts = rsplit_once(text_at(binding, ["binding_id"]) ?? "", "::") ?? ("", "")
+                shown.push("${parts.1} ${text_at(binding, ["field_name"]) ?? ""}")
+            }
+        }
+    }
+    assert std.text.join(shown, ",") == "value_0 Kind,value_2_1 Total,value_3_2 Other"
+    assert sorted_visual("tableEx", "Values=Kind Values=Total Values=Other", "2 desc")? == "table Other desc"
+}
+
 test "an unconverted sort or tooltip keeps the visual and a note" {
     let tooltips = items_of(at(sorted_answer("clusteredBarChart", "Category=Kind Y=Total Tooltips=Mixed", "")?, ["notes"]))
     assert tooltips.contains(text_json("p::v: the tooltip measure Mixed cannot be converted and is left out"))
@@ -76,6 +91,8 @@ test "authored styles reach the visual" {
         ("slicer", "Values=Kind", r#"{"data.mode":"'Basic'"}"#, r#"{"slicer_style":"list","selection_mode":"multi"}"#),
         ("slicer", "Values=Kind", r#"{"data.mode":"'Basic'","general.orientation":"1D"}"#, r#"{"slicer_style":"buttons","selection_mode":"multi"}"#),
         ("slicer", "Values=Day", r#"{"data.mode":"'Between'"}"#, r#"{"slicer_style":"range","selection_mode":"range"}"#),
+        ("slicer", "Values=Kind", r#"{"data.mode":"'Basic'","header.show":"false"}"#, r#"{"slicer_style":"list","selection_mode":"multi","show_title":false}"#),
+        ("slicer", "Values=Kind", r#"{"data.mode":"'Basic'","header.show":"true"}"#, r#"{"slicer_style":"list","selection_mode":"multi"}"#),
         ("slicer", "Values=Day", r#"{"data.mode":"'Relative'"}"#, r#"{}"#),
         ("advancedSlicerVisual", "Values=Kind", r#"{}"#, r#"{"slicer_style":"buttons","selection_mode":"multi"}"#),
         ("scatterChart", "Category=Kind X=Total Y=Other", r#"{"categoryLabels.show":"true"}"#, r#"{"labels":true}"#),
@@ -89,10 +106,64 @@ test "authored styles reach the visual" {
         }
         let labels = at(visual, ["properties", "show_category_labels"])
         if !labels.is_null() { put(mut found, "labels", labels) }
+        let shown = at(visual, ["properties", "show_title"])
+        if !shown.is_null() { put(mut found, "show_title", shown) }
         let axis = at(visual, ["second_axis"])
         if !axis.is_null() { put(mut found, "second_axis", axis) }
         assert dv.json.same(finish(move found), read(item.3)?)
     }
+}
+
+priv fn line_entry(kind: str, step: str, selector: str) -> str {
+    let place = if step.is_empty() { "" } else { ",\"interpolationStep\":{\"expr\":{\"Literal\":{\"Value\":\"'$step'\"}}}" }
+    "{\"lineStyles\":[{\"properties\":{\"lineChartType\":{\"expr\":{\"Literal\":{\"Value\":\"'$kind'\"}}}$place},\"selector\":$selector}]}"
+}
+
+test "inverted axes and step lines reach the page" {
+    let both = r#"{"valueAxis.invertAxis":"true","categoryAxis.invertAxis":"true"}"#
+    let turned = r#"{"category":{"reversed":true},"value":{"reversed":true}}"#
+    let old = r#"{"lineStyles":[{"properties":{"stepped":{"expr":{"Literal":{"Value":"true"}}}},"selector":null}]}"#
+    let columns = "Category=Kind Y=Total"
+    let combined = "Category=Kind Y=Total Y2=Other"
+    let combo = "lineClusteredColumnComboChart"
+    let cases: Vec<(str, str, str, str, str, bool)> = [
+        ("clusteredBarChart", columns.clone(), both.clone(), turned.clone(), "", false),
+        ("lineChart", columns.clone(), both.clone(), turned.clone(), "", false),
+        ("clusteredBarChart", columns.clone(), r#"{"valueAxis.invertAxis":"false"}"#, "null", "", false),
+        ("waterfallChart", columns.clone(), both.clone(), r#"{"value":{"reversed":true}}"#, "", false),
+        ("pieChart", columns.clone(), both.clone(), "null", "", false),
+        (combo.clone(), combined.clone(), r#"{"valueAxis.invertAxis":"true"}"#, r#"{"value":{"reversed":true},"second":{"reversed":false}}"#, "", false),
+        (combo.clone(), combined.clone(), r#"{"valueAxis.invertAxis":"true","valueAxis.secShow":"false"}"#, r#"{"value":{"reversed":true}}"#, "", false),
+        ("lineChart", columns.clone(), line_entry("step", "", "null"), "null", "step_center", false),
+        ("areaChart", columns.clone(), line_entry("step", "after", "null"), "null", "step_after", false),
+        (combo.clone(), combined.clone(), old, "null", "step_center", false),
+        ("lineChart", columns.clone(), line_entry("step", "", r#"{"metadata":"Total"}"#), "null", "", true),
+        ("lineChart", columns.clone(), line_entry("smooth", "", "null"), "null", "", true),
+        ("clusteredBarChart", columns.clone(), line_entry("step", "", "null"), "null", "", false),
+    ]
+    for (native, bindings, style, axes, shape, has_note) in cases {
+        let output = sorted_answer_with(native, bindings, "", ",\"pbix_style\":$style")?
+        let page = items_of(at(output, ["presentation", "pages"]))[0].clone()
+        let properties = at(items_of(at(page, ["visuals"]))[0], ["properties"])
+        assert dv.json.same(at(properties, ["axes"]), read(axes)?)
+        assert (text_at(properties, ["line_type"]) ?? "") == shape
+        assert items_of(at(output, ["notes"])).contains(text_json("p::v: part of its line types is not kept")) == has_note
+    }
+}
+
+test "bookmark ignores deleted visuals and keeps live toggles" {
+    let output = sorted_answer_with("bookmarkNavigator", "Category=Kind", "", r#","pbix_navigator":[{"kind":"bookmark","label":"Mixed","visibility":{"shown":["old"],"hidden":["v","gone"]}},{"kind":"bookmark","label":"Deleted","target_page":"lost"}]"#)?
+    let found = items_of(at(items_of(at(output, ["interaction", "pages"]))[0], ["navigations"]))
+    assert dv.json.same(at(found[0], ["parameters"]), read(r#"{"label":"Mixed","hide":["p::v"],"show":[]}"#)?)
+    assert text_at(found[1], ["target_page_id"]) == .Some("lost")
+}
+
+test "a bookmark reset names the visuals of the page it opens" {
+    let output = sorted_answer_with("bookmarkNavigator", "Category=Kind", "", r#","pbix_navigator":[{"kind":"bookmark","label":"All","resets_data":true},{"kind":"bookmark","label":"Here","resets_data":true,"reset_visuals":["v"]},{"kind":"bookmark","label":"There","target_page":"q","resets_data":true,"reset_visuals":["v"]}]"#)?
+    let found = items_of(at(items_of(at(output, ["interaction", "pages"]))[0], ["navigations"]))
+    assert at(found[0], ["parameters", "resets_data"]).as_bool() == .Some(true) && at(found[0], ["parameters", "reset_visuals"]).is_null()
+    assert items_of(at(found[1], ["parameters", "reset_visuals"])).contains(text_json("p::v"))
+    assert items_of(at(found[2], ["parameters", "reset_visuals"])).contains(text_json("q::v"))
 }
 
 test "a bookmark navigator lists its convertible bookmarks" {
@@ -103,7 +174,17 @@ test "a bookmark navigator lists its convertible bookmarks" {
     assert text_at(found[0], ["action_id"]) == .Some("p::v::bookmark_1") && text_at(found[0], ["target_page_id"]) == .Some("p")
     assert dv.json.same(at(found[0], ["parameters"]), read(r#"{"label":"Hide","show":[],"hide":["p::v"]}"#)?)
     assert text_at(found[1], ["action_id"]) == .Some("p::v::bookmark_3") && text_at(found[1], ["parameters", "label"]) == .Some("Show")
-    assert items_of(at(output, ["notes"])).contains(text_json("p::v: PBIX action not lowered: bookmark changes data state"))
+    assert items_of(at(output, ["notes"])).contains(text_json("p::v: its action could not be converted (bookmark changes data state)"))
+}
+
+test "slicer buttons keep their action" {
+    for kind in ["clear_filters", "apply_filters"] {
+        let output = sorted_answer_with("actionButton", "Category=Kind", "", ",\"pbix_action\":{\"kind\":\"$kind\",\"target_page\":null,\"fields\":[],\"reason\":null}")?
+        let found = items_of(at(items_of(at(output, ["interaction", "pages"]))[0], ["navigations"]))
+        assert found.len() == 1
+        assert dv.json.same(found[0], read("{\"action_id\":\"p::v::action\",\"trigger_source_id\":\"p::v\",\"kind\":\"$kind\",\"target_page_id\":null,\"target_url\":null,\"parameters\":{}}")?)
+        assert at(output, ["notes"]).encode().contains("applies all slicers") == (kind == "apply_filters")
+    }
 }
 
 test "a single quantity formats maps gauges and funnels" {
@@ -156,6 +237,54 @@ test "template projections keep their aggregate" {
     }
 }
 
+priv fn label_of(output: std.json.Value, field: str) -> std.json.Value {
+    let visual = items_of(at(items_of(at(output, ["presentation", "pages"]))[0], ["visuals"]))[0].clone()
+    for item in items_of(at(visual, ["bindings"])) {
+        if text_at(item, ["field_name"]) == .Some(field.clone()) { return at(item, ["display_name"]) }
+    }
+    text_json("missing")
+}
+
+priv const RENAMED_FIELDS: str = r#"{"kind":"Column","entity":"Region","property":"Kind","aggregation":null,"role":"Category"},{"kind":"Measure","entity":"Sales","property":"Total","aggregation":null,"role":"Y","display_name":"NAME"}"#
+priv const RENAMED_STATE: str = r#"{"visual":{"visualType":"columnChart","query":{"queryState":{"Category":{"projections":[{"field":{"Column":{"Expression":{"SourceRef":{"Entity":"Region"}},"Property":"Kind"}},"queryRef":"Region.Kind","displayName":"Type of region"}]},"Y":{"projections":[{"field":{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Total"}},"queryRef":"Sales.Total","displayName":"Total Profit"},{"field":{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Other"}},"queryRef":"Sales.Other"}]}}}}}"#
+
+test "a field renamed in a visual keeps its new name" {
+    let classic = SORTED_REQUEST.replace("NATIVE", "columnChart").replace("BINDINGS", RENAMED_FIELDS).replace("ORDER", "")
+    let output = compiled_source(classic.replace("NAME", "Total Profit"))?
+    assert label_of(output, "Total") == text_json("Total Profit")
+    assert label_of(output, "Kind").is_null()
+    let long = std.text.join(["x" for _ in 0..1025], "")
+    for name in [" ", long] { assert label_of(compiled_source(classic.replace("NAME", name))?, "Total").is_null() }
+    let current = SORTED_REQUEST.replace("NATIVE", "columnChart").replace("{\"pbix_bindings\":[BINDINGS]ORDER}", RENAMED_STATE)
+    let shown = compiled_source(current)?
+    assert label_of(shown, "Kind") == text_json("Type of region")
+    assert label_of(shown, "Total") == text_json("Total Profit")
+    assert label_of(shown, "Other").is_null()
+}
+
+priv const BUTTON_SLICER: str = r#"{"visual":{"visualType":"advancedSlicerVisual","objects":{"image":[{"properties":{"image":{"expr":{"Measure":{"Property":"Other"}}}}}]},"query":{"queryState":{"Label":{"projections":[{"field":{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"LABEL"}},"queryRef":"x"}]},"Values":{"projections":[{"field":{"Column":{"Expression":{"SourceRef":{"Entity":"Region"}},"Property":"Kind"}},"queryRef":"Region.Kind"}]}},"sortDefinition":{"sort":[{"field":{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"LABEL"}},"direction":"Descending"}],"isDefaultSort":true}}}}"#
+
+priv fn button_slicer(measure: str) -> std.json.Value fails { Fail } {
+    compiled_source(SORTED_REQUEST.replace("NATIVE", "advancedSlicerVisual").replace("{\"pbix_bindings\":[BINDINGS]ORDER}", BUTTON_SLICER.replace("LABEL", measure)))?
+}
+
+test "buttons show a value and follow its order" {
+    let output = button_slicer("Total")?
+    let visual = items_of(at(output, ["body", "visuals"]))[0].clone()
+    assert role_shown(visual, "filter_target") == "Kind"
+    assert role_shown(visual, "label") == "Total"
+    let sort = items_of(at(visual, ["query", "sort_by"]))[0].clone()
+    assert sort_name(at(sort, ["expression"])) == "Total" && text_at(sort, ["direction"]) == .Some("desc")
+    assert items_of(at(output, ["notes"])).contains(text_json("p::v: the picture on each button is not shown"))
+    let plain = button_slicer("Mixed")?
+    let unlabelled = items_of(at(plain, ["body", "visuals"]))[0].clone()
+    assert role_shown(unlabelled, "filter_target") == "Kind"
+    assert at(unlabelled, ["data_roles", "label"]).is_null()
+    let notes = items_of(at(plain, ["notes"]))
+    assert notes.contains(text_json("p::v: the value Mixed on each button cannot be calculated, so the buttons only show their names"))
+    assert notes.contains(text_json("p::v: the values are not in the order of the original report"))
+}
+
 test "a template aggregate reads its table and not a measure of the same name" {
     let source = template_source(r#"{"queryRef":"Max(Region.Rank)"}"#).replace("{\"name\":\"Other\"", "{\"name\":\"Rank\"")
     let visual = items_of(at(compiled_source(source)?, ["body", "visuals"]))[0].clone()
@@ -190,5 +319,278 @@ test "a saved slicer selection filters only the visuals it reaches" {
         assert std.text.join(found, ",") == item.2
         let saved = items_of(at(items_of(at(output, ["interaction", "pages"]))[0], ["filters"]))
         assert saved.len() == 1 && at(saved[0], ["values"]).encode() == "[\"West\"]"
+    }
+}
+
+test "only the pages the author hid are hidden from readers" {
+    let binding = r#"{"kind":"Measure","entity":"Sales","property":"Total","aggregation":null,"role":"Values"}"#
+    for item in [
+        ("null", false),
+        ("{\"type\":\"Drillthrough\"}", false),
+        ("{\"visibility\":\"AlwaysVisible\"}", false),
+        ("{\"visibility\":\"HiddenInViewMode\"}", true),
+        ("{\"type\":\"Tooltip\"}", false),
+    ] {
+        let page = PAGE_NODE.replace("\"r\":null", "\"r\":${item.0}")
+        let source = SORTED_REQUEST.replace("NATIVE", "card").replace("BINDINGS", binding).replace("ORDER", "").replace(PAGE_NODE, page)
+        let found = items_of(at(compiled_source(source)?, ["presentation", "pages"]))[0].clone()
+        assert at(found, ["is_hidden"]).as_bool() == .Some(item.1)
+    }
+}
+
+priv fn grouped_output(is_nested: bool, hidden: str) -> std.json.Value fails { Fail } {
+    let nodes: Vec<str> = []
+    for item in [("high", "card", "inner", "1000", "5"), ("low", "card", "inner", "0", "7"), ("inner", "visualGroup", "outer", "0", "10"), ("chart", "card", "", "3000", "3"), ("outer", "visualGroup", "", "7000", "100")] {
+        let place = "\"z\":${item.3},\"tabOrder\":1,\"x\":${item.4},\"y\":${item.4}"
+        if is_nested { place = "\"position\":{$place}" }
+        if !item.2.is_empty() { place = "$place,\"parentGroupName\":\"${item.2}\"" }
+        if item.0 == "outer" { place = "$place,\"isHidden\":$hidden" }
+        nodes.push("{\"k\":\"visual\",\"t\":\"visual\",\"n\":\"v\",\"i\":\"${item.0}\",\"a\":{\"visual_type\":\"${item.1}\",\"visual_id\":\"${item.0}\",\"projections\":null},\"r\":{$place},\"c\":[]}")
+    }
+    let page = PAGE_NODE.replace("\"c\":[11]", "\"c\":[12,13,14,15,16]")
+    let source = SORTED_REQUEST.replace("NATIVE", "card").replace("BINDINGS", "").replace("ORDER", "").replace(PAGE_NODE, page)
+    compiled_source(source.replace("\"c\":[]}],\"variation_levels\"", "\"c\":[]},${std.text.join(nodes, ",")}],\"variation_levels\""))?
+}
+
+test "tab order follows groups and breaks ties by position" {
+    for nested in [false, true] {
+        for excluded in [false, true] {
+            let outer = if excluded { "-7" } else { "1" }
+            let nodes: Vec<str> = []
+            for item in [("right", "inner", "8", "1", "0"), ("left", "inner", "1", "1", "0"), ("inner", "outer", "0", "0", "9"), ("first", "", "30", "30", "2"), ("outer", "", "0", "0", outer), ("bottom", "", "0", "2", "\"bad\""), ("top", "", "1", "1", "")] {
+                let kind = if item.0 == "inner" || item.0 == "outer" { "visualGroup" } else { "card" }
+                let place = "\"x\":${item.2},\"y\":${item.3}"
+                if !item.4.is_empty() { place = "$place,\"tabOrder\":${item.4}" }
+                if nested { place = "\"position\":{$place}" }
+                if !item.1.is_empty() { place = "$place,\"parentGroupName\":\"${item.1}\"" }
+                nodes.push("{\"k\":\"visual\",\"t\":\"visual\",\"n\":\"v\",\"i\":\"${item.0}\",\"a\":{\"visual_type\":\"$kind\",\"visual_id\":\"${item.0}\",\"projections\":null},\"r\":{$place},\"c\":[]}")
+            }
+            let page = PAGE_NODE.replace("\"c\":[11]", "\"c\":[12,13,14,15,16,17,18]")
+            let source = SORTED_REQUEST.replace("NATIVE", "card").replace("BINDINGS", "").replace("ORDER", "").replace(PAGE_NODE, page)
+            let output = compiled_source(source.replace("\"c\":[]}],\"variation_levels\"", "\"c\":[]},${std.text.join(nodes, ",")}],\"variation_levels\""))?
+            let visuals = items_of(at(items_of(at(output, ["presentation", "pages"]))[0], ["visuals"]))
+            let body = items_of(at(output, ["body", "visuals"]))
+            let expected: Vec<i64> = if excluded { [-1, -1, -1, 1, -1, 7, 6] } else { [5, 4, 3, 1, 2, 7, 6] }
+            for i in 0..expected.len() {
+                assert at(visuals[i], ["accessibility", "tab_index"]).as_i64() == .Some(expected[i])
+                assert at(visuals[i], ["is_visible"]).as_bool() == .Some(true)
+                assert at(body[i], ["tab_order"]).as_i64() == .Some(expected[i])
+            }
+        }
+    }
+}
+
+test "grouped visuals move, stack and hide with their group" {
+    for is_nested in [false, true] {
+        for item in [("null", "high,low,inner,chart,outer"), ("true", "chart")] {
+            let output = grouped_output(is_nested, item.0)?
+            let layers: Vec<str> = []
+            let places: Vec<f64> = []
+            let visible: Vec<str> = []
+            for visual in items_of(at(items_of(at(output, ["presentation", "pages"]))[0], ["visuals"])) {
+                layers.push(at(visual, ["geometry", "z_index"]).encode())
+                let place = at(visual, ["geometry"])
+                places.push(at(place, ["x"]).as_f64() ?? -1.0)
+                places.push(at(place, ["y"]).as_f64() ?? -1.0)
+                if at(visual, ["is_visible"]).as_bool() ?? false { visible.push((text_at(visual, ["visual_id"]) ?? "").replace("p::", "")) }
+            }
+            assert std.text.join(layers, ",") == "4,3,2,0,1"
+            let on_the_page: Vec<f64> = if is_nested { [115.0, 115.0, 117.0, 117.0, 110.0, 110.0, 3.0, 3.0, 100.0, 100.0] } else { [5.0, 5.0, 7.0, 7.0, 10.0, 10.0, 3.0, 3.0, 100.0, 100.0] }
+            assert places.len() == on_the_page.len()
+            for i in 0..places.len() { assert places[i] == on_the_page[i] }
+            assert std.text.join(visible, ",") == item.1
+        }
+    }
+}
+
+priv fn drawn_analytics(native: str, bindings: str, objects: str) -> (str, bool) fails { Fail } {
+    let total = r#"{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Total"}}"#
+    let output = sorted_answer_with(native, bindings, "", ",\"pbix_format\":{\"fields\":{\"Sales.Total\":$total},\"objects\":$objects}")?
+    let page = items_of(at(output, ["presentation", "pages"]))[0].clone()
+    let lines = at(items_of(at(page, ["visuals"]))[0], ["properties", "reference_lines"])
+    (lines.encode(), output.encode().contains("analytics lines is not shown"))
+}
+
+priv fn computed_line(function: str) -> str {
+    let value = "{\"expr\":{\"Aggregation\":{\"Expression\":{\"SelectRef\":{\"ExpressionName\":\"Sales.Total\"}},\"Function\":$function}}}"
+    let look = r##""displayName":{"expr":{"Literal":{"Value":"'It''s average'"}}},"dataLabelShow":{"expr":{"Literal":{"Value":"true"}}},"dataLabelText":{"expr":{"Literal":{"Value":"'ValueAndName'"}}},"lineColor":{"solid":{"color":{"expr":{"Literal":{"Value":"'#D95F02'"}}}}},"style":{"expr":{"Literal":{"Value":"'dotted'"}}}"##
+    "{\"properties\":{\"value\":$value,$look}}"
+}
+
+test "analytics lines are drawn or told" {
+    let one = "Category=Name Y=Total"
+    let column = "clusteredColumnChart"
+    let constant = r#"{"properties":{"value":{"expr":{"Literal":{"Value":"50.5D"}}}}}"#
+    let average = r##"{"native":true,"scope":"table","axis":"value","compute":"average","measure":"measure:Total","show_label":true,"label":"It's average <Value>","color":"#D95F02","style":"dotted"}"##
+    let fixed = r#"{"native":true,"scope":"table","axis":"value","compute":"constant","value":50.5,"show_label":false,"style":"dashed"}"#
+    let drawn = drawn_analytics(column, one, "{\"referenceLine\":[${computed_line("1")}],\"y1AxisReferenceLine\":[$constant]}")?
+    assert drawn.0 == "[$average,$fixed]"
+    assert !drawn.1
+    let hovered = drawn_analytics(column, "Category=Name Y=Total Tooltips=Other", "{\"referenceLine\":[${computed_line("1")}]}")?
+    assert hovered.0 == "[$average]"
+    assert !hovered.1
+    let computed = "{\"referenceLine\":[${computed_line("1")}]}"
+    let cases: Vec<(str, str, str)> = [
+        (column.clone(), "Category=Name Series=Day Y=Total", computed.clone()),
+        (column.clone(), "Category=Name Y=Other Tooltips=Total", computed.clone()),
+        ("tableEx", "Values=Total", computed.clone()),
+        (column.clone(), one.clone(), "{\"referenceLine\":[${computed_line("5")}]}"),
+        (column.clone(), one.clone(), r#"{"trend":[{"properties":{"show":{"expr":{"Literal":{"Value":"true"}}}}}]}"#),
+        (column.clone(), one.clone(), "{\"xAxisReferenceLine\":[$constant]}"),
+    ]
+    for (native, bindings, objects) in cases {
+        let lost = drawn_analytics(native, bindings, objects)?
+        assert lost.0 == "null"
+        assert lost.1
+    }
+    let off = drawn_analytics(column, one, r#"{"trend":[{"properties":{"show":{"expr":{"Literal":{"Value":"false"}}}}}]}"#)?
+    assert off.0 == "null"
+    assert !off.1
+}
+
+priv fn kept_formatting(metadata: str) -> (str, bool) fails { Fail } {
+    let total = r#"{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Total"}}"#
+    let theme = r#"{"ThemeDataColor":{"ColorId":1,"Percent":0}}"#
+    let average = r#"{"value":{"expr":{"Aggregation":{"Expression":{"SelectRef":{"ExpressionName":"Sales.Total"}},"Function":1}}}}"#
+    let rule = "{\"properties\":{\"backColor\":{\"solid\":{\"color\":{\"expr\":$total}}},\"fontColor\":{\"solid\":{\"color\":{\"expr\":$theme}}}},\"selector\":{\"metadata\":\"$metadata\"}}"
+    let off = r#"{"properties":{"show":{"expr":{"Literal":{"Value":"false"}}}}}"#
+    let line = "{\"properties\":$average,\"selector\":{\"metadata\":\"Sales.Total\",\"id\":\"1\"}}"
+    let format = "{\"fields\":{\"Sales.Total\":$total},\"objects\":{\"values\":[$rule],\"referenceLine\":[$line,$off]}}"
+    let output = sorted_answer_with("tableEx", "Values=Total", "", ",\"pbix_format\":$format")?
+    let page = items_of(at(output, ["presentation", "pages"]))[0].clone()
+    let visual = items_of(at(page, ["visuals"]))[0].clone()
+    (at(visual, ["properties", "native_formatting"]).encode(), output.encode().contains("analytics lines is not kept"))
+}
+
+test "formatting rules name fields instead of query columns" {
+    let total = r#"{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Total"}}"#
+    let line = "{\"card\":\"referenceLine\",\"properties\":{\"value\":{\"expr\":{\"Aggregation\":{\"Expression\":{\"SelectRef\":{\"Field\":$total}},\"Function\":1}}}},\"selector\":{\"field\":$total,\"id\":\"1\"}}"
+    let rule = "{\"card\":\"values\",\"properties\":{\"backColor\":{\"solid\":{\"color\":{\"expr\":$total}}}},\"selector\":{\"field\":$total}}"
+    let whole = kept_formatting("Sales.Total")?
+    assert whole.0 == "[$line,$rule]"
+    assert !whole.1
+    let partial = kept_formatting("Sales.Gone")?
+    assert partial.0 == "[$line]"
+    assert partial.1
+}
+
+test "a report decides which totals are shown" {
+    for (native, bindings, style, totals) in [
+        ("tableEx", "Values=Kind Values=Total", "{}", r#"{"rows":[0],"columns":[]}"#),
+        ("tableEx", "Values=Kind Values=Total", r#"{"total.totals":"false"}"#, r#"{"rows":[],"columns":[]}"#),
+        ("tableEx", "Values=Kind", "{}", r#"{"rows":[],"columns":[]}"#),
+        ("pivotTable", "Rows=Kind Rows=Name Columns=Day Values=Total", "{}", r#"{"rows":[0,1],"columns":[0],"row_position":"top"}"#),
+        ("pivotTable", "Rows=Kind Rows=Name Columns=Day Values=Total", r#"{"subTotals.rowSubtotals":"false"}"#, r#"{"rows":[],"columns":[0]}"#),
+        ("pivotTable", "Rows=Kind Columns=Day Values=Total", r#"{"subTotals.columnSubtotals":"false"}"#, r#"{"rows":[0],"columns":[]}"#),
+        ("clusteredBarChart", "Category=Kind Y=Total", "{}", "null"),
+    ] {
+        let output = sorted_answer_with(native, bindings, "", ",\"pbix_style\":$style")?
+        assert dv.json.same(at(items_of(at(output, ["body", "visuals"]))[0], ["totals"]), read(totals)?)
+    }
+}
+
+priv fn total_role(name: str, hides_total: bool) -> RoleRef {
+    RoleRef { role: name.clone(), reference: "field:$name", aggregate: .None, label: .None, hides_total }
+}
+
+test "a matrix level can hide its total" {
+    let roles: Vec<RoleRef> = [total_role("row", true), total_role("row_2", false), total_role("column", false), total_role("value", false)]
+    let by_level = read(r#"{"pbix_style":{"subTotals.perRowLevel":"true"}}"#)?
+    assert dv.json.same(shown_totals("pivotTable", by_level, roles) ?? .Null, read(r#"{"rows":[1],"columns":[0],"row_position":"top"}"#)?)
+    assert dv.json.same(shown_totals("pivotTable", read("{}")?, roles) ?? .Null, read(r#"{"rows":[0,1],"columns":[0],"row_position":"top"}"#)?)
+    let late = read(r#"{"visual":{"objects":{"subTotals":[{"properties":{},"selector":{"metadata":"Geo.Country"}},{"properties":{"rowSubtotals":{"expr":{"Literal":{"Value":"false"}}}}}]}}}"#)?
+    assert dv.json.same(shown_totals("pivotTable", late, roles) ?? .Null, read(r#"{"rows":[],"columns":[0]}"#)?)
+    let raw = read(r#"{"visual":{"objects":{"subTotals":[{"properties":{}},{"properties":{"levelSubtotalEnabled":{"expr":{"Literal":{"Value":"false"}}}},"selector":{"metadata":"Geo.Country"}}]}}}"#)?
+    assert hides_level(raw, text_json("Geo.Country"))
+    assert !hides_level(raw, text_json("Geo.City"))
+    assert !hides_level(raw, .Null)
+}
+
+test "group totals follow the position and layout of the matrix" {
+    let nested: Vec<RoleRef> = [total_role("row", false), total_role("row_2", false), total_role("value", false)]
+    for (style, expected) in [
+        ("{}", "top"),
+        (r#"{"general.layout":"'Compact'"}"#, "top"),
+        (r#"{"general.layout":"'Tabular'"}"#, "bottom"),
+        (r#"{"rowHeaders.stepped":"false"}"#, "bottom"),
+        (r#"{"subTotals.rowSubtotals":"false"}"#, ""),
+        (r#"{"subTotals.rowSubtotalsPosition":"'Bottom'"}"#, "bottom"),
+        (r#"{"subTotals.rowSubtotalsPosition":"'Top'","general.layout":"'Tabular'"}"#, "bottom"),
+        (r#"{"subTotals.rowSubtotalsPositionV2":"'Top'","general.layout":"'Tabular'"}"#, "top"),
+        (r#"{"subTotals.rowSubtotalsPosition":"'Top'","subTotals.rowSubtotalsPositionV2":"'Bottom'"}"#, "bottom"),
+    ] {
+        let raw = read("{\"pbix_style\":$style}")?
+        assert (text_at(shown_totals("pivotTable", raw, nested) ?? .Null, ["row_position"]) ?? "") == expected
+    }
+    let flat: Vec<RoleRef> = [total_role("row", false), total_role("column", false), total_role("column_2", false), total_role("value", false)]
+    assert text_at(shown_totals("pivotTable", read("{}")?, flat) ?? .Null, ["row_position"]) is .None
+    let only_grand: Vec<RoleRef> = [total_role("row", false), total_role("row_2", true), total_role("value", false)]
+    let by_level = read(r#"{"pbix_style":{"subTotals.perRowLevel":"true"}}"#)?
+    assert text_at(shown_totals("pivotTable", by_level, only_grand) ?? .Null, ["row_position"]) is .None
+}
+
+test "a text box with calculated values says what to do" {
+    for item in [(",\"pbix_style\":{\"calculated_text\":true}", true), ("", false)] {
+        let output = sorted_answer_with("textbox", "Values=Kind", "", item.0)?
+        assert "$output".contains("shows “…” instead; add cards to the page") == item.1
+    }
+}
+
+test "textbox binds multiple measures atomically in run order" {
+    let style = r#", "pbix_style":{"calculated_text":true,"inline_measures":[{"entity":"Sales","property":"Other","format_string":"0.0%"},{"entity":"Sales","property":"Total","format_string":"$0"}],"paragraphs":[{"runs":[{"text":"…","measure_ref":"measure:Other"}]},{"runs":[{"text":"Sales "},{"text":"…","measure_ref":"measure:Total"}]}]}"#
+    for item in [
+        (style.clone(), true),
+        (style.replace("Other", "Total"), false),
+        (style.replace("Total", "Mixed"), false),
+        (style.replace("measure:Total", "measure:Other"), false),
+        (style.replace("\"inline_measures\"", "\"inline_measure\":null,\"inline_measures\""), false),
+        (style.replace(",\"measure_ref\":\"measure:Other\"", ""), false),
+    ] {
+        let request = SORTED_REQUEST.replace("NATIVE", "textbox").replace("BINDINGS", "").replace("ORDER", item.0)
+        let output = read(run(request).to_str() catch { std.Malformed { .. } => "null" })?
+        let visual = items_of(at(output, ["body", "visuals"]))[0].clone()
+        assert at(visual, ["query"]).is_object() == item.1
+        assert "$output".contains("shows “…” instead") == !item.1
+        if item.1 {
+            assert text_at(visual, ["data_roles", "value"]) == .Some("measure:Other")
+            assert text_at(visual, ["data_roles", "value_2"]) == .Some("measure:Total")
+            assert text_at(visual, ["role_formats", "measure:Other"]) == .Some("0.0%")
+            assert text_at(visual, ["role_formats", "measure:Total"]) == .Some("$0")
+            assert !has(visual, "format_string")
+            assert role_shown(visual, "value") == "Other"
+            assert role_shown(visual, "value_2") == "Total"
+        } else {
+            assert at(visual, ["data_roles"]).len() == 0
+        }
+    }
+}
+
+test "textbox queries only one verified inline measure" {
+    let style = r#","pbix_style":{"calculated_text":true,"inline_measure":{"entity":"Sales","property":"Total","format_string":"0.00%"},"paragraphs":[{"runs":[{"text":"Sales "},{"text":"…","measure_ref":"measure:Total"}]}]}"#
+    let source = SORTED_REQUEST.replace("NATIVE", "textbox").replace("BINDINGS", "").replace("ORDER", style)
+    let selected = source.replace(r#"["agg","sum","",[1]]"#, r#"["modify","selected_value","",[1,4]]"#)
+        .replace(r#"["measure_ref","Raw","",[]]"#, r#"["measure_ref","Raw","",[]],["literal","","",[]]"#)
+    let result = read(run(selected).to_str() catch { std.Malformed { .. } => "null" })?
+    assert text_at(items_of(at(result, ["body", "visuals"]))[0], ["query", "from_datasource"]) == .Some("Sales")
+    for item in [
+        (source.clone(), true),
+        (source.replace("measure:Total", "measure:Other"), false),
+        (source.replace("Sales\",\"property", "Region\",\"property"), false),
+        (source.replace("Total", "Mixed"), false),
+        (source.replace("Other", "Total"), false),
+        (source.replace("Sales \"", "…\",\"measure_ref\":\"measure:Total\""), false),
+        (source.replace("\"pbix_bindings\":[]", "\"pbix_query_shape_unsupported\":true"), false),
+    ] {
+        let output = read(run(item.0).to_str() catch { std.Malformed { .. } => "null" })?
+        let visual = items_of(at(output, ["body", "visuals"]))[0].clone()
+        assert text_at(visual, ["kind"]) == .Some("text_box")
+        assert at(visual, ["query"]).is_object() == item.1
+        assert "$output".contains("shows “…” instead") == !item.1
+        if item.1 {
+            assert text_at(visual, ["data_roles", "value"]) == .Some("measure:Total")
+            assert text_at(visual, ["format_string"]) == .Some("0.00%")
+            assert role_shown(visual, "value") == "Total"
+            assert text_at(items_of(at(visual, ["query", "select"]))[0], ["expression", "kind"]) == .Some("measure_ref")
+        }
     }
 }

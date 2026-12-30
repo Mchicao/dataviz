@@ -143,7 +143,9 @@ priv fn run_abf(move data: Vec<u8>, mut budget: DecodeBudget) -> std.json.Value 
         put(mut out, "size", number(entry.size))
         put(mut out, "size_from_log", number(entry.size_from_log))
         put(mut out, "offset_header", number(entry.offset_header))
+        let before = budget.current_allocated()
         let outcome = try model.member(entry.file_name, mut budget)
+        budget.restore(before)
         match outcome {
             .Ok(bytes) => put(mut out, "content", json_bytes(bytes.view_of()))
             .Err(problem) => put(mut out, "content", problem_json(problem))
@@ -206,8 +208,8 @@ priv fn metadata_json(mut db: bsqlite.Database, request: std.json.Value) -> std.
     out.finish()
 }
 
-priv fn members_json(archive: PbixArchive, strict: bool) -> std.json.Value {
-    let found = try validate_and_index_members(archive, strict)
+priv fn members_json(archive: PbixArchive) -> std.json.Value {
+    let found = try validate_and_index_members(archive, false)
     let .Ok(members) = found else {
         if found is .Err(problem) { return problem_json(problem) }
         return .Null
@@ -235,8 +237,7 @@ priv fn run_archive(data: [u8], mut budget: DecodeBudget) -> std.json.Value need
     let out = std.json.object()
     put(mut out, "names", json_names(names))
     put(mut out, "contents", .List { items: contents })
-    put(mut out, "strict", members_json(archive, true))
-    put(mut out, "lenient", members_json(archive, false))
+    put(mut out, "members", members_json(archive))
     let outcome = try read_data_model(data, mut budget)
     match outcome {
         .Ok(bytes) => put(mut out, "data_model", json_bytes(bytes.view_of()))
@@ -250,8 +251,7 @@ priv fn run_layout(data: [u8]) -> std.json.Value fails { PbixModelError } {
     let parsed = parse_json_text(layout.text)?
     let out = std.json.object()
     put_text(mut out, "encoding", layout.encoding)
-    put_text(mut out, "python", format_python_json(parsed))
-    put(mut out, "clean", sanitize_layout(parsed)?)
+    put(mut out, "layout", parsed)
     out.finish()
 }
 
@@ -286,17 +286,27 @@ priv fn table_cells(table: std.json.Value, parts: ModelParts, mut budget: Decode
     let specs = column_specs(name, list_field(table, "columns") ?? fail bad_schema(), parts.endpoints)?
     let out = std.json.object()
     if specs.is_empty() { return out.finish() }
+    let before = budget.current_allocated()
     let decoders = build_decoders(name, specs, parts, mut budget)?
     let cells: Vec<Vec<std.json.Value>> = []
     for _ in specs { cells.push([]) }
     let lengths = decoders[0].segment_lengths()
     for segment in 0..lengths.len() {
-        for batch in segment_batches(decoders, mut specs, segment, lengths[segment], budget)? {
+        let rows = lengths[segment]
+        if rows == 0 { continue }
+        let columns = open_segment_columns(decoders, specs, segment)?
+        let offset: u64 = 0
+        while offset < rows {
+            let take = std.num.min(rows - offset, WORKER_CHUNK_ROWS)
+            let batch = decode_window(decoders, specs, mut columns, take, budget)?
             for i in 0..batch.len() {
                 for cell in cells_json(batch[i]) { cells[i].push(cell.clone()) }
             }
+            offset += take
         }
+        for i in 0..columns.len() { specs[i].whole_days = columns[i].whole_days }
     }
+    budget.restore(before)
     for i in 0..specs.len() { put(mut out, specs[i].name, json_list(cells[i], |cell| cell.clone())) }
     out.finish()
 }
@@ -365,7 +375,7 @@ priv fn dispatch(request: std.json.Value) -> std.json.Value needs { std.sys.Cloc
         "xpress9" => run_xpress9(request)?
         "huffman" => run_huffman(request, mut budget)?
         "idfmeta" => json_list(parse_idfmeta(request_bytes(request, "data")?.view_of())?, |meta| segment_meta_json(meta))
-        "idf" => json_list(parse_idf(request_bytes(request, "data")?.view_of(), budget)?, |segment| segment_json(segment))
+        "idf" => json_list(parse_idf(request_bytes(request, "data")?.view_of(), mut budget)?, |segment| segment_json(segment))
         "hidx" => hidx_json(parse_hidx_table(request_bytes(request, "data")?.view_of(), budget)?)
         "dictionary" => dictionary_json(parse_dictionary(request_bytes(request, "data")?.view_of(), mut budget)?)
         "abf" => run_abf(request_bytes(request, "data")?, mut budget)?

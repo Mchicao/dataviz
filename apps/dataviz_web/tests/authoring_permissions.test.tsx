@@ -2,7 +2,10 @@ import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { VisualAuthoringEditor, addMetric, applyOps, createAuthoringDocument } from '../src/authoring';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { addMetric } from '../src/authoring/operations';
+import { applyOps } from '../src/authoring/versioning';
+import { createAuthoringDocument } from '../src/authoring/seed';
 
 beforeEach(() => { window.localStorage.setItem('dataviz-demo-lang', 'es'); });
 

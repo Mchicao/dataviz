@@ -203,10 +203,19 @@ pub layer RuntimeStore.Fake: dv.service_http.RuntimeStore needs { World, std.sys
             created_at: dv.service_core.Moment.now(),
         }
     }
+    fn published_version_id(tenant_id: str, project_id: str) -> Option<str> fails { dv.service_core.ServiceError } {
+        if tenant_id == "tenant-alpha" && project_id == "p1" { .Some("v1") } else { .None }
+    }
     fn get_version_image(tenant_id: str, version_id: str, principal: dv.service_core.Principal, digest: str) -> dv.service_http.ImageFile fails { dv.service_core.ServiceError } {
         expect(tenant_id == principal.tenant_id, "image tenant")
         if version_id != "v1" || digest != "a".repeat(64) { fail dv.service_core.ServiceError.not_found("Image", digest) }
         dv.service_http.ImageFile { media_type: "image/svg+xml", bytes: bytes("<svg xmlns=\"http://www.w3.org/2000/svg\"/>") }
+    }
+    fn power_bi_project(principal: dv.service_core.Principal, project_id: str, version_id: str, include_data: bool) -> dv.service_http.PowerBiProject fails { dv.service_core.ServiceError } {
+        expect(principal.tenant_id == "tenant-alpha" && project_id == "p1", "export target")
+        if version_id != "v1" { fail dv.service_core.ServiceError.uncorrelated(409, "POWER_BI_EXPORT_ROW_SECURITY", "This dashboard limits rows.") }
+        let notices = value("[{\"code\":\"POWER_BI_EXPORT_NOTE\",\"message\":\"2 filters\"}]")
+        dv.service_http.PowerBiProject { file_name: "Sales.zip", content: bytes(if include_data { "PK-content" } else { "" }), notices }
     }
     fn get_runtime_payload(tenant_id: str, version_id: str, principal: dv.service_core.Principal, page_id: Option<str>, first_page: bool, materialization_token: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
         expect(tenant_id == principal.tenant_id, "runtime tenant")
@@ -323,7 +332,9 @@ pub layer RuntimeStore.Fake: dv.service_http.RuntimeStore needs { World, std.sys
         })
         done
     }
-    fn get_authoring_state_summary(tenant_id: str, project_id: str, published_only: bool) -> std.json.Value fails { dv.service_core.ServiceError } { value("{\"head\":2}") }
+    fn get_authoring_state_summary(tenant_id: str, project_id: str, published_only: bool) -> std.json.Value fails { dv.service_core.ServiceError } {
+        value(r#"{"head":{"id":"v2","version_number":2,"checksum":"sum","semantic":{"metrics":[]},"presentation":{},"interaction":{}},"history":[1,2]}"#)
+    }
     fn apply_authoring_operations_to_draft(write: dv.service_http.AuthoringWrite, operations: dv.service_http.Operations) -> std.json.Value fails { dv.service_core.ServiceError } {
         expect(write.project_id == "p1" && write.base_version == 2 && write.idempotency_key == "once", "draft target")
         expect(!write.can_manage_rls && operations.semantic_ops.len() == 1, "draft operations")
@@ -341,7 +352,9 @@ pub layer RuntimeStore.Fake: dv.service_http.RuntimeStore needs { World, std.sys
             before = seen.writes
             seen.writes += 1
         })
-        dv.service_http.Enqueued { job: job(input.tenant_id), created: before == 0 }
+        let queued = job(input.tenant_id)
+        if dv.service_http.text_of(input.input_payload, "source_key").ends_with("/imported.pbix") { queued.version_id = "import-job-1" }
+        dv.service_http.Enqueued { job: queued, created: before == 0 }
     }
     fn get_job(tenant_id: str, job_id: str) -> dv.service_http.Job fails { dv.service_core.ServiceError } {
         if job_id != "job-1" { fail dv.service_core.ServiceError.not_found("Job", job_id) }

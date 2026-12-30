@@ -1,5 +1,7 @@
 namespace dv.tableau_importer
 
+priv const WEEKDAYS: [str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+
 priv struct Windows {
     positions: std.BTreeMap<(str, str), u64>
     hidden: std.BTreeMap<(str, str), ()>
@@ -71,11 +73,12 @@ priv fn date_columns(mut s: State, source: str, week_start: str, columns: Vec<No
     out
 }
 
-priv fn starts_monday(d: dv.tableau_parser.xml.Document, all: Vec<u64>) -> bool {
-    for node in all {
-        if d.has_local_name(node, "date-options") { return says(d, node, "start-of-week", "monday") }
+priv fn declared_week_start(d: dv.tableau_parser.xml.Document, source: u64) -> Option<str> {
+    let .Some(options) = child(d, source, "date-options") else { return .None }
+    for day in WEEKDAYS {
+        if says(d, options, "start-of-week", day) { return .Some(day.clone()) }
     }
-    false
+    .None
 }
 
 priv fn add_dependencies(
@@ -95,12 +98,15 @@ priv fn add_dependencies(
     }
 }
 
-priv fn add_derived(mut s: State, move linked: Vec<Node>, week_start: str, mut source: Node) fails { Rejected } {
+priv fn add_derived(mut s: State, move linked: Vec<Node>, mut source: Node) fails { Rejected } {
     source.children.append_move(move linked)
+    let week_start = string_at(source.attributes, "week_start") ?? "sunday"
     let derived = date_columns(mut s, source.name, week_start, source.children)?
     source.children.append_move(move derived)
     let shares = share_columns(mut s, source.name, source.children)?
     source.children.append_move(move shares)
+    let alongs = along_columns(mut s, source.name, source.children)?
+    source.children.append_move(move alongs)
 }
 
 priv fn shared_filters(d: dv.tableau_parser.xml.Document, root: u64) -> Vec<u64> {
@@ -139,10 +145,17 @@ priv fn read_children(d: dv.tableau_parser.xml.Document, mut s: State, root: u64
 
 priv fn workbook(d: dv.tableau_parser.xml.Document, mut s: State, name: str) -> Node fails { Rejected } {
     let root = d.root_element()
-    let children = read_children(d, mut s, root, name)?
     let all = walk(d, mut s, root)?
+    for node in all {
+        if !d.has_local_name(node, "column") { continue }
+        let column = attribute(d, node, "name")
+        if column.is_empty() { continue }
+        let base = dv.pycompat.strip_brackets(column)
+        let datetime = (s.datetime_columns.get_cloned(base) ?? true) && attribute(d, node, "datatype") == "datetime"
+        s.datetime_columns.insert(move base, datetime)
+    }
+    let children = read_children(d, mut s, root, name)?
     let links = blend_links(d, mut s, all)
-    let week_start = if starts_monday(d, all) { "monday" } else { "sunday" }
     let positions = std.BTreeMap.new<str, u64>()
     let dependencies: Vec<Vec<u64>> = []
     for node in all {
@@ -164,7 +177,7 @@ priv fn workbook(d: dv.tableau_parser.xml.Document, mut s: State, name: str) -> 
     for i in 0..children.len() {
         if children[i].kind != "datasource" { continue }
         let linked = link_columns(d, mut s, all, children, children[i].name)?
-        add_derived(mut s, move linked, week_start, mut children[i])?
+        add_derived(mut s, move linked, mut children[i])?
     }
     choose_empty_values(mut s, mut children)?
     read_set_values(mut children)
@@ -172,6 +185,12 @@ priv fn workbook(d: dv.tableau_parser.xml.Document, mut s: State, name: str) -> 
     put(mut attrs, "version", text_json(attribute(d, root, "version")))
     put(mut attrs, "attrib", object(read_attributes(d, mut s, root)?))
     if !links.is_empty() { put(mut attrs, "blend_links", list_json(move links)) }
+    let style = styles_under(d, root)
+    if style.keys.len() > 0 { put(mut attrs, "style", object(move style)) }
+    if child(d, root, "preferences") is .Some(preferences) {
+        let palettes = named_palettes(d, preferences)
+        if !palettes.is_empty() { put(mut attrs, "palettes", list_json(move palettes)) }
+    }
     let unrecognized: Vec<str> = []
     for (found, _) in s.unrecognized.entries_cloned() { unrecognized.push(found.clone()) }
     if !unrecognized.is_empty() { put(mut attrs, "unrecognized_elements", texts_json(unrecognized)) }

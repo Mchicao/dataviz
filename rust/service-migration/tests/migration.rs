@@ -13,12 +13,12 @@ use dataviz_service_migration::archive::{
 use dataviz_service_migration::dataset::{DatasetColumn, Datasets, MaterializedDataset};
 use dataviz_service_migration::ports::{
     DaxBatch, DaxLowering, HydrationFailure, HydrationLimits, LocalQueryExecutor, LocalSnapshot,
-    LookupPlan, PbipFile, PbipProjectBuilder, PbipProjectRequest, PbixImportFailure, PbixImporter,
-    PowerBiCompilation, PowerBiDatasetHydrator, PowerBiHydration, PowerBiImport,
+    LookupPlan, PbipProject, PbipProjectBuilder, PbipProjectRequest, PbixImportFailure,
+    PbixImporter, PowerBiCompilation, PowerBiDatasetHydrator, PowerBiHydration, PowerBiImport,
     PowerBiProjectReader, PowerBiRenderPlanCompiler, PowerBiSourceDiagnosis, QueryRows,
     RuntimeFailure, RuntimeResultsMaterializer, RuntimeResultsRequest, SnapshotQuery,
     SnapshotQueryFailure, SourceAstCompilation, SourceAstCompiler, SourceStatus,
-    TableauDatasetMaterializer, TableauPackage, TableauPackageReader,
+    TableauDatasetMaterializer, TableauPackage, TableauPackageReader, TemplateReport,
 };
 use dataviz_service_migration::powerbi_runtime::{hydrated_runtime_at, powerbi_serving};
 use dataviz_service_migration::source_ast::{POWER_BI, SourceAst, SourceNode};
@@ -143,7 +143,7 @@ impl TableauDatasetMaterializer for Services {
 
 #[async_trait]
 impl PbipProjectBuilder for Services {
-    async fn build_project(&self, _: PbipProjectRequest<'_>) -> ServiceResult<Vec<PbipFile>> {
+    async fn build_project(&self, _: PbipProjectRequest<'_>) -> ServiceResult<PbipProject> {
         unused()
     }
 }
@@ -175,6 +175,22 @@ impl RuntimeResultsMaterializer for Services {
 
 #[async_trait]
 impl PbixImporter for Services {
+    fn read_template_report(
+        &self,
+        _: &Path,
+        _: ArchiveLimits,
+        model: Option<&SourceNode>,
+    ) -> ServiceResult<Option<TemplateReport>> {
+        assert_eq!(model.unwrap().origin_tag, "data_model");
+        let mut report = SourceNode::power_bi("sn_report".into(), "datasource", "report", "source");
+        let page = SourceNode::power_bi("sn_page".into(), "page", "page", "Overview");
+        report.children.push(page);
+        Ok(Some(TemplateReport {
+            report,
+            visual_calculations: Vec::new(),
+        }))
+    }
+
     async fn import_pbix_with_security(
         &self,
         _: &Path,
@@ -528,18 +544,6 @@ fn schema(extra: Value) -> Vec<u8> {
     json!({"model": model}).to_string().into_bytes()
 }
 
-fn layout() -> Vec<u8> {
-    let config = r#"{"singleVisual": {"visualType": "card"}}"#;
-    json!({"sections": [{
-        "name": "s1", "displayName": "Overview",
-        "visualContainers": [{"x": 1, "config": config}, {"x": 2}]
-    }]})
-    .to_string()
-    .encode_utf16()
-    .flat_map(u16::to_le_bytes)
-    .collect()
-}
-
 fn unavailable_services() -> Arc<Services> {
     Arc::new(Services {
         sources: vec![(
@@ -564,13 +568,37 @@ fn node_summary(node: &Value, rows: &mut Vec<(String, String, String)>) {
     }
 }
 
+#[test]
+fn archive_limits_distinguish_file_count_from_size() {
+    let archive = MemoryArchive::new(&[("one", b"ab"), ("two", b"c")]);
+    for (max_files, max_expanded_bytes, code) in [
+        (1, 3, "MIGRATION_INPUT_TOO_MANY_FILES"),
+        (2, 2, "MIGRATION_INPUT_TOO_LARGE"),
+    ] {
+        let limits = ArchiveLimits {
+            max_files,
+            max_expanded_bytes,
+        };
+        let error = dataviz_service_migration::archive::validate_pbit_archive(
+            &archive,
+            Path::new("report.pbit"),
+            limits,
+        )
+        .unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (422, code));
+        assert!(dataviz_service_migration::errors::is_migration_input(
+            &error.code
+        ));
+    }
+}
+
 #[tokio::test]
 async fn pbit_import_matches_the_reference_and_can_be_replayed() {
     let objects: SharedObjects = Arc::new(MemoryObjects::default());
     let services = unavailable_services();
     let archive = MemoryArchive::new(&[
         ("DataModelSchema", &schema(json!({}))),
-        ("Report/Layout", &layout()),
+        ("Report/Layout", b"{}"),
     ]);
     let handler = powerbi(&objects, archive, &services);
     let (outcome, steps) = migrate(&handler, &objects, "source.pbit", b"template", None).await;
@@ -624,10 +652,8 @@ async fn pbit_import_matches_the_reference_and_can_be_replayed() {
             ("sn_3f22b874900c48f0", "column", "Amount"),
             ("sn_5594a6e069dadbb3", "measure", "Total"),
             ("sn_ded1966a11af3a39", "hierarchy", "Geo"),
-            ("sn_f0e642f81e6e9c77", "report_layout", "ReportLayout"),
-            ("sn_8e6ff40ec0f5cc6d", "page", "Overview"),
-            ("sn_f4e98e0516bb20f0", "visual", "card"),
-            ("sn_4b0e9158407612cc", "visual", "visual_1"),
+            ("sn_report", "report", "source"),
+            ("sn_page", "page", "Overview"),
         ]
     );
 
@@ -672,7 +698,7 @@ async fn migrated_roles_protect_the_stored_version() {
     ]}]});
     let archive = MemoryArchive::new(&[
         ("DataModelSchema", &schema(roles)),
-        ("Report/Layout", &layout()),
+        ("Report/Layout", b"{}"),
     ]);
     let services = unavailable_services();
     let handler = powerbi(&objects, archive, &services);
@@ -731,14 +757,18 @@ async fn unsupported_or_unsafe_sources_are_rejected() {
     let objects: SharedObjects = Arc::new(MemoryObjects::default());
     let archive = MemoryArchive::new(&[("../escape.txt", b"unsafe")]);
     let handler = powerbi(&objects, archive, &unavailable_services());
-    for (name, message) in [
-        ("unsafe.zip", "unsafe path"),
-        ("unsafe.pbit", "unsafe path"),
-        ("report.twb", "Power BI imports require"),
+    for (name, message, code) in [
+        ("unsafe.zip", "unsafe path", "MIGRATION_INPUT_UNSAFE_PATH"),
+        ("unsafe.pbit", "unsafe path", "MIGRATION_INPUT_UNSAFE_PATH"),
+        (
+            "report.twb",
+            "Power BI imports require",
+            "MIGRATION_INPUT_FORMAT",
+        ),
     ] {
         let (outcome, steps) = migrate(&handler, &objects, name, b"source", None).await;
         let error = outcome.unwrap_err();
-        assert_eq!(error.code, "INVALID_MIGRATION_INPUT");
+        assert_eq!((error.status, error.code.as_str()), (422, code));
         assert!(error.message.contains(message));
         assert!(steps.is_empty());
     }

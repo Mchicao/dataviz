@@ -5,6 +5,7 @@ priv fn unavailable_reason(problem: dv.service_core.ServiceError) -> Option<str>
         "RUNTIME_NOT_MATERIALIZED" => .Some("external_datasource_requires_connector"),
         "UNSUPPORTED_QUERY" | "OPAQUE_DAX_EXECUTION_UNAVAILABLE" => .Some("query_unavailable"),
         "DATA_ROLE_REQUIRED" => .Some("data_role_required"),
+        "BAD_REQUEST" | "QUERY_EXECUTION_ERROR" | "QUERY_INPUT_TOO_LARGE" | "QUERY_RESULT_TOO_LARGE" => .Some("query_execution_unavailable"),
         _ => .None,
     }
 }
@@ -82,10 +83,14 @@ priv fn page_of(visual: std.json.Value) -> str {
 priv fn runtime_payload(runtime: Runtime, pool: sql.pg.Pool, t: str, v: str, p: dv.service_core.Principal, page_id: Option<str>, first: bool, token: Option<str>) -> std.json.Value needs { QuerySession } fails { dv.service_core.ServiceError } {
     let revision = ensure_access(t, v, p)?
     let select = first || page_id.is_some()
-    if !select { return row_payload(runtime, pool, v, p, page_id, first, token, dv.store_authoring.runtime_row(t, v)?)? }
-    let page = page_row(t, v, page_id, revision)?
+    if !select {
+        let (content, page) = dv.store_authoring.runtime_row(t, v)?
+        return row_payload(runtime, pool, v, p, page_id, first, token, content, page)?
+    }
+    let (content, page) = page_row(t, v, page_id, revision)?
     defer std.sync.Shared.release(move page)
-    let payload: Result<std.json.Value, dv.service_core.ServiceError> = page.with { row => try row_payload(runtime, pool, v, p, page_id, first, token, row) }
+    defer std.sync.Shared.release(move content)
+    let payload: Result<std.json.Value, dv.service_core.ServiceError> = page.with { row => content.with { held => try row_payload(runtime, pool, v, p, page_id, first, token, held, row) } }
     payload?
 }
 
@@ -93,29 +98,95 @@ priv fn page_entry(version: str, page_id: Option<str>) -> str {
     if page_id is .Some(id) { "${version.len()}:$version:$id" } else { "${version.len()}:$version" }
 }
 
-priv fn page_row(t: str, v: str, page_id: Option<str>, known: str) -> std.sync.Shared<dv.store_authoring.RuntimeRow> needs { sql.Db, VersionCache } fails { dv.service_core.ServiceError } {
-    let key = page_entry(v, page_id)
-    match move VersionCache.page(t, key, known) {
-        .Some(found) => return move found
-        .None => ()
+priv fn content_for(t: str, v: str, revision: str) -> std.sync.Shared<dv.store_authoring.VersionContent> needs { sql.Db, VersionCache } fails { dv.service_core.ServiceError } {
+    match move VersionCache.content(t, v, revision) {
+        .Some(found) => move found
+        .None => {
+            let content = dv.store_authoring.runtime_content(t, v)?
+            if content.version.runtime_revision != revision { fail dv.store_platform.runtime_changed("Dashboard materialization changed during the request.") }
+            VersionCache.keep_content(t, v, revision, move content)
+        }
     }
-    let row = dv.store_authoring.runtime_page_row(t, v, page_id)?
-    let revision = row.version.runtime_revision.clone()
-    VersionCache.keep_page(t, key, revision, move row)
 }
 
-priv fn row_payload(runtime: Runtime, pool: sql.pg.Pool, v: str, p: dv.service_core.Principal, page_id: Option<str>, first: bool, token: Option<str>, row: dv.store_authoring.RuntimeRow) -> std.json.Value needs { QuerySession } fails { dv.service_core.ServiceError } {
-    let model = version_model(p, v, row.version)?
+priv fn page_row(t: str, v: str, page_id: Option<str>, known: str) -> (std.sync.Shared<dv.store_authoring.VersionContent>, std.sync.Shared<dv.store_authoring.RuntimePage>) needs { sql.Db, VersionCache } fails { dv.service_core.ServiceError } {
+    let key = page_entry(v, page_id)
+    match move VersionCache.page(t, key, known) {
+        .Some(found) => {
+            match move VersionCache.content(t, v, known) {
+                .Some(content) => return (move content, move found)
+                .None => std.sync.Shared.release(move found)
+            }
+        }
+        .None => ()
+    }
+    let whole = match move VersionCache.content(t, v, known) {
+        .Some(cached) => {
+            std.sync.Shared.release(move cached)
+            false
+        }
+        .None => true
+    }
+    if whole {
+        let (content, page) = dv.store_authoring.runtime_page_row(t, v, page_id)?
+        let revision = page.revision.clone()
+        let documents = VersionCache.keep_content(t, v, revision, move content)
+        let row = VersionCache.keep_page(t, key, revision, move page)
+        return (documents, row)
+    }
+    let page = dv.store_authoring.runtime_page_slice(t, v, page_id)?
+    let content = content_for(t, v, page.revision)?
+    let row = VersionCache.keep_page(t, key, page.revision.clone(), move page)
+    (content, row)
+}
+
+priv fn results_stamp(revision: str, anchor: std.time.Date) -> str { "$revision ${std.time.format_date(anchor)}" }
+
+priv fn recalled_results(t: str, v: str, page_id: Option<str>, revision: str, anchor: std.time.Date) -> Option<std.json.Value> needs { VersionCache } {
+    match move VersionCache.results(t, page_entry(v, page_id), results_stamp(revision, anchor)) {
+        .None => .None
+        .Some(shared) => {
+            let found = shared.with { held => held.clone() }
+            std.sync.Shared.release(move shared)
+            .Some(found)
+        }
+    }
+}
+
+priv fn has_no_query(plan: std.json.Value, name: str) -> bool {
+    for visual in items(plan, "visuals") {
+        if text(visual, "name") == name { return field(visual, "query").is_null() }
+    }
+    false
+}
+
+priv fn has_every_visual(plan: std.json.Value, results: std.json.Value) -> bool {
+    let .Object { keys, values } = field(results, "visuals") else { return false }
+    for i in 0..values.len() {
+        if values.get(i).get_view("status").is_some() && !has_no_query(plan, keys.get(i)) { return false }
+    }
+    true
+}
+
+priv fn remember_results(t: str, v: str, page_id: Option<str>, revision: str, anchor: std.time.Date, plan: std.json.Value, results: std.json.Value) needs { VersionCache } {
+    if !has_every_visual(plan, results) { return }
+    let weight = json_weight(results)
+    if weight > MAX_WEIGHT { return }
+    std.sync.Shared.release(VersionCache.keep_results(t, page_entry(v, page_id), results_stamp(revision, anchor), weight, results.clone()))
+}
+
+priv fn row_payload(runtime: Runtime, pool: sql.pg.Pool, v: str, p: dv.service_core.Principal, page_id: Option<str>, first: bool, token: Option<str>, content: dv.store_authoring.VersionContent, row: dv.store_authoring.RuntimePage) -> std.json.Value needs { QuerySession } fails { dv.service_core.ServiceError } {
+    let model = version_model(p, v, content.version)?
     defer std.sync.Shared.release(move model)
-    let payload: Result<std.json.Value, dv.service_core.ServiceError> = model.with { held => try held_payload(runtime, pool, v, p, page_id, first, token, row, held) }
+    let payload: Result<std.json.Value, dv.service_core.ServiceError> = model.with { held => try held_payload(runtime, pool, v, p, page_id, first, token, content, row, held) }
     payload?
 }
 
-priv fn held_payload(runtime: Runtime, pool: sql.pg.Pool, v: str, p: dv.service_core.Principal, page_id: Option<str>, first: bool, token: Option<str>, row: dv.store_authoring.RuntimeRow, version: VersionModel) -> std.json.Value needs { QuerySession } fails { dv.service_core.ServiceError } {
+priv fn held_payload(runtime: Runtime, pool: sql.pg.Pool, v: str, p: dv.service_core.Principal, page_id: Option<str>, first: bool, token: Option<str>, content: dv.store_authoring.VersionContent, row: dv.store_authoring.RuntimePage, version: VersionModel) -> std.json.Value needs { QuerySession } fails { dv.service_core.ServiceError } {
     let select = first || page_id.is_some()
-    let held = delivery(p, v, row.version.runtime_revision, version)?
+    let held = delivery(p, v, content.version.runtime_revision, version)?
     if token is .Some(given) && (!select || given != held.token) { fail changed() }
-    if row.render_plan.is_none() && row.runtime_results.is_none() {
+    if content.render_plan.is_none() && row.runtime_results.is_none() {
         validate_delivery(held, version)?
         return record_of([("plan", .Null), ("results", .Null)]).finish()
     }
@@ -126,15 +197,16 @@ priv fn held_payload(runtime: Runtime, pool: sql.pg.Pool, v: str, p: dv.service_
     if !as_of.is_null() && as_of.as_str() != .Some(std.time.format_date(anchor)) { recompute = true }
     let model = version.queryable()?
     let refresh = version.authored.is_some() && (!model.rls_intents.is_empty() || recompute)
-    let raw = row.render_plan.clone() ?? .Null
+    let raw = content.render_plan.clone() ?? .Null
     let page = page_id.clone()
     let names: Option<Vec<str>> = .None
+    let is_shareable = refresh && recompute && model.rls_intents.is_empty()
     if refresh || select && !raw.is_null() {
         let plan = dv.service_query.RenderPlan.from_value(raw) catch { _ => fail dv.store_platform.runtime_materialization("Runtime requires a valid render plan.") }
         if select {
             if version.authored.is_some() { dv.service_query.validate_runtime_rls_identity(plan, model, .Some(p.clone()))? }
             let visuals = items(raw, "visuals")
-            if first && !visuals.is_empty() { page = .Some(page_of(visuals[0])) }
+            if first && !visuals.is_empty() { page = row.selected_page.clone() }
             if page is .Some(id) {
                 let selected: Vec<str> = []
                 for visual in visuals {
@@ -144,11 +216,16 @@ priv fn held_payload(runtime: Runtime, pool: sql.pg.Pool, v: str, p: dv.service_
                 names = .Some(selected)
             }
         }
-        if refresh { results = refresh_page(runtime, pool, held, plan, model, names, anchor)? }
+        let recalled: Option<std.json.Value> = if is_shareable { recalled_results(p.tenant_id, v, page, held.revision, anchor) } else { .None }
+        if recalled is .Some(found) {
+            results = found.clone()
+            is_shareable = false
+        } else if refresh { results = refresh_page(runtime, pool, held, plan, model, names, anchor)? }
     } else if page is .Some(id) { fail dv.service_core.ServiceError.not_found("Runtime page", id) }
     validate_delivery(held, version)?
+    if is_shareable { remember_results(p.tenant_id, v, page, held.revision, anchor, raw, results) }
     let payload = dv.service_http.Record.new()
-    payload.put("plan", dv.store_authoring.viewer_plan(raw, row.version.presentation_ir, row.version.interaction_ir))
+    payload.put("plan", dv.store_authoring.viewer_plan(raw, content.version.presentation_ir, content.version.interaction_ir))
     payload.put("credential_scan", row.credential_scan.clone() ?? .Null)
     if names.is_some() {
         payload.put("page_id", optional_text(page))

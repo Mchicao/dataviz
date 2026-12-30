@@ -118,3 +118,42 @@ test "the report shortens long formulas and lists" {
     assert text.contains("\n  - LOD (FIXED/INCLUDE): 1\n")
     assert text.ends_with("\n\n📊 c\n   Tipo: lod | Complejidad: -3/10\n   Fórmula: ${"é".repeat(77)}...\n   Referencias: 1, 2, 3, 4, 5\n\n${"-".repeat(40)}\nPARÁMETROS:\n${"-".repeat(40)}\n\n🎛️ p\n   Tipo: d\n   Valores: v...")
 }
+
+test "same-named calculations across datasources keep distinct formulas and sheet usage" {
+    let both = "<datasources><datasource name='ds_a'/><datasource name='ds_b'/></datasources>"
+    let xml = "<workbook><datasources><datasource name='ds_a' caption='Sales'><column name='[Calculation_1]' caption='Margin A' datatype='real'><calculation formula='SUM([Sales])'/></column></datasource><datasource name='ds_b' caption='Finance'><column name='[Calculation_1]' caption='Margin B' datatype='real'><calculation formula='AVG([Profit])'/></column></datasource></datasources><worksheets><worksheet name='SheetA'>$both<datasource-dependencies datasource='ds_a'><column name='[Calculation_1]'/></datasource-dependencies></worksheet><worksheet name='SheetB'>$both<rows>[Calculation_1]</rows><t ref='[ds_b].[sum:Calculation_1:qk]'/></worksheet></worksheets></workbook>"
+    let analysis = at(extracted(xml), "analysis")
+    assert at(analysis, "calculated_fields").len() == 2
+    assert shown(analysis, "calculated_fields/0/source_datasource") == "\"ds_a\""
+    assert shown(analysis, "calculated_fields/0/formula") == "\"SUM([Sales])\""
+    assert shown(analysis, "calculated_fields/0/used_by_worksheets") == "[\"SheetA\"]"
+    assert shown(analysis, "calculated_fields/1/source_datasource") == "\"ds_b\""
+    assert shown(analysis, "calculated_fields/1/formula") == "\"AVG([Profit])\""
+    assert shown(analysis, "calculated_fields/1/used_by_worksheets") == "[\"SheetB\"]"
+}
+
+test "the standalone report ranks highest complexity past position ten and preserves ties" {
+    let items: Vec<str> = []
+    for i in 0..10u64 {
+        items.push("{\"caption\":\"Low $i\",\"formula\":\"[A]\",\"referenced_columns\":[],\"calc_type\":\"simple\",\"complexity_score\":2}")
+    }
+    items.push("{\"caption\":\"Peak First\",\"formula\":\"WINDOW_SUM(SUM([A]))\",\"referenced_columns\":[],\"calc_type\":\"table_calc\",\"complexity_score\":10}")
+    items.push("{\"caption\":\"Peak Second\",\"formula\":\"WINDOW_AVG(SUM([A]))\",\"referenced_columns\":[],\"calc_type\":\"table_calc\",\"complexity_score\":10}")
+    let text = at(report("\"calculated_fields\":[${std.text.join(items, ",")}],\"parameters\":[]"), "report").as_str() ?? ""
+    let p1 = text.find("📊 Peak First") catch { std.NotFound { .. } => 999999 }
+    let p2 = text.find("📊 Peak Second") catch { std.NotFound { .. } => 999999 }
+    let p3 = text.find("📊 Low 0") catch { std.NotFound { .. } => 999999 }
+    assert p1 < p2 && p2 < p3
+    assert !text.contains("📊 Low 8")
+    assert !text.contains("📊 Low 9")
+}
+
+test "quoted literals and line comments do not produce phantom dependencies or classification" {
+    assert classify_calculation("'SUM([Ghost])'") == "simple"
+    assert classify_calculation("\"IF [Fake] THEN 1 END\"") == "simple"
+    assert classify_calculation("// WINDOW_SUM([Ghost])\n[Real] + 1") == "simple"
+    assert extract_referenced_columns("'SUM([Ghost])'").is_empty()
+    assert extract_referenced_columns("'It''s [Ghost]' + [Real]") == ["Real"]
+    assert extract_referenced_parameters("'[Parameters].[Ghost]'").is_empty()
+    assert extract_referenced_parameters("'[Parameters].[Ghost]' + [Parameters].[Real]") == ["Real"]
+}

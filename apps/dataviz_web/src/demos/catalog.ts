@@ -4,13 +4,10 @@ export type SpecialistId = 'finance' | 'revenue' | 'emergency';
 
 interface SpecialistDatabaseSource {
   engine: 'PostgreSQL' | 'Redshift';
-  icon: string;
-  name: string;
   names: { en: string; es: string };
   host: string;
   database: string;
   tables: string[];
-  metrics: string[];
   metric_labels: { en: string[]; es: string[] };
 }
 
@@ -49,24 +46,18 @@ export const SPECIALISTS: SpecialistItem[] = [
     sources_summary: [
       {
         engine: 'PostgreSQL',
-        icon: '',
-        name: 'ERP Transaccional y Recaudación (PSQL)',
         names: { en: 'Transactional ERP & Collections', es: 'ERP Transaccional y Recaudación (PSQL)' },
         host: 'prod-erp-psql.internal:5432',
         database: 'clinica_erp',
         tables: ['finanzas.recaudacion_caja_diaria', 'finanzas.facturacion_prestaciones', 'finanzas.cuentas_por_cobrar'],
-        metrics: ['Cobrado', 'Facturado', 'Pendiente de cobro'],
         metric_labels: { en: ['Collected', 'Billed', 'Outstanding'], es: ['Cobrado', 'Facturado', 'Pendiente de cobro'] },
       },
       {
         engine: 'Redshift',
-        icon: '',
-        name: 'Data Warehouse Clínico (AWS Redshift)',
         names: { en: 'Clinical Data Warehouse', es: 'Data Warehouse Clínico (AWS Redshift)' },
         host: 'redshift-dw-cluster.internal:5439',
         database: 'clinica_dw',
         tables: ['dw_clinica.fact_atenciones_diarias', 'dw_clinica.dim_sedes'],
-        metrics: ['Conciliación de bonos', 'Liquidación por sede'],
         metric_labels: { en: ['Voucher reconciliation', 'Settlement by branch'], es: ['Conciliación de bonos', 'Liquidación por sede'] },
       },
     ],
@@ -96,24 +87,18 @@ export const SPECIALISTS: SpecialistItem[] = [
     sources_summary: [
       {
         engine: 'PostgreSQL',
-        icon: '',
-        name: 'HIS Ambulatorio y Agenda Médica (PSQL)',
         names: { en: 'Outpatient HIS & Scheduling', es: 'HIS Ambulatorio y Agenda Médica (PSQL)' },
         host: 'prod-ambulatorio-psql.internal:5432',
         database: 'ambulatorio_his',
         tables: ['agenda.citas_programadas', 'agenda.atenciones_realizadas'],
-        metrics: ['Atenciones totales', 'Citas agendadas'],
         metric_labels: { en: ['Total visits', 'Scheduled appointments'], es: ['Atenciones totales', 'Citas agendadas'] },
       },
       {
         engine: 'Redshift',
-        icon: '',
-        name: 'Data Warehouse de Operaciones (AWS Redshift)',
         names: { en: 'Operations Data Warehouse', es: 'Data Warehouse de Operaciones (AWS Redshift)' },
         host: 'redshift-dw-cluster.internal:5439',
         database: 'clinica_dw',
         tables: ['dw_clinica.fact_ocupacion_medica', 'dw_clinica.dim_bloques_horarios'],
-        metrics: ['Tasa de cancelación', 'Utilización de capacidad'],
         metric_labels: { en: ['Cancellation rate', 'Capacity utilization'], es: ['Tasa de cancelación', 'Utilización de capacidad'] },
       },
     ],
@@ -143,24 +128,18 @@ export const SPECIALISTS: SpecialistItem[] = [
     sources_summary: [
       {
         engine: 'PostgreSQL',
-        icon: '',
-        name: 'Sistema de Triage y Admisiones Urgencias (PSQL)',
         names: { en: 'ER Triage & Admissions', es: 'Sistema de Triage y Admisiones Urgencias (PSQL)' },
         host: 'prod-urgencias-psql.internal:5432',
         database: 'urgencias_db',
         tables: ['triage.admisiones_urgencia', 'triage.tiempos_atencion_manchester'],
-        metrics: ['Consultas de urgencia', 'Tiempo de espera en box'],
         metric_labels: { en: ['Emergency visits', 'Wait time in box'], es: ['Consultas de urgencia', 'Tiempo de espera en box'] },
       },
       {
         engine: 'Redshift',
-        icon: '',
-        name: 'Data Warehouse Hospitalario (AWS Redshift)',
         names: { en: 'Hospital Data Warehouse', es: 'Data Warehouse Hospitalario (AWS Redshift)' },
         host: 'redshift-dw-cluster.internal:5439',
         database: 'clinica_dw',
         tables: ['dw_clinica.fact_urgencias_categorizadas', 'dw_clinica.dim_prioridades_triage'],
-        metrics: ['Tiempo de espera medio', 'Pacientes categorizados'],
         metric_labels: { en: ['Average wait time', 'Triaged patients'], es: ['Tiempo de espera medio', 'Pacientes categorizados'] },
       },
     ],

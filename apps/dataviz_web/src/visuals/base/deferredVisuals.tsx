@@ -29,7 +29,9 @@ export const ComboVisual = deferred(async () => (await import('./ComboVisual')).
 export const BulletVisual = deferred(async () => (await import('./BulletVisual')).BulletVisual);
 export const PackedBubblesVisual = deferred(async () => (await import('./PackedBubblesVisual')).PackedBubblesVisual);
 export const GanttVisual = deferred(async () => (await import('./GanttVisual')).GanttVisual);
-export const ImageVisual = deferred(async () => (await import('./ImageVisual')).ImageVisual);
+const loadImages = () => import('./ImageVisual');
+export const ImageVisual = deferred(async () => (await loadImages()).ImageVisual);
+export const PagePictureLayer = React.lazy(async () => ({ default: (await loadImages()).PagePictureLayer }));
 
 const LimitHint = React.lazy(async () => ({ default: (await import('./RowLimitHint')).RowLimitHint }));
 export const RowLimitHint: React.FC<{ children: React.ReactNode; rows: number }> = (props) => (

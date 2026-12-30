@@ -390,8 +390,12 @@ fn analysis_context_pages_round_trip_wide_schema_over_stdio() {
             Some(concat!("Bearer ", "oidc-jwt-secret-should-never-leak-9911"))
         );
         match (method, target) {
-            ("GET", "/api/projects/wide/authoring") => (200, vec![], authoring.to_string(), 0),
-            ("GET", "/api/projects/oversized/authoring") => (200, vec![], oversized.to_string(), 0),
+            ("GET", "/api/projects/wide/authoring?part=semantic") => {
+                (200, vec![], authoring.to_string(), 0)
+            }
+            ("GET", "/api/projects/oversized/authoring?part=semantic") => {
+                (200, vec![], oversized.to_string(), 0)
+            }
             _ => (404, vec![], "{}".into(), 0),
         }
     });
@@ -900,6 +904,12 @@ fn grouped_tasks_enforce_action_boundaries_and_forward_only_authorized_fields() 
             "/api/workspaces/w/projects/p/members?limit=10",
             None,
         ),
+        (
+            "export_dashboard",
+            json!({"action":"power_bi","project_id":"p","version_id":"v"}),
+            "/api/projects/p/versions/v/power-bi",
+            None,
+        ),
     ] {
         let result = call(name, args.clone());
         assert_eq!(result["structuredContent"]["ok"], true, "{name} {result}");
@@ -911,7 +921,7 @@ fn grouped_tasks_enforce_action_boundaries_and_forward_only_authorized_fields() 
             req.authorization.as_deref(),
             Some(format!("Bearer {SECRET_TOKEN}").as_str())
         );
-        if name == "inspect_permissions" {
+        if matches!(name, "inspect_permissions" | "export_dashboard") {
             assert_eq!(req.method, "GET");
             continue;
         }
@@ -1012,7 +1022,7 @@ fn chained_reads_pass_references_and_skip_steps_after_a_failure() {
         let reply = match target {
             "/api/workspaces" => json!({"items": [{"id": "w"}]}),
             "/api/workspaces/w/projects?limit=10" => json!({"items": [{"id": "p"}]}),
-            "/api/projects/p/authoring" => authoring.clone(),
+            "/api/projects/p/authoring?part=semantic" => authoring.clone(),
             _ => return (404, vec![], "{}".into(), 0),
         };
         (200, vec![], reply.to_string(), 0)
@@ -1050,7 +1060,7 @@ fn chained_reads_pass_references_and_skip_steps_after_a_failure() {
         [
             "/api/workspaces",
             "/api/workspaces/w/projects?limit=10",
-            "/api/projects/p/authoring",
+            "/api/projects/p/authoring?part=semantic",
             "/api/jobs/gone"
         ]
     );

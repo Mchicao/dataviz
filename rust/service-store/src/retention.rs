@@ -7,9 +7,7 @@ use serde_json::{Map, Value};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
-use crate::canonical::{
-    advisory_key, canonical_sha256, exact_integer, is_sha256, job_input_sha256,
-};
+use crate::canonical::{canonical_sha256, exact_integer, is_sha256, job_input_sha256};
 use crate::catalog::integer;
 use crate::lifecycle::safe_segment;
 use crate::store::PostgresStore;
@@ -324,21 +322,6 @@ impl PostgresStore {
         Ok(deleted)
     }
 
-    pub async fn prune_upload_links(
-        &self,
-        tenant_id: &str,
-        older_than: TimeDelta,
-        now: DateTime<Utc>,
-    ) -> ServiceResult<u64> {
-        let cutoff = cutoff(now, older_than)?;
-        let transaction = self.transaction(tenant_id).await?;
-        let deleted = transaction
-            .execute(PRUNE_UPLOAD_LINKS_SQL, &[&tenant_id, &cutoff, &now])
-            .await?;
-        transaction.commit().await?;
-        Ok(deleted)
-    }
-
     async fn referenced_upload_keys(&self, tenant_id: &str) -> ServiceResult<BTreeSet<String>> {
         let transaction = self.transaction(tenant_id).await?;
         let rows = transaction
@@ -357,23 +340,14 @@ impl PostgresStore {
         tenant_id: &str,
         as_of: DateTime<Utc>,
     ) -> ServiceResult<u64> {
-        if !self.lifecycle.enabled {
-            return Err(ServiceError::internal("GC requires lifecycle coordination"));
-        }
-        let tenant = safe_segment(tenant_id, "tenant_id")?;
-        let cutoff = upload_gc_cutoff(self.lifecycle.gc_grace_seconds, as_of)?;
-        let key = advisory_key(&format!("dataviz:lifecycle:{tenant}"));
-        let connection = self.database.dedicated().await?;
-        let acquired: bool = connection
-            .query_one("SELECT pg_try_advisory_lock($1::bigint)", &[&key])
-            .await?
-            .try_get(0)?;
-        if !acquired {
-            tracing::info!(tenant = %tenant, "upload_gc_busy");
+        let Some(lease) = self.acquire_lease(tenant_id, None, true).await? else {
+            tracing::info!(tenant = %tenant_id, "upload_gc_busy");
             return Ok(0);
-        }
-        connection.batch_execute("SELECT 1").await?;
-        let transaction = self.transaction(&tenant).await?;
+        };
+        let tenant = lease.tenant_id();
+        let cutoff = upload_gc_cutoff(self.lifecycle.gc_grace_seconds, as_of)?;
+        lease.confirm().await?;
+        let transaction = self.transaction(tenant).await?;
         let mut removed = transaction
             .execute(PRUNE_UPLOAD_LINKS_SQL, &[&tenant, &cutoff, &as_of])
             .await?;
@@ -381,15 +355,15 @@ impl PostgresStore {
         let Some(storage) = &self.image_storage else {
             return Ok(removed);
         };
-        let prefix = upload_prefix(&tenant)?;
+        let prefix = upload_prefix(tenant)?;
         let uploaded = storage.list_uploaded(&prefix).await?;
         if uploaded.is_empty() {
             return Ok(removed);
         }
-        let referenced = self.referenced_upload_keys(&tenant).await?;
+        let referenced = self.referenced_upload_keys(tenant).await?;
         for (object_key, timestamp) in uploaded {
-            if expired_upload(&tenant, &object_key, timestamp, cutoff, &referenced) {
-                connection.batch_execute("SELECT 1").await?;
+            if expired_upload(tenant, &object_key, timestamp, cutoff, &referenced) {
+                lease.confirm().await?;
                 match storage.delete(&object_key).await {
                     Ok(()) => removed += 1,
                     Err(error) if error.status == 404 => {}

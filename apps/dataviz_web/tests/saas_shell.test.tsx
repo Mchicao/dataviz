@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isCallbackPath, parseAuthBootstrap } from '../src/auth/config';
 import { createAuthController } from '../src/auth/controller';
 import type { AuthController } from '../src/auth/controller';
-import { createAuthoringDocument, getHeadVersion } from '../src/authoring';
+import { createAuthoringDocument } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
 import type { PublicationRecord } from '../src/publication/actions';
 import SaaSEntry from '../src/saas/SaaSEntry';
 import PublicationPage from '../src/saas/PublicationPage';
@@ -98,8 +99,8 @@ function createWorld() {
     codes.set(code, { challenge: url.searchParams.get('code_challenge') ?? '', nonce: url.searchParams.get('nonce') });
     return `${app}${callbackPath}?code=${code}&state=${url.searchParams.get('state')}`;
   };
-  const grantAccess = (projectId: string, permissions: string[], projectName?: string) => {
-    projectAccess.set(projectId, async () => json({ schema_version: '1.0', project_id: projectId, project_name: projectName, principal: PRINCIPAL, permissions }));
+  const grantAccess = (projectId: string, permissions: string[], projectName?: string, published?: string) => {
+    projectAccess.set(projectId, async () => json({ schema_version: '1.0', project_id: projectId, project_name: projectName, published_version_id: published, principal: PRINCIPAL, permissions }));
   };
   return { transport, navigator, navigated, approve, grantAccess, projectAccess, api, access, refresh, tokenGrants, revoked,
     override: (value: typeof apiOverride) => { apiOverride = value; } };
@@ -246,6 +247,38 @@ describe('SaaS shell', () => {
     });
   });
 
+  it('keeps focus in the list of projects while a failed load is retried', async () => {
+    world.override(({ path }) => (path === '/api/workspaces' ? json({ error: 'UNAVAILABLE' }, 503) : undefined));
+    await signInFrom('/app');
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    world.override(undefined);
+    retry.focus();
+    fireEvent.click(retry);
+    await screen.findByRole('table');
+    await waitFor(() => expect(document.activeElement?.matches('main section')).toBe(true), { timeout: 1000 });
+  });
+
+  it('links to the published version from another version, without moving or asking for more', async () => {
+    world.grantAccess('p A', ['consume'], 'Sales', 'v 3');
+    await signInFrom('/app/view?version=v2&project=p%20A');
+    const published = await screen.findByRole('link', { name: 'Open the published version' });
+    expect(published.closest('[role="status"]')?.textContent).toContain('This is not the published version of the report.');
+    expect(location.search).toBe('?version=v2&project=p%20A');
+    expect(world.api.map(({ path }) => path)).toEqual(['/api/projects/p%20A/access']);
+    fireEvent.click(published);
+    await waitFor(() => expect(seen.viewer.at(-1)?.endpoint).toBe(`${location.origin}/api/versions/v%203/runtime`));
+    await waitFor(() => expect(world.api).toHaveLength(2));
+    await flush();
+    expect(screen.queryByRole('link', { name: 'Open the published version' })).toBeNull();
+  });
+
+  it('says nothing about a published version that is absent or that the person cannot open', async () => {
+    world.grantAccess('pA', [], 'Sales', 'v3');
+    await signInFrom('/app/view?version=v2&project=pA');
+    await waitFor(() => expect(seen.viewer.at(-1)?.reportName).toBe('Sales'));
+    expect(screen.queryByRole('link', { name: 'Open the published version' })).toBeNull();
+  });
+
   it('navigates catalog, editor, review and viewer in-app with permissions from /access only', async () => {
     world.grantAccess('pA', ['consume', 'author', 'request_publish']);
     world.grantAccess('pB', ['consume']);
@@ -281,6 +314,23 @@ describe('SaaS shell', () => {
     expect((window as unknown as { marker?: number }).marker).toBe(1);
     expect(world.tokenGrants).toEqual(['authorization_code']);
     expect(world.api.every((call) => call.authorization === `Bearer ${world.access[0]}`)).toBe(true);
+  });
+
+  it('leaves the editor through the browser prompt while edits are not saved', async () => {
+    world.grantAccess('pA', ['consume', 'author', 'request_publish']);
+    await signInFrom('/app/projects/pA');
+    await screen.findByText('authoring:pA');
+    const unsaved = (event: Event) => event.preventDefault();
+    window.addEventListener('beforeunload', unsaved);
+    try {
+      fireEvent.click(link('Publication review'));
+      expect(location.pathname).toBe('/app/projects/pA');
+      act(() => { history.pushState(null, '', '/app'); window.dispatchEvent(new PopStateEvent('popstate')); });
+      expect(location.pathname).toBe('/app/projects/pA');
+      expect(screen.getByText('authoring:pA')).toBeTruthy();
+    } finally { window.removeEventListener('beforeunload', unsaved); }
+    fireEvent.click(link('Publication review'));
+    await screen.findByText('publication panel');
   });
 
   it('ignores a late access failure for a different project on the same viewer version', async () => {
@@ -323,6 +373,21 @@ describe('SaaS shell', () => {
     await flush();
     expect(world.api).toHaveLength(calls);
     expect(world.navigated).toHaveLength(1);
+  });
+
+  it.each([
+    [403, 'The project is unavailable or access was denied.', false],
+    [429, 'Too many requests were made in a short time. Wait a minute.', true],
+    [503, 'The service is unavailable right now.', true],
+  ] as const)('tells why a project could not be opened after HTTP %s and offers a retry only when it can work', async (status, text, retry) => {
+    await signInFrom('/app');
+    await screen.findByRole('heading', { name: 'Synthetic workspace' });
+    world.override((call) => (call.path === '/api/projects/pA/access' ? json({ error: 'SYNTHETIC_CODE' }, status) : undefined));
+    fireEvent.click(link('Edit: Project A'));
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(text);
+    expect(alert.textContent).not.toMatch(/HTTP|SYNTHETIC_CODE/);
+    expect(screen.queryByRole('button', { name: 'Retry' }) !== null).toBe(retry);
   });
 
   it('sign-out clears every project view before the provider logout, without tokens in the logout URL', async () => {

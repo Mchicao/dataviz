@@ -1,4 +1,216 @@
-fn quote_table(name: &str) -> String {
+pub mod tokens;
+
+pub fn agg_to_dax_name(name: &str) -> Option<&'static str> {
+    match name {
+        "sum" => Some("SUM"),
+        "avg" => Some("AVERAGE"),
+        "count" => Some("COUNT"),
+        "count_distinct" => Some("DISTINCTCOUNTNOBLANK"),
+        "min" => Some("MIN"),
+        "max" => Some("MAX"),
+        "median" => Some("MEDIAN"),
+        _ => None,
+    }
+}
+
+pub fn scalar_func_to_dax(name: &str) -> Option<&'static str> {
+    match name {
+        "abs" => Some("ABS"),
+        "round" => Some("ROUND"),
+        "floor" => Some("FLOOR"),
+        "ceil" => Some("CEILING"),
+        "coalesce" => Some("COALESCE"),
+        "is_blank" => Some("ISBLANK"),
+        "lower" => Some("LOWER"),
+        "upper" => Some("UPPER"),
+        "substring" => Some("MID"),
+        "length" => Some("LEN"),
+        "trim" => Some("TRIM"),
+        "year" => Some("YEAR"),
+        "month" => Some("MONTH"),
+        "day" => Some("DAY"),
+        "quarter" => Some("QUARTER"),
+        "today" => Some("TODAY"),
+        "now" => Some("NOW"),
+        _ => None,
+    }
+}
+
+pub fn contains(text: &str, pattern: &str, nonempty_literal: bool) -> String {
+    let search = format!("CONTAINSSTRINGEXACT({text}, {pattern})");
+    if nonempty_literal {
+        return search;
+    }
+    format!("IF(ISBLANK({text}) || ISBLANK({pattern}), FALSE(), LEN({pattern}) = 0 || {search})")
+}
+
+pub fn exact(left: &str, right: &str) -> String {
+    format!("EXACT({left}, {right})")
+}
+
+pub fn one_of(text: &str, members: &[String]) -> String {
+    let tests: Vec<String> = members.iter().map(|member| exact(text, member)).collect();
+    format!("({})", tests.join(" || "))
+}
+
+pub fn starts_with(text: &str, prefix: &str) -> String {
+    format!("EXACT(MID({text}, 1, LEN({prefix})), {prefix})")
+}
+
+pub fn ends_with(text: &str, suffix: &str) -> String {
+    format!("EXACT(RIGHT({text}, LEN({suffix})), {suffix})")
+}
+
+pub fn strict_same(left: &str, right: &str) -> String {
+    format!("({left} == {right})")
+}
+
+pub fn unless_blank(tested: &str, condition: &str) -> String {
+    format!("IF(ISBLANK({tested}), BLANK(), {condition})")
+}
+
+pub fn include(iterator: &str, members: &str, body: &str) -> String {
+    let result = format!("{iterator}({members}, CALCULATE({body}))");
+    if iterator == "COUNTX" {
+        format!("COALESCE({result}, 0)")
+    } else {
+        result
+    }
+}
+
+pub fn identity_cast(name: &str, args: &[String]) -> Option<String> {
+    match (name, args) {
+        ("cast", [value]) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+pub fn split_part(
+    text: &str,
+    delimiter: &str,
+    index: i64,
+    required: i64,
+    depth: usize,
+) -> Option<String> {
+    if delimiter.is_empty()
+        || delimiter.contains(['\n', '\r'])
+        || index > 32
+        || !(1..=32).contains(&required)
+    {
+        return None;
+    }
+    if index <= 0 {
+        return Some("BLANK()".into());
+    }
+    let source = format!("__src{depth}");
+    let sep = format!("__sep{depth}");
+    let position = |n| format!("__pos{depth}_{n}");
+    let mut vars = vec![
+        format!("VAR {source} = {text}"),
+        format!("VAR {sep} = \"{}\"", delimiter.replace('"', "\"\"")),
+    ];
+    for n in 1..=index.max(required - 1) {
+        let start = if n == 1 {
+            "1".into()
+        } else {
+            format!("{} + LEN({sep})", position(n - 1))
+        };
+        let find = format!("FIND({sep}, {source}, {start}, 0)");
+        let value = if n == 1 {
+            find
+        } else {
+            format!(
+                "IF({} = 0 || {start} > LEN({source}), 0, {find})",
+                position(n - 1)
+            )
+        };
+        vars.push(format!("VAR {} = {value}", position(n)));
+    }
+    let from = if index == 1 {
+        "1".into()
+    } else {
+        format!("{} + LEN({sep})", position(index - 1))
+    };
+    let end = position(index);
+    let guard = if required.max(index) == 1 {
+        format!("ISBLANK({source})")
+    } else {
+        format!(
+            "ISBLANK({source}) || {} = 0",
+            position(required.max(index) - 1)
+        )
+    };
+    Some(format!(
+        "({} RETURN IF({guard}, BLANK(), MID({source}, {from}, IF({end} = 0, LEN({source}) + 1, {end}) - ({from}))))",
+        vars.join(" ")
+    ))
+}
+
+pub fn regex_text(text: &str, pattern: &str, group: Option<i64>, depth: usize) -> Option<String> {
+    for (delimiter, token) in [
+        ("|", r"\|"),
+        (".", r"\."),
+        (",", ","),
+        (":", ":"),
+        (";", ";"),
+        ("/", "/"),
+        ("-", "-"),
+        (" ", " "),
+    ] {
+        let class = format!("[^{token}]");
+        let Some(group) = group else {
+            if pattern == class {
+                return Some(format!(
+                    "(VAR __src{depth} = {text} RETURN IF(ISBLANK(__src{depth}), BLANK(), REPT(\"{delimiter}\", LEN(__src{depth}) - LEN(SUBSTITUTE(__src{depth}, \"{delimiter}\", \"\")))))"
+                ));
+            }
+            continue;
+        };
+        let capture = format!("({class}*)");
+        if !pattern.starts_with(&capture) {
+            continue;
+        }
+        let mut candidate = capture.clone();
+        for count in 1..=32 {
+            if pattern == candidate && (1..=9).contains(&group) && group <= count {
+                return split_part(text, delimiter, group, count, depth);
+            }
+            candidate.push_str(token);
+            candidate.push_str(&capture);
+        }
+    }
+    None
+}
+
+pub fn binary_op_to_dax(op: &str) -> Option<&'static str> {
+    match op {
+        "add" => Some("+"),
+        "sub" => Some("-"),
+        "mul" => Some("*"),
+        "div" => Some("/"),
+        "concat" => Some("&"),
+        "eq" => Some("="),
+        "ne" => Some("<>"),
+        "lt" => Some("<"),
+        "le" => Some("<="),
+        "gt" => Some(">"),
+        "ge" => Some(">="),
+        "and" => Some("&&"),
+        "or" => Some("||"),
+        _ => None,
+    }
+}
+
+pub fn binary(op: &str, left: &str, right: &str) -> Option<String> {
+    let token = binary_op_to_dax(op)?;
+    Some(if op == "div" {
+        format!("DIVIDE({left}, {right})")
+    } else {
+        format!("({left} {token} {right})")
+    })
+}
+
+pub fn quote_table(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 2);
     out.push('\'');
     for ch in name.chars() {
@@ -26,7 +238,12 @@ pub fn binary_modifier(function: &str, entity: &str, body: &str, argument: &str)
             quote_table(entity)
         ),
         "REMOVEFILTERS" => format!("CALCULATE({body}, REMOVEFILTERS({argument}))"),
-        "AVERAGEX" | "SUMX" | "MINX" | "MAXX" => format!("{function}(VALUES({argument}), {body})"),
+        "AVERAGEX" | "SUMX" | "MINX" | "MAXX" if body.starts_with('[') => {
+            format!("{function}(VALUES({argument}), {body})")
+        }
+        "AVERAGEX" | "SUMX" | "MINX" | "MAXX" => {
+            format!("{function}(VALUES({argument}), CALCULATE({body}))")
+        }
         "ALL" | "ALLSELECTED" => format!(
             "CALCULATE({body}, FILTER({function}({}), {argument}))",
             quote_table(entity)
@@ -77,10 +294,14 @@ pub fn modifier<'a, T>(
         return Some("AVERAGEX");
     }
     if let [column] = children
-        && name == "in_scope"
         && describe(column).0 == "field_ref"
     {
-        return Some("ISINSCOPE");
+        match name {
+            "in_scope" => return Some("ISINSCOPE"),
+            "is_filtered" => return Some("ISFILTERED"),
+            "is_cross_filtered" => return Some("ISCROSSFILTERED"),
+            _ => {}
+        }
     }
     let [first, second] = children else {
         return None;

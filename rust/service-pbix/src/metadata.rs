@@ -1,15 +1,19 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
 use dataviz_pycompat::{casefold, is_space};
+use dataviz_service_migration::calculation_items::{CalculationGroup, CalculationItems};
+use rusqlite::config::DbConfig;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
 
-use crate::error::{PbixModelError, PbixResult, invalid_measure_expression};
+use crate::error::{DecodeBudget, PbixModelError, PbixResult, invalid_measure_expression};
 use crate::schema::{dax_references_table, is_binary, scan_dax_measure_references};
+
+const SQL_STEPS_PER_CHECK: i32 = 10_000;
 
 pub struct TempSqliteDb {
     conn: Connection,
@@ -17,7 +21,7 @@ pub struct TempSqliteDb {
 }
 
 impl TempSqliteDb {
-    pub fn open_from_bytes(bytes: &[u8]) -> PbixResult<Self> {
+    pub fn open_from_bytes(bytes: &[u8], budget: &DecodeBudget) -> PbixResult<Self> {
         let mut temp = NamedTempFile::new().map_err(|_| PbixModelError::failed("TempFileError"))?;
         temp.write_all(bytes)
             .map_err(|_| PbixModelError::failed("TempFileError"))?;
@@ -25,17 +29,21 @@ impl TempSqliteDb {
             .sync_all()
             .map_err(|_| PbixModelError::failed("TempFileError"))?;
         let uri = sqlite_immutable_uri(temp.path())?;
-        let conn = Connection::open_with_flags(
+        let sql_error = |_| PbixModelError::invalid("SQLError");
+        let mut conn = Connection::open_with_flags(
             uri,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )
-        .map_err(|_| PbixModelError::invalid("SQLError"))?;
+        .map_err(sql_error)?;
+        let limit = budget.clone();
+        conn.progress_handler(
+            SQL_STEPS_PER_CHECK,
+            Some(move || limit.check_deadline().is_err()),
+        )
+        .map_err(sql_error)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)
+            .map_err(sql_error)?;
         let _ = conn.execute_batch("PRAGMA query_only = ON;");
-        Ok(Self { conn, _file: temp })
-    }
-
-    pub fn open_memory_for_test(conn: Connection) -> PbixResult<Self> {
-        let temp = NamedTempFile::new().map_err(|_| PbixModelError::failed("TempFileError"))?;
         Ok(Self { conn, _file: temp })
     }
 
@@ -376,6 +384,60 @@ fn calculation_group_tables(conn: &Connection) -> PbixResult<HashMap<i64, bool>>
     .map_err(sql_error)
 }
 
+type NamedRow = (i64, Option<String>, Option<String>);
+
+fn calculation_items(conn: &Connection) -> PbixResult<CalculationItems> {
+    let sql_error = |_| PbixModelError::invalid("SQLError");
+    let read = |sql: &str| -> PbixResult<Vec<NamedRow>> {
+        conn.prepare(sql)
+            .map_err(sql_error)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(sql_error)?
+            .collect::<Result<_, _>>()
+            .map_err(sql_error)
+    };
+    let mut groups: BTreeMap<i64, CalculationGroup> = BTreeMap::new();
+    for (id, name, _) in
+        read("SELECT t.ID,t.Name,NULL FROM [Table] t JOIN CalculationGroup g ON g.TableID=t.ID")?
+    {
+        groups.entry(id).or_default().table = name.unwrap_or_default();
+    }
+    for (id, name, source) in read(
+        "SELECT c.TableID,COALESCE(c.ExplicitName,c.InferredName),c.SourceColumn FROM [Column] c \
+         JOIN CalculationGroup g ON g.TableID=c.TableID WHERE c.Type<>3",
+    )? {
+        let columns = &mut groups.entry(id).or_default().columns;
+        columns.extend(name.map(|name| (name, source)));
+    }
+    if sqlite_table_exists(conn, "CalculationItem")? {
+        for (id, name, expression) in read(
+            "SELECT g.TableID,i.Name,i.Expression FROM CalculationItem i \
+             JOIN CalculationGroup g ON g.ID=i.CalculationGroupID WHERE i.State=1",
+        )? {
+            let items = &mut groups.entry(id).or_default().items;
+            items.extend(name.zip(expression));
+        }
+    }
+    if sqlite_table_exists(conn, "CalculationExpression")? {
+        for (id, _, expression) in read(
+            "SELECT g.TableID,NULL,e.Expression FROM CalculationExpression e \
+             JOIN CalculationGroup g ON g.ID=e.CalculationGroupID",
+        )? {
+            let selections = &mut groups.entry(id).or_default().selections;
+            selections.push(expression.unwrap_or_default());
+        }
+    }
+    let measures = read("SELECT ID,Name,NULL FROM Measure")?;
+    let measures: Vec<String> = measures
+        .into_iter()
+        .filter_map(|(_, name, _)| name)
+        .collect();
+    Ok(CalculationItems::new(
+        groups.into_values().collect(),
+        &measures,
+    ))
+}
+
 fn model_culture(conn: &Connection) -> Option<String> {
     conn.query_row("SELECT Culture FROM Model", [], |row| {
         row.get::<_, Option<String>>(0)
@@ -559,6 +621,11 @@ pub fn extract_metadata(
     }
 
     let groups_cf: HashSet<String> = group_names.iter().map(|name| casefold(name)).collect();
+    let items = if groups_cf.is_empty() {
+        None
+    } else {
+        Some(calculation_items(conn)?)
+    };
     let mut seen_measures: HashSet<String> = HashSet::new();
     let mut measure_locations: HashMap<String, (i64, usize)> = HashMap::new();
     let mut raw_expressions: HashMap<String, String> = HashMap::new();
@@ -616,10 +683,14 @@ pub fn extract_metadata(
                 }
             }
 
-            let expr_str = match expr_ref {
+            let mut expr_str = match expr_ref {
                 ValueRef::Text(b) => std::str::from_utf8(b).ok().map(str::to_owned),
                 _ => None,
             };
+            let inlined = items.as_ref().zip(expr_str.as_deref());
+            if let Some(inlined) = inlined.and_then(|(items, expr)| items.inlined(expr)) {
+                expr_str = Some(inlined);
+            }
             let fmt_str = match fmt_ref {
                 ValueRef::Null => Some(String::new()),
                 ValueRef::Text(b) => std::str::from_utf8(b).ok().map(str::to_owned),
@@ -686,13 +757,16 @@ pub fn extract_metadata(
 
     if !invalid_reasons.is_empty() {
         let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
-        let mut queue: VecDeque<String> = invalid_reasons.keys().cloned().collect();
+        let (grouped, mut broken): (Vec<String>, Vec<String>) = invalid_reasons
+            .keys()
+            .cloned()
+            .partition(|name_cf| invalid_reasons[name_cf].as_str() == "measure_calculation_group");
         for (name_cf, expr) in &raw_expressions {
             match scan_dax_measure_references(expr, &seen_measures, &table_columns_cf, None) {
                 None => {
                     invalid_reasons
                         .insert(name_cf.clone(), "measure_state_dependency_error".to_owned());
-                    queue.push_back(name_cf.clone());
+                    broken.push(name_cf.clone());
                 }
                 Some(refs) => {
                     for target_cf in refs {
@@ -704,13 +778,15 @@ pub fn extract_metadata(
                 }
             }
         }
-        while let Some(broken_cf) = queue.pop_front() {
-            if let Some(deps) = dependents.get(&broken_cf) {
-                for dep_cf in deps {
+        for (mut queue, reason) in [
+            (broken, "measure_state_dependency_error"),
+            (grouped, "measure_calculation_group"),
+        ] {
+            while let Some(invalid_cf) = queue.pop() {
+                for dep_cf in dependents.get(&invalid_cf).into_iter().flatten() {
                     if !invalid_reasons.contains_key(dep_cf) {
-                        invalid_reasons
-                            .insert(dep_cf.clone(), "measure_state_dependency_error".to_owned());
-                        queue.push_back(dep_cf.clone());
+                        invalid_reasons.insert(dep_cf.clone(), reason.to_owned());
+                        queue.push(dep_cf.clone());
                     }
                 }
             }

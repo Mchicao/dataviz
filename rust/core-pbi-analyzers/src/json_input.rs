@@ -97,9 +97,7 @@ impl<'de> DeserializeSeed<'de> for KeyVisitor {
 }
 
 #[derive(Clone, Copy)]
-struct JsonVisitor {
-    unique_keys: bool,
-}
+struct JsonVisitor;
 
 impl<'de> DeserializeSeed<'de> for JsonVisitor {
     type Value = Value;
@@ -170,7 +168,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
             Some(FirstKey::Name(key)) => entries.insert(key, map.next_value_seed(self)?),
         };
         while let Some((key, value)) = map.next_entry_seed(StringSeed, self)? {
-            if entries.insert(key, value).is_some() && self.unique_keys {
+            if entries.insert(key, value).is_some() {
                 return Err(de::Error::custom("duplicate JSON object key"));
             }
         }
@@ -188,20 +186,9 @@ impl<'de> DeserializeSeed<'de> for StringSeed {
     }
 }
 
-fn parse_with_keys(input: &[u8], unique_keys: bool) -> serde_json::Result<Value> {
+pub fn parse(input: &[u8]) -> serde_json::Result<Value> {
     let mut parser = serde_json::Deserializer::from_slice(input);
-    let value = JsonVisitor { unique_keys }.deserialize(&mut parser)?;
+    let value = JsonVisitor.deserialize(&mut parser)?;
     parser.end()?;
     Ok(value)
-}
-
-pub fn parse(input: &[u8]) -> serde_json::Result<Value> {
-    parse_with_keys(input, true)
-}
-
-pub fn parse_embedded(input: &[u8]) -> Option<Value> {
-    within_scan_budget(input)
-        .then(|| parse_with_keys(input, false).ok())
-        .flatten()
-        .filter(within_tree_budget)
 }

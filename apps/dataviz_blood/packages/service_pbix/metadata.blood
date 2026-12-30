@@ -52,6 +52,53 @@ priv fn calculation_group_tables(mut db: bsqlite.Database) -> std.BTreeMap<i64, 
     out
 }
 
+priv fn group_at(mut groups: std.BTreeMap<i64, dv.service_migration.CalculationGroup>, rows: bsqlite.RowSet, row: u64) -> (i64, dv.service_migration.CalculationGroup) fails { PbixModelError } {
+    let id = cell_integer(rows, row, 0)? ?? fail sql_error()
+    (id, groups.remove(id) ?? dv.service_migration.CalculationGroup.empty())
+}
+
+priv fn calculation_items(mut db: bsqlite.Database) -> dv.service_migration.CalculationItems needs { std.sys.Fs } fails { PbixModelError } {
+    let groups = std.BTreeMap.new<i64, dv.service_migration.CalculationGroup>()
+    let tables = query_rows(mut db, "SELECT t.ID,t.Name FROM [Table] t JOIN CalculationGroup g ON g.TableID=t.ID", [])?
+    for row in 0..tables.len() {
+        let (id, group) = group_at(mut groups, tables, row)?
+        group.table = cell_text(tables, row, 1)? ?? ""
+        groups.insert(id, group)
+    }
+    let columns = query_rows(mut db, "SELECT c.TableID,COALESCE(c.ExplicitName,c.InferredName),c.SourceColumn FROM [Column] c JOIN CalculationGroup g ON g.TableID=c.TableID WHERE c.Type<>3", [])?
+    for row in 0..columns.len() {
+        let (id, group) = group_at(mut groups, columns, row)?
+        if cell_text(columns, row, 1)? is .Some(name) { group.columns.push(dv.service_migration.CalculationColumn { name: name.clone(), source: cell_text(columns, row, 2)? }) }
+        groups.insert(id, group)
+    }
+    if sqlite_table_exists(mut db, "CalculationItem")? {
+        let items = query_rows(mut db, "SELECT g.TableID,i.Name,i.Expression FROM CalculationItem i JOIN CalculationGroup g ON g.ID=i.CalculationGroupID WHERE i.State=1", [])?
+        for row in 0..items.len() {
+            let (id, group) = group_at(mut groups, items, row)?
+            let name = cell_text(items, row, 1)?
+            let body = cell_text(items, row, 2)?
+            if name is .Some(called) && body is .Some(expression) { group.items.push((called.clone(), expression.clone())) }
+            groups.insert(id, group)
+        }
+    }
+    if sqlite_table_exists(mut db, "CalculationExpression")? {
+        let selections = query_rows(mut db, "SELECT g.TableID,e.Expression FROM CalculationExpression e JOIN CalculationGroup g ON g.ID=e.CalculationGroupID", [])?
+        for row in 0..selections.len() {
+            let (id, group) = group_at(mut groups, selections, row)?
+            group.selections.push(cell_text(selections, row, 1)? ?? "")
+            groups.insert(id, group)
+        }
+    }
+    let known: Vec<dv.service_migration.CalculationGroup> = []
+    for (_, group) in groups.entries_cloned() { known.push(group.clone()) }
+    let measures = query_rows(mut db, "SELECT Name FROM Measure", [])?
+    let names: Vec<str> = []
+    for row in 0..measures.len() {
+        if cell_text(measures, row, 0)? is .Some(name) { names.push(name.clone()) }
+    }
+    dv.service_migration.CalculationItems.new(known, names)
+}
+
 priv fn add_within(total: u64, more: u64, limit: u64, reason: str) -> u64 fails { PbixModelError } {
     if more > limit || total > limit - more { fail PbixModelError.budget(reason) }
     total + more

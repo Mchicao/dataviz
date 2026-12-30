@@ -1,0 +1,466 @@
+use pbip_exporter::model::PROTOCOL;
+use pbip_exporter::pbir::{page_id, visual_id};
+use pbip_exporter::process_request;
+use serde_json::{Value, json};
+
+const MODEL: &str = r##"{"schema_version":"2.0.0","name":"m","entities":[{"name":"T","fields":[{"name":"Month","data_type":"string"},{"name":"Number","data_type":"integer"},{"name":"Side","data_type":"string"}]},{"name":"Only measures","fields":[]}],"metrics":[{"name":"Total","entity":"T","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Number","entity":"T"}]}},{"name":"Latest","entity":"Only measures","expression":{"kind":"modify","name":"replace_filter","children":[{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Number","entity":"T"}]},{"kind":"binary","op":"eq","children":[{"kind":"field_ref","name":"Number","entity":"T"},{"kind":"agg","name":"max","children":[{"kind":"field_ref","name":"Number","entity":"T"}]}]}]}},{"name":"Unknown","entity":"Only measures","expression":{"kind":"modify","name":"made_up","children":[{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Number","entity":"T"}]}]}}]}"##;
+const DATA: &str = r##"{"T":{"name":"T","columns":["Month","Number","Side"],"rows":[["Jan",1,"a"],["Feb",2,"a"],["Jan",1,"b"]]}}"##;
+const REPORT: &str = r##"{"schema_version":"1.0.0","pages":[{"page_id":"home","name":"Home","visuals":[{"visual_id":"months","intent":"table","title":"pivotTable","properties":{"pbir_visual_type":"pivotTable","sort_by_columns":{"a":"T.Number"}},"bindings":[{"binding_id":"a","field_name":"T.Month","role":"row","sort_order":"desc"},{"binding_id":"b","field_name":"Total","role":"value"}]},{"visual_id":"unordered","intent":"table","title":"Sides","properties":{"pbir_visual_type":"tableEx","sort_by_columns":{"a":"T.Side"}},"bindings":[{"binding_id":"a","field_name":"T.Number","role":"row","sort_order":"asc"}]},{"visual_id":"cycle","intent":"table","title":"","properties":{"pbir_visual_type":"tableEx","sort_by_columns":{"a":"T.Month"}},"bindings":[{"binding_id":"a","field_name":"T.Number","role":"row","sort_order":"asc"}]},{"visual_id":"tree","intent":"custom_visual","title":"decompositionTreeVisual","properties":{"pbir_visual_type":"decompositionTreeVisual"},"bindings":[{"binding_id":"a","field_name":"T.Side","role":"row"},{"binding_id":"b","field_name":"Total","role":"value"}]},{"visual_id":"leaves","intent":"custom_visual","title":"Leaves","properties":{"pbir_visual_type":"decompositionTreeVisual"},"bindings":[{"binding_id":"a","field_name":"T.Side","role":"row"}]},{"visual_id":"go","intent":"custom_visual","title":"Go","properties":{"pbir_visual_type":"actionButton","display_style":{"text_color":"#112233"}},"bindings":[]},{"visual_id":"back","intent":"custom_visual","title":"actionButton","properties":{"pbir_visual_type":"actionButton"},"bindings":[]},{"visual_id":"group","intent":"custom_visual","title":"visualGroup","properties":{"pbir_visual_type":"visualGroup"},"bindings":[]},{"visual_id":"tabs","intent":"custom_visual","title":"pageNavigator","properties":{"pbir_visual_type":"pageNavigator"},"bindings":[]}]}]}"##;
+const ACTIONS: &str = r##"{"schema_version":"1.1.0","pages":[{"page_id":"home","navigations":[{"trigger_source_id":"back","kind":"back","target_page_id":null,"parameters":{}}],"cross_filters":[{"rule_id":"r","source_visual_id":"months","target_visual_ids":["group","tabs"]}]}]}"##;
+
+const STATE_MODEL: &str = r##"{"schema_version":"2.0.0","name":"m","entities":[{"name":"T","fields":[{"name":"Side","data_type":"string"},{"name":"Number","data_type":"integer"}]}],"metrics":[{"name":"Total","entity":"T","format_string":"dd mmm yyyy hh:mm","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Number","entity":"T"}]}},{"name":"Broken","entity":"T","expression":{"kind":"opaque","name":"dax","value":"ERROR(\"pbix_invalid_measure:measure_calculation_group\")"}}]}"##;
+const STATE_DATA: &str =
+    r##"{"T":{"name":"T","columns":["Side","Number"],"rows":[["a",1],["b",2]]}}"##;
+const STATE_REPORT: &str = r##"{"schema_version":"1.0.0","pages":[{"page_id":"home","name":"Home","visuals":[{"visual_id":"chart","intent":"bar","title":"Chart","bindings":[{"binding_id":"a","field_name":"T.Side","role":"y_axis"},{"binding_id":"b","field_name":"Total","role":"x_axis","format_string":"yyyy-mm-dd"}]},{"visual_id":"box","intent":"text_box","title":"Extra","is_visible":false},{"visual_id":"sides","intent":"slicer","title":"Side","geometry":{"x":0,"y":0,"width":200,"height":40},"properties":{"pbir_visual_type":"slicer"},"bindings":[{"binding_id":"a","field_name":"T.Side","role":"value"}]},{"visual_id":"list","intent":"slicer","title":"List","properties":{"pbir_visual_type":"listSlicer"},"bindings":[{"binding_id":"a","field_name":"T.Side","role":"value"}]},{"visual_id":"show","intent":"custom_visual","title":"Show","properties":{"pbir_visual_type":"actionButton"}},{"visual_id":"reset","intent":"custom_visual","title":"Reset","properties":{"pbir_visual_type":"actionButton"}},{"visual_id":"steps","intent":"custom_visual","title":"Bookmark navigator","geometry":{"x":0,"y":0,"width":100,"height":300},"properties":{"pbir_visual_type":"bookmarkNavigator"}},{"visual_id":"gauge","intent":"gauge","title":"Units","properties":{"pbir_visual_type":"gauge"},"bindings":[{"binding_id":"a","field_name":"Broken","role":"value"},{"binding_id":"b","field_name":"Total","role":"target_metric"}]},{"visual_id":"tight","intent":"text_box","title":"","geometry":{"x":0,"y":0,"width":500,"height":38},"properties":{"paragraphs":[{"runs":[{"text":"Page title","font_size_pt":20.0}]}]}}]},{"page_id":"detail","name":"Detail"}]}"##;
+const STATE_ACTIONS: &str = r##"{"schema_version":"1.1.0","pages":[{"page_id":"home","navigations":[{"trigger_source_id":"show","kind":"bookmark","target_page_id":null,"parameters":{"show":["box"],"hide":["chart"]}},{"trigger_source_id":"reset","kind":"bookmark","target_page_id":null,"parameters":{"resets_data":true}},{"trigger_source_id":"steps","kind":"bookmark","target_page_id":"detail","parameters":{"label":"Open detail"}},{"trigger_source_id":"steps","kind":"bookmark","target_page_id":"gone","parameters":{"label":"Lost"}},{"trigger_source_id":"steps","kind":"bookmark","target_page_id":null,"parameters":{"label":"Again","show":["chart"],"hide":["box"]}}]}]}"##;
+
+const CONTEXT_MODEL: &str = r##"{"schema_version":"2.0.0","name":"m","entities":[{"name":"T","fields":[{"name":"Side","data_type":"string"},{"name":"Number","data_type":"integer"}]}],"metrics":[{"name":"Total","entity":"T","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Number","entity":"T"}]}},{"name":"Last","entity":"T","expression":{"kind":"agg","name":"max","children":[{"kind":"field_ref","name":"Number","entity":"T"},{"kind":"literal","value":true}]}},{"name":"Rows","entity":"T","expression":{"kind":"agg","name":"sum","entity":"T","children":[{"kind":"literal","value":1},{"kind":"literal","value":true}]}},{"name":"Bare","entity":"T","expression":{"kind":"modify","name":"reset_filter","entity":"T","children":[{"kind":"measure_ref","name":"Total"},{"kind":"binary","op":"eq","children":[{"kind":"field_ref","name":"Number","entity":"T"},{"kind":"agg","name":"max","children":[{"kind":"field_ref","name":"Number","entity":"T"}]}]}]}},{"name":"Measured","entity":"T","expression":{"kind":"modify","name":"reset_filter","entity":"T","children":[{"kind":"measure_ref","name":"Total"},{"kind":"binary","op":"eq","children":[{"kind":"field_ref","name":"Number","entity":"T"},{"kind":"measure_ref","name":"Total"}]}]}},{"name":"Filtered","entity":"T","expression":{"kind":"modify","name":"replace_filter","children":[{"kind":"measure_ref","name":"Total"},{"kind":"binary","op":"eq","children":[{"kind":"field_ref","name":"Number","entity":"T"},{"kind":"modify","name":"add_filter","entity":"T","children":[{"kind":"agg","name":"max","children":[{"kind":"field_ref","name":"Number","entity":"T"}]},{"kind":"binary","op":"le","children":[{"kind":"field_ref","name":"Number","entity":"T"},{"kind":"literal","value":1,"data_type":"integer"}]}]}]}]}},{"name":"Cleared","entity":"T","expression":{"kind":"modify","name":"reset_filter","children":[{"kind":"measure_ref","name":"Total"},{"kind":"binary","op":"eq","children":[{"kind":"field_ref","name":"Number","entity":"T"},{"kind":"binary","op":"sub","children":[{"kind":"agg","name":"max","children":[{"kind":"field_ref","name":"Number","entity":"T"}]},{"kind":"literal","value":1,"data_type":"integer"}]}]}]}},{"name":"Grouped","entity":"T","expression":{"kind":"modify","name":"sum_values","children":[{"kind":"modify","name":"reset_filter","entity":"T","children":[{"kind":"measure_ref","name":"Total"},{"kind":"binary","op":"eq","children":[{"kind":"field_ref","name":"Side","entity":"T"},{"kind":"modify","name":"row_value","children":[{"kind":"field_ref","name":"Side","entity":"T"}]}]}]},{"kind":"modify","name":"table_values","entity":"T","children":[{"kind":"field_ref","name":"Side","entity":"T"}]}]}},{"name":"Loose","entity":"T","expression":{"kind":"modify","name":"reset_filter","entity":"T","children":[{"kind":"measure_ref","name":"Total"},{"kind":"binary","op":"eq","children":[{"kind":"field_ref","name":"Side","entity":"T"},{"kind":"modify","name":"row_value","children":[{"kind":"field_ref","name":"Side","entity":"T"}]}]}]}},{"name":"Kept","entity":"T","expression":{"kind":"opaque","name":"dax","value":"SUM(T[Number]) + [Total]"}},{"name":"No table","entity":"T","expression":{"kind":"opaque","name":"dax","value":"SUM(Gone[Number])"}},{"name":"No column","entity":"T","expression":{"kind":"opaque","name":"dax","value":"SUM(T[Gone])"}},{"name":"No measure","entity":"T","expression":{"kind":"opaque","name":"dax","value":"[Total] - [Gone]"}}]}"##;
+
+const EMPTY_REPORT: &str = r#"{"schema_version":"1.0.0","pages":[]}"#;
+
+struct Exported(Value);
+
+impl Exported {
+    fn new() -> Self {
+        Self::of([MODEL, DATA, REPORT, ACTIONS])
+    }
+
+    fn of([model, data, report, actions]: [&str; 4]) -> Self {
+        let read = |source: &str| serde_json::from_str::<Value>(source).unwrap();
+        let request = json!({
+            "protocol": PROTOCOL,
+            "operation": "build_project",
+            "model": read(model),
+            "datasets": read(data),
+            "presentation": read(report),
+            "interaction": read(actions),
+        });
+        let output = process_request(&serde_json::to_vec(&request).unwrap()).unwrap();
+        Self(output["project"].clone())
+    }
+
+    fn file(&self, end: &str) -> Option<&str> {
+        let files = self.0["files"].as_array().unwrap();
+        files
+            .iter()
+            .find(|file| file["relative_path"].as_str().unwrap().ends_with(end))
+            .map(|file| file["content"].as_str().unwrap())
+    }
+
+    fn visual(&self, id: &str) -> Option<Value> {
+        let (page, visual) = (page_id("Home"), visual_id("Home", id));
+        let content = self.file(&format!("pages/{page}/visuals/{visual}/visual.json"))?;
+        Some(serde_json::from_str::<Value>(content).unwrap()["visual"].clone())
+    }
+
+    fn told(&self, category: &str) -> Vec<&str> {
+        let notes = self.0["approximations"].as_array().unwrap().iter();
+        notes
+            .filter(|note| note["category"] == category)
+            .map(|note| note["source"].as_str().unwrap())
+            .collect()
+    }
+}
+
+fn literal(token: &str) -> Value {
+    json!({"expr": {"Literal": {"Value": token}}})
+}
+
+#[test]
+fn columns_keep_the_column_that_orders_them() {
+    let exported = Exported::new();
+    let table = exported.file("/tables/T.tmdl").unwrap();
+    let sorts: Vec<&str> = table
+        .lines()
+        .filter(|line| line.contains("sortByColumn"))
+        .collect();
+    assert_eq!(sorts, ["\t\tsortByColumn: Number"]);
+    let month = table.find("column 'Month'").unwrap();
+    let number = table.find("column 'Number'").unwrap();
+    let place = table.find("sortByColumn").unwrap();
+    assert!(month < place && place < number, "{table}");
+    assert_eq!(exported.told("hidden_sort"), ["unordered", "cycle"]);
+    let order = |id: &str| exported.visual(id).unwrap()["query"]["sortDefinition"].clone();
+    assert_eq!(order("months")["sort"][0]["direction"], "Descending");
+    assert!(order("unordered").is_null() && order("cycle").is_null());
+}
+
+#[test]
+fn a_visual_type_is_never_shown_as_a_title() {
+    let exported = Exported::new();
+    let title = |id: &str| {
+        let visual = exported.visual(id).unwrap();
+        visual["visualContainerObjects"]["title"][0]["properties"].clone()
+    };
+    for id in ["months", "tree"] {
+        assert_eq!(title(id), json!({"show": literal("false")}));
+    }
+    assert_eq!(title("unordered")["text"], literal("'Sides'"));
+}
+
+#[test]
+fn buttons_stay_buttons() {
+    let exported = Exported::new();
+    let (go, back) = (
+        exported.visual("go").unwrap(),
+        exported.visual("back").unwrap(),
+    );
+    for button in [&go, &back] {
+        assert_eq!(button["visualType"], "actionButton");
+        let outline = &button["objects"]["outline"][0]["properties"]["show"];
+        assert_eq!(*outline, literal("false"));
+        assert!(button["visualContainerObjects"]["title"].is_null());
+    }
+    let label = &go["objects"]["text"][1]["properties"];
+    assert_eq!(label["text"], literal("'Go'"));
+    assert_eq!(label["fontColor"]["solid"]["color"], literal("'#112233'"));
+    assert!(back["objects"]["text"].is_null());
+    let icon = |button: &Value| button["objects"]["icon"][0]["properties"]["shapeType"].clone();
+    assert_eq!(icon(&go), literal("'blank'"));
+    assert_eq!(icon(&back), literal("'back'"));
+    let link = &back["visualContainerObjects"]["visualLink"][0]["properties"]["type"];
+    assert_eq!(*link, literal("'Back'"));
+}
+
+#[test]
+fn visuals_with_nothing_to_show_do_not_cover_the_others() {
+    let exported = Exported::new();
+    assert!(exported.visual("group").is_none());
+    let tabs = exported.visual("tabs").unwrap();
+    assert_eq!(tabs["visualType"], "pageNavigator");
+    let layout = &tabs["objects"]["layout"][0]["properties"];
+    assert_eq!(layout["orientation"], literal("0D"));
+    assert_eq!(exported.told("visual"), ["leaves"]);
+    assert!(exported.told("interaction_cross_filter").is_empty());
+}
+
+#[test]
+fn a_decomposition_tree_is_native_when_it_has_a_value_to_explain() {
+    let exported = Exported::new();
+    let tree = exported.visual("tree").unwrap();
+    assert_eq!(tree["visualType"], "decompositionTreeVisual");
+    let roles = &tree["query"]["queryState"];
+    assert!(roles["Analyze"].is_object() && roles["ExplainBy"].is_object());
+    assert_eq!(exported.visual("leaves").unwrap()["visualType"], "tableEx");
+}
+
+#[test]
+fn a_table_of_measures_needs_no_data_and_loses_only_unknown_formulas() {
+    let exported = Exported::new();
+    let table = exported.file("/tables/Only_measures.tmdl").unwrap();
+    assert!(table.contains("column '__bridge_anchor'"), "{table}");
+    let start = table.find("measure 'Latest'").unwrap();
+    let latest = table[start..].split_whitespace().collect::<String>();
+    assert!(
+        latest.contains("CALCULATE(SUM('T'[Number]),FILTER(ALL('T'[Number]),"),
+        "{latest}"
+    );
+    assert!(table.contains("measure 'Unknown' = BLANK()"), "{table}");
+    assert_eq!(exported.told("formula_blank"), ["Unknown"]);
+}
+
+fn exported_formula(name: &str) -> String {
+    let exported = Exported::of([CONTEXT_MODEL, STATE_DATA, EMPTY_REPORT, STATE_ACTIONS]);
+    let table = exported.file("/tables/T.tmdl").unwrap();
+    let start = table.find(&format!("measure '{name}' =")).unwrap();
+    let written = &table[start..];
+    let end = written.find("lineageTag").unwrap_or(written.len());
+    let joined: String = written[..end].split_whitespace().collect();
+    joined.replace("```", "")
+}
+
+#[test]
+fn a_filter_reads_measures_outside_the_rows_it_tests() {
+    for (name, dax) in [
+        ("Last", "MAX('T'[Number])"),
+        ("Rows", "SUMX('T',1)"),
+        (
+            "Bare",
+            "CALCULATE([Total],FILTER(ALL('T'),('T'[Number]==MAX('T'[Number]))))",
+        ),
+        (
+            "Measured",
+            "(VAR__outer0x0=[Total]RETURNCALCULATE([Total],FILTER(ALL('T'),('T'[Number]==__outer0x0))))",
+        ),
+        (
+            "Filtered",
+            "VAR__outer0x0=CALCULATE(MAX('T'[Number]),FILTER('T',IF(ISBLANK('T'[Number]),BLANK(),'T'[Number]<=1)))RETURNCALCULATE([Total],FILTER(ALL('T'[Number]),('T'[Number]==__outer0x0)))",
+        ),
+        (
+            "Cleared",
+            "CALCULATE([Total],REMOVEFILTERS(),FILTER(ALL('T'[Number]),'T'[Number]==(VAR__left2=MAX('T'[Number])RETURNIF(ISBLANK(__left2),BLANK(),__left2-1))))",
+        ),
+        (
+            "Grouped",
+            "SUMX(SUMMARIZE('T','T'[Side]),VAR__row0x0='T'[Side]RETURNCALCULATE(CALCULATE([Total],FILTER(ALL('T'),('T'[Side]==__row0x0)))))",
+        ),
+        ("Loose", "BLANK()"),
+    ] {
+        assert_eq!(exported_formula(name), format!("measure'{name}'={dax}"));
+    }
+}
+
+#[test]
+fn formulas_that_name_something_missing_become_a_notice() {
+    let exported = Exported::of([CONTEXT_MODEL, STATE_DATA, EMPTY_REPORT, STATE_ACTIONS]);
+    assert!(exported_formula("Kept").contains("SUM(T[Number])+[Total]"));
+    for name in ["No table", "No column", "No measure"] {
+        assert!(exported_formula(name).ends_with("=BLANK()"), "{name}");
+    }
+    assert_eq!(
+        exported.told("formula_blank"),
+        ["Loose", "No table", "No column", "No measure"]
+    );
+}
+
+fn exported_state() -> Exported {
+    Exported::of([STATE_MODEL, STATE_DATA, STATE_REPORT, STATE_ACTIONS])
+}
+
+fn bookmark_of(exported: &Exported, button: &str) -> Value {
+    let visual = exported.visual(button).unwrap();
+    let link = &visual["visualContainerObjects"]["visualLink"][0]["properties"];
+    assert_eq!(link["type"], literal("'Bookmark'"));
+    let name = link["bookmark"]["expr"]["Literal"]["Value"]
+        .as_str()
+        .unwrap();
+    let file = format!("bookmarks/{}.bookmark.json", name.trim_matches('\''));
+    serde_json::from_str(exported.file(&file).unwrap()).unwrap()
+}
+
+#[test]
+fn bookmarks_show_hide_and_reset_the_same_visuals() {
+    let exported = exported_state();
+    let id = |name: &str| visual_id("Home", name);
+    let show = bookmark_of(&exported, "show");
+    assert_eq!(show["displayName"], "Show");
+    assert_eq!(
+        show["options"],
+        json!({
+            "applyOnlyToTargetVisuals": true, "targetVisualNames": [id("chart"), id("box")],
+            "suppressActiveSection": true, "suppressData": true,
+        })
+    );
+    let state = |bookmark: &Value, name: &str| {
+        let section = &bookmark["explorationState"]["sections"][page_id("Home")];
+        section["visualContainers"][id(name)]["singleVisual"].clone()
+    };
+    assert_eq!(state(&show, "chart")["display"], json!({"mode": "hidden"}));
+    assert!(state(&show, "box").is_object() && state(&show, "box")["display"].is_null());
+    let reset = bookmark_of(&exported, "reset");
+    assert_eq!(
+        reset["options"],
+        json!({"suppressActiveSection": true, "suppressDisplay": true})
+    );
+    let merged = &state(&reset, "sides")["objects"]["merge"];
+    let slicer = exported.visual("sides").unwrap();
+    assert!(merged["data"].is_array());
+    assert_eq!(merged["data"], slicer["objects"]["data"]);
+    assert_eq!(state(&reset, "chart")["objects"], json!({}));
+}
+
+#[test]
+fn a_bookmark_navigator_lists_only_the_bookmarks_that_work() {
+    let exported = exported_state();
+    let steps = exported.visual("steps").unwrap();
+    assert_eq!(steps["visualType"], "bookmarkNavigator");
+    let layout = &steps["objects"]["layout"][0]["properties"];
+    assert_eq!(layout["orientation"], literal("1D"));
+    let list: Value =
+        serde_json::from_str(exported.file("bookmarks/bookmarks.json").unwrap()).unwrap();
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[2]["children"].as_array().unwrap().len(), 2);
+    let group = format!("'{}'", items[2]["name"].as_str().unwrap());
+    let shown = &steps["objects"]["bookmarks"][0]["properties"]["bookmarkGroup"];
+    assert_eq!(*shown, literal(&group));
+    let first = items[2]["children"][0].as_str().unwrap();
+    let file = exported.file(&format!("bookmarks/{first}.bookmark.json"));
+    let opened: Value = serde_json::from_str(file.unwrap()).unwrap();
+    assert_eq!(opened["displayName"], "Open detail");
+    assert_eq!(
+        opened["explorationState"]["activeSection"],
+        page_id("Detail").as_str()
+    );
+    assert_eq!(
+        opened["options"],
+        json!({"targetVisualNames": [], "suppressData": true, "suppressDisplay": true})
+    );
+    assert_eq!(exported.told("interaction_bookmark"), ["home"]);
+}
+
+#[test]
+fn measures_that_cannot_be_read_never_break_a_visual() {
+    let exported = exported_state();
+    let table = exported.file("/tables/T.tmdl").unwrap();
+    assert!(table.contains("measure 'Broken' = BLANK()"), "{table}");
+    assert!(!table.contains("ERROR("));
+    assert_eq!(exported.told("formula_blank"), ["Broken"]);
+    let gauge = exported.visual("gauge").unwrap();
+    assert_eq!(gauge["visualType"], "textbox");
+    let paragraph = &gauge["objects"]["general"][0]["properties"]["paragraphs"][0];
+    let shown = paragraph["textRuns"][0]["value"].as_str().unwrap();
+    assert!(shown.starts_with("Units\nThis visual was not exported because"));
+    assert_eq!(exported.told("unreadable"), ["gauge"]);
+}
+
+#[test]
+fn dates_name_their_month_and_keep_their_minutes() {
+    let exported = exported_state();
+    let table = exported.file("/tables/T.tmdl").unwrap();
+    assert!(
+        table.contains("formatString: dd MMM yyyy hh:mm\n"),
+        "{table}"
+    );
+    let chart = exported.visual("chart").unwrap();
+    let shown = &chart["query"]["queryState"]["Y"]["projections"][0]["format"];
+    assert_eq!(*shown, "yyyy-MM-dd");
+}
+
+#[test]
+fn tight_titles_and_list_slicers_look_like_the_source() {
+    let exported = exported_state();
+    let title = exported.visual("tight").unwrap();
+    let paragraph = &title["objects"]["general"][0]["properties"]["paragraphs"][0];
+    assert_eq!(paragraph["textRuns"][0]["textStyle"]["fontSize"], "20pt");
+    let padding = &title["visualContainerObjects"]["padding"][0]["properties"];
+    assert_eq!(padding["top"], literal("0D"));
+    let list = exported.visual("list").unwrap();
+    assert_eq!(list["visualType"], "listSlicer");
+    assert!(list["query"]["queryState"]["Values"].is_object());
+}
+
+fn measure(table: &str, name: &str) -> Value {
+    json!({"Measure": {"Expression": {"SourceRef": {"Entity": table}}, "Property": name}})
+}
+
+fn formatted(intent: &str, native: &str, entries: Value) -> Exported {
+    let report = json!({"schema_version": "1.0.0", "pages": [{"page_id": "home", "name": "Home", "visuals": [{
+        "visual_id": "v", "intent": intent, "title": "V",
+        "properties": {"pbir_visual_type": native, "native_formatting": entries},
+        "bindings": [
+            {"binding_id": "a", "field_name": "T.Side", "role": if intent == "bar" { "y_axis" } else { "row" }},
+            {"binding_id": "b", "field_name": "Total", "role": if intent == "bar" { "x_axis" } else { "value" }},
+        ],
+    }]}]})
+    .to_string();
+    Exported::of([STATE_MODEL, STATE_DATA, &report, "null"])
+}
+
+#[test]
+fn rules_and_lines_of_power_bi_are_written_again() {
+    let total = measure("T", "Total");
+    let wildcard = json!([{"dataViewWildcard": {"matchingOption": 1}}]);
+    let rule =
+        |field: &Value| json!({"solid": {"color": {"expr": {"FillRule": {"Input": field}}}}});
+    let exported = formatted(
+        "table",
+        "tableEx",
+        json!([
+            {"card": "values", "properties": {"backColor": rule(&total), "fontColor": rule(&measure("T", "Gone"))},
+             "selector": {"data": wildcard, "field": total}},
+            {"card": "values", "properties": {"backColor": rule(&total)}, "selector": {"field": measure("T", "Broken")}},
+        ]),
+    );
+    assert_eq!(
+        exported.visual("v").unwrap()["objects"]["values"],
+        json!([{"properties": {"backColor": rule(&total)},
+            "selector": {"data": wildcard, "metadata": "T.Total"}}])
+    );
+    assert_eq!(exported.told("formatting"), ["v"]);
+
+    let average = |field: Value| json!({"value": {"expr": {"Aggregation": {"Expression": {"SelectRef": field}, "Function": 1}}}});
+    let lines = json!([
+        {"card": "referenceLine", "properties": average(json!({"Field": total})), "selector": {"field": total, "id": "1"}},
+        {"card": "y1AxisReferenceLine", "properties": {"value": literal("120D")}, "selector": {"id": "1"}},
+        {"card": "dataPoint", "properties": {"fill": rule(&total)}, "selector": {"data": wildcard}},
+    ]);
+    let exported = formatted("bar", "barChart", lines.clone());
+    let objects = &exported.visual("v").unwrap()["objects"];
+    assert_eq!(
+        objects["referenceLine"],
+        json!([{"properties": average(json!({"ExpressionName": "T.Total"})),
+            "selector": {"metadata": "T.Total", "id": "1"}}])
+    );
+    assert_eq!(
+        objects["y1AxisReferenceLine"],
+        json!([{"properties": {"value": literal("120D")}, "selector": {"id": "1"}}])
+    );
+    assert_eq!(objects["dataPoint"][0]["properties"]["fill"], rule(&total));
+    assert!(exported.told("formatting").is_empty());
+    assert!(exported.told("analytics_line").is_empty());
+
+    let exported = formatted("bar", "columnChart", lines);
+    assert!(
+        exported.visual("v").unwrap()["objects"]
+            .get("referenceLine")
+            .is_none()
+    );
+    assert_eq!(exported.told("formatting"), ["v"]);
+    assert_eq!(exported.told("analytics_line"), ["v"]);
+}
+
+#[test]
+fn totals_of_power_bi_are_written_again() {
+    let exported = |origin: &str, native: &str, totals: Value| {
+        let intent = if native == "pivotTable" {
+            "pivot_matrix"
+        } else {
+            "table"
+        };
+        let bound = |id: &str, field: &str, role: &str| json!({"binding_id": id, "field_name": field, "role": role});
+        let report = json!({"schema_version": "1.0.0", "metadata": {"origin": origin}, "pages": [{
+            "page_id": "home", "name": "Home", "visuals": [{
+                "visual_id": "v", "intent": intent, "title": "V",
+                "properties": {"pbir_visual_type": native, "display_style": {"totals": totals}},
+                "bindings": [
+                    bound("a", "T.Side", "row"),
+                    bound("b", "T.Month", "row_2"),
+                    bound("c", "T.Number", "column"),
+                    bound("d", "Total", "value"),
+                ],
+            }],
+        }]})
+        .to_string();
+        let exported = Exported::of([MODEL, DATA, &report, "null"]);
+        exported.visual("v").unwrap()["objects"].clone()
+    };
+    let off = |name: &str| json!({"properties": {name: literal("false")}});
+    for (totals, expected) in [
+        (json!({"rows": [0], "columns": []}), Value::Null),
+        (json!({"rows": [], "columns": []}), json!([off("totals")])),
+        (Value::Null, Value::Null),
+    ] {
+        let objects = exported("power_bi", "tableEx", totals);
+        assert_eq!(objects["total"], expected);
+    }
+    let level = |name: &str, value: &str| json!({"properties": {"levelSubtotalEnabled": literal(value)}, "selector": {"metadata": name}});
+    for (totals, expected) in [
+        (json!({"rows": [0, 1], "columns": [0]}), Value::Null),
+        (
+            json!({"rows": [0, 1], "columns": [0], "row_position":"top"}),
+            json!([{"properties":{"rowSubtotalsPosition":literal("'Top'")}}]),
+        ),
+        (
+            json!({"rows": [0, 1], "columns": [], "row_position":"bottom"}),
+            json!([{"properties":{"rowSubtotalsPosition":literal("'Bottom'"), "columnSubtotals":literal("false")}}]),
+        ),
+        (
+            json!({"rows": [], "columns": [0]}),
+            json!([off("rowSubtotals")]),
+        ),
+        (
+            json!({"rows": [1], "columns": []}),
+            json!([
+                {"properties": {"perRowLevel": literal("true"), "columnSubtotals": literal("false")}},
+                level("T.Side", "false"),
+                level("T.Month", "true"),
+            ]),
+        ),
+    ] {
+        let objects = exported("power_bi", "pivotTable", totals);
+        assert_eq!(objects["subTotals"], expected);
+    }
+    let objects = exported("tableau", "tableEx", json!({"rows": [0], "columns": []}));
+    assert_eq!(objects["total"], json!([off("totals")]));
+}

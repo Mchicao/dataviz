@@ -111,6 +111,24 @@ priv fn default_accessibility() -> std.json.Value {
     ])
 }
 
+priv fn styled_theme(raw: std.json.Value) -> std.json.Value {
+    let out = default_theme()
+    let style = field(raw, "style")
+    for key in names_of(style) { out = with(out, key, field(style, key)) }
+    out
+}
+
+priv fn safe_properties(raw: std.json.Value) -> std.json.Value {
+    let out = record()
+    let drawn = field(raw, "properties")
+    for key in names_of(drawn) {
+        let value = field(drawn, key)
+        let scanned = object([(key.clone(), value.clone())])
+        if (try dv.semantic_authoring.scan_properties(scanned, "Visual")).is_ok() { put(mut out, key, value) }
+    }
+    finished(move out)
+}
+
 priv fn rebuild_of(model: std.json.Value) -> Rebuild {
     let out = Rebuild {
         metrics: std.BTreeMap.new<str, std.json.Value>(), visuals: std.BTreeMap.new<str, std.json.Value>(),
@@ -153,7 +171,7 @@ priv fn rebuilt_visual(raw: std.json.Value, name: str, query: std.json.Value, bl
     put(mut out, "query", query.clone())
     put(mut out, "forecast", field(raw, "forecast"))
     if !blended_sources.is_empty() { put(mut out, "blended_sources", texts(blended_sources)) }
-    if has(raw, "image") { put(mut out, "image", field(raw, "image")) }
+    for key in ["image", "shape", "properties"] { if has(raw, key) { put(mut out, key, field(raw, key)) } }
     if without_prefix(text(field(raw, "data_roles"), "filter_target"), "parameter:") is .Some(parameter) && domains.get_cloned(parameter) is .Some(domain) {
         put(mut out, "parameter_domain", domain.clone())
     }
@@ -217,7 +235,7 @@ priv fn rebuilt_geometry(raw: std.json.Value) -> std.json.Value fails { dv.servi
     for key in ["x", "y", "width", "height"] { put(mut out, key, field_or(found, key, decimal(0.0))) }
     put(mut out, "z_index", field_or(found, "z_index", counted(0)))
     put(mut out, "layout_mode", field_or(found, "layout_mode", quoted("tiled")))
-    put(mut out, "padding", listed([decimal(0.0), decimal(0.0), decimal(0.0), decimal(0.0)]))
+    put(mut out, "padding", field_or(found, "padding", listed([decimal(0.0), decimal(0.0), decimal(0.0), decimal(0.0)])))
     finished(move out)
 }
 
@@ -272,14 +290,14 @@ priv fn Rebuild.presented(r: Rebuild, raw: std.json.Value) -> std.json.Value fai
     let spec = r.visuals.get_cloned(id) ?? .Null
     let geometry = rebuilt_geometry(raw)?
     let bindings = r.bindings(raw, spec)?
-    let properties = record()
-    if has(spec, "image") { put(mut properties, "image", field(spec, "image")) }
-    if has(raw, "query_unavailable_reason") { put(mut properties, "query_unavailable_reason", field(raw, "query_unavailable_reason")) }
-    if has(spec, "map_style") { put(mut properties, "map_style", field(spec, "map_style")) }
-    if has(spec, "custom_spec") { put(mut properties, "custom_visual_spec", field(spec, "custom_spec")) }
-    let style = record()
-    for (_, key) in DRAWN_KEYS { if has(spec, key) { put(mut style, key, field(spec, key)) } }
-    if has(spec, "horizontal") || has(spec, "connect_by") || has(spec, "second_axis") { put(mut properties, "display_style", finished(move style)) }
+    let properties = safe_properties(raw)
+    if has(spec, "image") { properties = with(properties, "image", field(spec, "image")) }
+    if has(raw, "query_unavailable_reason") { properties = with(properties, "query_unavailable_reason", field(raw, "query_unavailable_reason")) }
+    if has(spec, "map_style") { properties = with(properties, "map_style", field(spec, "map_style")) }
+    if has(spec, "custom_spec") { properties = with(properties, "custom_visual_spec", field(spec, "custom_spec")) }
+    let style = field_or(properties, "display_style", empty_object())
+    for (_, key) in DRAWN_KEYS { if has(spec, key) { style = with(style, key, field(spec, key)) } }
+    if !names_of(style).is_empty() { properties = with(properties, "display_style", style) }
     let is_redrawn = text(raw, "intent") == "custom_visual" && text(spec, "kind") == "table"
     object([
         ("visual_id", quoted(id)),
@@ -288,10 +306,10 @@ priv fn Rebuild.presented(r: Rebuild, raw: std.json.Value) -> std.json.Value fai
         ("subtitle", quoted("")),
         ("geometry", geometry),
         ("bindings", bindings),
-        ("style", default_theme()),
+        ("style", styled_theme(raw)),
         ("accessibility", default_accessibility()),
         ("is_visible", flag(!is_text(field(spec, "geometry"), "visibility", "hidden"))),
-        ("properties", finished(move properties)),
+        ("properties", properties),
     ])
 }
 
@@ -307,7 +325,7 @@ priv fn Rebuild.presentation_pages(r: Rebuild, response: std.json.Value) -> std.
         put(mut page, "theme", default_theme())
         put(mut page, "accessibility", default_accessibility())
         put(mut page, "visuals", listed(move visuals))
-        put(mut page, "properties", empty_object())
+        put(mut page, "properties", safe_properties(raw))
         out.push(finished(move page))
     }
     listed(move out)

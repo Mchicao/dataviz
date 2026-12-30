@@ -19,7 +19,7 @@ pub enum PbixImportFailure {
 }
 
 pub fn import_power_bi_source(source: str, extension: str, workspace: str, limits: ArchiveLimits) -> ImportedSource
-    needs { ArchiveReader, ArtifactPaths, ProjectReader, SourceDiagnosis, std.sys.Fs }
+    needs { ArchiveReader, ArtifactPaths, PbixImporter, ProjectReader, SourceDiagnosis, std.sys.Fs }
     fails { dv.service_core.ServiceError } {
     if extension == ".pbit" {
         validate_pbit_archive(source, limits)?
@@ -37,12 +37,13 @@ pub fn import_power_bi_source(source: str, extension: str, workspace: str, limit
 
 priv fn secured_import(source: SourceAst, files: CredentialScanReport) -> PowerBiImport needs { SourceDiagnosis } fails { dv.service_core.ServiceError } {
     let safe = sanitize_source_ast(source, .All)?
-    let report = files.with_findings_from(safe.report)
-    report.redactions += safe.report.redactions
-    PowerBiImport { source_ast: with_data_sources(safe.document)?, credential_report: report, hydration: .None }
+    let diagnosed = with_data_sources(safe.document)?
+    let report = files.with_findings_from(safe.report).with_findings_from(diagnosed.report)
+    report.redactions += safe.report.redactions + diagnosed.report.redactions
+    PowerBiImport { source_ast: diagnosed.document, credential_report: report, hydration: .None }
 }
 
-priv fn with_data_sources(source: SourceAst) -> SourceAst needs { SourceDiagnosis } fails { dv.service_core.ServiceError } {
+priv fn with_data_sources(source: SourceAst) -> SafeSource needs { SourceDiagnosis } fails { dv.service_core.ServiceError } {
     let document = source.clone()
     let provenance: std.json.Value = if document.provenance is .Some(found) { found.to_value() } else { .Null }
     let sources: Vec<std.json.Value> = []
@@ -52,7 +53,7 @@ priv fn with_data_sources(source: SourceAst) -> SourceAst needs { SourceDiagnosi
     }
     let safe = sanitize_json_value(json_list(move sources), "metadata.data_sources")?
     document.metadata = with_member(document.metadata, "data_sources", safe.value.clone())
-    document
+    SafeSource { document, report: safe.report }
 }
 
 pub fn pbix_failure(failure: PbixImportFailure) -> dv.service_core.ServiceError {
@@ -63,7 +64,7 @@ pub fn pbix_failure(failure: PbixImportFailure) -> dv.service_core.ServiceError 
             "pbix_model_worker_failed" => pbix_extraction_unavailable(),
             _ => pbix_extraction_failed(),
         },
-        .Invalid => invalid_migration_input("The PBIX archive is invalid or unsupported."),
+        .Invalid => migration_input_error("ARCHIVE", "The PBIX archive is invalid or unsupported."),
         .Service { error } => error.clone(),
     }
 }
@@ -72,5 +73,38 @@ test "model failures keep their public error codes" {
     assert pbix_failure(.Model { reason: "pbix_model_security" }).code == "SOURCE_SECURITY_POLICY_UNSUPPORTED"
     assert pbix_failure(.Model { reason: "pbix_model_worker_failed" }).code == "PBIX_EXTRACTION_UNAVAILABLE"
     assert pbix_failure(.Model { reason: "pbix_model_invalid" }).code == "PBIX_EXTRACTION_FAILED"
-    assert pbix_failure(.Invalid).code == "INVALID_MIGRATION_INPUT"
+    assert pbix_failure(.Invalid).code == "MIGRATION_INPUT_ARCHIVE"
+}
+
+priv layer SourceDiagnosis.Echoed: SourceDiagnosis {
+    fn diagnose_sources(root: SourceNode) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        let expr = member(root.attributes, "expression")
+        let first = Members.new()
+        first.push("url", expr)
+        first.push("password", json_text(REDACTED))
+        let second = Members.new()
+        second.push("url", json_text("https://example.invalid/?token=[REDACTED]leaked"))
+        [first.finish(), second.finish()]
+    }
+}
+
+test "diagnosed sources keep new findings and do not corrupt redacted tokens" {
+    let node = parse_json(r#"{"schema_version":"2.0.0","origin_kind":"power_bi","root":{"node_id":"doc","kind":"document","name":"Book","attributes":{"expression":"https://example.invalid/?token=fake-query-value"},"children":[]},"metadata":{"source_name":"Book"}}"#)?
+    let document = SourceAst.from_value(node)?
+    provide { SourceDiagnosis.Echoed } {
+        let imported = secured_import(document, CredentialScanReport.new())?
+        let sources = items_of(imported.source_ast.metadata, "data_sources")
+        assert sources.len() == 2
+        assert text_of(sources[0], "url") == "https://example.invalid/?token=[REDACTED]"
+        assert text_of(sources[0], "password") == REDACTED
+        assert text_of(sources[1], "url") == "https://example.invalid/?token=[REDACTED]"
+        let stored = imported.source_ast.to_json()?
+        assert !stored.contains("[REDACTED]]") && !stored.contains("leaked")
+        let source_findings = 0u64
+        for entry in imported.credential_report.findings {
+            if entry.source == "metadata.data_sources" { source_findings += 1 }
+        }
+        assert source_findings == 1
+        assert imported.credential_report.redactions == 2
+    }
 }

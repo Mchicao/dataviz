@@ -1,10 +1,14 @@
-use crate::error::{DecodeBudget, PbixModelError, PbixResult};
+use crate::error::{DecodeBudget, PbixModelError, PbixResult, Reserved};
 
 const MAX_LENGTH_EXTENSION_16: usize = 277;
 
-pub fn decompress(input: &[u8], expected_len: usize, budget: &DecodeBudget) -> PbixResult<Vec<u8>> {
+pub fn decompress(
+    input: &[u8],
+    expected_len: usize,
+    budget: &DecodeBudget,
+) -> PbixResult<Reserved<Vec<u8>>> {
     budget.check_deadline()?;
-    let _reservation = budget.reserve_memory(expected_len)?;
+    let memory = budget.reserve_memory(expected_len)?;
     let mut out = Vec::with_capacity(expected_len);
     let mut in_pos = 0usize;
     let mut flags = 0u32;
@@ -109,16 +113,16 @@ pub fn decompress(input: &[u8], expected_len: usize, budget: &DecodeBudget) -> P
         debug_assert_eq!(out.len(), new_len);
     }
 
-    Ok(out)
+    Ok(memory.hold(out))
 }
 
 pub fn decompress_chunked(
     input: &[u8],
     expected_len: usize,
     budget: &DecodeBudget,
-) -> PbixResult<Vec<u8>> {
+) -> PbixResult<Reserved<Vec<u8>>> {
     budget.check_deadline()?;
-    let _reservation = budget.reserve_memory(expected_len)?;
+    let memory = budget.reserve_memory(expected_len)?;
     let mut out = Vec::with_capacity(expected_len);
     let mut pos = 0usize;
 
@@ -157,5 +161,5 @@ pub fn decompress_chunked(
     if out.len() != expected_len {
         return Err(PbixModelError::invalid("xpress8_size_mismatch"));
     }
-    Ok(out)
+    Ok(memory.hold(out))
 }

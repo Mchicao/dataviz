@@ -483,13 +483,14 @@ impl DataVizMcpService {
         &self,
         project_id: &str,
         token: &str,
+        query: &[(&str, &str)],
     ) -> Result<Value, ToolFailure> {
         self.client
             .request_json(
                 token,
                 Method::GET,
                 &["api", "projects", project_id, "authoring"],
-                &[],
+                query,
                 None,
             )
             .await
@@ -501,7 +502,7 @@ impl DataVizMcpService {
         token: &str,
     ) -> Result<Value, ToolFailure> {
         let project_id = req_id(args, "project_id")?;
-        let state = self.fetch_authoring_state(&project_id, token).await?;
+        let state = self.fetch_authoring_state(&project_id, token, &[]).await?;
         let head = require_head(&state)?;
         let semantic = head
             .get("semantic")
@@ -562,6 +563,7 @@ impl DataVizMcpService {
             "project_id": project_id,
             "doc_id": presentation.get("doc_id").cloned().unwrap_or(Value::Null),
             "custom_visual_capabilities": LazyLock::force(&CUSTOM_VISUAL_CAPABILITIES),
+            "editing": "See search_visual_capabilities(intent=bar).editing for page, visual and cross-filter operations.",
             "head": {
                 "id": head.get("id").cloned().unwrap_or(Value::Null),
                 "version_number": head.get("version_number").cloned().unwrap_or(Value::Null),
@@ -602,7 +604,9 @@ impl DataVizMcpService {
             _ => return Err(ToolFailure::invalid_argument("Unknown semantic target.")),
         };
         let element_name = req_nonempty_trimmed(args, "name")?;
-        let state = self.fetch_authoring_state(&project_id, token).await?;
+        let state = self
+            .fetch_authoring_state(&project_id, token, &[("part", "semantic")])
+            .await?;
         let head = require_head(&state)?;
         let version_number = head.get("version_number").cloned().ok_or_else(|| {
             ToolFailure::new("MCP_INTERNAL_ERROR", "Missing head version number.")
@@ -678,7 +682,9 @@ impl DataVizMcpService {
             None => None,
         };
 
-        let state = self.fetch_authoring_state(&project_id, token).await?;
+        let state = self
+            .fetch_authoring_state(&project_id, token, &[("part", "semantic")])
+            .await?;
         let head = require_head(&state)?;
         let head_id = head
             .get("id")
@@ -878,7 +884,7 @@ impl DataVizMcpService {
         token: &str,
     ) -> Result<Value, ToolFailure> {
         let project_id = req_id(args, "project_id")?;
-        let state = self.fetch_authoring_state(&project_id, token).await?;
+        let state = self.fetch_authoring_state(&project_id, token, &[]).await?;
         let history = state
             .get("history")
             .and_then(Value::as_array)

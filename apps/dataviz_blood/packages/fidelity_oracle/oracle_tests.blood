@@ -251,3 +251,75 @@ test "a negative zero keeps its sign as a confidence and loses it as text" {
     assert py_text(checked.at(0) catch { std.NotFound { .. } => .Null }) == "0"
     assert py_text(checked.at(1) catch { std.NotFound { .. } => .Null }) == "[-0]"
 }
+
+priv fn with_visuals(sources: Vec<str>, natives: Vec<str>) -> str {
+    let page = swap(PAGE, page_visual("v1", "bar", "Total"), std.text.join(sources, ","))
+    let files = [file("r/pages/pg1/visuals/n$i/visual.json", "pbir_json", natives[i]) for i in 0..natives.len()]
+    let text = changed(PAGE, page)
+    swap(text, file("r/pages/pg1/visuals/v1/visual.json", "pbir_json", VISUAL_JSON), std.text.join(files, ","))
+}
+
+priv fn page_visual(id: str, intent: str, field: str) -> str {
+    "{\"visual_id\":\"$id\",\"intent\":\"$intent\",\"title\":\"Sales\",\"geometry\":{\"x\":0,\"y\":0,\"width\":300,\"height\":200},\"bindings\":[{\"field_name\":\"$field\"}]}"
+}
+
+test "native bindings require matching roles and entities" {
+    let bindings = "{\"field_name\":\"Id\",\"role\":\"x_axis\"},{\"field_name\":\"Total\",\"role\":\"value\",\"entity\":\"Orders\"}"
+    let source = swap(page_visual("v1", "bar", "Total"), "{\"field_name\":\"Total\"}", bindings)
+    let category = "{\"projections\":[{\"field\":{\"Column\":{\"Property\":\"Id\",\"Expression\":{\"SourceRef\":{\"Entity\":\"Orders\"}}}}}]}"
+    let value = "{\"projections\":[{\"field\":{\"Measure\":{\"Property\":\"Total\",\"Expression\":{\"SourceRef\":{\"Entity\":\"Orders\"}}}}}]}"
+    let marker = "\"Y\":{\"projections\":[{\"field\":{\"Measure\":{\"Property\":\"Total\"}}}]}"
+    let good_visual = swap(VISUAL_JSON, marker, "\"Category\":$category,\"Y\":$value")
+    let swapped = swap(VISUAL_JSON, marker, "\"Y\":$category,\"Category\":$value")
+    let wrong = swap(good_visual, "Orders", "Sales")
+    let qualified = source.replace("\"Id\"", "\"Orders.Id\"").replace("x_axis", "category").replace("value", "y_axis_2")
+    for item in [source.clone(), qualified] {
+        let correct = level_of(with_visuals([item.clone()], [good_visual.clone()]), "visual:p1:v1")?
+        assert correct == "native"
+        for bad in [wrong.clone(), swapped.clone()] {
+            let result = level_of(with_visuals([item.clone()], [bad.clone()]), "visual:p1:v1")?
+            assert result == "unsupported"
+        }
+    }
+    let mismatch = level_of(with_visuals([source.replace("Orders", "Sales")], [good_visual]), "visual:p1:v1")?
+    assert mismatch == "unsupported"
+}
+
+test "one native visual proves only one source visual" {
+    let sources: Vec<str> = [page_visual("v1", "bar", "Total"), page_visual("v2", "bar", "Total")]
+    let one = with_visuals(sources, [VISUAL_JSON.clone()])
+    let first = level_of(one, "visual:p1:v1")?
+    assert first == "native"
+    let second = level_of(one, "visual:p1:v2")?
+    assert second == "unsupported"
+    let both = level_of(with_visuals(sources, [VISUAL_JSON.clone(), VISUAL_JSON.clone()]), "visual:p1:v2")?
+    assert both == "native"
+}
+
+test "visuals sharing a title pair with their own shape" {
+    let line = VISUAL_JSON.replace("clusteredBarChart", "lineChart").replace("Total", "Margin")
+    let sources: Vec<str> = [page_visual("v1", "bar", "Total"), page_visual("v2", "line", "Margin")]
+    let text = with_visuals(sources, [line, VISUAL_JSON.clone()])
+    for id in ["visual:p1:v1", "visual:p1:v2"] {
+        let level = level_of(text, id)?
+        assert level == "native"
+    }
+}
+
+test "evidence names the real state and file" {
+    let other = "${file("m/tables/Sales.tmdl", "tmdl", "table Sales\n\tmeasure 'Margin' = 2\n")},${file("m/model.tmdl", "tmdl", "model Model\n")}"
+    let more = changed("\"files\":[", "\"files\":[$other,")
+    let response = answer(swap(more, "\"metrics\":[{\"name\":\"Total\"}]", "\"metrics\":[{\"name\":\"Total\"},{\"name\":\"Margin\"},{\"name\":\"Lost\"}]"))?
+    assert response.contains("\"locator\":\"m/tables/Orders.tmdl\",\"description\":\"measure 'Total' structural audit\"")
+    assert response.contains("\"locator\":\"m/tables/Sales.tmdl\",\"description\":\"measure 'Margin' structural audit\"")
+    assert response.contains("\"locator\":\"m/model.tmdl\",\"description\":\"measure 'Lost' structural audit\"")
+    assert response.contains("column 'Orders.Id' present")
+    let lost = answer(changed("column 'Id'", "column 'Ix'"))?
+    assert lost.contains("column 'Orders.Id' absent")
+}
+
+test "an escape longer than any Python escape is refused" {
+    let longest = answer(changed("\"repr_escapes\":{}", "\"repr_escapes\":{\"a\":\"0123456789\"}"))?
+    assert longest.contains("\"status\":\"ok\"")
+    verify_bounds(changed("\"repr_escapes\":{}", "\"repr_escapes\":{\"a\":\"0123456789x\"}"))?
+}

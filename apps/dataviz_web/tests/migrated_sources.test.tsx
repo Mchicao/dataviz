@@ -131,6 +131,13 @@ describe('migrated report databases', () => {
     expect(sent[1].key).toBe(sent[0].key);
   });
 
+  it('names the table that stopped a load of several tables', async () => {
+    const { onImported } = service({ signedIn: true, loads: [() => reply({ error: 'EXTERNAL_SOURCE_FORBIDDEN', detail: 'Clients' }, 422)] });
+    fireEvent.click(await screen.findByRole('button', { name: 'Load 2 tables' }));
+    expect((await screen.findByRole('alert')).textContent).toBe('Clients: This user cannot read one of the tables.');
+    expect(onImported).not.toHaveBeenCalled();
+  });
+
   it('reloads the project after a conflict and uses a new key', async () => {
     const { sent, state } = service({ signedIn: true, loads: [() => { state.version = 5; return reply({ error: 'TABULAR_CONFLICT' }, 409); }] });
     fireEvent.click(await screen.findByRole('button', { name: 'Load Orders' }));

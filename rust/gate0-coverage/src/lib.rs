@@ -3,9 +3,9 @@ mod coverage;
 use std::collections::BTreeMap;
 
 use coverage::{
-    AnalyzeCaseInput, FilterOccurrenceInput, ManifestInput, PageInput, RenderCaseInput,
-    RenderOmissionInput, ReportCandidateInput, SourceInventoryInput, TextFileInput,
-    analyze_gate0_case, render_gate0_markdown,
+    AnalyzeCaseInput, FilterOccurrenceInput, ManifestInput, OmissionItem, PageInput,
+    RenderCaseInput, ReportCandidateInput, SourceInventoryInput, TextFileInput, analyze_gate0_case,
+    render_gate0_markdown,
 };
 use serde_json::{Map, Value, json};
 
@@ -298,12 +298,8 @@ fn parse_analyze_case(obj: &Map<String, Value>) -> Result<AnalyzeCaseInput, &'st
         tmdl_files.push(parse_text_file(item, "filename")?);
     }
 
-    let Some(source_val) = obj.get("source") else {
-        return Err("missing_source");
-    };
-    let Some(manifest_val) = obj.get("manifest") else {
-        return Err("missing_manifest");
-    };
+    let source_val = obj.get("source").ok_or("bad_request_keys")?;
+    let manifest_val = obj.get("manifest").ok_or("bad_request_keys")?;
 
     Ok(AnalyzeCaseInput {
         source_file: req_str(obj, "source_file", MAX_STRING)?.to_owned(),
@@ -318,12 +314,12 @@ fn parse_analyze_case(obj: &Map<String, Value>) -> Result<AnalyzeCaseInput, &'st
     })
 }
 
-fn parse_render_omission(value: &Value) -> Result<RenderOmissionInput, &'static str> {
+fn parse_render_omission(value: &Value) -> Result<OmissionItem, &'static str> {
     let Some(obj) = value.as_object() else {
         return Err("bad_omission_payload");
     };
     require_keys(obj, &["category", "sourceItem", "reason", "evidence"])?;
-    Ok(RenderOmissionInput {
+    Ok(OmissionItem {
         category: req_str(obj, "category", MAX_STRING)?.to_owned(),
         source_item: req_str(obj, "sourceItem", MAX_STRING)?.to_owned(),
         reason: req_str(obj, "reason", MAX_STRING)?.to_owned(),

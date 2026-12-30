@@ -4,7 +4,7 @@ priv const BASE_SCHEMA: str = "CREATE TABLE Role (ID INTEGER, Name TEXT, ModelPe
 
 priv const MEASURE_ROWS: str = "INSERT INTO [Column] VALUES (11, 1, 'CalcLocal', NULL, 2, 1, 6, 19, NULL, '[Amount] * 2', 0, 0, '', 2, NULL);\nINSERT INTO [Table] VALUES (2, '_Measures', 0, 0, 0, 0);\nINSERT INTO Partition VALUES (20, 2, '_Measures', 4, 0, 1, 'let m = 1 in m', NULL);\nINSERT INTO [Table] VALUES (3, 'O''Brien', 0, 0, 0, 0);\nINSERT INTO Partition VALUES (30, 3, 'O''Brien', 4, 0, 1, 'let m = 1 in m', NULL);\nINSERT INTO Measure VALUES (1, 2, 'Amount', 'SUM(Sales[Amount])', '', 0, 5);\nINSERT INTO Measure VALUES (2, 3, 'Bad]Metric', '1 + 1', '', 0, 10);\nINSERT INTO Measure VALUES (3, 1, 'DirectDep', '[Amount]', '', 0, 1);\nINSERT INTO Measure VALUES (4, 1, 'TransitiveDep', 'IFERROR([DirectDep], 0)', '', 0, 1);\nINSERT INTO Measure VALUES (5, 1, 'QualifiedDep', '''O''''Brien''[Bad]]Metric] + 1', '', 0, 1);\nINSERT INTO Measure VALUES (6, 1, 'VarReturnDep', 'VAR x = 1 RETURN [Bad]]Metric]', '', 0, 1);\nINSERT INTO Measure VALUES (7, 1, 'UnclosedDax', '1 + \"unterminated', '', 0, 1);\nINSERT INTO Measure VALUES (8, 1, 'CycleA', '[CycleB] + [Amount]', '', 0, 1);\nINSERT INTO Measure VALUES (9, 1, 'CycleB', '[CycleA]', '', 0, 1);\nINSERT INTO Measure VALUES (10, 1, 'ValidColumnSum', 'SUM(Sales[Amount])', '', 0, 1);\nINSERT INTO Measure VALUES (11, 1, 'ValidStringAndComment', '-- [Amount]\n/* [Bad]]Metric] */ \"[Amount]\"', '', 0, 1);"
 
-priv const ROLE_ROWS: str = "INSERT INTO Role VALUES (1, 'West', 2); INSERT INTO Role VALUES (2, 'Everyone', 2); INSERT INTO Role VALUES (3, 'NoColumns', 2); INSERT INTO RoleMembership VALUES (1); INSERT INTO TablePermission VALUES (1, 1, 1, '[Amount] > 5', 0); INSERT INTO TablePermission VALUES (2, 3, 1, NULL, 0); INSERT INTO ColumnPermission VALUES (1, 2);"
+priv const ROLE_ROWS: str = "INSERT INTO Role VALUES (1, 'West', 2); INSERT INTO Role VALUES (2, 'Everyone', 2); INSERT INTO Role VALUES (3, 'NoColumns', 2); INSERT INTO Role VALUES (4, 'Refreshers', 3); INSERT INTO Role VALUES (5, 'Admins', 5); INSERT INTO Role VALUES (6, 'Unknown', 9); INSERT INTO RoleMembership VALUES (1); INSERT INTO TablePermission VALUES (1, 1, 1, '[Amount] > 5', 0); INSERT INTO TablePermission VALUES (2, 3, 1, NULL, 0); INSERT INTO ColumnPermission VALUES (1, 2);"
 
 priv const CASE_LIMITS: MetadataLimits = MetadataLimits { max_tables: 10, max_rows: 1000, max_cells: 5000 }
 
@@ -73,7 +73,7 @@ test "model roles are extracted with their filters" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let .Ok(found) = extracted_with(ROLE_ROWS, CASE_LIMITS)? else { fail PbixModelError.failed("roles rejected") }
         let .Some(roles) = found.model.get_view("roles") else { fail PbixModelError.failed("no roles") }
-        let expected = r#"[{"name":"West","modelPermission":"read","tablePermissions":[{"name":"Sales","filterExpression":"[Amount] > 5"}]},{"name":"Everyone","modelPermission":"read","tablePermissions":[]},{"name":"NoColumns","modelPermission":"read","objectPermissions":true,"tablePermissions":[{"name":"Sales","filterExpression":""}]}]"#
+        let expected = r#"[{"name":"West","modelPermission":"read","tablePermissions":[{"name":"Sales","filterExpression":"[Amount] > 5"}]},{"name":"Everyone","modelPermission":"read","tablePermissions":[]},{"name":"NoColumns","modelPermission":"read","objectPermissions":true,"tablePermissions":[{"name":"Sales","filterExpression":""}]},{"name":"Refreshers","modelPermission":"readRefresh","tablePermissions":[]},{"name":"Admins","modelPermission":"administrator","tablePermissions":[]},{"name":"Unknown","modelPermission":"none","tablePermissions":[]}]"#
         assert dv.json.same(roles, parse_document(expected)?)
         let .Ok(open) = extracted_with("SELECT 1", CASE_LIMITS)? else { fail PbixModelError.failed("base rejected") }
         assert open.model.get_view("roles").is_none()
@@ -134,14 +134,31 @@ test "calculation groups are left out with the measures that use them" {
         assert found.counts == [5, 0]
         let .Some(groups) = found.model.get_view("calculationGroups") else { fail PbixModelError.failed("not reported") }
         assert groups.encode() == r#"["Time Intelligence","Now"]"#
-        for name in ["Last Year", "Picked"] { assert text_field(measure_named(found.model, name), "invalidReason") == .Some("measure_calculation_group") }
-        assert text_field(measure_named(found.model, "Growth"), "invalidReason") == .Some("measure_state_dependency_error")
+        for name in ["Last Year", "Growth", "Picked"] { assert text_field(measure_named(found.model, name), "invalidReason") == .Some("measure_calculation_group") }
         for name in ["Total", "Clock"] { assert measure_named(found.model, name).get_view("invalidReason").is_none() }
         assert verify_measures(found.model)?.len() == 3
     }
 }
 
-priv const SHIFT_ROWS: str = "INSERT INTO [Table] VALUES (2, 'Shift', 0, 0, 0, 0); INSERT INTO [Column] VALUES (20, 2, 'Item', NULL, 1, 1, 2, 19, 'Name', NULL, 0, 0, '', 2, NULL); INSERT INTO Partition VALUES (20, 2, 'Items', 6, 0, 1, NULL, NULL); INSERT INTO CalculationGroup VALUES (1, 2); INSERT INTO Measure VALUES (1, 1, 'Shifted', 'CALCULATE(1, Shift[Item] = 1)', '', 0, 1); INSERT INTO Measure VALUES (2, 1, 'Nested', '[Shifted] + 1', '', 0, 1); INSERT INTO Measure VALUES (3, 1, 'Broken', 'SUM(Sales[Amount])', '', 0, 5);"
+priv const ITEM_ROWS: str = "CREATE TABLE CalculationItem (ID INTEGER, CalculationGroupID INTEGER, Name TEXT, State INTEGER, Expression TEXT); CREATE TABLE CalculationExpression (ID INTEGER, CalculationGroupID INTEGER, Expression TEXT); INSERT INTO CalculationItem VALUES (1, 1, 'LY', 1, 'CALCULATE(SELECTEDMEASURE(), Sales[Amount] = 1)'); INSERT INTO CalculationExpression VALUES (1, 2, 'SELECTEDMEASURE()');"
+
+test "a measure that picks a calculation item carries its formula" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let refused = invalid_measure_expression(CALCULATION_GROUP)?
+        let cases: Vec<(str, str, str)> = [
+            ("", "CALCULATE([Total], Sales[Amount] = 1)", "[Total] - [Last Year]"),
+            ("UPDATE CalculationItem SET State = 5;", refused.clone(), refused.clone()),
+            ("UPDATE CalculationExpression SET Expression = '0';", refused.clone(), refused),
+        ]
+        for (change, last, growth) in cases {
+            let .Ok(found) = extracted_with("$GROUP_ROWS$ITEM_ROWS$change", CASE_LIMITS)? else { fail PbixModelError.failed("items rejected") }
+            assert text_field(measure_named(found.model, "Last Year"), "expression") == .Some(last.clone())
+            assert text_field(measure_named(found.model, "Growth"), "expression") == .Some(growth.clone())
+        }
+    }
+}
+
+priv const SHIFT_ROWS: str = "INSERT INTO [Table] VALUES (2, 'Shift', 0, 0, 0, 0); INSERT INTO [Column] VALUES (20, 2, 'Item', NULL, 1, 1, 2, 19, 'Name', NULL, 0, 0, '', 2, NULL); INSERT INTO Partition VALUES (20, 2, 'Items', 6, 0, 1, NULL, NULL); INSERT INTO CalculationGroup VALUES (1, 2); INSERT INTO Measure VALUES (1, 1, 'Shifted', 'CALCULATE(1, Shift[Item] = 1)', '', 0, 1); INSERT INTO Measure VALUES (2, 1, 'Nested', '[Shifted] + 1', '', 0, 1); INSERT INTO Measure VALUES (3, 1, 'Broken', 'SUM(Sales[Amount])', '', 0, 5); INSERT INTO Measure VALUES (4, 1, 'Mixed', '[Nested] + [Broken]', '', 0, 1);"
 
 priv fn column_using(expression: str) -> str {
     "INSERT INTO [Column] VALUES (11, 1, 'Calc', NULL, 2, 1, 6, 19, NULL, '$expression', 0, 0, '', 2, NULL);"
@@ -149,11 +166,13 @@ priv fn column_using(expression: str) -> str {
 
 test "a stored column may use a measure left out with its calculation group" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        let accepted = column_using("[Shifted] * 2")
-        let .Ok(found) = extracted_with("$SHIFT_ROWS $accepted", CASE_LIMITS)? else { fail PbixModelError.failed("column rejected") }
-        assert verify_measures(found.model)?.len() == 3
+        for expression in ["[Shifted] * 2", "[Nested] * 2"] {
+            let accepted = column_using(expression)
+            let .Ok(found) = extracted_with("$SHIFT_ROWS $accepted", CASE_LIMITS)? else { fail PbixModelError.failed("column rejected") }
+            assert verify_measures(found.model)?.len() == 4
+        }
     }
-    for expression in ["[Broken]", "[Nested]", "[Shifted] + [Broken]", "[Shifted] + \"open"] {
+    for expression in ["[Broken]", "[Mixed]", "[Shifted] + [Broken]", "[Shifted] + \"open"] {
         let refused = column_using(expression)
         assert_rejected("$SHIFT_ROWS $refused", .Unsupported, "column_state_error")?
     }

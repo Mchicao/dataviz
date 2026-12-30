@@ -1,12 +1,14 @@
 import type { MigrationJob, UploadApi, UploadedSource } from './upload';
+import type { PendingImport } from './pendingImport';
 import { UploadError, uploadError } from './uploadError';
 
 export type ImportPhase = 'uploading' | 'starting' | 'waiting' | 'running';
-export type ImportNotice = 'cancelled' | 'offline' | 'cancelFailed';
-export type ImportOutcome = { status: 'completed' | 'cancelled' } | { status: 'failed'; code: string; message: string };
+export type ImportNotice = 'cancelled' | 'offline' | 'cancelFailed' | 'unknown';
+export type ImportOutcome = { status: 'completed' | 'cancelled' | 'unknown' } | { status: 'failed'; code: string; message: string };
 export interface ImportListener {
   onPhase: (phase: ImportPhase, ahead: number) => void;
   onNotice: (notice: ImportNotice | null) => void;
+  onJob: (id: string | null) => void;
 }
 
 const FIRST_POLL_MS = 1000;
@@ -17,7 +19,7 @@ const refused = (status: number) => status >= 400 && status < 500 && status !== 
 
 export class ImportRun {
   private readonly api: UploadApi;
-  private readonly file: File;
+  private readonly subject: File | PendingImport;
   private readonly listener: ImportListener;
   private attempt: { source?: UploadedSource; key?: string; version?: string } = {};
   private controller: AbortController | null = null;
@@ -25,9 +27,9 @@ export class ImportRun {
   private stopping = false;
   private wake: (() => void) | null = null;
 
-  constructor(api: UploadApi, file: File, listener: ImportListener) {
+  constructor(api: UploadApi, subject: File | PendingImport, listener: ImportListener) {
     this.api = api;
-    this.file = file;
+    this.subject = subject;
     this.listener = listener;
   }
 
@@ -62,13 +64,31 @@ export class ImportRun {
     this.listener.onPhase(phase, ahead);
   }
 
-  private async migrate(signal: AbortSignal): Promise<'completed' | 'cancelled'> {
+  private async migrate(signal: AbortSignal): Promise<'completed' | 'cancelled' | 'unknown'> {
+    if (!(this.subject instanceof File)) { return this.resume(this.subject.id, signal); }
     this.enter(this.attempt.source ? 'starting' : 'uploading');
-    const source = this.attempt.source ?? await this.api.upload(this.file, signal);
+    const source = this.attempt.source ?? await this.api.upload(this.subject, signal);
     this.attempt.source = source;
     this.enter('starting');
-    const job = await this.follow(await this.submit(source, signal), signal);
+    const started = await this.submit(source, signal);
+    this.listener.onJob(started.id);
+    const job = await this.follow(started, FIRST_POLL_MS, signal);
     this.attempt = job.status === 'CANCELLED' ? { source } : {};
+    return this.finish(job);
+  }
+
+  private async resume(id: string, signal: AbortSignal): Promise<'completed' | 'cancelled' | 'unknown'> {
+    try { return this.finish(await this.follow({ id, status: 'RUNNING', code: '', message: '', ahead: 0 }, 0, signal)); }
+    catch (error) {
+      const { status } = uploadError(error);
+      if (status !== 403 && status !== 404) { throw error; }
+      this.listener.onJob(null);
+      return 'unknown';
+    }
+  }
+
+  private finish(job: MigrationJob): 'completed' | 'cancelled' {
+    this.listener.onJob(null);
     if (job.status === 'FAILED') { throw new UploadError(job.code || 'INTERNAL_JOB_ERROR', 0, job.message); }
     return job.status === 'COMPLETED' ? 'completed' : 'cancelled';
   }
@@ -88,9 +108,9 @@ export class ImportRun {
     }
   }
 
-  private async follow(started: MigrationJob, signal: AbortSignal): Promise<MigrationJob> {
+  private async follow(started: MigrationJob, firstDelay: number, signal: AbortSignal): Promise<MigrationJob> {
     let job = started;
-    let delay = FIRST_POLL_MS;
+    let delay = firstDelay;
     while (job.status === 'PENDING' || job.status === 'RUNNING') {
       this.enter(job.status === 'PENDING' ? 'waiting' : 'running', job.ahead);
       if (!this.stopping) { await this.pause(delay); }
@@ -98,7 +118,7 @@ export class ImportRun {
       const cancelling = this.stopping;
       try {
         job = cancelling ? await this.api.cancel(job.id, signal) : await this.api.job(job.id, signal);
-        delay = Math.min(delay * 1.5, SLOWEST_POLL_MS);
+        delay = Math.min(Math.max(delay * 1.5, FIRST_POLL_MS), SLOWEST_POLL_MS);
         if (!cancelling) { this.listener.onNotice(null); }
       } catch (error) {
         signal.throwIfAborted();

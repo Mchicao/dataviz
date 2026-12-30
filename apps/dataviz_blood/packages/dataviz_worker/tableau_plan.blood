@@ -1,17 +1,19 @@
 namespace dv.dataviz_worker
 
-priv const DASHBOARD_KEYS: [str; 3] = ["controls", "hierarchy_navigators", "size"]
-priv const ZONE_KEYS: [str; 18] = [
+priv const DASHBOARD_KEYS: [str; 5] = ["controls", "hierarchy_navigators", "size", "style", "title_runs"]
+priv const ZONE_KEYS: [str; 21] = [
     "name", "type", "type-v2", "x", "y", "w", "width", "h", "height", "z_order", "floating", "hidden", "hidden-by-user", "id", "text_content",
-    "dashboard_image", "story_points", "button",
+    "dashboard_image", "story_points", "button", "zone_style", "text_runs", "show-title",
 ]
-priv const WORKSHEET_KEYS: [str; 19] = [
+priv const WORKSHEET_KEYS: [str; 22] = [
     "datasources", "title", "columns", "rows", "measures", "measure_columns", "measure_rows", "encodings", "sorts", "formats", "mark_type",
     "hidden_window", "unread_pills", "mixed_detail", "disaggregated", "measure_values", "blended_sources", "blend_unavailable", "panes",
+    "title_runs", "style", "reference_lines",
 ]
 priv const FORECAST_KEYS: [str; 7] = ["enabled", "period", "confidence_level", "ignore_last", "fill_missing", "model_family", "prediction_intervals"]
 priv const FILTER_KEYS: [str; 9] = ["filter_type", "class", "type", "filter_kind", "relative_date", "manual_reason", "operator", "values", "context"]
-priv const ACTION_KEYS: [str; 24] = [
+priv const ACTION_KEYS: [str; 25] = [
+    "auto_clear",
     "command", "type", "target_url", "source_dashboard", "source_worksheet", "source_excluded", "action_kind", "activation", "aggregation",
     "caption", "clear_option", "clear_value", "command_exclude", "command_field_captions", "command_special_fields", "command_target",
     "navigation_targets", "param_selection_clear_set_option", "param_source_field", "param_target_group", "param_target_parameter", "set_field",
@@ -46,7 +48,7 @@ priv fn sheets_of(document: dv.service_migration.SourceAst) -> Sheets {
     out
 }
 
-priv fn Sheets.datasource_for(sheets: Sheets, reference: str) -> str {
+priv fn datasource_for(sheets: Sheets, reference: str) -> str {
     let raw = dv.pycompat.strip(reference)
     if raw.is_empty() { return "" }
     let captioned: Vec<str> = []
@@ -63,7 +65,7 @@ priv fn Sheets.datasource_for(sheets: Sheets, reference: str) -> str {
         if sheet.name != raw { continue }
         let used: Vec<str> = []
         for item in items(sheet.attributes, "datasources") {
-            if dv.pycompat.scalar_text(item) is .Some(name) && !dv.pycompat.strip(name).is_empty() { used.push(name.clone()) }
+            if dv.pycompat.scalar_text(item) is .Some(name) && !dv.pycompat.strip(name).is_empty() && name != "Parameters" { used.push(name.clone()) }
         }
         if used.len() == 1 { return used[0].clone() }
         break
@@ -83,7 +85,7 @@ priv fn Sheets.membership_control(sheets: Sheets, zone: dv.service_migration.Sou
     if dv.pycompat.lower(kind) != "setmembership" { return .None }
     let reference = filled_text(zone.attributes, "param")
     let name = logical_field_name(reference)
-    let datasource = sheets.datasource_for(owner_of(reference))
+    let datasource = datasource_for(sheets, owner_of(reference))
     let target = sheets.set_targets.get_cloned(target_key(datasource, name))?
     .Some(object([
         ("field", quoted(target)),
@@ -95,7 +97,7 @@ priv fn Sheets.membership_control(sheets: Sheets, zone: dv.service_migration.Sou
     ]))
 }
 
-priv fn Sheets.dashboard_attributes(sheets: Sheets, dashboard: dv.service_migration.SourceNode) -> std.json.Value fails { dv.service_core.ServiceError } {
+priv fn dashboard_attributes(sheets: Sheets, dashboard: dv.service_migration.SourceNode) -> std.json.Value fails { dv.service_core.ServiceError } {
     if sheets.set_targets.is_empty() { return attrs_subset(dashboard.attributes, DASHBOARD_KEYS)? }
     let controls = items(dashboard.attributes, "controls")
     walk_nodes(dashboard, { zone => if sheets.membership_control(zone) is .Some(control) { controls.push(control.clone()) } })
@@ -130,17 +132,17 @@ priv fn whole_text(value: f64) -> str {
     }
     let digits: Vec<u8> = []
     digits.push_bytes("${part.to_u64()}")
+    digits.reverse()
     for _ in 0..doublings {
         let carry: u8 = 0
-        let at = digits.len()
-        while at > 0 {
-            at -= 1
+        for at in 0..digits.len() {
             let sum = (digits[at] - '0') * 2 + carry
             digits[at] = '0' + sum % 10
             carry = sum / 10
         }
-        if carry > 0 { digits.insert(0, '0' + carry) catch { _ => {} } }
+        if carry > 0 { digits.push('0' + carry) }
     }
+    digits.reverse()
     std.text.from_utf8_lossy(digits.view_of())
 }
 
@@ -154,13 +156,14 @@ priv fn row_limit(count: std.json.Value) -> Option<str> {
 }
 
 priv fn direction_of(spec: std.json.Value) -> str {
-    let raw = dv.pycompat.lower(filled_text(spec, "direction"))
-    if raw == "asc" || raw == "desc" { return raw }
+    if dv.pycompat.lower(filled_text(spec, "direction")) == "asc" { return "asc" }
     if dv.pycompat.lower(filled_text(spec, "end")) == "bottom" { "asc" } else { "desc" }
 }
 
 priv fn top_n_value(attributes: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
     let spec = field(attributes, "top_n")
+    let units = dv.pycompat.lower(filled_text(spec, "units"))
+    if !units.is_empty() && units != "records" { return .Null }
     let .Some(limit) = row_limit(field(spec, "count")) else { return .Null }
     let formula = dv.pycompat.strip(filled_text(spec, "expression"))
     if formula.is_empty() { return .Null }
@@ -263,9 +266,16 @@ priv fn Sheets.dashboard_requests(sheets: Sheets, document: dv.service_migration
         walk_nodes(node, { zone => if zone.kind == "layout_zone" { zones.push(zone.clone()) } })
         let shown: Vec<std.json.Value> = []
         for zone in zones { shown.push(object([("name", quoted(zone.name)), ("attributes", attrs_subset(zone.attributes, ZONE_KEYS)?)])) }
-        out.push(object([("name", quoted(node.name)), ("attributes", sheets.dashboard_attributes(node)?), ("zones", listed(move shown))]))
+        out.push(object([("name", quoted(node.name)), ("attributes", dashboard_attributes(sheets, node)?), ("zones", listed(move shown))]))
     }
     listed(move out)
+}
+
+priv fn starts_weeks_on_monday(source: dv.service_migration.SourceNode) -> bool {
+    for child in source.children {
+        if child.origin_tag == "date-options" && dv.pycompat.lower(text(child.attributes, "start-of-week")) == "monday" { return true }
+    }
+    false
 }
 
 priv fn Sheets.datasource_requests(sheets: Sheets) -> std.json.Value fails { dv.service_core.ServiceError } {
@@ -280,8 +290,9 @@ priv fn Sheets.datasource_requests(sheets: Sheets) -> std.json.Value fails { dv.
                 ("unnamed", unnamed_values(child.attributes)?),
             ]))
         }
+        let attributes = if starts_weeks_on_monday(source) { with(source.attributes, "week_start", quoted("monday")) } else { source.attributes.clone() }
         out.push(object([
-            ("name", quoted(source.name)), ("attributes", attrs_subset(source.attributes, ["caption", "drill_paths"])?), ("fields", listed(move fields)),
+            ("name", quoted(source.name)), ("attributes", attrs_subset(attributes, ["caption", "drill_paths", "week_start", "color_encodings"])?), ("fields", listed(move fields)),
         ]))
     }
     listed(move out)
@@ -293,16 +304,17 @@ priv fn classification_of(node: dv.service_migration.SourceNode, owner: str, sou
     } else if blended_formula(node, owner, sources).is_some() {
         ""
     } else {
-        "Formula is outside the executable neutral grammar"
+        "calculated fields whose formula has no exact equivalent"
     }
     object([("supported", flag(reason.is_empty())), ("reason", quoted(reason))])
 }
 
 priv fn calculation_request(node: dv.service_migration.SourceNode, owner: str, sources: Vec<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
     let grouped = !is_null_field(node.attributes, "group_mapping")
+    let attributes = if owner.is_empty() { node.attributes.clone() } else { with(node.attributes, "owner", quoted(owner)) }
     object([
         ("name", quoted(node.name)),
-        ("attributes", attrs_subset(node.attributes, ["formula", "datatype"])?),
+        ("attributes", attrs_subset(attributes, ["formula", "datatype", "owner"])?),
         ("grouped", flag(grouped)),
         ("classification", if grouped { .Null } else { classification_of(node, owner, sources) }),
     ])
@@ -344,7 +356,7 @@ priv fn Sheets.add_actions(sheets: Sheets, node: dv.service_migration.SourceNode
         let attributes = node.attributes.clone()
         let group = filled_text(attributes, "param_target_group")
         if group.contains("].[") {
-            let datasource = sheets.datasource_for(owner_of(group))
+            let datasource = datasource_for(sheets, owner_of(group))
             if sheets.set_targets.get_cloned(target_key(datasource, logical_field_name(group))) is .Some(target) { attributes = with(attributes, "set_field", quoted(target)) }
         }
         out.push(object([("name", quoted(node.name)), ("attributes", attrs_subset(attributes, ACTION_KEYS)?)]))
@@ -368,7 +380,7 @@ priv fn render_plan_request(document: dv.service_migration.SourceAst, model: std
         path = known.artifact_path.clone()
         hash = known.artifact_hash.clone()
     }
-    object([
+    let request = object([
         ("protocol", quoted(dv.ast_render_plan.PROTOCOL)),
         ("origin", quoted("tableau")),
         ("today", std.json.Value.from_i64(today + DAYS_TO_EPOCH)),
@@ -388,4 +400,6 @@ priv fn render_plan_request(document: dv.service_migration.SourceAst, model: std
         ("filters", listed(move filters)),
         ("actions", listed(move actions)),
     ])
+    if !has(document.root.attributes, "style") && !has(document.root.attributes, "palettes") { return request }
+    with(request, "workbook_style", attrs_subset(document.root.attributes, ["style", "palettes"])?)
 }

@@ -10,8 +10,10 @@ priv struct Metric {
     name: str
     source: str
     expression: Expr
+    aggregation: str
     entity: str
     data_type: str
+    format_string: str
 }
 
 priv struct ModelField {
@@ -38,6 +40,7 @@ priv struct Model {
     metrics: Vec<Metric>
     parameters: Vec<Parameter>
     metric_names: std.BTreeMap<(str, str), str>
+    declared: std.BTreeMap<(str, str), ()>
     failed_index: Option<u64>
 }
 
@@ -48,6 +51,7 @@ priv struct Types {
     ambiguous: std.BTreeMap<str, ()>
     metrics: std.BTreeMap<str, str>
     parameters: std.BTreeMap<str, str>
+    declared: std.BTreeMap<(str, str), ()>
 }
 
 priv struct Scope {
@@ -92,7 +96,8 @@ priv fn aggregation(raw: str) -> str {
         "median" => "median",
         "min" | "minimum" => "min",
         "max" | "maximum" => "max",
-        _ => "sum",
+        "" | "sum" => "sum",
+        _ => "",
     }
 }
 
@@ -202,7 +207,6 @@ priv fn inferred_type(value: Expr, types: Types) -> str {
         "parameter_ref" => types.parameters.get_cloned(value.name) ?? "unknown",
         "measure_ref" => types.metrics.get_cloned(value.name) ?? "unknown",
         "field_ref" => {
-            if !value.entity.is_empty() { return known_field(types, value.entity, value.name) ?? "unknown" }
             if types.ambiguous.contains(value.name) { return "unknown" }
             types.names.get_cloned(value.name) ?? "unknown"
         }
@@ -220,16 +224,23 @@ priv fn inferred_type(value: Expr, types: Types) -> str {
     }
 }
 
+priv fn metric_target(name: str, scope: Scope, metric_names: std.BTreeMap<(str, str), str>, types: Types) -> Option<str> {
+    if name == scope.current || (!scope.source.is_empty() && name == scope.source) { return .None }
+    let key = (scope.owner.clone(), name.clone())
+    let target = metric_names.get_cloned(key)
+    if target.is_none() && !types.declared.contains(key) && types.metrics.contains(name) { target = .Some(name.clone()) }
+    if target is .Some(found) && found == scope.current { return .None }
+    target
+}
+
 priv fn finish(mut value: Expr, scope: Scope, metric_names: std.BTreeMap<(str, str), str>, types: Types) {
     for child in mut value.children { finish(mut child, scope, metric_names, types) }
     if value.kind == "field_ref" && !value.entity.is_empty() {
         finish_foreign(mut value, metric_names, types)
         return
     }
-    if value.kind == "field_ref" && value.name != scope.current && (scope.source.is_empty() || value.name != scope.source) {
-        let target = metric_names.get_cloned((scope.owner.clone(), value.name.clone()))
-        if target.is_none() && types.metrics.contains(value.name) { target = .Some(value.name.clone()) }
-        if target is .Some(found) && found != scope.current { value = expr("measure_ref", found) }
+    if value.kind == "field_ref" {
+        if metric_target(value.name, scope, metric_names, types) is .Some(target) { value = expr("measure_ref", target) }
     }
     if value.data_type != "unknown" { return }
     value.data_type = inferred_type(value, types)
@@ -250,7 +261,7 @@ priv fn collect_sets(request: std.json.Value, mut budget: Budget) -> SourceSets 
             let kind = text(child, "kind")?
             if kind == "field" { out.field_types.insert(name.clone(), datatype(text(child, "datatype")?)) }
             if kind == "parameter" && boolean(child, "is_set")? && !boolean(child, "security")? {
-                let rule = set_rule(member(child, "raw_set")?)?
+                let rule = if is_oversized(member(child, "members")?) { SetRule.Computed } else { set_rule(member(child, "raw_set")?)? }
                 let listed = if rule == SetRule.Computed || rule == SetRule.Everything {
                     null_scalar()
                 } else {
@@ -287,6 +298,7 @@ priv fn collect_model(request: std.json.Value, known: SourceSets, mut budget: Bu
         metrics: [],
         parameters: [],
         metric_names: std.BTreeMap.new<(str, str), str>(),
+        declared: std.BTreeMap.new<(str, str), ()>(),
         failed_index: .None,
     }
     let used = std.BTreeMap.new<str, str>()
@@ -311,6 +323,7 @@ priv fn collect_model(request: std.json.Value, known: SourceSets, mut budget: Bu
                 model.parameters.push(parameter_of(child, name, known, mut budget)?)
                 continue
             }
+            model.declared.insert((entity.clone(), name.clone()), ())
             let expression = expr("field_ref", name)
             if kind == "field" {
                 if dv.pycompat.lower(name).starts_with("__tableau_internal_object_id__") { continue }
@@ -320,11 +333,10 @@ priv fn collect_model(request: std.json.Value, known: SourceSets, mut budget: Bu
                     source_column: name.clone(),
                     expression: .None,
                 })
-                if role != "measure" || exists { continue }
-                expression = aggregate(move expression, aggregation(text(child, "aggregation")?))
+                if role != "measure" || exists || aggregation(text(child, "aggregation")?).is_empty() { continue }
             } else {
                 has_calculation = true
-                if exists || !boolean(child, "supported")? { continue }
+                if exists || !boolean(child, "supported")? || lists_too_much(member(child, "proof")?)? { continue }
                 if boolean(child, "failed")? {
                     model.failed_index = .Some(index_of(member(child, "index")?)?)
                     return model
@@ -334,15 +346,21 @@ priv fn collect_model(request: std.json.Value, known: SourceSets, mut budget: Bu
                     fields.push(ModelField { name, data_type, source_column: "", expression: .Some(move expression) })
                     continue
                 }
-                if !has_aggregate(expression) {
-                    expression = aggregate(move expression, aggregation(text(child, "aggregation")?))
-                }
             }
             let export_name = allocate_metric_name(entity, name, used)
-            charge(mut budget, export_name.len() * 6, 0)?
+            let format = if child.get_view("format_string").is_some() { text(child, "format_string")?.to_owned() } else { "" }
+            charge(mut budget, (export_name.len() + format.len()) * 6, 0)?
             used.insert(export_name.clone(), data_type.clone())
             model.metric_names.insert((entity.clone(), name.clone()), export_name.clone())
-            model.metrics.push(Metric { name: export_name, source: name, expression, entity: entity.clone(), data_type })
+            model.metrics.push(Metric {
+                name: export_name,
+                source: name,
+                expression,
+                aggregation: aggregation(text(child, "aggregation")?),
+                entity: entity.clone(),
+                data_type,
+                format_string: format,
+            })
         }
         if !fields.is_empty() || has_calculation { model.entities.push(Entity { name: entity, fields }) }
     }
@@ -357,6 +375,7 @@ priv fn collect_types(model: Model) -> Types fails { Failure } {
         ambiguous: std.BTreeMap.new<str, ()>(),
         metrics: std.BTreeMap.new<str, str>(),
         parameters: std.BTreeMap.new<str, str>(),
+        declared: model.declared.clone(),
     }
     for entity in model.entities {
         if entity.fields.len() > 4096 { fail failure("collection bound") }
@@ -375,6 +394,178 @@ priv fn collect_types(model: Model) -> Types fails { Failure } {
     for metric in model.metrics { types.metrics.insert(metric.name.clone(), metric.data_type.clone()) }
     for parameter in model.parameters { types.parameters.insert(parameter.name.clone(), parameter.data_type.clone()) }
     types
+}
+
+priv fn reads_total(value: Expr, scope: Scope, metric_names: std.BTreeMap<(str, str), str>, types: Types, mut read: Vec<str>) -> bool {
+    match value.kind {
+        "agg" | "window" => true,
+        "lod" => false,
+        "field_ref" => {
+            if value.entity.is_empty() {
+                if metric_target(value.name, scope, metric_names, types) is .Some(target) { read.push(target.clone()) }
+            }
+            false
+        }
+        _ => {
+            for child in value.children {
+                if reads_total(child, scope, metric_names, types, mut read) { return true }
+            }
+            false
+        }
+    }
+}
+
+priv fn find_totals(model: Model, types: Types) -> std.BTreeMap<str, ()> {
+    let readers = std.BTreeMap.new<str, Vec<u64>>()
+    let pending: Vec<u64> = []
+    for at in 0..model.metrics.len() {
+        let metric = model.metrics[at]
+        let scope = Scope { current: metric.name.clone(), source: metric.source.clone(), owner: metric.entity.clone() }
+        let read: Vec<str> = []
+        if reads_total(metric.expression, scope, model.metric_names, types, mut read) { pending.push(at) }
+        for target in read {
+            let known = readers.get_cloned(target) ?? []
+            known.push(at)
+            readers.insert(target.clone(), known)
+        }
+    }
+    let totals = std.BTreeMap.new<str, ()>()
+    while !pending.is_empty() {
+        let at = pending.pop() ?? break
+        let name = model.metrics[at].name.clone()
+        if totals.contains(name) { continue }
+        totals.insert(name.clone(), ())
+        for reader in readers.get_cloned(name) ?? [] { pending.push(reader) }
+    }
+    totals
+}
+
+priv struct Expansion {
+    entity: str
+    trail: Vec<str>
+    room: u64
+}
+
+priv fn expand(value: Expr, in_lod: bool, depth: u64, totals: std.BTreeMap<str, Metric>, mut state: Expansion) -> Option<Expr> {
+    if !state.trail.is_empty() {
+        if state.room == 0 || depth > MAX_NESTING { return .None }
+        state.room -= 1
+    }
+    if in_lod && value.kind == "measure_ref" {
+        if totals.get_cloned(value.name) is .Some(metric) && metric.entity == state.entity {
+            if state.trail.contains(value.name) { return .None }
+            state.trail.push(value.name.clone())
+            let found = expand(metric.expression, true, depth + 1, totals, mut state)
+            let _ = try state.trail.pop()
+            return found
+        }
+    }
+    let children: Vec<Expr> = []
+    for i in 0..value.children.len() {
+        let is_body = in_lod || (value.kind == "lod" && i == 0)
+        children.push(expand(value.children[i], is_body, depth + 1, totals, mut state)?)
+    }
+    .Some(Expr {
+        order: value.order.clone(),
+        kind: value.kind.clone(),
+        name: value.name.clone(),
+        value: value.value.clone(),
+        data_type: value.data_type.clone(),
+        entity: value.entity.clone(),
+        op: value.op.clone(),
+        distinct: value.distinct,
+        children,
+    })
+}
+
+priv fn has_lod(value: Expr) -> bool {
+    if value.kind == "lod" { return true }
+    for child in value.children {
+        if has_lod(child) { return true }
+    }
+    false
+}
+
+priv fn expanded(value: Expr, entity: str, totals: std.BTreeMap<str, Metric>, mut budget: Budget) -> Option<Expr> fails { Failure } {
+    if !has_lod(value) { return .Some(value.clone()) }
+    let state = Expansion { entity: entity.clone(), trail: [], room: MAX_WRITTEN_OUT }
+    let found = expand(value, false, 0, totals, mut state)
+    if found is .Some(written) { reserve(mut budget, expr_value(written.clone()))? }
+    found
+}
+
+priv fn expand_lods(mut model: Model, totals: std.BTreeMap<str, ()>, mut budget: Budget) fails { Failure } {
+    let known = std.BTreeMap.new<str, Metric>()
+    for metric in model.metrics {
+        if totals.contains(metric.name) { known.insert(metric.name.clone(), metric.clone()) }
+    }
+    for entity in mut model.entities {
+        let fields: Vec<ModelField> = []
+        for field in entity.fields.clone() {
+            if field.expression is .Some(expression) {
+                let found = expanded(expression, entity.name, known, mut budget)?
+                if found.is_none() { continue }
+                fields.push(ModelField {
+                    name: field.name.clone(),
+                    data_type: field.data_type.clone(),
+                    source_column: field.source_column.clone(),
+                    expression: found,
+                })
+            } else {
+                fields.push(field.clone())
+            }
+        }
+        entity.fields = fields
+    }
+    let metrics: Vec<Metric> = []
+    for metric in model.metrics.clone() {
+        if expanded(metric.expression, metric.entity, known, mut budget)? is .Some(found) {
+            let kept = metric.clone()
+            kept.expression = found.clone()
+            metrics.push(kept)
+        }
+    }
+    model.metrics = metrics
+}
+
+priv fn keep_as_field(mut model: Model, mut types: Types, metric: Metric) {
+    let _ = model.metric_names.remove((metric.entity.clone(), metric.source.clone()))
+    let _ = types.metrics.remove(metric.name)
+    if types.names.get_cloned(metric.source) is .Some(known) {
+        if known != metric.data_type { types.ambiguous.insert(metric.source.clone(), ()) }
+    } else {
+        types.names.insert(metric.source.clone(), metric.data_type.clone())
+    }
+    if types.entity_index.get_cloned(metric.entity) is .Some(at) {
+        types.entities[at].insert(metric.source.clone(), metric.data_type.clone())
+    }
+    for entity in mut model.entities {
+        if entity.name != metric.entity { continue }
+        entity.fields.push(ModelField {
+            name: metric.source.clone(),
+            data_type: metric.data_type.clone(),
+            source_column: "",
+            expression: .Some(metric.expression.clone()),
+        })
+        return
+    }
+}
+
+priv fn settle_metrics(mut model: Model, mut types: Types, totals: std.BTreeMap<str, ()>) {
+    let metrics: Vec<Metric> = []
+    for metric in model.metrics.clone() {
+        let kept = metric.clone()
+        if !totals.contains(metric.name) && !has_aggregate(metric.expression) {
+            if metric.aggregation.is_empty() {
+                keep_as_field(mut model, mut types, metric)
+                continue
+            }
+            kept.expression = aggregate(metric.expression.clone(), metric.aggregation)
+            if metric.aggregation.starts_with("count") { kept.format_string = "" }
+        }
+        metrics.push(kept)
+    }
+    model.metrics = metrics
 }
 
 priv fn finish_model(mut model: Model, types: Types) {
@@ -432,7 +623,7 @@ priv fn metric_value(move metric: Metric) -> std.json.Value {
     put(mut out, "expression", expr_value(move metric.expression))
     put_text(mut out, "entity", metric.entity)
     put_text(mut out, "data_type", metric.data_type)
-    put_text(mut out, "format_string", "")
+    put_text(mut out, "format_string", metric.format_string)
     put_text(mut out, "description", "")
     put_flag(mut out, "hidden", false)
     object(move out)
@@ -487,7 +678,10 @@ pub fn compile(request: std.json.Value) -> std.json.Value fails { Failure } {
         return object(move out)
     }
     let types = collect_types(model)?
+    let totals = find_totals(model, types)
+    settle_metrics(mut model, mut types, totals)
     finish_model(mut model, types)
+    expand_lods(mut model, totals, mut budget)?
     put_text(mut out, "status", "ok")
     put(mut out, "model", model_value(name, move model))
     object(move out)

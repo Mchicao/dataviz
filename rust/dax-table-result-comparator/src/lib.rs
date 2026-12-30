@@ -1,5 +1,5 @@
 mod comparator;
-mod json;
+use dataviz_json::ordered as json;
 mod model;
 
 use json::{JVal, Limits, parse, write_jval};

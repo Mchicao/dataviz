@@ -220,21 +220,23 @@ pub(crate) fn failure(e: ServiceError) -> Response {
     if !e.correlation_id.is_empty() {
         payload["correlation_id"] = Value::String(e.correlation_id);
     } else if !e.message.is_empty()
-        && matches!(
-            e.code.as_str(),
-            "INVALID_MODEL_CSV"
-                | "TABULAR_INPUT_TOO_LARGE"
-                | "AUTHORING_CONFLICT"
-                | "INVALID_ANALYSIS_QUERY"
-                | "INVALID_ANALYSIS_REQUEST"
-                | "INVALID_QUERY"
-                | "POLICY_VIOLATION"
-                | "QUERY_EXECUTION_ERROR"
-                | "SEMANTIC_RLS_FORBIDDEN"
-                | "INVALID_AUTHORING_REQUEST"
-                | "INVALID_AUTHORING_ROLLBACK"
-                | "CONNECTOR_MULTI_SECRET_UNSUPPORTED"
-        )
+        && (e.code.starts_with("EXTERNAL_SOURCE_")
+            || e.code.starts_with("POWER_BI_EXPORT_")
+            || matches!(
+                e.code.as_str(),
+                "INVALID_MODEL_CSV"
+                    | "TABULAR_INPUT_TOO_LARGE"
+                    | "AUTHORING_CONFLICT"
+                    | "INVALID_ANALYSIS_QUERY"
+                    | "INVALID_ANALYSIS_REQUEST"
+                    | "INVALID_QUERY"
+                    | "POLICY_VIOLATION"
+                    | "QUERY_EXECUTION_ERROR"
+                    | "SEMANTIC_RLS_FORBIDDEN"
+                    | "INVALID_AUTHORING_REQUEST"
+                    | "INVALID_AUTHORING_ROLLBACK"
+                    | "CONNECTOR_MULTI_SECRET_UNSUPPORTED"
+            ))
     {
         payload["detail"] = Value::String(e.message);
     }
@@ -353,6 +355,23 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failed_table_load_names_the_table_only_without_a_correlation() {
+        let mut problem = ServiceError::new("Sales", 422, "EXTERNAL_SOURCE_CHANGED");
+        let hidden = axum::body::to_bytes(failure(problem.clone()).into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&hidden).contains("Sales"));
+        problem.correlation_id.clear();
+        let named = axum::body::to_bytes(failure(problem).into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&named).unwrap(),
+            json!({"error":"EXTERNAL_SOURCE_CHANGED","detail":"Sales"})
+        );
     }
 
     #[tokio::test]

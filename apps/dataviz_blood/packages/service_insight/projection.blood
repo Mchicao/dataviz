@@ -8,6 +8,7 @@ pub struct ProjectionPlan {
     pub metric_assets: Vec<KnowledgeAsset>
     pub semantic_entities: Vec<SemanticEntity>
     pub metric_entries: Vec<MetricRegistryEntry>
+    pub omitted: Vec<str>
 }
 
 pub struct ProjectionInput {
@@ -92,6 +93,11 @@ priv fn projected_metrics(response: std.json.Value) -> Vec<MetricRegistryEntry> 
     } catch { _ => fail internal("Invalid projected metric_entries.") }
 }
 
+priv fn projected_omissions(response: std.json.Value) -> Vec<str> fails { dv.service_core.ServiceError } {
+    if !has(response, "omitted") { return [] }
+    strings_from(member(response, "omitted")) catch { _ => fail internal("Invalid projected omissions.") }
+}
+
 pub fn resolve_projection_plan(input: ProjectionInput) -> ProjectionPlan fails { dv.service_core.ServiceError } {
     if !has_same_document(input.presentation, input.interaction) {
         fail bad_request("canonical version presentation/interaction document identity mismatch")
@@ -115,8 +121,9 @@ pub fn resolve_projection_plan(input: ProjectionInput) -> ProjectionPlan fails {
     let plan = ProjectionPlan {
         ir_checksum, semantic_asset, tables: projected_assets(response, "tables")?, columns: projected_assets(response, "columns")?,
         metric_assets: projected_assets(response, "metric_assets")?, semantic_entities: projected_entities(response)?, metric_entries: projected_metrics(response)?,
+        omitted: projected_omissions(response)?,
     }
-    check_coherence(input, plan)?
+    check_coherence(input, mut plan)?
     plan
 }
 
@@ -164,18 +171,47 @@ priv fn check_metric(input: ProjectionInput, plan: ProjectionPlan, index: u64, n
     if !sound { fail incoherent("metric entry") }
 }
 
-priv fn check_coherence(input: ProjectionInput, plan: ProjectionPlan) fails { dv.service_core.ServiceError } {
+priv fn unaddressable_nodes(entities: Vec<std.json.Value>, metrics: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..entities.len() {
+        let name = text_of(entities[i], "name")
+        let members = items_at(entities[i], "fields")
+        for at in 0..members.len() {
+            if !is_valid_node_path("entities/$name/fields/${text_of(members[at], "name")}") { out.push("entities/$i/fields/$at") }
+        }
+    }
+    for i in 0..metrics.len() {
+        if !is_valid_node_path("metrics/${text_of(metrics[i], "name")}") { out.push("metrics/$i") }
+    }
+    out
+}
+
+priv fn has_refused_grain(entity: std.json.Value) -> bool {
+    for name in texts_of(member(member(entity, "grain"), "fields")) {
+        if (try check_display_name(name)) is .Err(_) { return true }
+    }
+    false
+}
+
+priv fn check_coherence(input: ProjectionInput, mut plan: ProjectionPlan) fails { dv.service_core.ServiceError } {
     check_semantic_asset(input, plan)?
     let entities = model_list(input.semantic, "entities")?
     let relationships = model_list(input.semantic, "relationships")?
     let metrics = model_list(input.semantic, "metrics")?
     let fields: u64 = 0
     for entity in entities { fields += items_at(entity, "fields").len() }
-    if plan.tables.len() != entities.len() || plan.columns.len() != fields || plan.metric_assets.len() != metrics.len()
-        || plan.metric_entries.len() != metrics.len() || plan.semantic_entities.len() != entities.len() + fields + relationships.len() {
+    let unaddressable = unaddressable_nodes(entities, metrics)
+    let planned_metrics = metrics.len()
+    for position in unaddressable {
+        if position.starts_with("metrics/") { planned_metrics -= 1 } else { fields -= 1 }
+    }
+    if plan.omitted != unaddressable || plan.tables.len() != entities.len() || plan.columns.len() != fields || plan.metric_assets.len() != planned_metrics
+        || plan.metric_entries.len() != planned_metrics || plan.semantic_entities.len() != entities.len() + fields + relationships.len() {
         fail internal("Knowledge projection cardinality mismatch.")
     }
     let root = plan.semantic_asset.asset_id.clone()
+    let columns: Vec<KnowledgeAsset> = []
+    let nodes: Vec<SemanticEntity> = []
     let column: u64 = 0
     let next: u64 = 0
     for i in 0..entities.len() {
@@ -185,20 +221,56 @@ priv fn check_coherence(input: ProjectionInput, plan: ProjectionPlan) fails { dv
         if !is_planned_asset(input, root, table, .Table, path, entities[i])? || table.display_name != name || table.created_by != input.created_by {
             fail incoherent("table asset")
         }
-        if !is_planned_entity(input, plan.ir_checksum, plan.semantic_entities[next], .Table, path)? { fail incoherent("table entity") }
+        let table_node = plan.semantic_entities[next].clone()
+        if !is_planned_entity(input, plan.ir_checksum, table_node, .Table, path)? { fail incoherent("table entity") }
+        if table_node.grain.is_some() && has_refused_grain(entities[i]) {
+            table_node.grain = .None
+            plan.omitted.push("entities/$i/grain")
+        }
+        nodes.push(table_node)
         next += 1
-        for field in items_at(entities[i], "fields") {
-            let field_path = "$path/fields/${text_of(field, "name")}"
-            if !is_planned_asset(input, root, plan.columns[column], .Column, field_path, field)? { fail incoherent("column asset") }
-            if !is_planned_entity(input, plan.ir_checksum, plan.semantic_entities[next], .Column, field_path)? { fail incoherent("column entity") }
+        let members = items_at(entities[i], "fields")
+        for at in 0..members.len() {
+            let field_path = "$path/fields/${text_of(members[at], "name")}"
+            if !is_valid_node_path(field_path) { continue }
+            let asset = plan.columns[column].clone()
+            let node = plan.semantic_entities[next].clone()
             column += 1
             next += 1
+            if (try asset.check_text()) is .Err(_) {
+                plan.omitted.push("entities/$i/fields/$at")
+                continue
+            }
+            if !is_planned_asset(input, root, asset, .Column, field_path, members[at])? { fail incoherent("column asset") }
+            if !is_planned_entity(input, plan.ir_checksum, node, .Column, field_path)? { fail incoherent("column entity") }
+            columns.push(asset)
+            nodes.push(node)
         }
     }
     for relationship in relationships {
         let path = "relationships/${text_of(relationship, "name")}"
         if !is_planned_entity(input, plan.ir_checksum, plan.semantic_entities[next], .Relationship, path)? { fail incoherent("relationship entity") }
+        nodes.push(plan.semantic_entities[next].clone())
         next += 1
     }
-    for i in 0..metrics.len() { check_metric(input, plan, i, metrics[i])? }
+    let metric_assets: Vec<KnowledgeAsset> = []
+    let metric_entries: Vec<MetricRegistryEntry> = []
+    let planned: u64 = 0
+    for i in 0..metrics.len() {
+        if !is_valid_node_path("metrics/${text_of(metrics[i], "name")}") { continue }
+        let index = planned
+        planned += 1
+        let asset = plan.metric_assets[index].clone()
+        if (try asset.check_text()) is .Err(_) {
+            plan.omitted.push("metrics/$i")
+            continue
+        }
+        check_metric(input, plan, index, metrics[i])?
+        metric_assets.push(asset)
+        metric_entries.push(plan.metric_entries[index].clone())
+    }
+    plan.columns = columns
+    plan.semantic_entities = nodes
+    plan.metric_assets = metric_assets
+    plan.metric_entries = metric_entries
 }

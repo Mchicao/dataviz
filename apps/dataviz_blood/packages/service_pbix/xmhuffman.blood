@@ -93,15 +93,16 @@ pub fn decode_page_raw(
     budget.reserve(held)?
     let swapped: Vec<u8> = if swap { swap_bytes(bitstream) } else { [] }
     let data: [u8] = if swap { swapped.view_of() } else { bitstream }
-    let total: u64 = 0
+    let width: u64 = if single_charset.is_some() { 2 } else { 1 }
     for i in 0..offsets.len {
         if i & 0x3ff == 0 { budget.check_deadline()? }
         let start = offsets[i].to_u64()
         let end = if i + 1 < offsets.len { offsets[i + 1].to_u64() } else { total_bits }
         if start > end || end > total_bits { fail invalid("huffman_offset_out_of_range") }
+        let room = (end - start) * width
+        budget.reserve(TEXT_ITEM_BYTES + room)?
         let decoded = decode_item(table, data, start, end, single_charset)?
-        total += decoded.len()
-        if total > budget.memory_cap() { fail memory_error() }
+        budget.release(room - decoded.len())
         results.push(decoded)
     }
     budget.release(held)
@@ -118,17 +119,23 @@ pub fn decode_page_strings(
     bitstream: [u8], encode_array: [u8], offsets: [u32], store_total_bits: u32, is_general: bool, charset: u8, mut budget: DecodeBudget,
 ) -> Vec<str> needs { std.sys.Clock } fails { PbixModelError } {
     let single: Option<u8> = if is_general || charset == 0 { .None } else { .Some(charset) }
+    let before = budget.current_allocated()
     let items = decode_page_raw(bitstream, encode_array, offsets, store_total_bits, true, single, mut budget)?
     let strings = Vec.with_capacity<str>(items.len())
+    let kept: u64 = 0
     for raw in items {
         let bytes = raw.view_of()
-        strings.push(if is_general {
-            utf16_without_strays(bytes)
-        } else if charset == 0 {
+        if is_general && bytes.len % 2 == 1 { fail invalid("huffman_utf16_len") }
+        let text = if !is_general && charset == 0 {
             latin1(bytes)
         } else {
             utf16_strict(bytes, false, "huffman_utf16_decode")?
-        })
+        }
+        let size = TEXT_ITEM_BYTES + text.len()
+        budget.reserve(size)?
+        kept += size
+        strings.push(move text)
     }
+    budget.restore(before + kept)
     strings
 }

@@ -389,7 +389,6 @@ pub fn normalizar(nombre: &str) -> String {
     let stripped: String = nombre.nfd().filter(|c| !is_unicode_mn(*c)).collect();
     dataviz_pycompat::strip(&dataviz_pycompat::py_lower(&stripped))
         .replace(['|', '.'], "")
-        .replace("  ", " ")
         .replace(' ', "")
 }
 
@@ -397,7 +396,7 @@ fn contains_dtd(xml: &str) -> bool {
     let bytes = xml.as_bytes();
     bytes
         .windows(9)
-        .any(|w| w.eq_ignore_ascii_case(b"<!doctype") || w[..8].eq_ignore_ascii_case(b"<!entity"))
+        .any(|w| w.eq_ignore_ascii_case(b"<!doctype"))
         || bytes
             .windows(8)
             .any(|w| w.eq_ignore_ascii_case(b"<!entity"))
@@ -518,8 +517,7 @@ pub fn extraer_hojas_esperadas(xml: &str) -> Result<Vec<String>, &'static str> {
         }
     }
 
-    let fallback_order = dashboard_order.len();
-    dashboards.sort_by_key(|name| dashboard_order.get(name).copied().unwrap_or(fallback_order));
+    dashboards.sort_by_key(|name| dashboard_order.get(name).copied().unwrap_or(usize::MAX));
 
     let mut expected = Vec::new();
     let mut seen = HashSet::new();
@@ -565,5 +563,36 @@ mod tests {
     fn namespaced_attributes_do_not_replace_plain_ones() {
         let xml = r#"<workbook xmlns:user="u"><worksheets><worksheet user:name="Wrong" name="Sales" user:hidden="true"/></worksheets></workbook>"#;
         assert_eq!(extraer_hojas_esperadas(xml).unwrap(), ["Sales"]);
+    }
+
+    #[test]
+    fn worksheet_windows_before_dashboard_do_not_outrank_listed_dashboards() {
+        let xml = concat!(
+            r#"<workbook>"#,
+            r#"<worksheets><worksheet name="W1"/><worksheet name="W2"/></worksheets>"#,
+            r#"<dashboards>"#,
+            r#"<dashboard name="UnlistedFirst"><zones/></dashboard>"#,
+            r#"<dashboard name="ListedDash"><zones/></dashboard>"#,
+            r#"<dashboard name="UnlistedSecond"><zones/></dashboard>"#,
+            r#"</dashboards>"#,
+            r#"<windows>"#,
+            r#"<window class="worksheet" name="W1"/>"#,
+            r#"<window class="worksheet" name="W2"/>"#,
+            r#"<window class="dashboard" name="ListedDash"/>"#,
+            r#"</windows>"#,
+            r#"</workbook>"#,
+        );
+        assert_eq!(
+            extraer_hojas_esperadas(xml).unwrap(),
+            ["ListedDash", "UnlistedFirst", "UnlistedSecond", "W1", "W2"]
+        );
+    }
+
+    #[test]
+    fn eight_byte_entity_at_end_is_forbidden() {
+        assert_eq!(
+            extraer_hojas_esperadas("<workbook/><!ENTITY"),
+            Err("xml_dtd_forbidden")
+        );
     }
 }

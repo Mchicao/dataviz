@@ -405,6 +405,12 @@ impl Context {
             if let Some(fields) = data.as_object_mut() {
                 fields.remove("model_tables");
             }
+            if let Some(service) = &self.app.external_sources {
+                let pending = service.review_count(&self.p, self.project()).await?;
+                if pending > 0 {
+                    data["migration_review"] = json!(pending);
+                }
+            }
         } else if data.get("model_tables").is_some() {
             data["remote_import_modes"] = json!(["csv_reimport", "csv_create", "csv_bind"]);
         }

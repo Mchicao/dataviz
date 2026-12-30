@@ -1,13 +1,33 @@
 namespace dv.store
 
+pub const POSTGRES_DSN_ERROR: str = "Use a PostgreSQL DSN such as postgresql://HOST:PORT/DATABASE with one host, its user and password, and add ?sslmode=verify-full when the host is outside the internal network"
+
+priv fn is_internal_address(address: std.sys.IpAddr) -> bool {
+    match address {
+        .V4(v4) => v4.addr >> 24 == 127 || v4.addr >> 24 == 10 || v4.addr >> 20 == 0xac1 || v4.addr >> 16 == 0xc0a8,
+        .V6(v6) => (v6.hi == 0 && v6.lo == 1) || v6.hi >> 57 == 0x7e || v6.hi >> 54 == 0x3fa,
+    }
+}
+
+priv fn is_internal_host(host: str) -> bool {
+    let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse_bytes(host)
+    if literal is .Some(address) { return is_internal_address(address) }
+    if host.is_empty() || !std.text.is_ascii_alpha(host.byte(0)) { return false }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
 pub fn pool_config(dsn: str, max_connections: u64) -> sql.pg.PoolConfig fails { dv.service_core.ServiceError } {
     if std.text.trim(dsn) == "" { fail dv.service_core.ServiceError.internal("PostgreSQL DSN is required") }
     if max_connections == 0 { fail dv.service_core.ServiceError.internal("Invalid PostgreSQL pool bounds") }
-    if dsn.contains("sslmode=verify-ca") {
-        fail dv.service_core.ServiceError.internal("PostgreSQL DSN must use sslmode=verify-full")
-    }
     let parsed = try { pg.Config.from_url(dsn)? } catch {
-        _ => fail dv.service_core.ServiceError.internal("PostgreSQL DSN is invalid")
+        _ => fail dv.service_core.ServiceError.internal(POSTGRES_DSN_ERROR)
+    }
+    if parsed.host.contains(",") || (parsed.sslmode != .VerifyFull && !is_internal_host(parsed.host)) {
+        fail dv.service_core.ServiceError.internal(POSTGRES_DSN_ERROR)
     }
     parsed.connect_timeout_ms = 5000
     let config = sql.pg.PoolConfig.from_pg(parsed)

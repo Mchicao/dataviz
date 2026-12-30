@@ -103,16 +103,87 @@ export interface FigureSpec {
   readonly text?: string | null;
 }
 
+export interface CellFormat {
+  readonly bars?: { readonly positive: string; readonly negative?: string; readonly reverse?: boolean };
+  readonly scale?: { readonly min: string; readonly max: string; readonly null_as_zero?: boolean };
+}
+
 export interface PlanStyle {
+  readonly cell_formats?: Readonly<Record<string, CellFormat>>;
   readonly stacked?: boolean;
   readonly second_axis?: { readonly show?: boolean | null; readonly start?: number | null; readonly end?: number | null } | null;
   readonly slicer_style?: 'buttons' | 'dropdown' | 'list' | 'range';
   readonly connect_by?: string;
   readonly horizontal?: boolean;
+  readonly totals?: { readonly columns: readonly number[]; readonly rows: readonly number[]; readonly row_position?: 'top' | 'bottom'; readonly unavailable?: boolean };
   readonly role_aggregations?: Readonly<Record<string, string>>;
 }
 
+export interface TextRun {
+  readonly text: string;
+  readonly measure_ref?: string;
+  readonly bold?: boolean;
+  readonly color?: string;
+  readonly font_family?: string;
+  readonly font_size_pt?: number;
+  readonly italic?: boolean;
+  readonly underline?: boolean;
+}
+
+export interface TextParagraph {
+  readonly align?: 'left' | 'center' | 'right';
+  readonly runs: readonly TextRun[];
+}
+
+export interface AxisLook {
+  readonly reversed?: boolean;
+  readonly show?: boolean;
+  readonly show_title?: boolean;
+  readonly title?: string;
+}
+
+export interface AxisRangeLook {
+  readonly end?: number;
+  readonly include_zero?: boolean;
+  readonly missing?: 'break' | 'connect' | 'count' | 'zero';
+  readonly start?: number;
+}
+
+export interface ReferenceLineLook {
+  readonly axis?: 'second' | 'value' | 'x';
+  readonly axis_measure?: string;
+  readonly color?: string;
+  readonly compute: 'average' | 'constant' | 'max' | 'median' | 'min' | 'sum';
+  readonly label?: string;
+  readonly measure?: string;
+  readonly scope?: 'cell' | 'pane' | 'table';
+  readonly show_label?: boolean;
+  readonly style?: string;
+  readonly value?: number;
+}
+
+export interface VisualLook {
+  readonly axes?: { readonly category?: AxisLook; readonly second?: AxisLook; readonly value?: AxisLook };
+  readonly axis_ranges?: Readonly<Record<string, AxisRangeLook>>;
+  readonly border?: { readonly color?: string; readonly width: number };
+  readonly category_colors?: Readonly<Record<string, string>>;
+  readonly color?: string;
+  readonly color_palette?: readonly string[];
+  readonly color_scale?: { readonly max_color: string; readonly mid_color?: string; readonly min_color: string };
+  readonly font_family?: string;
+  readonly label_color?: string;
+  readonly line_type?: string;
+  readonly paragraphs?: readonly TextParagraph[];
+  readonly reference_lines?: readonly ReferenceLineLook[];
+  readonly series_colors?: Readonly<Record<string, string>>;
+  readonly shared_axis?: readonly string[];
+  readonly title_background_color?: string;
+  readonly underline?: boolean;
+}
+
 export interface VisualSpec extends PlanStyle {
+  look?: VisualLook;
+  tab_order?: number;
   'shape'?: FigureSpec | null;
   map_style?: string | null;
   image?: {
@@ -144,7 +215,18 @@ export interface VisualSpec extends PlanStyle {
   selection_mode?: SelectionMode;
 }
 
-export interface VisualRenderProperties {
+export interface TextStyle {
+  text_color?: string;
+  font_size_pt?: number;
+  bold?: boolean;
+  italic?: boolean;
+  text_align?: string;
+  vertical_align?: string;
+}
+
+export interface VisualRenderProperties extends TextStyle {
+  background_color?: string;
+  show_title?: boolean;
   show_data_labels?: boolean;
   show_category_labels?: boolean;
 }
@@ -188,20 +270,7 @@ export interface RemoteBookmarkStatePayload {
   readonly map_views: Record<string, unknown>;
 }
 
-export interface RemoteBookmarkRecord {
-  readonly id: string;
-  readonly version_id: string;
-  readonly project_id: string;
-  readonly owner_principal_id: string;
-  readonly is_owner: boolean;
-  readonly name: string;
-  readonly description: string | null;
-  readonly visibility: 'private' | 'shared' | 'version';
-  readonly shared_with: readonly string[];
-  readonly state: Readonly<Record<string, unknown>>;
-  readonly created_at: string;
-  readonly updated_at: string;
-}
+export type { RemoteBookmark as RemoteBookmarkRecord } from './client';
 
 export interface RenderPlan {
   schema_version: string;
@@ -214,20 +283,14 @@ export interface RenderPlan {
 
 export type LivenessPolicy = 'requires_marks' | 'allows_empty_state' | 'decorative';
 
-export interface VisualLivenessRecord {
-  visual_id: string;
-  policy: LivenessPolicy;
-  row_count: number;
-  mark_count: number;
-  error: string;
-}
-
 export interface InterpretedRole {
+  readonly tupleKeys?: readonly string[];
   ref: string;
   data: QueryResult | undefined;
 }
 
 export interface InterpretedVisual extends PlanStyle {
+  look?: VisualLook;
   figure?: FigureSpec;
   clustered_measures?: boolean;
   line_range?: readonly [number, number];
@@ -244,6 +307,7 @@ export interface InterpretedVisual extends PlanStyle {
   roles: Record<string, InterpretedRole>;
   role_formats?: Readonly<Record<string, string>>;
   role_labels?: Readonly<Record<string, string>>;
+  row_limited?: boolean;
   custom_spec?: CustomVisualSpec;
   forecast?: ForecastSpec | null;
   format_string?: string | null;
@@ -251,4 +315,10 @@ export interface InterpretedVisual extends PlanStyle {
   parameter_domain?: ParameterDomain;
   properties?: VisualRenderProperties;
   selection_mode?: SelectionMode;
+}
+
+export function shownPageIds(plan: RenderPlan, pages: string[]): string[] {
+  const hidden = plan.metadata?.hidden_pages;
+  const shown = Array.isArray(hidden) ? pages.filter((page) => !hidden.includes(page)) : pages;
+  return shown.length ? shown : pages;
 }

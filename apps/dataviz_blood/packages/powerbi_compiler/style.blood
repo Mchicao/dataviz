@@ -3,27 +3,92 @@ namespace dv.powerbi_compiler
 priv fn style_literal(raw: std.json.Value, object: str, property: str) -> str {
     if text_at(raw, ["pbix_style", "$object.$property"]) is .Some(found) { return found.clone() }
     let entries = items_of(at(raw, ["visual", "objects", object.clone()]))
+    let path: Vec<str> = ["properties", property.clone(), "expr", "Literal", "Value"]
+    for entry in entries {
+        if at(entry, ["selector"]) is .Null && text_at(entry, path) is .Some(found) { return found.clone() }
+    }
     if entries.is_empty() { return "" }
-    text_at(entries[0], ["properties", property.clone(), "expr", "Literal", "Value"]) ?? ""
+    text_at(entries[0], path) ?? ""
+}
+
+priv const REVERSIBLE_KINDS: [str; 14] = ["area", "bar", "column", "combo", "line", "percent_stacked_area", "percent_stacked_bar", "percent_stacked_column", "ribbon", "scatter", "stacked_area", "stacked_bar", "stacked_column", "waterfall"]
+priv const STEPPED_KINDS: [str; 5] = ["area", "combo", "line", "percent_stacked_area", "stacked_area"]
+
+priv struct LineShape {
+    shape: str
+    has_others: bool
+}
+
+priv fn is_listed_kind(kinds: [str], kind: str) -> bool {
+    for known in kinds { if known == kind { return true } }
+    false
+}
+
+priv fn turned(is_reversed: bool) -> std.json.Value {
+    let out = members()
+    put(mut out, "reversed", bool_json(is_reversed))
+    finish(move out)
+}
+
+priv fn axis_looks(kind: str, raw: std.json.Value, roles: Vec<RoleRef>) -> std.json.Value {
+    let out = members()
+    if is_listed_kind(REVERSIBLE_KINDS, kind) {
+        if kind != "waterfall" && style_literal(raw, "categoryAxis", "invertAxis") == "true" { put(mut out, "category", turned(true)) }
+        if style_literal(raw, "valueAxis", "invertAxis") == "true" {
+            put(mut out, "value", turned(true))
+            if kind == "combo" && has_role(roles, "comparison_metric") && style_literal(raw, "valueAxis", "secShow") != "false" { put(mut out, "second", turned(false)) }
+        }
+    }
+    finish(move out)
+}
+
+priv fn entry_shape(entry: std.json.Value) -> str {
+    let kind = text_at(entry, ["properties", "lineChartType", "expr", "Literal", "Value"]) ?? ""
+    let stepped = text_at(entry, ["properties", "stepped", "expr", "Literal", "Value"]) ?? ""
+    if kind == "'step'" || (kind.is_empty() && stepped == "true") {
+        return match text_at(entry, ["properties", "interpolationStep", "expr", "Literal", "Value"]) ?? "" {
+            "'before'" => "step_before",
+            "'after'" => "step_after",
+            _ => "step_center",
+        }
+    }
+    if kind == "'linear'" || (kind.is_empty() && stepped == "false") { return "linear" }
+    if kind.is_empty() { "" } else { "other" }
+}
+
+priv fn line_type(kind: str, raw: std.json.Value) -> LineShape {
+    if !is_listed_kind(STEPPED_KINDS, kind) { return LineShape { shape: "", has_others: false } }
+    let saved = at(raw, ["pbix_style", "lineStyles"])
+    let entries = items_of(if saved.is_array() { saved } else { at(raw, ["visual", "objects", "lineStyles"]) })
+    let shared = ""
+    for entry in entries { if shared.is_empty() && at(entry, ["selector"]).is_null() { shared = entry_shape(entry) } }
+    if shared.is_empty() { shared = "linear" }
+    let has_others = shared == "other"
+    for entry in entries {
+        let own = if at(entry, ["selector"]).is_null() { "" } else { entry_shape(entry) }
+        if !own.is_empty() && own != shared { has_others = true }
+    }
+    LineShape { shape: if shared.starts_with("step") { shared } else { "" }, has_others }
 }
 
 priv fn slicer_style(native: str, raw: std.json.Value) -> Option<str> {
     if native == "advancedSlicerVisual" || native.starts_with("ChicletSlicer") { return .Some("buttons") }
     if native == "listSlicer" { return .Some("list") }
     if native != "slicer" { return .None }
-    match style_literal(raw, "data", "mode") {
-        "'Dropdown'" => .Some("dropdown"),
-        "'Between'" | "'Before'" | "'After'" => .Some("range"),
-        "'Basic'" => if style_literal(raw, "general", "orientation") == "1D" { .Some("buttons") } else { .Some("list") },
-        _ => .None,
+    let mode = style_literal(raw, "data", "mode")
+    if mode == SLICER_MODE_DROPDOWN { return .Some("dropdown") }
+    if mode == SLICER_MODE_BETWEEN || mode == "'Before'" || mode == "'After'" { return .Some("range") }
+    if mode == SLICER_MODE_BASIC {
+        return if style_literal(raw, "general", "orientation") == SLICER_ORIENTATION_HORIZONTAL { .Some("buttons") } else { .Some("list") }
     }
+    .None
 }
 
 priv fn axis_limit(raw: std.json.Value, property: str) -> Option<f64> {
     let source = style_literal(raw, "valueAxis", property)
     let end = source.len()
     while end > 0 && (source.byte(end - 1) == 'D' || source.byte(end - 1) == 'L' || source.byte(end - 1) == 'M') { end -= 1 }
-    let number = std.num.parse_f64(source[0..end]) catch { _ => return .None }
+    let number = std.num.parse_f64(source[0..end]) catch { std.Malformed { .. } => return .None }
     if std.f64.is_finite(number) { .Some(number) } else { .None }
 }
 
@@ -36,12 +101,15 @@ priv fn second_axis(raw: std.json.Value) -> std.json.Value {
     finish(move out)
 }
 
-priv fn display_style(native: str, raw: std.json.Value) -> std.json.Value {
+priv fn display_style(native: str, raw: std.json.Value, theme: ReportTheme) -> std.json.Value {
     let out = members()
     if slicer_style(native, raw) is .Some(style) {
         let single = style_literal(raw, "selection", "singleSelect") == "true" || style_literal(raw, "selection", "strictSingleSelect") == "true"
         put_text(mut out, "slicer_style", style)
         put_text(mut out, "selection_mode", if style == "range" { "range" } else if single { "single" } else { "multi" })
+    }
+    if (native == "slicer" || native.starts_with("ChicletSlicer")) && style_literal(raw, "header", "show") == "false" {
+        put(mut out, "show_title", bool_json(false))
     }
     let labels = if native == "scatterChart" { style_literal(raw, "categoryLabels", "show") } else { "" }
     if labels == "true" || labels == "false" { put(mut out, "show_category_labels", bool_json(labels == "true")) }
@@ -49,5 +117,9 @@ priv fn display_style(native: str, raw: std.json.Value) -> std.json.Value {
         let axis = second_axis(raw)
         if axis.len() > 0 { put(mut out, "second_axis", axis) }
     }
+    if visual_background(native, raw, theme) is .Some(background) {
+        put_text(mut out, "background_color", background)
+    }
+    apply_text(native, raw, theme, mut out)
     finish(move out)
 }

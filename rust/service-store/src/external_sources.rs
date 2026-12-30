@@ -93,12 +93,22 @@ impl PostgresStore {
             .await?;
         let rows = transaction
             .query(
-                "SELECT s.definition,s.loaded_at,s.loaded_rows,
+                "SELECT s.definition,
+                        CASE WHEN d.total_rows IS NOT NULL THEN s.loaded_at END AS loaded_at,
+                        CASE WHEN s.loaded_at IS NOT NULL THEN d.total_rows END AS loaded_rows,
                         c.username,c.updated_at AS credential_updated_at
                    FROM external_sources s
                    LEFT JOIN external_source_credentials c
                      ON c.tenant_id=s.tenant_id AND c.project_id=s.project_id
                     AND c.server_key=s.server_key
+                   LEFT JOIN version_dataset_bindings b
+                     ON b.tenant_id=s.tenant_id AND b.datasource=s.entity
+                    AND b.version_id=(
+                        SELECT v.id FROM versions v
+                        WHERE v.tenant_id=$1 AND v.project_id=$2
+                        ORDER BY v.version_number DESC LIMIT 1)
+                   LEFT JOIN dataset_snapshots d
+                     ON d.tenant_id=b.tenant_id AND d.manifest_sha256=b.manifest_sha256
                    WHERE s.tenant_id=$1 AND s.project_id=$2 ORDER BY s.entity",
                 &[&tenant_id, &project_id],
             )
@@ -134,6 +144,33 @@ impl PostgresStore {
             },
             None => Vec::new(),
         })
+    }
+
+    pub async fn migration_review_count(
+        &self,
+        tenant_id: &str,
+        actor_id: &str,
+        project_id: &str,
+    ) -> ServiceResult<i64> {
+        let transaction = self.transaction(tenant_id).await?;
+        ProjectAccess::new(tenant_id, actor_id, project_id)
+            .require(&transaction, Permission::Author.as_str(), &[])
+            .await?;
+        let row = transaction
+            .query_one(
+                "SELECT (SELECT count(*) FROM external_sources
+                          WHERE tenant_id=$1 AND project_id=$2 AND loaded_at IS NULL)
+                      + COALESCE((SELECT CASE WHEN jsonb_typeof(result->'warnings')='array'
+                                              THEN jsonb_array_length(result->'warnings') END
+                                    FROM jobs
+                                   WHERE tenant_id=$1 AND project_id=$2 AND status='COMPLETED'
+                                     AND job_type IN ('TABLEAU_IMPORT','POWER_BI_IMPORT')
+                                   ORDER BY completed_at DESC LIMIT 1),0) AS pending",
+                &[&tenant_id, &project_id],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(row.try_get("pending")?)
     }
 
     pub async fn external_secret(
@@ -173,10 +210,10 @@ impl PostgresStore {
         new: NewExternalSecret<'_>,
     ) -> ServiceResult<()> {
         let transaction = self.transaction(tenant_id).await?;
+        workspace_lock(&transaction, tenant_id).await?;
         ProjectAccess::new(tenant_id, actor_id, project_id)
             .require(&transaction, Permission::ManageConnections.as_str(), &[])
             .await?;
-        workspace_lock(&transaction, tenant_id).await?;
         let saved = transaction
             .execute(
                 "INSERT INTO external_source_credentials
@@ -214,6 +251,7 @@ impl PostgresStore {
         server_key: &str,
     ) -> ServiceResult<bool> {
         let transaction = self.transaction(tenant_id).await?;
+        workspace_lock(&transaction, tenant_id).await?;
         ProjectAccess::new(tenant_id, actor_id, project_id)
             .require(&transaction, Permission::ManageConnections.as_str(), &[])
             .await?;

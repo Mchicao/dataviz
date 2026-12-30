@@ -48,9 +48,100 @@ priv fn signature(kind: str, fields: Vec<str>, title: str) -> str {
     combined_key([kind.clone(), combined_key(fields), title.clone()])
 }
 
+priv fn source_target(binding: std.json.Value) -> (str, str) fails { dv.fidelity_corpus.Failure } {
+    let name = text(binding, "field_name")?
+    let owner = projection_text(binding, ["entity"])
+    if owner.is_empty() {
+        let dot = name.find(".") catch { std.NotFound { .. } => return ("", name) }
+        let entity = name[..dot].clone()
+        let field_name = name[dot + 1..].clone()
+        return (entity, field_name)
+    }
+    if name.starts_with("$owner.") {
+        let field_name = name[owner.len() + 1..].clone()
+        return (owner, field_name)
+    }
+    (owner, name)
+}
+
+priv fn role_family(role: str) -> str {
+    let at = role.len()
+    while at > 0 && role.byte(at - 1) >= '0' && role.byte(at - 1) <= '9' { at -= 1 }
+    if at > 1 && at < role.len() && role.byte(at - 1) == '_' { return role[..at - 1].clone() }
+    role.clone()
+}
+
+priv fn among(value: str, choices: [str]) -> bool {
+    for choice in choices { if value == choice { return true } }
+    false
+}
+
+priv fn pbir_role(intent: str, raw: str) -> str {
+    let role = role_family(raw)
+    if among(intent, ["table", "slicer_filter", "kpi_card", "heatmap"]) { return "Values" }
+    if intent == "pivot_matrix" {
+        if role == "row" || role == "y_axis" { return "Rows" }
+        if role == "column" || role == "x_axis" { return "Columns" }
+        return "Values"
+    }
+    if intent == "scatter" && (role == "x_axis" || role == "x") { return "X" }
+    if intent == "scatter" && role == "size" { return "Size" }
+    if intent == "map" && among(role, ["size", "value", "y_axis"]) { return "Size" }
+    if intent == "treemap" {
+        if role == "detail" || role == "series" { return "Details" }
+        if among(role, ["category", "x_axis", "row", "column", "color"]) { return "Group" }
+        if among(role, ["value", "size", "y_axis"]) { return "Values" }
+    }
+    if intent == "waterfall" && among(role, ["series", "color", "detail"]) { return "Breakdown" }
+    if (intent == "pie" || intent == "donut") && role == "color" { return "Category" }
+    if among(role, ["category", "x_axis", "row", "column", "detail", "x"]) { return "Category" }
+    if among(role, ["value", "y_axis", "y", "size", "label", "comparison_metric", "target_metric"]) { return "Y" }
+    if among(role, ["series", "color", "legend"]) { return "Series" }
+    if role == "tooltip" { return "Tooltips" }
+    if role == "small_multiple" { return "Rows" }
+    role
+}
+
+priv fn binding_targets_match(visual: std.json.Value, found: PbirVisual, index: Index, intent: str) -> bool fails { dv.fidelity_corpus.Failure } {
+    let checked_owners = std.BTreeMap.new<str, ()>()
+    let checked_roles = std.BTreeMap.new<str, ()>()
+    let expected: Vec<str> = []
+    let actual: Vec<str> = []
+    let has_entities = false
+    for p in found.projections { if !p.entity.is_empty() { has_entities = true } }
+    for binding in listed(visual, "bindings")? {
+        let target = source_target(binding)?
+        let owner = target.0.clone()
+        let name = target.1.clone()
+        if name.is_empty() { return false }
+        let role = projection_text(binding, ["role"])
+        if !role.is_empty() { checked_roles.insert(name.clone(), ()) }
+        if owner.is_empty() && (has_entities || !role.is_empty()) {
+            if index.field_owners.get_cloned(name) is .Some(known) {
+                if known.is_empty() { return false }
+                owner = known.clone()
+            }
+        }
+        if !owner.is_empty() { checked_owners.insert(name.clone(), ()) }
+        let bucket = if role.is_empty() { "" } else { pbir_role(intent, role) }
+        expected.push(combined_key([name, owner, bucket]))
+    }
+    for p in found.projections {
+        let owner = if checked_owners.contains(p.property) { p.entity.clone() } else { "" }
+        let role = if checked_roles.contains(p.property) { p.role.clone() } else { "" }
+        actual.push(combined_key([p.property.clone(), owner, role]))
+    }
+    expected.sort()
+    actual.sort()
+    combined_key(expected) == combined_key(actual)
+}
+
 priv fn source_fields(visual: std.json.Value) -> Vec<str> fails { dv.fidelity_corpus.Failure } {
     let out: Vec<str> = []
-    for binding in listed(visual, "bindings")? { out.push(text(binding, "field_name")?) }
+    for binding in listed(visual, "bindings")? {
+        let target = source_target(binding)?
+        out.push(target.1.clone())
+    }
     out.sort()
     out
 }
@@ -69,7 +160,7 @@ priv fn geometry_matches(found: PbirVisual, visual: std.json.Value, tolerances: 
     true
 }
 
-priv fn visual_verdict(visual: std.json.Value, found: PbirVisual, subject: Element, context: Context) -> Verdict fails { dv.fidelity_corpus.Failure } {
+priv fn visual_verdict(visual: std.json.Value, found: PbirVisual, subject: Element, context: Context, index: Index) -> Verdict fails { dv.fidelity_corpus.Failure } {
     let evidence = audit(found.name ?? subject.name, "visual '${subject.name}' layout audit")?
     let intent = text(visual, "intent")?
     let expected = intent_type(intent)
@@ -79,6 +170,8 @@ priv fn visual_verdict(visual: std.json.Value, found: PbirVisual, subject: Eleme
         let reason = "native binding mismatch (source ${py_repr_tuple(fields, context.escapes)} vs PBIR ${py_repr_tuple(found.fields, context.escapes)})"
         return unsupported(subject, "semantic_mismatch", reason, evidence)
     }
+    let targets_match = binding_targets_match(visual, found, index, intent)?
+    if !targets_match { return unsupported(subject, "semantic_mismatch", "native binding role or entity mismatch", evidence) }
     if !expected.is_native || found.kind != expected.visual_type {
         let reason = "visual intent ${shown(context, intent)} mapped to a non-native PBIR visualType"
         return approximate(context, subject, "partial_support", reason, evidence, false)
@@ -87,29 +180,74 @@ priv fn visual_verdict(visual: std.json.Value, found: PbirVisual, subject: Eleme
     approximate(context, subject, "known_fidelity_gap", "visual present but layout geometry outside tolerance", evidence, false)
 }
 
-priv fn assess_visuals(page: std.json.Value, pbir_page: Page, index: Index, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
-    let page_id = text(page, "page_id")?
-    let page_name = text(page, "name")?
-    let by_title = std.BTreeMap.new<str, u64>()
-    let by_signature = std.BTreeMap.new<str, u64>()
+priv fn add_position(mut groups: std.BTreeMap<str, Vec<u64>>, key: str, position: u64) {
+    let positions = groups.get_cloned(key) ?? []
+    positions.push(position)
+    groups.insert(key.clone(), move positions)
+}
+
+priv fn same_geometry(found: PbirVisual, visual: std.json.Value, tolerances: Tolerances) -> bool {
+    let result: Option<bool> = try geometry_matches(found, visual, tolerances)
+    result ?? false
+}
+
+priv fn match_visuals(sources: Vec<std.json.Value>, pbir_page: Page, index: Index, tolerances: Tolerances, mut used: std.BTreeMap<u64, ()>) -> std.BTreeMap<u64, u64> fails { dv.fidelity_corpus.Failure } {
+    let by_title = std.BTreeMap.new<str, Vec<u64>>()
+    let by_signature = std.BTreeMap.new<str, Vec<u64>>()
     for i in 0..index.visuals.len() {
         let found = index.visuals[i].clone()
         if found.page_name != pbir_page.name { continue }
-        if !found.title.is_empty() && !by_title.contains(found.title) { by_title.insert(found.title.clone(), i) }
-        let key = signature(found.kind, found.fields, found.title)
-        if !by_signature.contains(key) { by_signature.insert(key, i) }
+        if !found.title.is_empty() { add_position(mut by_title, found.title, i) }
+        add_position(mut by_signature, signature(found.kind, found.fields, found.title), i)
     }
-    for visual in listed(page, "visuals")? {
-        let visual_id = text(visual, "visual_id")?
+    let titles: Vec<str> = []
+    let signatures: Vec<str> = []
+    for visual in sources {
         let title = text(visual, "title")?
-        let subject = element("visual", visual_id, "visual:$page_id:$visual_id")
-        let position: Option<u64> = if title.is_empty() { .None } else { by_title.get_cloned(title) }
-        if position.is_none() {
-            let expected = intent_type(text(visual, "intent")?)
-            position = by_signature.get_cloned(signature(expected.visual_type, source_fields(visual)?, title))
+        let expected = intent_type(text(visual, "intent")?)
+        signatures.push(signature(expected.visual_type, source_fields(visual)?, title))
+        titles.push(move title)
+    }
+    let matches = std.BTreeMap.new<u64, u64>()
+    for needs_geometry in [true, false] {
+        for i in 0..sources.len() {
+            if matches.contains(i) { continue }
+            let .Some(positions) = by_signature.get_view(signatures[i]) else { continue }
+            for offset in 0..positions.len() {
+                let position = positions[offset]
+                if used.contains(position) { continue }
+                if needs_geometry && !same_geometry(index.visuals[position], sources[i], tolerances) { continue }
+                used.insert(position, ())
+                matches.insert(i, position)
+                break
+            }
         }
-        if position is .Some(at) {
-            out.push(visual_verdict(visual, index.visuals[at], subject, context)?)
+    }
+    for i in 0..sources.len() {
+        if matches.contains(i) { continue }
+        let .Some(positions) = by_title.get_view(titles[i]) else { continue }
+        for offset in 0..positions.len() {
+            let position = positions[offset]
+            if used.contains(position) { continue }
+            used.insert(position, ())
+            matches.insert(i, position)
+            break
+        }
+    }
+    matches
+}
+
+priv fn assess_visuals(page: std.json.Value, pbir_page: Page, index: Index, context: Context, mut used: std.BTreeMap<u64, ()>, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    let page_id = text(page, "page_id")?
+    let page_name = text(page, "name")?
+    let sources = listed(page, "visuals")?
+    let matches = match_visuals(sources, pbir_page, index, context.tolerances, mut used)?
+    for i in 0..sources.len() {
+        let visual = sources[i].clone()
+        let visual_id = text(visual, "visual_id")?
+        let subject = element("visual", visual_id, "visual:$page_id:$visual_id")
+        if matches.get_cloned(i) is .Some(at) {
+            out.push(visual_verdict(visual, index.visuals[at], subject, context, index)?)
         } else {
             let reason = "visual ${shown(context, visual_id)} on page ${shown(context, page_name)} has no correlated PBIR visual.json"
             out.push(unsupported(subject, "no_native_equivalent", reason, []))
@@ -143,12 +281,13 @@ priv fn page_display(page: std.json.Value) -> str fails { dv.fidelity_corpus.Fai
 
 priv fn assess_presentation(presentation: std.json.Value, index: Index, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
     if presentation.is_null() { return }
+    let used = std.BTreeMap.new<u64, ()>()
     for page in listed(presentation, "pages")? {
         let name = text(page, "name")?
         let display = page_display(page)?
         if page_by_display(index, display) is .Some(found) {
             out.push(assess_page(page, found, display, context)?)
-            assess_visuals(page, found, index, context, mut out)?
+            assess_visuals(page, found, index, context, mut used, mut out)?
         } else {
             let reason = "page ${shown(context, display)} has no PBIR page.json"
             out.push(unsupported(element("worksheet", name, "page:$name"), "no_native_equivalent", reason, []))

@@ -1,11 +1,14 @@
 import { isMarkRule } from '../interactions/markActions';
 import type { RenderPlan, VisualSpec } from '../runtime/types';
 import { tr } from '../uiText';
+import { FittedText } from '../visuals/base/FittedText';
 
 export type ReportAction =
   | { readonly kind: 'back' }
+  | { readonly kind: 'clear' }
+  | { readonly kind: 'apply' }
   | { readonly kind: 'page'; readonly targetPageId: string | null }
-  | { readonly kind: 'bookmark'; readonly targetPageId: string | null; readonly show: readonly string[]; readonly hide: readonly string[] }
+  | { readonly kind: 'bookmark'; readonly targetPageId: string | null; readonly show: readonly string[]; readonly hide: readonly string[]; readonly missingPageId?: string; readonly reset?: true | readonly string[] }
   | { readonly kind: 'drillthrough'; readonly targetPageId: string; readonly fields: readonly string[] };
 
 export interface DrillthroughSelection {
@@ -35,7 +38,13 @@ function bookmarkAction(navigation: Record<string, unknown>, pages: ReadonlySet<
   const targetPageId = typeof target === 'string' && pages.has(target) ? target : null;
   const parameters = record(navigation.parameters);
   const [show, hide] = [parameters?.show, parameters?.hide].map((names) => list(names).map(String));
-  return targetPageId || (!target && (marks || show.length + hide.length)) ? { hide, kind: 'bookmark', show, targetPageId } : null;
+  if (typeof target === 'string' && target && !targetPageId) {
+    return { hide, kind: 'bookmark', missingPageId: target, show, targetPageId };
+  }
+  const reset = parameters?.resets_data === true
+    ? parameters.reset_visuals === undefined ? true : list(parameters.reset_visuals).map(String)
+    : undefined;
+  return targetPageId || (!target && (marks || reset || show.length + hide.length)) ? { hide, kind: 'bookmark', reset, show, targetPageId } : null;
 }
 
 export function navigatorBookmarksFromPlan(plan: RenderPlan): Map<string, NavigatorBookmark[]> {
@@ -74,6 +83,10 @@ export function reportActionsFromPlan(plan: RenderPlan): Map<string, ReportActio
       const known = typeof target === 'string' && pages.has(target) ? target : null;
       if (navigation.kind === 'back') {
         actions.set(source, { kind: 'back' });
+      } else if (navigation.kind === 'clear_filters') {
+        actions.set(source, { kind: 'clear' });
+      } else if (navigation.kind === 'apply_filters') {
+        actions.set(source, { kind: 'apply' });
       } else if (navigation.kind === 'page_nav' && known) {
         actions.set(source, { kind: 'page', targetPageId: known });
       } else if (navigation.kind === 'bookmark') {
@@ -116,8 +129,10 @@ export function drillthroughFieldsByPage(
 }
 
 const defaultLabels = (): Record<ReportAction['kind'], string> => ({
+  apply: tr('Aplicar segmentaciones', 'Apply slicers'),
   back: tr('Atrás', 'Back'),
   bookmark: tr('Aplicar marcador', 'Apply bookmark'),
+  clear: tr('Borrar segmentaciones', 'Clear slicers'),
   drillthrough: tr('Obtener detalles', 'Drill through'),
   page: tr('Ir a página', 'Go to page'),
 });
@@ -128,7 +143,11 @@ export interface ReportActionButtonProps {
   readonly action: ReportAction;
   readonly label?: string;
   readonly disabledReason?: string;
-  readonly onActivate: () => void;
+  readonly onActivate?: () => void;
+}
+
+export function reportActionLabel({ shape, title }: Pick<VisualSpec, 'shape' | 'title'>) {
+  return shape?.text ?? (['actionButton', 'basicShape', 'shape'].includes(title ?? '') ? undefined : title);
 }
 
 export function ReportActionButton({ action, label, disabledReason, onActivate }: ReportActionButtonProps) {
@@ -140,13 +159,14 @@ export function ReportActionButton({ action, label, disabledReason, onActivate }
       data-blank={!text || undefined}
       className="dv-report-action-btn"
       data-action-kind={action.kind}
+      inert={!onActivate}
       disabled={Boolean(disabledReason)}
       onClick={onActivate}
-      style={{ height: '100%', width: '100%', padding: '0 6px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+      style={{ height: '100%', minHeight: 0, minWidth: 0, width: '100%', padding: '0 6px', overflow: 'hidden', whiteSpace: 'normal', containerType: 'inline-size' }}
       title={disabledReason ?? name}
       type="button"
     >
-      {text}
+      {text && <FittedText content={text}>{text}</FittedText>}
     </button>
   );
 }

@@ -1,72 +1,10 @@
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+#[path = "support/json.rs"]
+mod support;
+
+use dataviz_tabular_ingest::ErrorKind;
 use dataviz_tabular_ingest::json_ingest::{JsonLimits, prepare_json_response, python_repr_f64};
-use dataviz_tabular_ingest::{ErrorKind, process_bytes};
-use serde_json::{Value, json};
-
-fn run_prepare(body: &[u8], include_values: bool, limits: Value) -> Value {
-    let req = json!({
-        "protocol": 1,
-        "op": "prepare_json",
-        "json_version": 1,
-        "body_base64": STANDARD.encode(body),
-        "include_values": include_values,
-        "limits": limits,
-    });
-    let raw = serde_json::to_vec(&req).unwrap();
-    let out = process_bytes(&raw);
-    serde_json::from_slice(&out).unwrap()
-}
-
-#[test]
-fn protocol_strictness_and_duplicate_request_keys() {
-    let dup_top = br#"{"protocol":1,"op":"prepare_json","json_version":1,"include_values":false,"body_base64":"W10=","protocol":1}"#;
-    let res: Value = serde_json::from_slice(&process_bytes(dup_top)).unwrap();
-    assert_eq!(res["status"], "invalid");
-    assert_eq!(res["code"], "protocol_invalid");
-
-    let dup_limits = br#"{"protocol":1,"op":"prepare_json","json_version":1,"include_values":false,"body_base64":"W10=","limits":{"max_rows":5,"max_rows":6}}"#;
-    let res_lim: Value = serde_json::from_slice(&process_bytes(dup_limits)).unwrap();
-    assert_eq!(res_lim["status"], "invalid");
-    assert_eq!(res_lim["code"], "protocol_invalid");
-
-    let unknown_key = json!({
-        "protocol": 1,
-        "op": "prepare_json",
-        "json_version": 1,
-        "body_base64": STANDARD.encode(b"[]"),
-        "include_values": false,
-        "extra": 1
-    });
-    let res_extra: Value =
-        serde_json::from_slice(&process_bytes(&serde_json::to_vec(&unknown_key).unwrap())).unwrap();
-    assert_eq!(res_extra["status"], "invalid");
-    assert_eq!(res_extra["code"], "protocol_invalid");
-
-    let bad_ver = json!({
-        "protocol": 1,
-        "op": "prepare_json",
-        "json_version": 2,
-        "body_base64": STANDARD.encode(b"[]"),
-        "include_values": false
-    });
-    let res_ver: Value =
-        serde_json::from_slice(&process_bytes(&serde_json::to_vec(&bad_ver).unwrap())).unwrap();
-    assert_eq!(res_ver["status"], "unsupported");
-    assert_eq!(res_ver["code"], "unsupported_json_version");
-
-    let bad_inc = json!({
-        "protocol": 1,
-        "op": "prepare_json",
-        "json_version": 1,
-        "body_base64": STANDARD.encode(b"[]"),
-        "include_values": "yes"
-    });
-    let res_inc: Value =
-        serde_json::from_slice(&process_bytes(&serde_json::to_vec(&bad_inc).unwrap())).unwrap();
-    assert_eq!(res_inc["status"], "invalid");
-    assert_eq!(res_inc["code"], "protocol_invalid");
-}
+use serde_json::json;
+use support::run_prepare;
 
 #[test]
 fn utf8_bom_surrogates_root_and_unsupported_quirks() {

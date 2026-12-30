@@ -109,6 +109,16 @@ test('preserves pending interaction queries, results and slicer state across pag
   expect(fetchImpl).toHaveBeenCalledOnce();
 });
 
+test('opens on the first visible page with one request', async () => {
+  const report = payload();
+  const data = { ...report, plan: { ...report.plan, metadata: { hidden_pages: ['Page 0'] } } };
+  const fetchImpl = vi.fn<RuntimeFetch>(async () => json(pagePayload(data, 'Page 1')));
+  render(<App fetchImpl={fetchImpl} versionId="v1" persistBookmarks={false} />);
+
+  await expect(screen.findByRole('figure', { name: 'Visual 14: 42' })).resolves.toBeTruthy();
+  expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual(['/api/versions/v1/runtime?first_page=true']);
+});
+
 test('loads the first page, deduplicates navigation and retains cross-page filter results', async () => {
   const report = payload();
   const data = { ...report, plan: { ...report.plan, interactions: [
@@ -254,6 +264,25 @@ test('discards cached pages and reopens the report after same-version rematerial
     '/api/versions/v1/runtime?first_page=true', `/api/versions/v1/runtime?page=Page+1&materialization_token=${FIRST_TOKEN}&results_only=true`,
     '/api/versions/v1/runtime?first_page=true', `/api/versions/v1/runtime?page=Page+1&materialization_token=${UPDATED_TOKEN}&results_only=true`,
   ]);
+});
+
+test('a bookmark checks a lazy page slicer before sending its first query', async () => {
+  const report = payload();
+  const bookmarks = [{ id: 'saved', name: 'Saved detail', target_page_id: 'Page 1', active_filters: {
+    'visual-12': { filter_id: 'visual-12', is_interactive_slicer: true, target_field: 'Category', operator: 'equals', values: ['Gone'] },
+  } }];
+  const data = { ...report, plan: { ...report.plan, bookmarks } };
+  const fetchImpl = vi.fn<RuntimeFetch>(async (url, init) => init.method === 'POST'
+    ? batch(init, (filters) => filters.length ? 0 : 42)
+    : json(pagePayload(data, url.endsWith('?first_page=true') ? 'Page 0' : 'Page 1')));
+  render(<App fetchImpl={fetchImpl} versionId="v1" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Marcadores personales' }));
+  fireEvent.click(await screen.findByRole('option', { name: /Saved detail/ }));
+  await screen.findByText(/Gone/, { selector: '.dv-report-notice span' });
+  await screen.findByRole('figure', { name: 'Visual 14: 42' });
+  const requests = fetchImpl.mock.calls.filter(([, init]) => init.method === 'POST');
+  expect(requests.length).toBeGreaterThan(0);
+  for (const [, init] of requests) {expect(init.body).not.toContain('Gone');}
 });
 
 test('restoring a bookmark from another page refreshes previously filtered cached pages', async () => {

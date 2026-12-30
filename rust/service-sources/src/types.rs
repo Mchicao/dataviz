@@ -17,25 +17,6 @@ use sha2::{Digest, Sha256};
 pub const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
 pub const CANONICAL_FRAME_MAGIC: &[u8] = b"dataviz-dataset-v1\n";
 
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceKind {
-    Csv,
-    Json,
-    Postgres,
-}
-
-impl SourceKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Csv => "csv",
-            Self::Json => "json",
-            Self::Postgres => "postgres",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PhysicalType {
@@ -378,23 +359,7 @@ impl TypedTable {
         let built_schema = Arc::new(arrow_schema(&schema)?);
         let mut row_count = 0usize;
         for batch in &batches {
-            if batch.schema().fields().len() != built_schema.fields().len() {
-                return Err(ServiceError::bad_request(
-                    "RecordBatch column count does not match schema.",
-                ));
-            }
-            for (actual, expected) in batch
-                .schema()
-                .fields()
-                .iter()
-                .zip(built_schema.fields().iter())
-            {
-                if actual.name() != expected.name() || actual.data_type() != expected.data_type() {
-                    return Err(ServiceError::bad_request(
-                        "RecordBatch schema does not match declared physical schema.",
-                    ));
-                }
-            }
+            validate_batch(batch, &built_schema)?;
             row_count = row_count.saturating_add(batch.num_rows());
         }
         Ok(Self {
@@ -409,6 +374,27 @@ impl TypedTable {
     pub fn column_names(&self) -> Vec<String> {
         self.schema.iter().map(|field| field.name.clone()).collect()
     }
+}
+
+fn validate_batch(batch: &RecordBatch, built_schema: &Schema) -> ServiceResult<()> {
+    if batch.schema().fields().len() != built_schema.fields().len() {
+        return Err(ServiceError::bad_request(
+            "RecordBatch column count does not match schema.",
+        ));
+    }
+    for (actual, expected) in batch
+        .schema()
+        .fields()
+        .iter()
+        .zip(built_schema.fields().iter())
+    {
+        if actual.name() != expected.name() || actual.data_type() != expected.data_type() {
+            return Err(ServiceError::bad_request(
+                "RecordBatch schema does not match declared physical schema.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn arrow_schema(schema: &[PhysicalField]) -> ServiceResult<Schema> {
@@ -676,6 +662,23 @@ pub fn canonical_frames_digest(
     schema: &[PhysicalField],
     batches: &[RecordBatch],
 ) -> ServiceResult<(String, usize)> {
+    digest_batches(schema, batches.iter().map(Ok), None).map(|(hash, bytes, _)| (hash, bytes))
+}
+
+pub fn stored_frames_digest(
+    schema: &[PhysicalField],
+    stored: &[PhysicalField],
+    batches: impl IntoIterator<Item = ServiceResult<RecordBatch>>,
+) -> ServiceResult<(String, usize)> {
+    digest_batches(schema, batches, Some(arrow_schema(stored)?)).map(|(hash, _, rows)| (hash, rows))
+}
+
+fn digest_batches<B: std::borrow::Borrow<RecordBatch>>(
+    schema: &[PhysicalField],
+    batches: impl IntoIterator<Item = ServiceResult<B>>,
+    stored: Option<Schema>,
+) -> ServiceResult<(String, usize, usize)> {
+    let mut rows = 0usize;
     let mut hasher = Sha256::new();
     let mut total_bytes = 0usize;
     hasher.update(CANONICAL_FRAME_MAGIC);
@@ -685,6 +688,12 @@ pub fn canonical_frames_digest(
     total_bytes = total_bytes.saturating_add(schema_frame.len());
     let mut row_buf = Vec::new();
     for batch in batches {
+        let batch = batch?;
+        let batch = batch.borrow();
+        if let Some(expected) = &stored {
+            validate_batch(batch, expected)?;
+        }
+        rows = rows.saturating_add(batch.num_rows());
         total_bytes = total_bytes.saturating_add(hash_batch_frames(
             schema,
             batch,
@@ -692,7 +701,7 @@ pub fn canonical_frames_digest(
             &mut row_buf,
         )?);
     }
-    Ok((hex::encode(hasher.finalize()), total_bytes))
+    Ok((hex::encode(hasher.finalize()), total_bytes, rows))
 }
 
 pub fn hash_batch_canonical_bytes(

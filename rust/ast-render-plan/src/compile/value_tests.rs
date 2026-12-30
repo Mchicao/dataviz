@@ -30,44 +30,6 @@ fn reason(input: &Value) -> (Value, Value) {
     )
 }
 
-fn shared() -> Value {
-    placed(&json!({
-        "rows": ["none:Region:nk"],
-        "columns": ["pcto:sum:Sales:qk"],
-        "panes": {"totals": [{"pill": "pcto:sum:Sales:qk", "measure": SHARE}]},
-    }))
-}
-
-#[test]
-fn a_percent_of_total_reads_its_share_measure() {
-    let output = compile(&shared()).unwrap();
-    let visual = &output["visuals"][0];
-    assert_eq!(
-        visual["data_roles"],
-        json!({"x_axis": format!("measure:{SHARE}"), "y_axis": "field:Region"})
-    );
-    assert_eq!(visual["query"]["select"][0]["alias"], SHARE);
-    assert_eq!(
-        visual["role_labels"][format!("measure:{SHARE}")],
-        "% of Total Revenue"
-    );
-}
-
-#[test]
-fn a_percent_of_total_is_not_shown_when_marks_are_removed_after_it() {
-    let mut input = shared();
-    input["worksheets"][0]["filters"] = json!([0]);
-    input["filters"] = json!([{
-        "name": "[ds].[sum:Sales:qk]",
-        "attributes": tagged(json!({"operator": "gte", "values": [10]})),
-        "top_n": null,
-    }]);
-    assert_eq!(
-        reason(&input),
-        (Value::Null, json!(super::PILL_TABLE_CALCULATION))
-    );
-}
-
 #[test]
 fn sheets_that_cannot_group_exactly_say_why() {
     let sheet = |pill: &str| placed(&json!({"rows": [pill], "columns": ["sum:Sales:qk"]}));
@@ -101,18 +63,4 @@ fn a_year_is_shown_as_a_code_and_named_as_a_year() {
     let sheet = &output["visuals"][0];
     assert_eq!(sheet["role_labels"]["field:Año"], "Year of Año");
     assert_eq!(sheet["role_formats"], json!({"field:Año": "0"}));
-}
-
-#[test]
-fn codes_and_captions_reach_sheets_and_controls() {
-    let output = compile(&placed(
-        &json!({"rows": ["none:Region:nk"], "columns": ["min:Sales:qk"]}),
-    ))
-    .unwrap();
-    let sheet = &output["visuals"][0];
-    assert_eq!(sheet["role_labels"]["field:Region"], "Area");
-    assert_eq!(sheet["role_formats"], json!({"field:Region": "00000"}));
-    let control = &output["visuals"][1];
-    assert_eq!(control["role_labels"], json!({"field:Region": "Area"}));
-    assert_eq!(control["role_formats"], json!({"field:Region": "00000"}));
 }

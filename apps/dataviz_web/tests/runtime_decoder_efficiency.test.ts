@@ -4,8 +4,15 @@ import * as Schema from 'effect/Schema';
 
 import { fetchRuntime, RuntimeClientError } from '../src/runtime/client';
 import { HttpRequestError } from '../src/runtime/http';
+import { decodeQueryBatch } from '../src/runtime/queryRuntime';
 import { QueryRefreshError } from '../src/runtime/query';
 import { RENDER_PLAN_SCHEMA_VERSION, RUNTIME_RESULTS_SCHEMA_VERSION } from '../src/runtime/types';
+
+test.each([399, 400, 400.5, 599, 600])('checks integer query failure status %s', async (status) => {
+  const batch = { results: [{ error: 'UNAVAILABLE', status }] };
+  const decoded = await Effect.runPromise(Effect.result(decodeQueryBatch(batch)));
+  expect(decoded._tag).toBe(status === 400 || status === 599 ? 'Success' : 'Failure');
+});
 
 class PreviousRuntimeError extends Schema.TaggedError<PreviousRuntimeError>()('RuntimeClientError', {
   cause: Schema.optional(Schema.Defect()),
@@ -67,6 +74,18 @@ function decode(visual: object, results: object = {}, plan: object = {}) {
     }),
   });
 }
+
+test('decodes matrix placement and rejects unsafe cell colors and arbitrary objects', async () => {
+  const totals = { columns: [0], row_position: 'top', rows: [0, 1] };
+  const bars = { negative: '#bb1100', positive: '#11aaff' };
+  const cell_formats = { 'measure:Units': { bars } };
+  const { plan } = await decode({ cell_formats, kind: 'matrix', totals });
+  expect(plan.visuals[0]).toMatchObject({ cell_formats, totals });
+  await expect(decode({ totals: { ...totals, row_position: 'left' } })).rejects.toMatchObject({ code: 'response' });
+  for (const invalid of [{ positive: 'url(bad)' }, { ...bars, extra: {} }, { ...bars, reverse: 1 }]) {
+    await expect(decode({ cell_formats: { 'measure:Units': { bars: invalid } } })).rejects.toMatchObject({ code: 'response' });
+  }
+});
 
 test('accepts results without a plan only for the requested page and pinned revision', async () => {
   const { plan, results } = await decode({});

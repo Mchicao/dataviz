@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { createAuthoringDocument, getHeadVersion, loadDraft, VisualAuthoringEditor } from '../src/authoring';
+import { createAuthoringDocument } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
+import { loadDraft } from '../src/authoring/storage';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
 
 beforeEach(() => {
   window.localStorage.setItem('dataviz-demo-lang', 'es');

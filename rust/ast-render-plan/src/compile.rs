@@ -1,4 +1,5 @@
 use crate::py::{self, EMPTY, EMPTY_LIST, EMPTY_MAP, Int, Py, as_list, fold, lower, strip, upper};
+use crate::styles::{self, Look, SheetView, Styles};
 use crate::text::{self, display_title, logical, parameter_text};
 use crate::{PROTOCOL, Result, format};
 use charts::Sheet;
@@ -9,12 +10,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(test)]
 mod chart_tests;
 mod charts;
+mod reference_lines;
 #[cfg(test)]
 mod value_tests;
 
 const MAX_ITEMS: usize = 65_536;
 const MAX_WORK: usize = 20_000_000;
 const MAX_ORDINAL: i128 = 3_652_059;
+const MEASURE_VALUES: &str = "Measure Values";
 const VIRTUAL: [&str; 7] = [
     "Forecast Indicator",
     "Geometry (generated)",
@@ -54,10 +57,26 @@ const PREDICATE_OPS: [&str; 15] = [
     "not_ends_with",
 ];
 const AGGREGATED_FILTER: &str = "filters on an aggregated value are not applied";
+const DATE_PART_FILTER: &str = "filters on a part of a date are not applied";
+const RANKED_FILTER: &str = "top and bottom filters that cannot be ranked exactly are not applied";
+const MAX_RANKED: u64 = 10_000;
 const PILL_AGGREGATION: &str =
     "sheets that aggregate a value in a way that cannot be calculated here are not shown";
 const PILL_TABLE_CALCULATION: &str =
     "sheets that apply a quick table calculation to a value are not shown";
+const TABLE_DATES: &str =
+    "sheets with a table calculation over dates without data that Tableau fills in are not shown";
+const TABLE_DIRECTION: &str =
+    "sheets with a table calculation whose direction cannot be read exactly are not shown";
+const TABLE_FUNCTION: &str =
+    "sheets with a table calculation that uses a function with no exact equivalent are not shown";
+const TABLE_NAMES: &str =
+    "sheets with a table calculation that runs across the list of measures are not shown";
+const TABLE_NESTED: &str = "sheets with a table calculation that reads another one with a different direction are not shown";
+const TABLE_RECURSIVE: &str =
+    "sheets with a table calculation that reads its own previous result are not shown";
+const TABLE_SORTED: &str =
+    "sheets with a table calculation that has its own sort order are not shown";
 const PILL_LOD: &str =
     "sheets that add up a level of detail calculation finer than the sheet are not shown";
 const PILL_ROWS: &str =
@@ -68,7 +87,10 @@ const UNREAD_CALCULATION: &str =
     "sheets that use a calculation that cannot be read exactly are not shown";
 const DATE_LEVELS: [&str; 9] = ["hr", "mi", "qy", "sc", "thr", "tmi", "tsc", "wd", "wy"];
 const LISTED_MEASURES: &str = "sheets whose list of measures cannot be read exactly are not shown";
+const SPLIT_FORECAST: &str = "forecasts of a sheet split by another field are not shown";
+const AVERAGED_FORECAST: &str = "forecasts of values that cannot be added up are not shown";
 const UNDATED_FORECAST: &str = "forecasts whose axis is not a date are not shown";
+const LOST_SORT: &str = "sorts that cannot be calculated exactly are not applied";
 const BLENDED_DIMENSION: &str =
     "sheets that show a field of a blended source without adding it up are not shown";
 const BLENDED_MEASURE: &str =
@@ -104,7 +126,6 @@ const WHOLE_VIEW_FUNCTIONS: [&str; 22] = [
     "VAR",
 ];
 const WHOLE_VIEW_PREFIXES: [&str; 5] = ["MODEL_", "RUNNING_", "SCRIPT_", "VARP", "WINDOW_"];
-const QUANTITATIVE: [&str; 5] = [":qk", "sum:", "avg:", "min:", "max:"];
 const LIMITS: [&str; 3] = [
     "Tableau formula execution does not occur in the RenderPlan.",
     "Manual or unsupported capabilities require a downstream adapter.",
@@ -112,18 +133,23 @@ const LIMITS: [&str; 3] = [
 ];
 
 const DEFAULT_PAGE: (f64, f64) = (1280.0, 720.0);
-const UNMIGRATED_ZONES: [(&str, &str); 3] = [
+const LINKED_PAGE: &str = "web pages on dashboards are shown as links";
+const UNMIGRATED_ZONES: [(&str, &str); 4] = [
     (
         "bitmap",
         "dashboard images whose file is missing from the workbook or cannot be read are not shown",
     ),
     ("web", "web pages on dashboards are not migrated"),
+    ("web", LINKED_PAGE),
     ("flipboard", "stories are not migrated"),
 ];
 const STORY_POINT: &str = "::point_";
 const STORY_CHANGES: &str =
     "story points open without the filters, parameter values and text saved in them";
 const FILTER_ACTION: &str = "filter actions that open another sheet are not migrated";
+const FIELDS_ACTION: &str =
+    "filter actions limited to some fields of the selected mark are not migrated";
+const CLEARED_ACTION: &str = "filter actions that keep or hide values after the selection is cleared show every value instead";
 const HIGHLIGHT_ACTION: &str =
     "highlight actions are only migrated for one shared field between bar, column and table sheets";
 const HOVER_ACTION: &str = "actions that run on hover are not migrated";
@@ -135,9 +161,13 @@ const PARAMETER_ACTION: &str =
 const SET_ACTION: &str =
     "set actions whose members cannot be read from the selected mark are not migrated";
 const NAVIGATION_ACTION: &str = "go-to-sheet actions without a migrated page are not migrated";
+const LOST_NAVIGATOR: &str = "hierarchy navigators whose settings cannot be read are not migrated";
+const LOST_EXTENSION: &str = "dashboard extensions are not migrated";
+const HIDDEN_SHEET: &str =
+    "hidden sheets that no dashboard shows, such as those in tooltips, are not migrated";
 const BUTTON_TARGET: &str = "buttons that open a sheet without a migrated page are not migrated";
 const BUTTON_ACTION: &str = "buttons that do not open another sheet are not migrated";
-const UNKNOWN_ACTION: &str = "Unknown Tableau action semantics";
+const UNKNOWN_ACTION: &str = "actions of an unknown type are not migrated";
 const UNPLACED_ACTION: &str =
     "actions whose source sheet is not on a migrated page are not migrated";
 const SELECTABLE_KINDS: [&str; 14] = [
@@ -247,6 +277,7 @@ fn intent(kind: &str) -> &'static str {
         "matrix" => "pivot_matrix",
         "text_box" => "text_box",
         "image" => "image",
+        "shape" => "shape",
         "slicer" => "slicer_filter",
         _ => "custom_visual",
     }
@@ -277,8 +308,8 @@ fn presented_role(kind: &str, family: &str) -> Option<&'static str> {
     match (kind, family) {
         ("table", "detail") => Some("row"),
         (
-            "box_plot" | "circle_view" | "density" | "packed_bubbles" | "polygon" | "sankey"
-            | "word_cloud",
+            "area" | "box_plot" | "circle_view" | "density" | "line" | "map" | "packed_bubbles"
+            | "polygon" | "sankey" | "scatter" | "treemap" | "word_cloud",
             "detail",
         ) => Some("detail"),
         _ => field_role(family),
@@ -368,6 +399,12 @@ fn expression(kind: &str, name: &str, entity: &str) -> Value {
     })
 }
 
+fn aggregate_of(function: &str, field: &str) -> Value {
+    let mut target = expression("agg", function, "");
+    target["children"] = json!([expression("field_ref", field, "")]);
+    target
+}
+
 fn number(value: f64) -> Result<Value> {
     serde_json::Number::from_f64(value)
         .map(Value::Number)
@@ -412,6 +449,7 @@ struct Datasource {
 
 struct Calculation {
     name: String,
+    owner: String,
     attrs: Py,
     unsupported: Option<Option<String>>,
 }
@@ -453,7 +491,6 @@ struct Source {
 
 struct Request {
     origin: String,
-    today: i128,
     source: Source,
     metrics: HashMap<String, String>,
     entities: HashMap<String, String>,
@@ -467,27 +504,37 @@ struct Request {
     parameters: Vec<Parameter>,
     filters: Vec<SourceFilter>,
     actions: Vec<Action>,
+    workbook_style: Py,
 }
 
 impl Request {
     fn parse(value: &Value) -> Result<Request> {
-        object(
-            value,
-            &[
-                "protocol",
-                "origin",
-                "today",
-                "source",
-                "model",
-                "dashboards",
-                "worksheets",
-                "datasources",
-                "calculations",
-                "parameters",
-                "filters",
-                "actions",
-            ],
-        )?;
+        let top = value.as_object().ok_or("object required")?;
+        let required = [
+            "protocol",
+            "origin",
+            "today",
+            "source",
+            "model",
+            "dashboards",
+            "worksheets",
+            "datasources",
+            "calculations",
+            "parameters",
+            "filters",
+            "actions",
+        ];
+        if required.iter().any(|key| !top.contains_key(*key))
+            || top
+                .keys()
+                .any(|key| key != "workbook_style" && !required.contains(&key.as_str()))
+        {
+            return Err("closed shape".into());
+        }
+        let workbook_style = match top.get("workbook_style") {
+            Some(style) => Py::decode(style, 0)?,
+            None => EMPTY_MAP.clone(),
+        };
         if value["protocol"] != PROTOCOL {
             return Err("protocol".into());
         }
@@ -677,9 +724,12 @@ impl Request {
                     let reason = string(classification, "reason")?;
                     Some((!flag(classification, "supported")?).then_some(reason))
                 };
+                let attrs = attributes(item)?;
+                let owner = attrs.attr("owner").or(&EMPTY).text()?;
                 Ok(Calculation {
                     name: string(item, "name")?,
-                    attrs: attributes(item)?,
+                    owner: owner.trim_matches(['[', ']']).to_owned(),
+                    attrs,
                     unsupported,
                 })
             })
@@ -707,7 +757,6 @@ impl Request {
             .collect::<Result<Vec<_>>>()?;
         Ok(Request {
             origin: string(value, "origin")?,
-            today,
             source: Source {
                 schema_version: string(source, "schema_version")?,
                 origin_kind: string(source, "origin_kind")?,
@@ -727,80 +776,9 @@ impl Request {
             parameters,
             filters,
             actions,
+            workbook_style,
         })
     }
-}
-
-fn days_before_year(year: i128) -> i128 {
-    let previous = year - 1;
-    previous * 365 + previous / 4 - previous / 100 + previous / 400
-}
-
-fn leap(year: i128) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-}
-
-fn days_before_month(year: i128, month: i128) -> i128 {
-    const BEFORE: [i128; 13] = [0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-    BEFORE[month as usize] + i128::from(month > 2 && leap(year))
-}
-
-fn to_ordinal(year: i128, month: i128, day: i128) -> Result<i128> {
-    if !(1..=9999).contains(&year) {
-        return Err("date year range".into());
-    }
-    Ok(days_before_year(year) + days_before_month(year, month) + day)
-}
-
-fn from_ordinal(ordinal: i128) -> Result<(i128, i128, i128)> {
-    if !(1..=MAX_ORDINAL).contains(&ordinal) {
-        return Err("date ordinal range".into());
-    }
-    let mut year = 1;
-    while days_before_year(year + 1) < ordinal {
-        year += 400.min(((ordinal - days_before_year(year + 1)) / 366).max(1));
-    }
-    while days_before_year(year) >= ordinal {
-        year -= 1;
-    }
-    let mut month = 12;
-    while days_before_year(year) + days_before_month(year, month) >= ordinal {
-        month -= 1;
-    }
-    let day = ordinal - days_before_year(year) - days_before_month(year, month);
-    Ok((year, month, day))
-}
-
-fn shift_month(ordinal: i128, months: i128) -> Result<i128> {
-    let (year, month, _) = from_ordinal(ordinal)?;
-    let index = year
-        .checked_mul(12)
-        .and_then(|value| value.checked_add(month - 1))
-        .and_then(|value| value.checked_add(months))
-        .ok_or("month overflow")?;
-    to_ordinal(index.div_euclid(12), index.rem_euclid(12) + 1, 1)
-}
-
-fn shift_period(ordinal: i128, period: &str, count: i128) -> Result<i128> {
-    let shifted = match period {
-        "day" => ordinal.checked_add(count),
-        "week" => count
-            .checked_mul(7)
-            .and_then(|days| ordinal.checked_add(days)),
-        "month" => return shift_month(ordinal, count),
-        "quarter" => return shift_month(ordinal, count.checked_mul(3).ok_or("quarter overflow")?),
-        _ => {
-            let (year, _, _) = from_ordinal(ordinal)?;
-            return to_ordinal(year.checked_add(count).ok_or("year overflow")?, 1, 1);
-        }
-    }
-    .ok_or("day overflow")?;
-    from_ordinal(shifted).map(|_| shifted)
-}
-
-fn iso(ordinal: i128) -> Result<String> {
-    let (year, month, day) = from_ordinal(ordinal)?;
-    Ok(format!("{year:04}-{month:02}-{day:02}"))
 }
 
 #[derive(Clone)]
@@ -813,6 +791,7 @@ struct Geometry {
     floating: bool,
     hidden: bool,
     full: bool,
+    padding: Option<[f64; 4]>,
 }
 
 impl Geometry {
@@ -826,7 +805,22 @@ impl Geometry {
             floating: false,
             hidden: false,
             full: false,
+            padding: None,
         }
+    }
+
+    fn framed(mut self, look: &Look) -> Geometry {
+        self.padding = look.padding;
+        if let Some([top, right, bottom, left]) = look.margin
+            && self.width > left + right
+            && self.height > top + bottom
+        {
+            self.x += left;
+            self.y += top;
+            self.width -= left + right;
+            self.height -= top + bottom;
+        }
+        self
     }
 
     fn mode(&self) -> &'static str {
@@ -837,7 +831,7 @@ impl Geometry {
         if !self.full {
             return Ok(json!({"layout_mode": "tiled"}));
         }
-        let mut spec = self.presentation()?;
+        let mut spec = self.placement()?;
         if self.hidden {
             spec["visibility"] = json!("hidden");
         }
@@ -845,6 +839,14 @@ impl Geometry {
     }
 
     fn presentation(&self) -> Result<Value> {
+        let mut spec = self.placement()?;
+        if let Some([top, right, bottom, left]) = self.padding {
+            spec["padding"] = json!([number(top)?, number(right)?, number(bottom)?, number(left)?]);
+        }
+        Ok(spec)
+    }
+
+    fn placement(&self) -> Result<Value> {
         Ok(json!({
             "x": number(self.x)?,
             "y": number(self.y)?,
@@ -921,6 +923,30 @@ fn is_statistic(prefix: &str) -> bool {
 }
 
 #[derive(Default)]
+struct Alongs {
+    measures: Vec<(String, String)>,
+    refused: Vec<(String, &'static str)>,
+}
+
+impl Alongs {
+    fn measure(&self, pill: &str) -> Option<&str> {
+        let name = instance(pill);
+        self.measures
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, measure)| measure.as_str())
+    }
+
+    fn reason(&self, pill: &str) -> Option<&'static str> {
+        let name = instance(pill);
+        self.refused
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, reason)| *reason)
+    }
+}
+
+#[derive(Default)]
 struct Bindings {
     roles: Roles,
     projections: Projections,
@@ -928,6 +954,7 @@ struct Bindings {
     pills: Vec<(String, String)>,
     listed: Vec<String>,
     totals: Vec<(String, String)>,
+    alongs: Alongs,
     has_every_row: bool,
     unavailable: Option<&'static str>,
 }
@@ -979,18 +1006,21 @@ impl Bindings {
 }
 
 struct Query {
+    omitted: Vec<&'static str>,
     datasource: String,
     select: Vec<Value>,
     filters: Vec<Predicate>,
     group_by: Vec<Value>,
     sort_by: Vec<(Value, String)>,
-    limit: Option<String>,
     aggregate_filters: Vec<usize>,
+    has_lost_sort: bool,
+    lost_forecast: Option<&'static str>,
 }
 
 impl Query {
     fn control(datasource: &str, name: &str) -> Query {
         Query {
+            omitted: Vec::new(),
             datasource: datasource.to_owned(),
             select: vec![
                 json!({"expression": expression("field_ref", name, ""), "alias": name, "aggregation": null}),
@@ -998,8 +1028,9 @@ impl Query {
             filters: Vec::new(),
             group_by: vec![expression("field_ref", name, "")],
             sort_by: Vec::new(),
-            limit: None,
             aggregate_filters: Vec::new(),
+            has_lost_sort: false,
+            lost_forecast: None,
         }
     }
 
@@ -1013,7 +1044,7 @@ impl Query {
                 "expression": expression,
                 "direction": direction,
             })).collect::<Vec<_>>(),
-            "limit": self.limit,
+            "limit": null,
         })
     }
 }
@@ -1039,6 +1070,9 @@ struct Visual {
     role_formats: BTreeMap<String, String>,
     role_labels: BTreeMap<String, String>,
     unavailable: Option<&'static str>,
+    lost_looks: Vec<&'static str>,
+    style: Map<String, Value>,
+    properties: Map<String, Value>,
 }
 
 impl Visual {
@@ -1082,6 +1116,24 @@ impl Visual {
         }
         if !self.role_labels.is_empty() {
             spec["role_labels"] = json!(self.role_labels);
+        }
+        if let Some(shape) = self.properties.get("shape") {
+            spec["shape"] = shape.clone();
+        }
+        let shown = self.properties.get("display_style");
+        for key in [
+            "background_color",
+            "text_color",
+            "font_size_pt",
+            "bold",
+            "italic",
+            "text_align",
+            "show_title",
+            "show_data_labels",
+        ] {
+            if let Some(value) = shown.and_then(|style| style.get(key)) {
+                spec["properties"][key] = value.clone();
+            }
         }
         Ok(spec)
     }
@@ -1127,6 +1179,7 @@ struct Output {
     interaction_pages: Vec<Value>,
     actions: HashMap<usize, Outcome>,
     pages: HashSet<String>,
+    lost_navigators: HashSet<String>,
 }
 
 impl Output {
@@ -1157,9 +1210,10 @@ fn add_role(roles: &mut Roles, role: &str, value: String) {
     {
         return;
     }
+    let taken: HashSet<&str> = roles.iter().map(|(name, _)| name.as_str()).collect();
     let mut key = role.to_owned();
     let mut index = 1;
-    while roles.iter().any(|(existing, _)| *existing == key) {
+    while taken.contains(key.as_str()) {
         index += 1;
         key = format!("{role}_{index}");
     }
@@ -1174,7 +1228,7 @@ fn set_role(roles: &mut Roles, role: &str, value: &str) {
     }
 }
 
-fn role_family(role: &str) -> &str {
+pub(crate) fn role_family(role: &str) -> &str {
     match role.rsplit_once('_') {
         Some((head, digits))
             if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
@@ -1264,7 +1318,7 @@ fn listed_value(bucket: &str) -> Option<Value> {
         .strip_prefix('"')
         .and_then(|text| text.strip_suffix('"'));
     if let Some(quoted) = quoted {
-        return Some(json!(["string", quoted.replace("\\\"", "\"")]));
+        return Some(json!(["string", unescaped(quoted)]));
     }
     let digits = bucket.strip_prefix('-').unwrap_or(bucket);
     let is_plain = !digits.is_empty()
@@ -1272,6 +1326,43 @@ fn listed_value(bucket: &str) -> Option<Value> {
         && digits.bytes().all(|byte| byte.is_ascii_digit())
         && (digits.len() == 1 || !digits.starts_with('0'));
     is_plain.then(|| json!(["integer", bucket]))
+}
+
+fn unescaped(quoted: &str) -> String {
+    let mut text = String::with_capacity(quoted.len());
+    let mut rest = quoted.chars().peekable();
+    while let Some(item) = rest.next() {
+        let escaped = rest
+            .next_if(|next| item == '\\' && matches!(next, '"' | '\\'))
+            .unwrap_or(item);
+        text.push(escaped);
+    }
+    text
+}
+
+fn group_name(group: &Value) -> Option<&str> {
+    if group["kind"] == "func" {
+        group["children"][0]["name"].as_str()
+    } else {
+        group["name"].as_str()
+    }
+}
+
+fn group_axis(roles: &Roles, group: &Value) -> Option<bool> {
+    let reference = format!("field:{}", group_name(group)?);
+    let level = if group["kind"] == "func" {
+        "year"
+    } else {
+        "value"
+    };
+    [format!("{reference}__{level}"), reference]
+        .iter()
+        .find_map(|wanted| {
+            roles
+                .iter()
+                .find_map(|(role, bound)| (bound == wanted).then(|| axis_role(role))?)
+        })
+        .map(|(vertical, _)| vertical)
 }
 
 fn short_number(raw: &str) -> String {
@@ -1423,6 +1514,12 @@ impl Lookups {
         if let Some(caption) = captions.and_then(|captions| captions.get(name)) {
             return Some(caption.clone());
         }
+        if self
+            .fields(datasource)
+            .is_some_and(|fields| fields.contains_key(name))
+        {
+            return None;
+        }
         let mut found = HashSet::new();
         for captions in self.field_display.values() {
             found.extend(captions.get(name));
@@ -1541,8 +1638,43 @@ fn unique_name(taken: &mut HashSet<String>, base: String, id: Option<&str>) -> S
     name
 }
 
+struct Formula<'a> {
+    calculation: &'a Calculation,
+    reads_the_view: bool,
+    fields: Vec<String>,
+    size: usize,
+}
+
+impl Formula<'_> {
+    fn read(calculation: &Calculation) -> Formula<'_> {
+        let Ok(formula) = calculation.attrs.attr("formula").or(&EMPTY).text() else {
+            return Formula {
+                calculation,
+                reads_the_view: true,
+                fields: Vec::new(),
+                size: 0,
+            };
+        };
+        let fields = text::bracketed(&formula);
+        Formula {
+            calculation,
+            reads_the_view: matches!(calculation.unsupported, Some(Some(_)))
+                || formula.contains('{')
+                || text::called_functions(&formula).iter().any(|function| {
+                    WHOLE_VIEW_FUNCTIONS.contains(&function.as_str())
+                        || WHOLE_VIEW_PREFIXES
+                            .iter()
+                            .any(|prefix| function.starts_with(prefix))
+                }),
+            size: fields.iter().map(|field| field.len() + 1).sum(),
+            fields,
+        }
+    }
+}
+
 struct Compiler<'a> {
     request: &'a Request,
+    formulas: HashMap<String, Vec<Formula<'a>>>,
     lookups: Lookups,
     formats: HashMap<String, HashMap<String, Option<String>>>,
     by_name: HashMap<&'a str, usize>,
@@ -1550,6 +1682,7 @@ struct Compiler<'a> {
     page_ids: HashMap<String, String>,
     parameter_names: HashSet<String>,
     default_datasource: Option<String>,
+    styles: Styles,
     work: Cell<usize>,
 }
 
@@ -1582,6 +1715,13 @@ impl<'a> Compiler<'a> {
             .map(|datasource| &datasource.name)
             .filter(|name| *name != "Parameters")
             .collect();
+        let mut formulas: HashMap<String, Vec<Formula<'a>>> = HashMap::new();
+        for calculation in &request.calculations {
+            formulas
+                .entry(logical(&calculation.name))
+                .or_default()
+                .push(Formula::read(calculation));
+        }
         let pages = story_pages(request)?;
         let mut taken = HashSet::new();
         let mut page_ids: HashMap<String, String> = request
@@ -1603,6 +1743,7 @@ impl<'a> Compiler<'a> {
         }
         Ok(Compiler {
             request,
+            formulas,
             lookups: Lookups::build(request)?,
             formats: field_formats(request),
             by_name,
@@ -1614,6 +1755,7 @@ impl<'a> Compiler<'a> {
                 .map(|parameter| parameter.name.trim_matches(['[', ']']).to_owned())
                 .collect(),
             default_datasource: (datasources.len() == 1).then(|| datasources[0].clone()),
+            styles: Styles::new(request.workbook_style.clone()),
             work: Cell::new(0),
         })
     }
@@ -1630,7 +1772,12 @@ impl<'a> Compiler<'a> {
     fn resolve_measure(&self, clean: &str, datasource: Option<&str>) -> Option<String> {
         if let Some(ds) = datasource.filter(|ds| !ds.is_empty()) {
             let qualified = format!("{ds}.{clean}");
-            if self.request.metrics.contains_key(&qualified) {
+            let is_own = |owner: &String| {
+                owner.is_empty() || owner.trim_matches(['[', ']']) == ds.trim_matches(['[', ']'])
+            };
+            if self.request.metrics.contains_key(&qualified)
+                && self.request.entities.get(&qualified).is_none_or(is_own)
+            {
                 return Some(qualified);
             }
             let owner = self.request.entities.get(clean);
@@ -1668,13 +1815,14 @@ impl<'a> Compiler<'a> {
         projections: &Projections,
         datasource: Option<&str>,
         attrs: &Py,
+        (alongs, listed): (&Alongs, &[String]),
     ) -> (Option<String>, BTreeMap<String, String>) {
         let mut by_role = BTreeMap::new();
         if !FORMAT_KINDS.contains(&kind) {
             return (None, by_role);
         }
         let formats = self.formats.get(datasource.unwrap_or(""));
-        let shown = self.sheet_formats(attrs, datasource);
+        let shown = self.sheet_formats(attrs, datasource, alongs);
         let discrete = self.discrete_encodings(attrs, datasource);
         let mut found = HashSet::new();
         let mut quantities = HashSet::new();
@@ -1709,7 +1857,11 @@ impl<'a> Compiler<'a> {
             let own = (!counted)
                 .then(|| formats.and_then(|formats| formats.get(&key)))
                 .flatten();
-            let sheet = shown.get(&(source.to_owned(), aggregation));
+            let shared = || {
+                let every = shown.get(&(MEASURE_VALUES.to_owned(), ""));
+                every.filter(|_| listed.contains(reference))
+            };
+            let sheet = shown.get(&(source.to_owned(), aggregation)).or_else(shared);
             if sheet.is_none() && !matches!(own, Some(Some(_))) && discrete.contains(source) {
                 continue;
             }
@@ -1822,6 +1974,7 @@ impl<'a> Compiler<'a> {
         &self,
         attrs: &Py,
         datasource: Option<&str>,
+        alongs: &Alongs,
     ) -> HashMap<(String, &'static str), Option<String>> {
         let Py::List(entries) = attrs.attr("formats") else {
             return HashMap::new();
@@ -1836,6 +1989,15 @@ impl<'a> Compiler<'a> {
                 continue;
             };
             if datasource.is_some_and(|name| name != source.trim_matches(['[', ']'])) {
+                continue;
+            }
+            let along = alongs.measure(&field).map(|name| {
+                let name = name.strip_prefix("measure:").unwrap_or(name);
+                name.to_owned()
+            });
+            let shared = text::lists_measures(&logical(&field)).then(|| MEASURE_VALUES.to_owned());
+            if let Some(name) = along.or(shared) {
+                result.insert((name, ""), format::tableau(&raw));
                 continue;
             }
             let prefix = pill.split_once(':').map(|(op, _)| lower(op));
@@ -1859,32 +2021,59 @@ impl<'a> Compiler<'a> {
     fn neutral_ref(&self, clean: &str, datasource: Option<&str>) -> String {
         if let Some(resolved) = self.resolve_measure(clean, datasource) {
             format!("measure:{resolved}")
-        } else if self.parameter_names.contains(clean) {
+        } else if self.parameter_names.contains(clean)
+            && !datasource
+                .and_then(|name| self.lookups.fields(name))
+                .is_some_and(|fields| fields.contains_key(clean))
+        {
             format!("parameter:{clean}")
         } else {
             format!("field:{clean}")
         }
     }
 
-    fn relative_bounds(&self, attrs: &Py) -> Result<Option<(String, String)>> {
-        let spec = attrs.attr("relative_date");
+    fn week_unit(&self, source: &str) -> &'static str {
+        let is_monday = self
+            .request
+            .datasources
+            .iter()
+            .filter(|datasource| datasource.name == source)
+            .any(|datasource| {
+                matches!(datasource.attrs.attr("week_start"), Py::Str(day) if day == "monday")
+            });
+        if is_monday {
+            "calendar_week_monday"
+        } else {
+            "calendar_week"
+        }
+    }
+
+    fn relative_values(&self, filter: &SourceFilter) -> Result<Option<Vec<Value>>> {
+        let spec = filter.attrs.attr("relative_date");
         if !spec.is_map() {
             return Ok(None);
         }
+        let Some(source) = text::qualified_full(strip(&filter.name))
+            .map(|found| found.source)
+            .or_else(|| self.default_datasource.clone())
+        else {
+            return Ok(None);
+        };
+        let name = lookup_field(self.lookups.fields(&source), &logical(&filter.name));
+        if self.is_calculated(&name, &source)?
+            || self.source_field(&source, &name).is_some_and(|attrs| {
+                attrs.attr("datatype").truthy() && !Self::has_datatype(attrs, &["date", "datetime"])
+            })
+        {
+            return Ok(None);
+        }
         let period = lower(&spec.attr("period").or(&EMPTY).text()?);
-        let today = self.request.today;
-        let start = match period.as_str() {
-            "day" => today,
-            "week" => from_ordinal(today - (today + 6) % 7).map(|_| today - (today + 6) % 7)?,
-            "month" | "quarter" | "year" => {
-                let (year, month, _) = from_ordinal(today)?;
-                let first_month = match period.as_str() {
-                    "month" => month,
-                    "quarter" => ((month - 1) / 3) * 3 + 1,
-                    _ => 1,
-                };
-                to_ordinal(year, first_month, 1)?
-            }
+        let unit = match period.as_str() {
+            "day" => "day",
+            "week" => self.week_unit(&source),
+            "month" => "calendar_month",
+            "quarter" => "calendar_quarter",
+            "year" => "calendar_year",
             _ => return Ok(None),
         };
         let zero = Py::Int("0".to_owned());
@@ -1895,16 +2084,32 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         };
         let (Int::Small(first), Int::Small(last)) = (first, last) else {
-            return Err("relative date period overflow".into());
+            return Ok(None);
         };
         let (first, last) = if first > last {
             (last, first)
         } else {
             (first, last)
         };
-        let lower_bound = shift_period(start, &period, first)?;
-        let end = shift_period(start, &period, last.checked_add(1).ok_or("overflow")?)?;
-        Ok(Some((iso(lower_bound)?, iso(end)?)))
+        let (Ok(first), Ok(last)) = (i64::try_from(first), i64::try_from(last)) else {
+            return Ok(None);
+        };
+        if dataviz_relative_date::parse_range(
+            "periods",
+            first,
+            unit,
+            dataviz_relative_date::End::LastPeriod(last),
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(vec![
+            json!(["string", "periods"]),
+            json!(["integer", first.to_string()]),
+            json!(["string", unit]),
+            json!(["integer", last.to_string()]),
+        ]))
     }
 
     fn top_n_clause(
@@ -1929,11 +2134,19 @@ impl<'a> Compiler<'a> {
     ) -> Result<(&'static str, String)> {
         let attrs = &filter.attrs;
         let kind = attrs.attr("filter_kind").or(&EMPTY).text()?;
-        if kind == "relative_date" && self.relative_bounds(attrs)?.is_some() {
-            return Ok(("supported", String::new()));
+        if kind == "relative_date" {
+            return if self.relative_values(filter)?.is_some() {
+                Ok(("supported", String::new()))
+            } else {
+                Ok((
+                    "unsupported",
+                    "relative date filters that cannot be read exactly are not applied".to_owned(),
+                ))
+            };
         }
-        if kind == "top_n" && self.top_n_clause(filter)?.is_some() {
-            return Ok(("supported", String::new()));
+        if kind == "top_n" {
+            self.top_n_clause(filter)?;
+            return Ok(("unsupported", RANKED_FILTER.to_owned()));
         }
         let manual = strip(&attrs.attr("manual_reason").or(&EMPTY).text()?).to_owned();
         if !manual.is_empty() {
@@ -1945,7 +2158,7 @@ impl<'a> Compiler<'a> {
         if upper(raw_type).contains("ACTION") {
             return Ok((
                 "unsupported",
-                "Action filter has no direct Power BI equivalent".to_owned(),
+                "filters saved by a dashboard action are not applied".to_owned(),
             ));
         }
         Ok(("supported", String::new()))
@@ -1955,6 +2168,7 @@ impl<'a> Compiler<'a> {
         &self,
         filter: &SourceFilter,
         datasource: Option<&str>,
+        alongs: &Alongs,
     ) -> Result<Vec<(String, String)>> {
         if logical(&filter.name) != "Measure Names" {
             return Ok(Vec::new());
@@ -1970,6 +2184,13 @@ impl<'a> Compiler<'a> {
         let mut pills = Vec::with_capacity(values.len());
         for value in values {
             let pill = value.text()?;
+            if alongs.reason(&pill).is_some() {
+                continue;
+            }
+            if let Some(measure) = alongs.measure(&pill) {
+                pills.push((pill, measure.to_owned()));
+                continue;
+            }
             let name = lookup_field(fields, &logical(&pill));
             let reference = self.neutral_ref(&name, datasource);
             let is_exact = match self.pill(&pill, &reference, false) {
@@ -2043,9 +2264,8 @@ impl<'a> Compiler<'a> {
                     .any(|field| is_virtual(field, &["Measure Values", "Multiple Values"]));
         }
         let is_quantitative = |field: &String| {
-            let lowered = lower(field);
             is_virtual(field, &["Measure Values", "Multiple Values"])
-                || QUANTITATIVE.iter().any(|marker| lowered.contains(marker))
+                || text::is_quantitative(field)
         };
         Ok(has_values
             && !self.has_virtual_encoding(attrs, "Measure Names")?
@@ -2074,7 +2294,9 @@ impl<'a> Compiler<'a> {
         for worksheet in &self.request.worksheets {
             let mut has_aggregates = false;
             for index in &worksheet.filters {
-                has_aggregates |= is_aggregate_filter(&self.request.filters[*index])?;
+                let filter = &self.request.filters[*index];
+                has_aggregates |=
+                    is_aggregate_filter(filter)? || matches!(filter.top_n, TopN::Clause { .. });
             }
             if !has_aggregates {
                 continue;
@@ -2110,34 +2332,50 @@ impl<'a> Compiler<'a> {
             .filter(|(_, predicate)| predicate.is_aggregate())
             .map(|(index, predicate)| {
                 let target = &predicate.target;
-                let text = |value: &Value| value.as_str().unwrap_or("").to_owned();
-                let (name, field) = if target["kind"] == "agg" {
-                    let name = text(&target["children"][0]["name"]);
-                    let function = text(&target["name"]);
-                    let field = format!("aggregate:{function}:{}.{name}", query.datasource);
-                    (name, field)
+                let is_ranking = target["kind"] == "modify";
+                let mut values = predicate.values.clone();
+                let (name, field) = if is_ranking {
+                    let (_, value) =
+                        self.condition_target(&target["children"][1], &query.datasource);
+                    values.push(json!(["string", value]));
+                    let name = target["children"][0]["name"].as_str().unwrap_or("");
+                    (name.to_owned(), format!("{}.{name}", query.datasource))
                 } else {
-                    let name = text(&target["name"]);
-                    let entity = self.request.entities.get(&name).map_or("", String::as_str);
-                    let field = format!("measure:{entity}.{name}");
-                    (name, field)
+                    self.condition_target(target, &query.datasource)
                 };
                 json!({
                     "filter_id": format!("{}::filter_{index}", visual.name),
                     "name": name,
                     "target_field": field,
                     "operator": match predicate.op.as_str() {
+                        _ if is_ranking => "top_n",
                         "gte" => "greater_than_or_equals",
                         "lte" => "less_than_or_equals",
+                        "eq" => "equals",
+                        "ne" => "not_equals",
                         operator => operator,
                     },
-                    "values": predicate.values,
+                    "values": values,
                     "scope": "visual",
                     "target_visual_ids": [visual.name],
                     "is_interactive_slicer": false,
                 })
             })
             .collect()
+    }
+
+    fn condition_target(&self, target: &Value, datasource: &str) -> (String, String) {
+        let text = |value: &Value| value.as_str().unwrap_or("").to_owned();
+        if target["kind"] == "agg" {
+            let name = text(&target["children"][0]["name"]);
+            let function = text(&target["name"]);
+            let field = format!("aggregate:{function}:{datasource}.{name}");
+            return (name, field);
+        }
+        let name = text(&target["name"]);
+        let entity = self.request.entities.get(&name).map_or("", String::as_str);
+        let field = format!("measure:{entity}.{name}");
+        (name, field)
     }
 
     fn capabilities(&self, output: &Output) -> Result<Vec<Capability>> {
@@ -2157,10 +2395,11 @@ impl<'a> Compiler<'a> {
                 || self.shows_measures_as_text(&worksheet.attrs)?
             {
                 let datasource = self.worksheet_datasource(&worksheet.attrs)?;
+                let alongs = self.alongs(&worksheet.attrs, datasource.as_deref())?;
                 for index in &worksheet.filters {
                     let filter = &request.filters[*index];
                     let shown = self
-                        .measure_names_pills(filter, datasource.as_deref())?
+                        .measure_names_pills(filter, datasource.as_deref(), &alongs)?
                         .len();
                     if shown > 0
                         && matches!(filter.attrs.attr("values"), Py::List(values) if values.len() == shown)
@@ -2224,16 +2463,31 @@ impl<'a> Compiler<'a> {
                     );
                 }
             }
+            for (is_lost, reason) in [
+                (
+                    output.lost_navigators.contains(&dashboard.name),
+                    LOST_NAVIGATOR,
+                ),
+                (Self::loses_an_extension(dashboard)?, LOST_EXTENSION),
+            ] {
+                if is_lost {
+                    emit(
+                        "dashboard",
+                        &dashboard.name,
+                        "unsupported",
+                        reason.to_owned(),
+                    );
+                }
+            }
             for (kind, reason) in UNMIGRATED_ZONES {
                 for zone in &dashboard.zones {
                     let image = zone.attrs.attr("dashboard_image");
-                    let migrated = match kind {
-                        "bitmap" => image.attr("sha256").truthy(),
-                        "web" => image.attr("href").truthy(),
-                        "flipboard" => has_every_sheet,
-                        _ => false,
+                    let applies = match kind {
+                        "bitmap" => !image.attr("sha256").truthy(),
+                        "web" => image.attr("href").truthy() == (reason == LINKED_PAGE),
+                        _ => !has_every_sheet,
                     };
-                    if zone_kind(zone)? == kind && !migrated {
+                    if zone_kind(zone)? == kind && applies {
                         emit(
                             "dashboard",
                             &dashboard.name,
@@ -2257,12 +2511,68 @@ impl<'a> Compiler<'a> {
         };
         let mut hidden = HashSet::new();
         for visual in &output.visuals {
+            if let Some(query) = &visual.query {
+                for &reason in &query.omitted {
+                    if hidden.insert((visual.sheet.as_str(), reason)) {
+                        emit(
+                            "worksheet",
+                            &visual.sheet,
+                            "unsupported",
+                            reason.replacen("sheets with", "measures with", 1),
+                        );
+                    }
+                }
+            }
             let is_plain = visual.query.is_some() && visual.forecast.is_none();
-            let lost = (is_plain && is_forecast(&visual.sheet)).then_some(UNDATED_FORECAST);
+            let lost_forecast = visual.query.as_ref().and_then(|query| query.lost_forecast);
+            let lost = (is_plain && is_forecast(&visual.sheet))
+                .then_some(lost_forecast.unwrap_or(UNDATED_FORECAST));
             if let Some(reason) = visual.unavailable.or(lost)
                 && hidden.insert((visual.sheet.as_str(), reason))
             {
                 emit("worksheet", &visual.sheet, "unsupported", reason.to_owned());
+            }
+            for reason in &visual.lost_looks {
+                if visual.query.is_some() && hidden.insert((visual.sheet.as_str(), *reason)) {
+                    emit(
+                        "worksheet",
+                        &visual.sheet,
+                        "unsupported",
+                        (*reason).to_owned(),
+                    );
+                }
+            }
+            let has_lost_sort = visual
+                .query
+                .as_ref()
+                .is_some_and(|query| query.has_lost_sort);
+            if has_lost_sort
+                && visual.forecast.is_none()
+                && hidden.insert((visual.sheet.as_str(), LOST_SORT))
+            {
+                emit(
+                    "worksheet",
+                    &visual.sheet,
+                    "unsupported",
+                    LOST_SORT.to_owned(),
+                );
+            }
+        }
+        let shown: HashSet<&str> = output
+            .visuals
+            .iter()
+            .map(|visual| visual.sheet.as_str())
+            .collect();
+        for worksheet in &request.worksheets {
+            if worksheet.attrs.attr("hidden_window").truthy()
+                && !shown.contains(worksheet.name.as_str())
+            {
+                emit(
+                    "worksheet",
+                    &worksheet.name,
+                    "unsupported",
+                    HIDDEN_SHEET.to_owned(),
+                );
             }
         }
         for datasource in &request.datasources {
@@ -2309,10 +2619,12 @@ impl<'a> Compiler<'a> {
                 ("supported", String::new())
             } else if is_aggregate_filter(filter)? && attrs.attr("operator").truthy() {
                 ("unsupported", AGGREGATED_FILTER.to_owned())
+            } else if chooses_a_date_part(filter) && attrs.attr("operator").truthy() {
+                ("unsupported", DATE_PART_FILTER.to_owned())
             } else if VIRTUAL.contains(&logical(&filter.name).as_str()) {
                 (
                     "manual",
-                    "Tableau virtual-field filter cannot be safely lowered to visual bindings"
+                    "filters on the list of measures that cannot be read exactly are not applied"
                         .to_owned(),
                 )
             } else {
@@ -2348,16 +2660,17 @@ impl<'a> Compiler<'a> {
             self.neutral_ref(resolved.map_or(name, String::as_str), datasource)
         };
         let enabled = forecast.is_some_and(|attrs| attrs.attr("enabled").truthy());
-        bindings.totals = self.share_totals(attrs, filters)?;
+        bindings.alongs = self.alongs(attrs, datasource)?;
+        bindings.totals = self.share_totals(attrs, filters, &bindings.alongs)?;
         bindings.has_every_row = attrs.attr("disaggregated").truthy();
         let lists_every_measure = self.lists_every_measure(attrs, filters)?;
         let mut measures = Vec::new();
         if lists_every_measure {
-            measures = self.listed_measures(attrs, filters, datasource)?;
+            measures = self.listed_measures(attrs, filters, datasource, &bindings.alongs)?;
         } else {
             for index in filters {
-                measures
-                    .extend(self.measure_names_pills(&self.request.filters[*index], datasource)?);
+                let filter = &self.request.filters[*index];
+                measures.extend(self.measure_names_pills(filter, datasource, &bindings.alongs)?);
             }
         }
         let order = Self::hand_order(attrs)?;
@@ -2438,18 +2751,38 @@ impl<'a> Compiler<'a> {
                 .roles
                 .iter()
                 .any(|(_, reference)| reference.starts_with("measure:"));
+        if let Some((_, reason)) = bindings.alongs.refused.first()
+            && (!bindings
+                .roles
+                .iter()
+                .any(|(_, reference)| reference.starts_with("measure:"))
+                || filters.iter().any(|index| {
+                    bindings
+                        .alongs
+                        .reason(&self.request.filters[*index].name)
+                        .is_some()
+                }))
+        {
+            bindings.unavailable.get_or_insert(reason);
+        }
         if is_lost || (lists_every_measure && (measures.is_empty() || !is_bound)) {
             bindings.unavailable.get_or_insert(LISTED_MEASURES);
         }
         Ok(bindings)
     }
 
-    fn share_totals(&self, attrs: &Py, filters: &[usize]) -> Result<Vec<(String, String)>> {
+    fn share_totals(
+        &self,
+        attrs: &Py,
+        filters: &[usize],
+        alongs: &Alongs,
+    ) -> Result<Vec<(String, String)>> {
         for index in filters {
             let filter = &self.request.filters[*index];
-            let is_chosen = ["operator", "manual_reason"]
-                .iter()
-                .any(|key| filter.attrs.attr(key).truthy());
+            let is_chosen = alongs.measure(&filter.name).is_none()
+                && ["operator", "manual_reason"]
+                    .iter()
+                    .any(|key| filter.attrs.attr(key).truthy());
             if !matches!(filter.top_n, TopN::Absent) || (is_chosen && is_aggregate_filter(filter)?)
             {
                 return Ok(Vec::new());
@@ -2467,6 +2800,33 @@ impl<'a> Compiler<'a> {
                 ))
             })
             .collect()
+    }
+
+    fn alongs(&self, attrs: &Py, datasource: Option<&str>) -> Result<Alongs> {
+        let mut alongs = Alongs::default();
+        let Py::List(found) = attrs.attr("panes").attr("along") else {
+            return Ok(alongs);
+        };
+        for along in found {
+            let pill = along.attr("pill").or(&EMPTY).text()?;
+            let measure = along.attr("measure").or(&EMPTY).text()?;
+            let reference = self.neutral_ref(&measure, datasource);
+            if reference.starts_with("measure:") {
+                alongs.measures.push((pill, reference));
+                continue;
+            }
+            let reason = match along.attr("reason").or(&EMPTY).text()?.as_str() {
+                "dates" => TABLE_DATES,
+                "direction" => TABLE_DIRECTION,
+                "names" => TABLE_NAMES,
+                "nested" => TABLE_NESTED,
+                "recursive" => TABLE_RECURSIVE,
+                "sorted" => TABLE_SORTED,
+                _ => TABLE_FUNCTION,
+            };
+            alongs.refused.push((pill, reason));
+        }
+        Ok(alongs)
     }
 
     fn blend_reason(
@@ -2549,11 +2909,22 @@ impl<'a> Compiler<'a> {
         attrs: &Py,
         filters: &[usize],
         datasource: Option<&str>,
+        alongs: &Alongs,
     ) -> Result<Vec<(String, String)>> {
         let placed = self.placed_pills(attrs, filters)?;
         let fields = datasource.and_then(|name| self.lookups.fields(name));
         let mut measures: Vec<(String, Vec<String>)> = Vec::new();
         for pill in as_list(attrs.attr("measure_values"))? {
+            if alongs.reason(&pill).is_some() {
+                continue;
+            }
+            if let Some(measure) = alongs.measure(&pill) {
+                if !placed.contains(instance(&pill)) {
+                    self.spend(measures.len() + 1)?;
+                    measures.push((measure.to_owned(), vec![pill]));
+                }
+                continue;
+            }
             let name = lookup_field(fields, &logical(&pill));
             let reference = self.neutral_ref(&name, datasource);
             let is_measure = reference.starts_with("measure:");
@@ -2627,16 +2998,35 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn defines(&self, calculation: &Calculation, name: &str, datasource: Option<&str>) -> bool {
+        let known = logical(&calculation.name);
+        if calculation.owner.is_empty() {
+            return name == known;
+        }
+        let source = datasource
+            .or_else(|| self.request.entities.get(name).map(String::as_str))
+            .map_or("", |source| source.trim_matches(['[', ']']));
+        (name == known && (source.is_empty() || source == calculation.owner))
+            || name
+                .strip_suffix(known.as_str())
+                .and_then(|owner| owner.strip_suffix('.'))
+                .is_some_and(|owner| owner.trim_matches(['[', ']']) == calculation.owner)
+    }
+
     fn formula(&self, metric: &str) -> Option<String> {
+        self.formula_in(metric, None)
+    }
+
+    fn formula_in(&self, metric: &str, datasource: Option<&str>) -> Option<String> {
         self.request
             .calculations
             .iter()
             .find(|calculation| {
-                let name = logical(&calculation.name);
-                metric == name
-                    || metric
-                        .strip_suffix(name.as_str())
-                        .is_some_and(|owner| owner.ends_with('.'))
+                self.defines(calculation, metric, datasource)
+                    || calculation.owner.is_empty()
+                        && metric
+                            .strip_suffix(logical(&calculation.name).as_str())
+                            .is_some_and(|owner| owner.ends_with('.'))
             })
             .and_then(|calculation| calculation.attrs.attr("formula").text().ok())
     }
@@ -2678,6 +3068,13 @@ impl<'a> Compiler<'a> {
         let Some(operation) = operation else {
             return match prefix {
                 "usr" => Pill::Own,
+                "none"
+                    if self.formula(metric).is_some_and(|formula| {
+                        strip(&formula).parse::<f64>().is_ok_and(f64::is_finite)
+                    }) =>
+                {
+                    Pill::Aggregated("min")
+                }
                 "none" => Pill::Rows,
                 "attr" if self.is_constant_measure(reference) => Pill::Aggregated("min"),
                 _ => Pill::Refused(PILL_AGGREGATION),
@@ -2698,7 +3095,7 @@ impl<'a> Compiler<'a> {
                     .request
                     .metrics
                     .contains_key(&format!("{datasource}.{metric}"))
-        }) && self.formula(metric).is_none()
+        }) && self.formula_in(metric, datasource).is_none()
     }
 
     fn bind_pill(
@@ -2719,8 +3116,27 @@ impl<'a> Compiler<'a> {
         if let Some(total) = total {
             return bindings.bind(role, pill, total, None, forecast);
         }
+        if !forecast {
+            if let Some(measure) = bindings.alongs.measure(pill).map(str::to_owned) {
+                return bindings.bind(role, pill, measure, None, forecast);
+            }
+            if bindings.alongs.reason(pill).is_some() {
+                return Ok(());
+            }
+        }
         let mut aggregation = None;
         let metric = reference.strip_prefix("measure:").unwrap_or("").to_owned();
+        let is_attribute = reference.starts_with("field:")
+            && text::pill_prefixes(pill)
+                .first()
+                .is_some_and(|prefix| prefix == "attr");
+        let is_grouped = bindings
+            .projections
+            .get(&reference)
+            .is_some_and(|(_, operation)| operation.is_none());
+        if is_attribute && !is_grouped {
+            bindings.unavailable.get_or_insert(PILL_AGGREGATION);
+        }
         match self.pill(pill, &reference, forecast) {
             Pill::Own => {}
             Pill::Aggregated(operation) => aggregation = Some(operation),
@@ -2754,10 +3170,13 @@ impl<'a> Compiler<'a> {
             return Some(PILL_ROWS);
         }
         let is_unread = |name: &String| {
+            let datasource = query
+                .map(|query| query.datasource.as_str())
+                .filter(|datasource| self.source_field(datasource, name).is_some());
             !self.request.metrics.contains_key(name)
                 && self.request.calculations.iter().any(|calculation| {
                     matches!(calculation.unsupported, Some(Some(_)))
-                        && logical(&calculation.name) == *name
+                        && self.defines(calculation, name, datasource)
                 })
         };
         if bindings
@@ -2768,24 +3187,29 @@ impl<'a> Compiler<'a> {
             return Some(UNREAD_CALCULATION);
         }
         let query = query?;
+        bindings
+            .fixed
+            .iter()
+            .any(|metric| self.is_finer(metric, query))
+            .then_some(PILL_LOD)
+    }
+
+    fn is_finer(&self, metric: &str, query: &Query) -> bool {
         let fields = self.lookups.fields(&query.datasource);
-        let is_finer = |metric: &String| {
-            let Some((kind, keys)) = self
-                .formula(metric)
-                .and_then(|formula| text::lod_keys(&formula))
-            else {
-                return true;
-            };
-            kind != "exclude"
-                && keys.iter().any(|key| {
-                    let key = lookup_field(fields, key);
-                    !query
-                        .group_by
-                        .iter()
-                        .any(|group| group["kind"] == "field_ref" && group["name"] == key.as_str())
-                })
+        let Some((kind, keys)) = self
+            .formula(metric)
+            .and_then(|formula| text::lod_keys(&formula))
+        else {
+            return true;
         };
-        bindings.fixed.iter().any(is_finer).then_some(PILL_LOD)
+        kind != "exclude"
+            && keys.iter().any(|key| {
+                let key = lookup_field(fields, key);
+                !query
+                    .group_by
+                    .iter()
+                    .any(|group| group["kind"] == "field_ref" && group["name"] == key.as_str())
+            })
     }
 
     fn is_constant_measure(&self, reference: &str) -> bool {
@@ -2795,7 +3219,7 @@ impl<'a> Compiler<'a> {
         self.request
             .calculations
             .iter()
-            .filter(|calculation| logical(&calculation.name) == name)
+            .filter(|calculation| self.defines(calculation, name, None))
             .filter_map(|calculation| calculation.attrs.attr("formula").text().ok())
             .any(|formula| {
                 let formula = strip(&formula);
@@ -2901,13 +3325,7 @@ impl<'a> Compiler<'a> {
         let Py::List(sorts) = attrs.attr("sorts") else {
             return Vec::new();
         };
-        let axis = |dimension: &Value| {
-            let reference = format!("field:{}", dimension["name"].as_str()?);
-            roles
-                .iter()
-                .find_map(|(role, bound)| (*bound == reference).then(|| axis_role(role))?)
-                .map(|(vertical, _)| vertical)
-        };
+        let axis = |dimension: &Value| group_axis(roles, dimension);
         let mut keys: Vec<(usize, Value, String)> = Vec::new();
         for sort in sorts {
             if let Some(key) = self
@@ -2951,12 +3369,59 @@ impl<'a> Compiler<'a> {
             .collect()
     }
 
+    fn loses_a_sort(&self, attrs: &Py, roles: &Roles, query: &Query) -> bool {
+        let Py::List(sorts) = attrs.attr("sorts") else {
+            return false;
+        };
+        let fields = self.lookups.fields(&query.datasource);
+        let axis = |dimension: &Value| group_axis(roles, dimension);
+        let mut kept = Vec::new();
+        for sort in sorts {
+            let read = |key: &str| sort.attr(key).or(&EMPTY).text().unwrap_or_default();
+            let (kind, column) = (read("kind"), read("column"));
+            let column = strip(&column);
+            let is_foreign = column
+                .rsplit_once("].[")
+                .is_some_and(|(source, _)| source.trim_matches(['[', ']']) != query.datasource);
+            let name = lookup_field(fields, &logical(column));
+            let index = query
+                .group_by
+                .iter()
+                .position(|dimension| group_name(dimension) == Some(name.as_str()));
+            if kind == "alphabetic"
+                || query.group_by.is_empty()
+                || is_foreign
+                || (!column.is_empty() && index.is_none())
+                || index.is_some_and(|index| kept.contains(&index))
+            {
+                continue;
+            }
+            let key = self
+                .measure_sort(sort, &axis, query)
+                .or_else(|| self.manual_sort(sort, query));
+            let Some((index, _, _)) = key else {
+                return true;
+            };
+            kept.push(index);
+            let buckets = as_list(sort.attr("values")).unwrap_or_default();
+            let mut listed = buckets.iter().filter(|bucket| *bucket != "%all%");
+            if kind == "manual" && listed.any(|bucket| listed_value(bucket).is_none()) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn manual_sort(&self, sort: &Py, query: &Query) -> Option<(usize, Value, String)> {
         let direction = lower(strip(&sort.attr("direction").text().ok()?));
         let column = sort.attr("column").or(&EMPTY).text().ok()?;
         let column = strip(&column);
-        let mut buckets = as_list(sort.attr("values")).ok()?;
-        buckets.retain(|bucket| bucket != "%all%");
+        let buckets: Vec<Value> = as_list(sort.attr("values"))
+            .ok()?
+            .iter()
+            .filter(|bucket| *bucket != "%all%")
+            .filter_map(|bucket| listed_value(bucket))
+            .collect();
         let is_foreign = column
             .rsplit_once("].[")
             .is_some_and(|(source, _)| source.trim_matches(['[', ']']) != query.datasource);
@@ -2983,10 +3448,10 @@ impl<'a> Compiler<'a> {
             found
         };
         let mut rank = literal(json!(["integer", buckets.len().to_string()]));
-        for (place, bucket) in buckets.iter().enumerate().rev() {
+        for (place, bucket) in buckets.into_iter().enumerate().rev() {
             let mut test = expression("binary", "", "");
             test["op"] = json!("eq");
-            test["children"] = json!([dimension, literal(listed_value(bucket)?)]);
+            test["children"] = json!([dimension, literal(bucket)]);
             let mut choice = expression("conditional", "", "");
             choice["children"] =
                 json!([test, literal(json!(["integer", place.to_string()])), rank]);
@@ -3048,6 +3513,7 @@ impl<'a> Compiler<'a> {
         let aggregate = match prefix.as_str() {
             "cnt" | "count" => "count",
             "cntd" | "ctd" => "count_distinct",
+            "med" | "median" => "median",
             "sum" | "avg" | "min" | "max" | "usr" => prefix.as_str(),
             _ => return None,
         };
@@ -3066,7 +3532,7 @@ impl<'a> Compiler<'a> {
             if !outside.is_empty()
                 || aggregate == "usr"
                 || !is_known
-                || self.formula(&field).is_some()
+                || self.formula_in(&field, Some(&query.datasource)).is_some()
             {
                 return None;
             }
@@ -3080,7 +3546,15 @@ impl<'a> Compiler<'a> {
         let metric = self.request.metrics.get(&name)?;
         let measure = expression("measure_ref", &name, "");
         if metric == "lod" || metric == "include" {
-            return Some((index, measure, direction));
+            let is_exact = match aggregate {
+                "usr" => true,
+                "sum" if metric == "include" => true,
+                "sum" | "avg" | "min" | "max" | "median" => {
+                    metric == "lod" && !self.is_finer(&name, query)
+                }
+                _ => false,
+            };
+            return is_exact.then_some((index, measure, direction));
         }
         if aggregate != "usr" && metric != aggregate {
             return plain_total();
@@ -3158,8 +3632,6 @@ impl<'a> Compiler<'a> {
             }
         }
         let mut predicates = Vec::new();
-        let mut sort_by = Vec::new();
-        let mut limit: Option<String> = None;
         let own_fields = self.lookups.fields(&datasource);
         let blended = as_list(attrs.attr("blended_sources"))?;
         for index in filters {
@@ -3185,36 +3657,8 @@ impl<'a> Compiler<'a> {
                     .unwrap_or(&name)
                     .clone()
             };
-            if let Some((low, end)) = self.relative_bounds(&filter.attrs)? {
-                for (operator, bound) in [("gte", low), ("lt", end)] {
-                    apply(Predicate::field(
-                        operator,
-                        &field(),
-                        vec![json!(["string", bound])],
-                    ));
-                }
-                continue;
-            }
-            if let Some((sort_expression, direction, top)) = self.top_n_clause(filter)? {
-                let children = sort_expression["children"].as_array().ok_or("children")?;
-                let rewritten = if sort_expression["kind"] == "agg"
-                    && children.len() == 1
-                    && children[0]["kind"] == "field_ref"
-                    && let Some(resolved) = children[0]["name"]
-                        .as_str()
-                        .and_then(|name| self.resolve_measure(name, Some(&datasource)))
-                {
-                    expression("measure_ref", &resolved, "")
-                } else {
-                    sort_expression.clone()
-                };
-                sort_by.push((rewritten, direction.to_owned()));
-                limit = Some(match limit {
-                    Some(current) if (current.len(), current.as_str()) <= (top.len(), top) => {
-                        current
-                    }
-                    _ => top.to_owned(),
-                });
+            if let Some(values) = self.relative_values(filter)? {
+                apply(Predicate::field("relative_date", &field(), values));
                 continue;
             }
             if is_aggregate_filter(filter)? {
@@ -3227,7 +3671,7 @@ impl<'a> Compiler<'a> {
             if !PREDICATE_OPS.contains(&operator.as_str()) || values.is_empty() {
                 continue;
             }
-            if VIRTUAL.contains(&name.as_str()) {
+            if VIRTUAL.contains(&name.as_str()) || chooses_a_date_part(filter) {
                 continue;
             }
             apply(Predicate::field(
@@ -3237,27 +3681,51 @@ impl<'a> Compiler<'a> {
             ));
         }
         let mut query = Query {
+            omitted: bindings
+                .alongs
+                .refused
+                .iter()
+                .map(|(_, reason)| *reason)
+                .collect(),
             datasource,
             select,
             filters: predicates,
             group_by,
-            sort_by,
-            limit,
+            sort_by: Vec::new(),
             aggregate_filters: Vec::new(),
+            has_lost_sort: false,
+            lost_forecast: None,
         };
-        if query.sort_by.is_empty() {
-            query.sort_by = self.worksheet_sort(attrs, roles, &query);
-        }
+        query.has_lost_sort = self.loses_a_sort(attrs, roles, &query);
+        query.sort_by = self.worksheet_sort(attrs, roles, &query);
         if query.sort_by.is_empty() {
             query.sort_by = self.default_sort(attrs, roles, &query);
         }
         let is_forecast = forecast.is_some_and(|attrs| attrs.attr("enabled").truthy());
+        if is_forecast {
+            query.lost_forecast = self.lost_forecast(bindings, &query.datasource);
+        }
         for index in filters {
             let filter = &self.request.filters[*index];
             if !is_forecast
+                && let Some(predicate) =
+                    self.ranking((attrs, &bindings.alongs), *index, filters, &query)?
+            {
+                query.filters.push(predicate);
+                query.aggregate_filters.push(*index);
+                continue;
+            }
+            let is_late = bindings.alongs.measure(&filter.name).is_some();
+            if !is_forecast
                 && is_aggregate_filter(filter)?
-                && self.keeps_the_view_detail(attrs, &query)?
-                && let Some(predicates) = self.aggregate_predicates(filter, &query)?
+                && self.keeps_the_view_detail(
+                    attrs,
+                    &bindings.alongs,
+                    &query,
+                    is_late.then_some(&bindings.totals),
+                )?
+                && let Some(predicates) =
+                    self.aggregate_predicates(filter, &bindings.alongs, &query)?
             {
                 query.filters.extend(predicates);
                 query.aggregate_filters.push(*index);
@@ -3266,26 +3734,175 @@ impl<'a> Compiler<'a> {
         Ok(Some(query))
     }
 
+    fn ranking(
+        &self,
+        (attrs, alongs): (&Py, &Alongs),
+        index: usize,
+        filters: &[usize],
+        query: &Query,
+    ) -> Result<Option<Predicate>> {
+        let filter = &self.request.filters[index];
+        let Some((ranked, direction, limit)) = self.top_n_clause(filter)? else {
+            return Ok(None);
+        };
+        let is_counted = limit
+            .parse::<u64>()
+            .is_ok_and(|limit| (1..=MAX_RANKED).contains(&limit));
+        let is_member = text::pill_prefixes(&filter.name)
+            .first()
+            .is_none_or(|prefix| prefix == "none");
+        let source = text::qualified_full(strip(&filter.name)).map(|found| found.source);
+        if direction != "desc"
+            || !is_counted
+            || !is_member
+            || source.is_some_and(|source| source != query.datasource)
+            || !as_list(attrs.attr("blended_sources"))?.is_empty()
+            || !self.keeps_the_view_detail(attrs, alongs, query, None)?
+        {
+            return Ok(None);
+        }
+        let name = logical(&filter.name);
+        for other in filters.iter().filter(|other| **other != index) {
+            let other = &self.request.filters[*other];
+            let raw = logical(&other.name);
+            if !matches!(other.top_n, TopN::Absent) {
+                return Ok(None);
+            }
+            let is_applied =
+                other.attrs.attr("operator").truthy() || other.attrs.attr("relative_date").is_map();
+            let is_context = lower(&other.attrs.attr("context").or(&EMPTY).text()?) == "true";
+            if is_applied
+                && !is_context
+                && raw != name
+                && !VIRTUAL.contains(&raw.as_str())
+                && !is_aggregate_filter(other)?
+            {
+                return Ok(None);
+            }
+        }
+        let field = lookup_field(self.lookups.fields(&query.datasource), &name);
+        let key = expression("field_ref", &field, "");
+        let Some(value) = self
+            .ranked_value(ranked, &query.datasource)?
+            .filter(|_| query.group_by.contains(&key))
+        else {
+            return Ok(None);
+        };
+        let mut target = expression("modify", "rank_desc", "");
+        target["children"] = json!([key, value]);
+        Ok(Some(Predicate {
+            op: "lte".to_owned(),
+            target,
+            values: vec![json!(["integer", limit])],
+            context: false,
+        }))
+    }
+
+    fn ranked_value(&self, ranked: &Value, datasource: &str) -> Result<Option<Value>> {
+        let (function, field) = if ranked["kind"] == "agg" {
+            match ranked["children"].as_array().map(Vec::as_slice) {
+                Some([field]) => (ranked["name"].as_str().unwrap_or(""), field),
+                _ => return Ok(None),
+            }
+        } else {
+            ("usr", ranked)
+        };
+        let entity = field["entity"].as_str().unwrap_or("");
+        if field["kind"] != "field_ref" || !(entity.is_empty() || entity == datasource) {
+            return Ok(None);
+        }
+        let name = field["name"].as_str().unwrap_or("");
+        let Some(target) = self.aggregated(function, name, datasource)? else {
+            return Ok(None);
+        };
+        let column = lookup_field(self.lookups.fields(datasource), name);
+        if !self.is_calculated(&column, datasource)? {
+            let is_ranked = matches!(function, "sum" | "avg" | "count" | "count_distinct");
+            return Ok(is_ranked.then(|| aggregate_of(function, &column)));
+        }
+        let is_owned = target["name"]
+            .as_str()
+            .and_then(|name| self.request.entities.get(name))
+            .is_some_and(|owner| !owner.is_empty() && !owner.contains('.'));
+        Ok((target["kind"] == "measure_ref" && is_owned).then_some(target))
+    }
+
+    fn formulas_of(&self, name: &str, datasource: &str) -> Result<Vec<&Formula<'a>>> {
+        let mut found = Vec::new();
+        let mut known = name;
+        loop {
+            let formulas = self
+                .formulas
+                .get(known)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            self.spend(known.len() + formulas.len() + 1)?;
+            found.extend(
+                formulas
+                    .iter()
+                    .filter(|formula| self.defines(formula.calculation, name, Some(datasource))),
+            );
+            let Some((_, rest)) = known.split_once('.') else {
+                return Ok(found);
+            };
+            known = rest;
+        }
+    }
+
+    fn is_calculated(&self, name: &str, datasource: &str) -> Result<bool> {
+        Ok(!self.formulas_of(name, datasource)?.is_empty())
+    }
+
     fn aggregate_predicates(
         &self,
         filter: &SourceFilter,
+        alongs: &Alongs,
         query: &Query,
     ) -> Result<Option<Vec<Predicate>>> {
-        let Some(target) = self.aggregate_target(&filter.name, &query.datasource) else {
+        let along = alongs
+            .measure(&filter.name)
+            .and_then(|measure| measure.strip_prefix("measure:"));
+        let target = match along {
+            Some(metric) => Some(expression("measure_ref", metric, "")),
+            None => self.aggregate_target(&filter.name, &query.datasource)?,
+        };
+        let Some(target) = target else {
             return Ok(None);
         };
         let Py::List(values) = filter.attrs.attr("values") else {
             return Ok(None);
         };
         let values: Vec<Value> = values.iter().map(Py::encode).collect();
-        if values
-            .iter()
-            .any(|value| value[0] != "integer" && value[0] != "decimal")
-        {
-            return Ok(None);
-        }
+        let is_listed = |kinds: &[&str]| {
+            values
+                .iter()
+                .all(|value| value[0].as_str().is_some_and(|kind| kinds.contains(&kind)))
+        };
         let operator = filter.attrs.attr("operator").or(&EMPTY).text()?;
         let bounds: Vec<&str> = match (operator.as_str(), values.len()) {
+            (chosen @ ("eq" | "in" | "ne" | "not_in"), 1..)
+                if along.is_some()
+                    && is_listed(&["integer", "decimal", "boolean", "string"])
+                    && (values.len() == 1 || matches!(chosen, "in" | "not_in")) =>
+            {
+                let chosen = Predicate {
+                    op: chosen.to_owned(),
+                    target: target.clone(),
+                    values,
+                    context: false,
+                };
+                let present = Predicate {
+                    op: "is_not_null".to_owned(),
+                    target,
+                    values: Vec::new(),
+                    context: false,
+                };
+                return Ok(Some(match chosen.op.as_str() {
+                    "eq" | "in" => vec![present, chosen],
+                    _ => vec![chosen],
+                }));
+            }
+            _ if !is_listed(&["integer", "decimal"]) => return Ok(None),
             ("is_not_null", 0) => Vec::new(),
             ("gte", 1) => vec!["gte"],
             ("lte", 1) => vec!["lte"],
@@ -3310,25 +3927,33 @@ impl<'a> Compiler<'a> {
         ))
     }
 
-    fn aggregate_target(&self, pill: &str, datasource: &str) -> Option<Value> {
-        let clean = pill.rsplit("].[").next()?.trim_matches(['[', ']']);
-        if let Some((source, _)) = pill.rsplit_once("].[")
-            && source.trim_matches(['[', ']']) != datasource
-        {
-            return None;
+    fn aggregate_target(&self, pill: &str, datasource: &str) -> Result<Option<Value>> {
+        let clean = match pill.rsplit_once("].[") {
+            Some((source, _)) if source.trim_matches(['[', ']']) != datasource => return Ok(None),
+            Some((_, clean)) => clean,
+            None => pill,
         }
-        let prefix = lower(clean.split_once(':')?.0);
+        .trim_matches(['[', ']']);
+        let Some((prefix, _)) = clean.split_once(':') else {
+            return Ok(None);
+        };
+        let prefix = lower(prefix);
         let function = match prefix.as_str() {
             "cnt" | "count" => "count",
             "cntd" | "ctd" => "count_distinct",
             "sum" | "avg" | "min" | "max" | "usr" => prefix.as_str(),
-            _ => return None,
+            _ => return Ok(None),
         };
-        let raw = logical(clean);
-        let fields = self.lookups.fields(datasource)?;
-        let name = fields.get(&raw)?;
-        if self.needs_the_whole_view(name, datasource, &mut HashSet::new()) {
-            return None;
+        self.aggregated(function, &logical(clean), datasource)
+    }
+
+    fn aggregated(&self, function: &str, field: &str, datasource: &str) -> Result<Option<Value>> {
+        let fields = self.lookups.fields(datasource);
+        let Some(name) = fields.and_then(|fields| fields.get(field)) else {
+            return Ok(None);
+        };
+        if self.needs_the_whole_view(name, datasource)? {
+            return Ok(None);
         }
         let metric = self
             .resolve_measure(name, Some(datasource))
@@ -3339,72 +3964,83 @@ impl<'a> Compiler<'a> {
         if let Some(metric) = metric
             && (function == "usr" || self.request.metrics[&metric] == function)
         {
-            return Some(expression("measure_ref", &metric, ""));
+            return Ok(Some(expression("measure_ref", &metric, "")));
         }
-        let is_calculated = self
-            .request
-            .calculations
-            .iter()
-            .any(|calculation| logical(&calculation.name) == *name);
-        if function == "usr" || is_calculated {
-            return None;
+        if function == "usr" || self.is_calculated(name, datasource)? {
+            return Ok(None);
         }
-        let mut target = expression("agg", function, "");
-        target["children"] = json!([expression("field_ref", name, "")]);
-        Some(target)
+        Ok(Some(aggregate_of(function, name)))
     }
 
-    fn needs_the_whole_view(
+    fn needs_the_whole_view(&self, start: &str, datasource: &str) -> Result<bool> {
+        let fields = self.lookups.fields(datasource);
+        let mut seen = HashSet::new();
+        let mut pending = vec![start.to_owned()];
+        while let Some(raw) = pending.pop() {
+            let name = raw
+                .strip_prefix(datasource)
+                .and_then(|name| name.strip_prefix('.'))
+                .unwrap_or(&raw);
+            if !seen.insert(name.to_owned()) {
+                continue;
+            }
+            let is_plain_metric =
+                self.resolve_measure(name, Some(datasource))
+                    .is_none_or(|metric| {
+                        matches!(
+                            self.request.metrics[&metric].as_str(),
+                            "" | "sum" | "avg" | "min" | "max" | "count" | "count_distinct"
+                        )
+                    });
+            if !is_plain_metric {
+                return Ok(true);
+            }
+            for formula in self.formulas_of(name, datasource)? {
+                if formula.reads_the_view {
+                    return Ok(true);
+                }
+                self.spend(formula.size)?;
+                pending.extend(
+                    formula
+                        .fields
+                        .iter()
+                        .map(|field| lookup_field(fields, field)),
+                );
+            }
+        }
+        Ok(false)
+    }
+
+    fn reads_every_group(&self, name: &str, datasource: &str) -> Result<bool> {
+        let fields = self.lookups.fields(datasource);
+        for formula in self.formulas_of(name, datasource)? {
+            let text = formula.calculation.attrs.attr("formula").text()?;
+            if text.matches('{').count() > 1
+                || text::called_functions(&text)
+                    .iter()
+                    .any(|function| function == "TOTAL")
+            {
+                return Ok(true);
+            }
+            for field in &formula.fields {
+                if self.needs_the_whole_view(&lookup_field(fields, field), datasource)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn keeps_the_view_detail(
         &self,
-        name: &str,
-        datasource: &str,
-        seen: &mut HashSet<String>,
-    ) -> bool {
-        let name = name
-            .strip_prefix(datasource)
-            .and_then(|name| name.strip_prefix('.'))
-            .unwrap_or(name);
-        if !seen.insert(name.to_owned()) {
-            return false;
-        }
-        let is_plain_metric = self
-            .resolve_measure(name, Some(datasource))
-            .is_none_or(|metric| {
-                matches!(
-                    self.request.metrics[&metric].as_str(),
-                    "" | "sum" | "avg" | "min" | "max" | "count" | "count_distinct"
-                )
-            });
-        !is_plain_metric
-            || self
-                .request
-                .calculations
-                .iter()
-                .filter(|calculation| logical(&calculation.name) == name)
-                .any(|calculation| {
-                    let Ok(formula) = calculation.attrs.attr("formula").or(&EMPTY).text() else {
-                        return true;
-                    };
-                    matches!(calculation.unsupported, Some(Some(_)))
-                        || formula.contains('{')
-                        || text::called_functions(&formula).iter().any(|function| {
-                            WHOLE_VIEW_FUNCTIONS.contains(&function.as_str())
-                                || WHOLE_VIEW_PREFIXES
-                                    .iter()
-                                    .any(|prefix| function.starts_with(prefix))
-                        })
-                        || text::bracketed(&formula).iter().any(|field| {
-                            let field = lookup_field(self.lookups.fields(datasource), field);
-                            self.needs_the_whole_view(&field, datasource, seen)
-                        })
-                })
-    }
-
-    fn keeps_the_view_detail(&self, attrs: &Py, query: &Query) -> Result<bool> {
+        attrs: &Py,
+        alongs: &Alongs,
+        query: &Query,
+        late: Option<&Vec<(String, String)>>,
+    ) -> Result<bool> {
         let datasource = query.datasource.as_str();
         let datasources = as_list(attrs.attr("datasources"))?;
         if attrs.attr("mixed_detail").truthy()
-            || query.limit.is_some()
             || datasources
                 .iter()
                 .any(|name| name != "Parameters" && name != datasource)
@@ -3431,7 +4067,11 @@ impl<'a> Compiler<'a> {
             .collect();
         for pill in pills {
             let raw = logical(&pill);
-            if VIRTUAL.contains(&raw.as_str()) {
+            let is_total = late
+                .into_iter()
+                .flatten()
+                .any(|(known, _)| known == instance(&pill));
+            if is_total || VIRTUAL.contains(&raw.as_str()) || alongs.measure(&pill).is_some() {
                 continue;
             }
             let clean = pill.rsplit("].[").next().unwrap_or(&pill);
@@ -3455,12 +4095,10 @@ impl<'a> Compiler<'a> {
                 return Ok(false);
             }
         }
-        let is_plain = |expression: &Value| {
-            expression["name"].as_str().is_some_and(|name| {
-                !self.needs_the_whole_view(name, datasource, &mut HashSet::new())
-            })
-        };
-        Ok(query
+        if late.is_some() {
+            return Ok(true);
+        }
+        let shown = query
             .select
             .iter()
             .map(|item| &item["expression"])
@@ -3471,16 +4109,31 @@ impl<'a> Compiler<'a> {
                     .iter()
                     .filter(|predicate| !predicate.is_aggregate())
                     .map(|predicate| &predicate.target),
-            )
-            .all(is_plain)
-            && query.sort_by.iter().all(|(key, _)| {
-                (query.group_by.contains(key) && !query.group_by.contains(&key["children"][0]))
-                    || query.select.iter().any(|item| {
-                        item["expression"] == *key
-                            && item["aggregation"].is_null()
-                            && key["kind"] == "measure_ref"
-                    })
-            }))
+            );
+        for expression in shown {
+            let Some(name) = expression["name"].as_str() else {
+                return Ok(false);
+            };
+            let reference = format!("measure:{name}");
+            let is_along = expression["kind"] == "measure_ref"
+                && alongs.measures.iter().any(|(_, known)| *known == reference);
+            let is_whole = if is_along {
+                self.reads_every_group(name, datasource)?
+            } else {
+                self.needs_the_whole_view(name, datasource)?
+            };
+            if is_whole {
+                return Ok(false);
+            }
+        }
+        Ok(query.sort_by.iter().all(|(key, _)| {
+            (query.group_by.contains(key) && !query.group_by.contains(&key["children"][0]))
+                || query.select.iter().any(|item| {
+                    item["expression"] == *key
+                        && item["aggregation"].is_null()
+                        && key["kind"] == "measure_ref"
+                })
+        }))
     }
 
     fn is_undated(&self, roles: &Roles, datasource: Option<&str>) -> bool {
@@ -3492,6 +4145,36 @@ impl<'a> Compiler<'a> {
             .is_some_and(|field| {
                 Self::has_datatype(field, &["boolean", "integer", "real", "string"])
             })
+    }
+
+    fn lost_forecast(&self, bindings: &Bindings, datasource: &str) -> Option<&'static str> {
+        if self.is_undated(&bindings.roles, Some(datasource)) {
+            return None;
+        }
+        let mut dimensions = HashSet::new();
+        let mut has_values = false;
+        let mut adds_up = true;
+        for (_, reference) in &bindings.roles {
+            let (name, operation) = bindings
+                .projections
+                .get(reference)
+                .map_or(("", None), |(name, operation)| (name.as_str(), *operation));
+            let is_field = reference.starts_with("field:");
+            if is_field && matches!(operation, None | Some("year")) {
+                dimensions.insert(reference.as_str());
+            } else if is_field || reference.starts_with("measure:") {
+                let standard = self.request.metrics.get(name).map_or("", String::as_str);
+                has_values = true;
+                adds_up &= !is_field && matches!(operation.unwrap_or(standard), "sum" | "count");
+            }
+        }
+        if !has_values || dimensions.is_empty() {
+            None
+        } else if dimensions.len() > 1 {
+            Some(SPLIT_FORECAST)
+        } else {
+            (!adds_up).then_some(AVERAGED_FORECAST)
+        }
     }
 
     fn forecast(
@@ -3597,10 +4280,8 @@ impl<'a> Compiler<'a> {
                 encoding_values.extend(as_list(values)?);
             }
         }
-        let quantitative = |text: &str| QUANTITATIVE.iter().any(|marker| text.contains(marker));
-        let has_quantitative_encoding = encoding_values
-            .iter()
-            .any(|value| quantitative(&fold(value)));
+        let quantitative = |pills: &[String]| pills.iter().any(|pill| text::is_quantitative(pill));
+        let has_quantitative_encoding = quantitative(&encoding_values);
         let row_text = fold(&rows.join(" "));
         let column_text = fold(&columns.join(" "));
         if row_text.contains("latitude") && column_text.contains("longitude") {
@@ -3615,14 +4296,14 @@ impl<'a> Compiler<'a> {
         let scatter_mark = raw == "circle"
             || raw == "shape"
             || (raw == "automatic" && (channels.contains("lod") || channels.contains("detail")));
-        if scatter_mark && quantitative(&row_text) && quantitative(&column_text) {
+        if scatter_mark && quantitative(&rows) && quantitative(&columns) {
             return Ok("scatter".to_owned());
         }
         if channels.contains("size") {
             return Ok("treemap".to_owned());
         }
-        let shelf: Vec<&String> = rows.iter().chain(columns.iter()).collect();
-        if !shelf.is_empty() && shelf.iter().any(|field| quantitative(&lower(field))) {
+        let is_unplaced = rows.is_empty() && columns.is_empty();
+        if quantitative(&rows) || quantitative(&columns) {
             return Ok("bar".to_owned());
         }
         let has_measure_role = roles
@@ -3633,16 +4314,16 @@ impl<'a> Compiler<'a> {
                 .iter()
                 .all(|channel| allowed.contains(&channel.as_str()))
         };
-        if shelf.is_empty()
+        if is_unplaced
             && (has_quantitative_encoding || has_measure_role)
             && within(&["text", "label", "lod", "color"])
         {
             return Ok("kpi".to_owned());
         }
-        if shelf.is_empty() && within(&["text", "label"]) && !channels.is_empty() {
+        if is_unplaced && within(&["text", "label"]) && !channels.is_empty() {
             return Ok("text_box".to_owned());
         }
-        if shelf.is_empty() && channels.contains("label") && channels.contains("color") {
+        if is_unplaced && channels.contains("label") && channels.contains("color") {
             return Ok("kpi".to_owned());
         }
         let title = strip(&attrs.attr("title").or(&EMPTY).text()?).to_owned();
@@ -3694,6 +4375,7 @@ impl<'a> Compiler<'a> {
             floating: attrs.attr("floating").truthy(),
             hidden,
             full: true,
+            padding: None,
         };
         geometry.presentation()?;
         Ok(geometry)
@@ -3794,7 +4476,48 @@ impl<'a> Compiler<'a> {
         if let Some(reason) = visual.unavailable {
             presentation["query_unavailable_reason"] = json!(reason);
         }
+        if !visual.style.is_empty() {
+            presentation["style"] = Value::Object(visual.style.clone());
+        }
+        if !visual.properties.is_empty() {
+            presentation["properties"] = Value::Object(visual.properties.clone());
+        }
         Ok(presentation)
+    }
+
+    fn expand_text(&self, raw: &str) -> String {
+        parameter_text(
+            raw,
+            |name| {
+                let known = self.lookups.parameter_display.contains_key(name);
+                let value = self.lookups.parameter_values.get(name).cloned();
+                value.or_else(|| known.then(String::new))
+            },
+            |source, name| self.lookups.caption(source, name),
+        )
+    }
+
+    fn dashboard_title(&self, dashboard: &Dashboard, content: &str) -> Result<String> {
+        let mut title = content.to_owned();
+        if strip(&title).is_empty() {
+            for run in styles::items_at(&dashboard.attrs, "title_runs") {
+                title.push_str(&self.expand_text(&run.attr("text").or(&EMPTY).text()?));
+            }
+        }
+        let title = strip(&title);
+        Ok(if title.is_empty() {
+            dashboard.title.clone()
+        } else {
+            title.to_owned()
+        })
+    }
+
+    fn color_encodings(&self, datasource: Option<&str>) -> &Py {
+        self.request
+            .datasources
+            .iter()
+            .find(|source| Some(source.name.as_str()) == datasource)
+            .map_or(&EMPTY_LIST, |source| source.attrs.attr("color_encodings"))
     }
 
     fn datasource_for_reference(&self, value: &Py) -> Result<String> {
@@ -3824,7 +4547,8 @@ impl<'a> Compiler<'a> {
             .iter()
             .find(|worksheet| worksheet.name == raw)
         {
-            let dependencies = as_list(worksheet.attrs.attr("datasources"))?;
+            let mut dependencies = as_list(worksheet.attrs.attr("datasources"))?;
+            dependencies.retain(|name| name != "Parameters");
             if dependencies.len() == 1 {
                 return Ok(dependencies[0].clone());
             }
@@ -3842,7 +4566,60 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    fn selected_values(&self, dashboard: &Dashboard, field: &str) -> Result<Vec<Value>> {
+    fn filters_field(
+        &self,
+        worksheet: &Worksheet,
+        filter: &SourceFilter,
+        field: &str,
+        datasource: &str,
+    ) -> Result<bool> {
+        if logical(&filter.name) != field {
+            return Ok(false);
+        }
+        let source = match text::qualified_full(strip(&filter.name)) {
+            Some(found) => Some(found.source),
+            None => self.worksheet_datasource(&worksheet.attrs)?,
+        };
+        Ok(datasource.is_empty() || source.is_none_or(|source| source == datasource))
+    }
+
+    fn control_targets<'s>(
+        &self,
+        control: &Py,
+        sheets: &'s [(String, String)],
+        field: &str,
+        datasource: &str,
+    ) -> Result<Vec<&'s String>> {
+        let field = logical(field);
+        let mut targets = Vec::new();
+        if control.attr("field").truthy() && !control.attr("set_parameter").truthy() {
+            for (name, sheet) in sheets {
+                let Some(index) = self.by_name.get(sheet.as_str()) else {
+                    continue;
+                };
+                let worksheet = &self.request.worksheets[*index];
+                for index in &worksheet.filters {
+                    self.spend(1)?;
+                    let filter = &self.request.filters[*index];
+                    if self.filters_field(worksheet, filter, &field, datasource)? {
+                        targets.push(name);
+                        break;
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            targets.extend(sheets.iter().map(|(name, _)| name));
+        }
+        Ok(targets)
+    }
+
+    fn selected_values(
+        &self,
+        dashboard: &Dashboard,
+        field: &str,
+        datasource: &str,
+    ) -> Result<Vec<Value>> {
         let field = logical(field);
         let mut selected: Option<Vec<Value>> = None;
         for zone in &dashboard.zones {
@@ -3850,17 +4627,18 @@ impl<'a> Compiler<'a> {
             let Some(index) = self.by_name.get(name.as_str()) else {
                 continue;
             };
-            for index in &self.request.worksheets[*index].filters {
+            let worksheet = &self.request.worksheets[*index];
+            for index in &worksheet.filters {
                 self.spend(1)?;
                 let filter = &self.request.filters[*index];
+                if !self.filters_field(worksheet, filter, &field, datasource)? {
+                    continue;
+                }
                 let operator = filter.attrs.attr("operator").or(&EMPTY).text()?;
                 let Py::List(values) = filter.attrs.attr("values") else {
                     continue;
                 };
-                if logical(&filter.name) != field
-                    || !["eq", "in"].contains(&operator.as_str())
-                    || is_aggregate_filter(filter)?
-                {
+                if !["eq", "in"].contains(&operator.as_str()) || is_aggregate_filter(filter)? {
                     continue;
                 }
                 let values: Vec<Value> = values.iter().map(Py::encode).collect();
@@ -3876,7 +4654,7 @@ impl<'a> Compiler<'a> {
     fn controls(
         &self,
         dashboard: &Dashboard,
-        sheets: &[String],
+        sheets: &[(String, String)],
         normalized: Option<(f64, f64)>,
         page_datasources: &HashSet<String>,
     ) -> Result<(Vec<Visual>, Vec<Value>, Vec<Value>)> {
@@ -3944,6 +4722,8 @@ impl<'a> Compiler<'a> {
             } else {
                 Geometry::mode_only()
             };
+            let expand = |raw: &str| self.expand_text(raw);
+            let look = self.styles.control(&dashboard.attrs, raw, &expand);
             let mut title = display_title(
                 &raw.attr("title").or(raw.attr("type")).or(&EMPTY).text()?,
                 &field_name,
@@ -3984,7 +4764,7 @@ impl<'a> Compiler<'a> {
                 page: dashboard.name.clone(),
                 title: title.clone(),
                 roles,
-                geometry,
+                geometry: geometry.framed(&look),
                 query: None,
                 map_style: None,
                 connect_by: None,
@@ -3997,6 +4777,9 @@ impl<'a> Compiler<'a> {
                 role_formats,
                 role_labels,
                 unavailable: None,
+                lost_looks: look.lost,
+                style: look.style,
+                properties: look.properties,
             };
             if !control_datasource.is_empty() {
                 materialize(&mut visual, &control_datasource);
@@ -4008,10 +4791,13 @@ impl<'a> Compiler<'a> {
                     .filter(|value| !matches!(value, Py::None))
                     .map(Py::encode)
                     .collect(),
-                _ if raw.attr("field").truthy() => self.selected_values(dashboard, &field_name)?,
+                _ if raw.attr("field").truthy() => {
+                    self.selected_values(dashboard, &field_name, &control_datasource)?
+                }
                 _ => Vec::new(),
             };
-            for target in sheets {
+            let targets = self.control_targets(raw, sheets, &field_name, &control_datasource)?;
+            for target in &targets {
                 self.spend(1)?;
                 interactions.push(json!({
                     "name": format!("{control_id}->{target}"),
@@ -4045,7 +4831,7 @@ impl<'a> Compiler<'a> {
                 "operator": if condition_values.len() > 1 { "in" } else { "equals" },
                 "values": condition_values,
                 "scope": "page",
-                "target_visual_ids": sheets,
+                "target_visual_ids": targets,
                 "is_interactive_slicer": true,
             }));
         }
@@ -4089,7 +4875,8 @@ impl<'a> Compiler<'a> {
             let is_hover = attrs.attr("activation").text()? == "on-hover";
             let hover = is_hover.then_some(CLICKED_ACTION);
             let outcome = match kind {
-                "filter" => Self::filter_action(page, &id, action, &sources, &sheets, &mut result)?
+                "filter" => self
+                    .filter_action(page, &id, action, &sources, &sheets, &mut result)?
                     .or(hover),
                 "highlight" => self
                     .highlight_action(page, &id, action, &sources, &sheets, &mut result)?
@@ -4110,19 +4897,51 @@ impl<'a> Compiler<'a> {
     ) -> Result<Option<Vec<&'v Visual>>> {
         let target = attrs.attr("command_target").or(&EMPTY).text()?;
         let exclude = attrs.attr("command_exclude").or(&EMPTY).text()?;
-        let excluded: Vec<&str> = exclude.split(',').map(strip).collect();
+        let parts: Vec<&str> = exclude.split(',').collect();
+        let is_excluded = |sheet: &str| {
+            parts
+                .windows(sheet.split(',').count())
+                .any(|names| strip(&names.join(",")) == strip(sheet))
+        };
         let is_page = target.is_empty() || target == page.source;
         let targets: Vec<&Visual> = sheets
             .iter()
             .copied()
-            .filter(|visual| {
-                (is_page || visual.sheet == target) && !excluded.contains(&visual.sheet.as_str())
-            })
+            .filter(|visual| (is_page || visual.sheet == target) && !is_excluded(&visual.sheet))
             .collect();
         Ok((is_page || !targets.is_empty()).then_some(targets))
     }
 
+    fn captioned_fields(&self, action: &Action, source: &Visual) -> Result<Vec<String>> {
+        let captions = action.attrs.attr("command_field_captions");
+        let fields = self.lookups.fields(datasource_of(source));
+        Ok(captions
+            .or(&EMPTY)
+            .text()?
+            .split(',')
+            .map(strip)
+            .filter(|caption| !caption.is_empty())
+            .map(|caption| format!("field:{}", lookup_field(fields, caption)))
+            .collect())
+    }
+
+    fn filters_by_every_field(&self, action: &Action, source: &Visual) -> Result<bool> {
+        let special = action.attrs.attr("command_special_fields");
+        let special = special.or(&EMPTY).text()?;
+        if special == "all" {
+            return Ok(true);
+        }
+        let chosen = self.captioned_fields(action, source)?;
+        if chosen.is_empty() {
+            return Ok(special.is_empty());
+        }
+        let detail = mark_detail(source);
+        Ok(chosen.iter().all(|field| detail.contains(field))
+            && detail.iter().all(|field| chosen.contains(field)))
+    }
+
     fn filter_action(
+        &self,
         page: &Dashboard,
         id: &str,
         action: &Action,
@@ -4130,23 +4949,38 @@ impl<'a> Compiler<'a> {
         sheets: &[&Visual],
         result: &mut PageActions,
     ) -> Result<Outcome> {
-        let Some(targets) = Self::action_targets(page, &action.attrs, sheets)? else {
-            return Ok(Some(FILTER_ACTION));
-        };
+        let targets = Self::action_targets(page, &action.attrs, sheets)?;
+        let is_kept = matches!(action.attrs.attr("auto_clear"), Py::Bool(false));
+        let mut outcome = is_kept.then_some(CLEARED_ACTION);
         for (position, source) in sources.iter().enumerate() {
+            let eligible = match &targets {
+                None => {
+                    outcome = Some(FILTER_ACTION);
+                    &[][..]
+                }
+                Some(items) if self.filters_by_every_field(action, source)? => items.as_slice(),
+                Some(_) => {
+                    outcome = Some(FIELDS_ACTION);
+                    &[][..]
+                }
+            };
+            if sheets.iter().all(|sheet| sheet.name == source.name) {
+                continue;
+            }
+            let targets: Vec<String> = eligible
+                .iter()
+                .filter(|target| target.name != source.name)
+                .map(|target| target.name.clone())
+                .collect();
             result.rules.push(Rule {
                 id: numbered(id, position),
                 source: source.name.clone(),
-                targets: targets
-                    .iter()
-                    .filter(|target| target.name != source.name)
-                    .map(|target| target.name.clone())
-                    .collect(),
-                behavior: "filter",
+                behavior: if targets.is_empty() { "none" } else { "filter" },
+                targets,
                 field: String::new(),
             });
         }
-        Ok(None)
+        Ok(outcome)
     }
 
     fn highlight_action(
@@ -4161,19 +4995,11 @@ impl<'a> Compiler<'a> {
         let Some(targets) = Self::action_targets(page, &action.attrs, sheets)? else {
             return Ok(Some(HIGHLIGHT_ACTION));
         };
-        let captions = action.attrs.attr("command_field_captions");
-        let captions = captions.or(&EMPTY).text()?;
         let mut outcome = None;
         let mut position = 0;
         for source in sources {
             let detail = mark_detail(source);
-            let fields = self.lookups.fields(datasource_of(source));
-            let chosen: Vec<String> = captions
-                .split(',')
-                .map(strip)
-                .filter(|caption| !caption.is_empty())
-                .map(|caption| format!("field:{}", lookup_field(fields, caption)))
-                .collect();
+            let chosen = self.captioned_fields(action, source)?;
             if chosen.iter().any(|field| !detail.contains(field)) {
                 outcome = Some(HIGHLIGHT_ACTION);
                 continue;
@@ -4242,7 +5068,7 @@ impl<'a> Compiler<'a> {
             let bound = match kind {
                 "url" => self.url_action(page, attrs, source, &detail)?,
                 "parameter" => self.parameter_action(attrs, source, &detail)?,
-                "set" => self.set_action(attrs, &detail)?,
+                "set" => self.set_action(attrs, source, &detail)?,
                 _ => self.navigation_action(attrs)?,
             };
             let Some(bound) = bound else {
@@ -4418,8 +5244,19 @@ impl<'a> Compiler<'a> {
         }))
     }
 
-    fn set_action(&self, attrs: &Py, detail: &[String]) -> Result<Option<BoundAction>> {
-        let target = logical(&attrs.attr("param_target_group").or(&EMPTY).text()?);
+    fn set_action(
+        &self,
+        attrs: &Py,
+        source: &Visual,
+        detail: &[String],
+    ) -> Result<Option<BoundAction>> {
+        let group = attrs.attr("param_target_group").or(&EMPTY).text()?;
+        if let Some(found) = text::qualified_full(&group)
+            && self.datasource_for_reference(&Py::Str(found.source))? != datasource_of(source)
+        {
+            return Ok(None);
+        }
+        let target = logical(&group);
         let reference = format!("field:{}", attrs.attr("set_field").or(&EMPTY).text()?);
         let mode = attrs.attr("set_mode").or(&EMPTY).text()?;
         let clear = attrs.attr("param_selection_clear_set_option");
@@ -4559,7 +5396,7 @@ impl<'a> Compiler<'a> {
         declared: &[DrillPath],
         output: &mut Output,
     ) -> Result<()> {
-        let mut sheets: Vec<String> = Vec::new();
+        let mut sheets: Vec<(String, String)> = Vec::new();
         let mut page_visuals = Vec::new();
         let mut zones = Vec::new();
         for zone in &dashboard.zones {
@@ -4583,7 +5420,7 @@ impl<'a> Compiler<'a> {
             let base = format!("{}::{}", dashboard.name, reference);
             let id = zone.attrs.get("id").map(Py::text).transpose()?;
             let name = unique_name(&mut taken, base, id.as_deref());
-            sheets.push(name.clone());
+            sheets.push((name.clone(), reference.clone()));
             let filters: &[usize] = worksheet.map_or(&[], |worksheet| &worksheet.filters);
             let ws_datasource = self.worksheet_datasource(attrs)?;
             let Sheet {
@@ -4609,17 +5446,18 @@ impl<'a> Compiler<'a> {
             }
             let unavailable = self.unavailable(&bindings, query.as_ref());
             let query = query.filter(|_| unavailable.is_none());
+            let lost_forecast = query.as_ref().and_then(|query| query.lost_forecast);
             let drawing = chart.draw(&mut bindings);
             let mut roles = bindings.roles;
             let forecast = self.forecast(
                 worksheet
                     .and_then(|worksheet| worksheet.forecast.as_ref())
-                    .filter(|_| unavailable.is_none()),
+                    .filter(|_| unavailable.is_none() && lost_forecast.is_none()),
                 ws_datasource.as_deref(),
                 &mut roles,
             )?;
             let kind = match drawing.kind {
-                _ if forecast.is_some() => "line".to_owned(),
+                _ if forecast.is_some() || lost_forecast.is_some() => "line".to_owned(),
                 _ if is_bar => bar_kind(&roles).to_owned(),
                 Some(kind) => kind.to_owned(),
                 None => self.visual_kind(mark, attrs, &roles)?,
@@ -4640,12 +5478,36 @@ impl<'a> Compiler<'a> {
                 &bindings.projections,
                 ws_datasource.as_deref(),
                 attrs,
+                (&bindings.alongs, &bindings.listed),
             );
             role_formats.extend(self.code_formats(
                 &roles,
                 &bindings.projections,
                 ws_datasource.as_deref(),
             ));
+            let expand = |raw: &str| self.expand_text(raw);
+            let sheet = SheetView {
+                worksheet: worksheet.map_or(&EMPTY_MAP, |worksheet| &worksheet.attrs),
+                encodings: self.color_encodings(ws_datasource.as_deref()),
+                kind: &kind,
+                roles: &roles,
+                layers: drawing.spec.as_ref(),
+                pills: &bindings.pills,
+            };
+            let mut look = self
+                .styles
+                .worksheet(&dashboard.attrs, &zone.attrs, &sheet, &expand);
+            let drawn = reference_lines::Drawn {
+                attrs,
+                kind: &kind,
+                roles: &roles,
+                pills: &bindings.pills,
+                datasource: ws_datasource.as_deref(),
+                is_forecast: forecast.is_some(),
+            };
+            self.draw_reference_lines(&mut look, sheet.worksheet, &drawn);
+            let mut custom_spec = drawing.spec.clone();
+            styles::paint_layers(&mut custom_spec, &roles, &styles::layer_colors(&sheet));
             let visual = Visual {
                 image: None,
                 name,
@@ -4654,19 +5516,22 @@ impl<'a> Compiler<'a> {
                 page: dashboard.name.clone(),
                 title,
                 roles,
-                geometry,
+                geometry: geometry.framed(&look),
                 query,
                 map_style: drawing.map_style,
                 connect_by: drawing.connect_by,
                 is_horizontal: drawing.is_horizontal,
                 has_second_axis: drawing.has_second_axis,
-                custom_spec: drawing.spec,
+                custom_spec,
                 forecast,
                 liveness,
                 format,
                 role_formats,
                 role_labels,
                 unavailable,
+                lost_looks: look.lost,
+                style: look.style,
+                properties: look.properties,
             };
             page_visuals.push(self.presentation(&visual, &bindings.projections)?);
             aggregate_conditions.extend(self.aggregate_conditions(&visual));
@@ -4674,21 +5539,15 @@ impl<'a> Compiler<'a> {
         }
         let mut navigations = Vec::new();
         for (index, zone) in dashboard.zones.iter().enumerate() {
-            let content = parameter_text(
-                &zone.attrs.attr("text_content").or(&EMPTY).text()?,
-                |name| {
-                    let known = self.lookups.parameter_display.contains_key(name);
-                    let value = self.lookups.parameter_values.get(name).cloned();
-                    value.or_else(|| known.then(String::new))
-                },
-                |source, name| self.lookups.caption(source, name),
-            );
+            let content = self.expand_text(&zone.attrs.attr("text_content").or(&EMPTY).text()?);
             let zone_type = zone_kind(zone)?;
             let image = zone.attrs.attr("dashboard_image");
             let page = self.button_page(zone, &output.pages)?;
             let button = zone.attrs.attr("button");
             let (kind, suffix, image) = match zone_type.as_str() {
                 _ if page.is_some() => ("custom_visual", "button", None),
+                "empty" => ("shape", "shape", None),
+                "title" => ("text_box", "title", None),
                 "text" if !strip(&content).is_empty() => ("text_box", "text", None),
                 "bitmap" | "web" if image.is_map() => {
                     let mut reference = Map::new();
@@ -4700,6 +5559,24 @@ impl<'a> Compiler<'a> {
                     ("image", "image", Some(Value::Object(reference)))
                 }
                 _ => continue,
+            };
+            let expand = |raw: &str| self.expand_text(raw);
+            let look = match suffix {
+                "title" => self
+                    .styles
+                    .title_box(&dashboard.attrs, &zone.attrs, &expand),
+                "text" => self.styles.text_box(
+                    &dashboard.attrs,
+                    &zone.attrs,
+                    "dash_text",
+                    styles::items_at(&zone.attrs, "text_runs"),
+                    &expand,
+                ),
+                "shape" => match self.styles.shape(&dashboard.attrs, &zone.attrs) {
+                    Some(look) => look,
+                    None => continue,
+                },
+                _ => self.styles.container(&dashboard.attrs, &zone.attrs),
             };
             self.spend(1)?;
             let name = format!("{}::{suffix}_{index}", dashboard.name);
@@ -4721,6 +5598,7 @@ impl<'a> Compiler<'a> {
                     }));
                     button.attr("label").or(button.attr("sheet")).text()?
                 }
+                None if suffix == "title" => self.dashboard_title(dashboard, &content)?,
                 None => strip(&content).to_owned(),
             };
             let visual = Visual {
@@ -4731,7 +5609,7 @@ impl<'a> Compiler<'a> {
                 page: dashboard.name.clone(),
                 title,
                 roles: Vec::new(),
-                geometry: Self::geometry(&zone.attrs, normalized)?,
+                geometry: Self::geometry(&zone.attrs, normalized)?.framed(&look),
                 query: None,
                 map_style: None,
                 connect_by: None,
@@ -4744,6 +5622,9 @@ impl<'a> Compiler<'a> {
                 role_formats: BTreeMap::new(),
                 role_labels: BTreeMap::new(),
                 unavailable: None,
+                lost_looks: look.lost,
+                style: look.style,
+                properties: look.properties,
             };
             page_visuals.push(self.presentation(&visual, &Projections::new())?);
             output.visuals.push(visual);
@@ -4781,12 +5662,17 @@ impl<'a> Compiler<'a> {
                 }));
             }
         }
-        output.presentation_pages.push(json!({
+        let mut page_doc = json!({
             "page_id": dashboard.name,
             "name": dashboard.name,
             "display_name": dashboard.title,
             "visuals": page_visuals,
-        }));
+        });
+        let properties = styles::page_properties(&dashboard.attrs);
+        if !properties.is_empty() {
+            page_doc["properties"] = Value::Object(properties);
+        }
+        output.presentation_pages.push(page_doc);
         let drills = self.page_drills(
             &dashboard.name,
             output
@@ -4842,18 +5728,19 @@ impl<'a> Compiler<'a> {
         )?;
         let unavailable = self.unavailable(&bindings, query.as_ref());
         let query = query.filter(|_| unavailable.is_none());
+        let lost_forecast = query.as_ref().and_then(|query| query.lost_forecast);
         let drawing = chart.draw(&mut bindings);
         let mut roles = bindings.roles;
         let forecast = self.forecast(
             worksheet
                 .forecast
                 .as_ref()
-                .filter(|_| unavailable.is_none()),
+                .filter(|_| unavailable.is_none() && lost_forecast.is_none()),
             ws_datasource.as_deref(),
             &mut roles,
         )?;
         let kind = match drawing.kind {
-            _ if forecast.is_some() => "line".to_owned(),
+            _ if forecast.is_some() || lost_forecast.is_some() => "line".to_owned(),
             _ if is_bar => bar_kind(&roles).to_owned(),
             Some(kind) => kind.to_owned(),
             None => self.visual_kind(&worksheet.mark, attrs, &roles)?,
@@ -4867,6 +5754,7 @@ impl<'a> Compiler<'a> {
             floating: false,
             hidden: false,
             full: true,
+            padding: None,
         };
         let title = display_title(
             &worksheet.attrs.attr("title").or(&EMPTY).text()?,
@@ -4882,12 +5770,36 @@ impl<'a> Compiler<'a> {
             &bindings.projections,
             ws_datasource.as_deref(),
             attrs,
+            (&bindings.alongs, &bindings.listed),
         );
         role_formats.extend(self.code_formats(
             &roles,
             &bindings.projections,
             ws_datasource.as_deref(),
         ));
+        let expand = |raw: &str| self.expand_text(raw);
+        let sheet = SheetView {
+            worksheet: &worksheet.attrs,
+            encodings: self.color_encodings(ws_datasource.as_deref()),
+            kind: &kind,
+            roles: &roles,
+            layers: drawing.spec.as_ref(),
+            pills: &bindings.pills,
+        };
+        let mut look = self
+            .styles
+            .worksheet(&EMPTY_MAP, &EMPTY_MAP, &sheet, &expand);
+        let drawn = reference_lines::Drawn {
+            attrs,
+            kind: &kind,
+            roles: &roles,
+            pills: &bindings.pills,
+            datasource: ws_datasource.as_deref(),
+            is_forecast: forecast.is_some(),
+        };
+        self.draw_reference_lines(&mut look, sheet.worksheet, &drawn);
+        let mut custom_spec = drawing.spec.clone();
+        styles::paint_layers(&mut custom_spec, &roles, &styles::layer_colors(&sheet));
         let name = self
             .page_ids
             .get(&worksheet.name)
@@ -4906,13 +5818,16 @@ impl<'a> Compiler<'a> {
             connect_by: drawing.connect_by,
             is_horizontal: drawing.is_horizontal,
             has_second_axis: drawing.has_second_axis,
-            custom_spec: drawing.spec,
+            custom_spec,
             forecast,
             liveness,
             format,
             role_formats,
             role_labels,
             unavailable,
+            lost_looks: look.lost,
+            style: look.style,
+            properties: look.properties,
         };
         output.presentation_pages.push(json!({
             "page_id": name,
@@ -5067,8 +5982,9 @@ impl<'a> Compiler<'a> {
         Ok(Some(contract))
     }
 
-    fn navigators(&self) -> Result<Vec<Value>> {
+    fn navigators(&self) -> Result<(Vec<Value>, HashSet<String>)> {
         let mut navigators = Vec::new();
+        let mut lost = HashSet::new();
         let mut seen = HashSet::new();
         for dashboard in &self.pages {
             let normalized = self.normalized_layout(dashboard)?;
@@ -5077,24 +5993,55 @@ impl<'a> Compiler<'a> {
             else {
                 continue;
             };
-            for raw in raw_navigators {
+            for (index, raw) in raw_navigators.iter().enumerate() {
                 self.spend(1)?;
-                if !raw.is_map() {
+                let instance = raw.attr("instance_id").or(&EMPTY).text();
+                let mut instance = instance.unwrap_or_default();
+                let mut key = (instance.clone(), String::new());
+                if instance.is_empty() {
+                    instance = format!("{}::navigator_{index}", dashboard.name);
+                    let geometry = raw.attr("geometry");
+                    let zone = geometry.attr("id").or(&EMPTY).text().unwrap_or_default();
+                    key = (
+                        raw.attr("config").encode().to_string(),
+                        if zone.is_empty() {
+                            geometry.encode().to_string()
+                        } else {
+                            zone
+                        },
+                    );
+                }
+                if !seen.insert((dashboard.name.as_str(), key)) {
                     continue;
                 }
-                let instance = raw.attr("instance_id").or(&EMPTY).text()?;
-                if !raw.attr_or("config", &EMPTY_MAP).is_map() {
-                    continue;
-                }
-                if !seen.insert((dashboard.name.clone(), instance.clone())) {
-                    continue;
-                }
-                if let Some(contract) = self.navigator(dashboard, raw, normalized, instance)? {
+                if let Ok(Some(contract)) = self.navigator(dashboard, raw, normalized, instance) {
                     navigators.push(contract);
+                } else {
+                    lost.insert(dashboard.source.clone());
                 }
             }
         }
-        Ok(navigators)
+        Ok((navigators, lost))
+    }
+
+    fn loses_an_extension(dashboard: &Dashboard) -> Result<bool> {
+        let zone_id = |attrs: &Py| attrs.attr("id").or(&EMPTY).text().unwrap_or_default();
+        let known: HashSet<String> = match dashboard.attrs.attr("hierarchy_navigators") {
+            Py::List(items) => items
+                .iter()
+                .map(|item| zone_id(item.attr("geometry")))
+                .collect(),
+            _ => HashSet::new(),
+        };
+        for zone in &dashboard.zones {
+            if zone_kind(zone)? == "dashboard-object"
+                && !zone.attrs.attr("button").is_map()
+                && !known.contains(&zone_id(&zone.attrs))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn source_metadata(&self) -> Value {
@@ -5122,6 +6069,7 @@ impl<'a> Compiler<'a> {
         capabilities: &[Value],
         statuses: &[&'static str],
         declared: &[DrillPath],
+        navigators: Vec<Value>,
     ) -> Result<Value> {
         let request = self.request;
         let mut calculated_fields = Vec::new();
@@ -5140,7 +6088,7 @@ impl<'a> Compiler<'a> {
                 "levels": levels,
                 "datasource": datasource,
             })).collect::<Vec<_>>(),
-            "navigation_contracts": self.navigators()?,
+            "navigation_contracts": navigators,
             "semantic_ir": {
                 "schema_version": request.source.semantic_schema_version,
                 "source_schema_version": request.source.schema_version,
@@ -5215,6 +6163,8 @@ impl<'a> Compiler<'a> {
                     .as_str()
                     .is_some_and(|page| pages.contains(page))
         });
+        let (navigators, lost_navigators) = self.navigators()?;
+        output.lost_navigators = lost_navigators;
         let capabilities = self.capabilities(&output)?;
         let mut filters = Vec::new();
         for visual in &output.visuals {
@@ -5260,7 +6210,7 @@ impl<'a> Compiler<'a> {
             .filter(|capability| capability.kind == "calculated_field")
             .map(|capability| capability.status)
             .collect();
-        let metadata = self.metadata(&capability_values, &statuses, &declared)?;
+        let metadata = self.metadata(&capability_values, &statuses, &declared, navigators)?;
         let visuals = output
             .visuals
             .iter()
@@ -5403,15 +6353,26 @@ fn datasource_of(visual: &Visual) -> &str {
 
 fn is_aggregate_filter(filter: &SourceFilter) -> Result<bool> {
     let kind = filter.attrs.attr("filter_kind").or(&EMPTY).text()?;
+    let prefixes = text::pill_prefixes(&filter.name);
     let chooses_members = kind.is_empty()
-        && text::pill_prefixes(&filter.name)
-            .first()
-            .is_some_and(|prefix| {
+        && (prefixes
+            .get(1)
+            .is_some_and(|prefix| pill_operation(prefix).is_some())
+            || prefixes.first().is_some_and(|prefix| {
                 matches!(prefix.as_str(), "attr" | "usr")
                     || pill_operation(prefix).is_some()
                     || is_statistic(prefix)
-            });
+            }));
     Ok(chooses_members || kind == "aggregate")
+}
+
+fn chooses_a_date_part(filter: &SourceFilter) -> bool {
+    text::pill_prefixes(&filter.name)
+        .first()
+        .is_some_and(|prefix| {
+            DATE_LEVELS.contains(&prefix.as_str())
+                || matches!(prefix.as_str(), "dy" | "mn" | "qr" | "wk" | "yr")
+        })
 }
 
 fn instance(pill: &str) -> &str {
@@ -5584,6 +6545,47 @@ mod tests {
     }
 
     #[test]
+    fn forecasts_need_one_series_of_values_that_add_up() {
+        let forecast = |value: &str, encodings: Value| {
+            let mut input = request(
+                json!({"columns": ["[ds].[tmn:Order Date:qk]"], "rows": [value],
+                       "encodings": encodings, "datasources": ["ds"]}),
+                json!({"x": 10, "y": 20, "w": 300, "h": 200, "type-v2": "worksheet"}),
+                json!({}),
+            );
+            input["model"]["metrics"] = json!([
+                {"name": "Sales", "aggregation": "sum", "entity": "ds"},
+                {"name": "Ratio", "aggregation": "", "entity": "ds"},
+            ]);
+            input["worksheets"][0]["forecast"] =
+                tagged(json!({"enabled": true, "period": "month"}));
+            compile(&input).unwrap()
+        };
+        let split = || json!({"color": ["[ds].[none:Region:nk]"]});
+        for (value, encodings, reason) in [
+            ("[ds].[avg:Sales:qk]", json!({}), AVERAGED_FORECAST),
+            ("[ds].[ctd:Region:qk]", json!({}), AVERAGED_FORECAST),
+            ("[ds].[usr:Ratio:qk]", json!({}), AVERAGED_FORECAST),
+            ("[ds].[sum:Sales:qk]", split(), SPLIT_FORECAST),
+        ] {
+            let output = forecast(value, encodings);
+            let visual = &output["visuals"][0];
+            assert!(visual["forecast"].is_null(), "{value}");
+            assert!(visual["data_roles"].get("upper_bound").is_none());
+            assert!(sheet_notices(&output).contains(&json!(reason)), "{value}");
+        }
+        let output = forecast("[ds].[sum:Sales:qk]", split());
+        assert_eq!(output["visuals"][0]["kind"], "line");
+        assert_eq!(output["visuals"][0]["data_roles"]["color"], "field:Region");
+        for value in ["[ds].[sum:Sales:qk]", "[ds].[cnt:Sales:qk]"] {
+            assert_eq!(
+                forecast(value, json!({}))["visuals"][0]["forecast"]["horizon"],
+                12
+            );
+        }
+    }
+
+    #[test]
     fn compiles_dashboard_visual_controls_and_filters() {
         let output = compile(&request(
             json!({"rows": ["[ds].[none:Region:nk]"], "columns": ["[ds].[sum:Sales:qk]"], "datasources": ["ds"]}),
@@ -5708,6 +6710,7 @@ mod tests {
         assert_eq!(conditions.len(), 3);
         assert_eq!(conditions[1]["target_field"], "measure:ds.Sales");
         assert_eq!(conditions[1]["operator"], "greater_than_or_equals");
+        assert_eq!(conditions[2]["operator"], "less_than_or_equals");
         assert_eq!(conditions[1]["target_visual_ids"], json!(["Dash::Sheet"]));
         let other = |pill: &str| {
             let output = aggregate_filter(pill, "gte", json!([5]), json!({}));
@@ -5722,6 +6725,121 @@ mod tests {
         assert_eq!(other("avg:Sales:qk"), "aggregate:avg:ds.Sales");
         assert_eq!(other("ctd:Region:qk"), "aggregate:count_distinct:ds.Region");
         assert_eq!(other("usr:Ratio:qk"), "measure:ds.Ratio");
+    }
+
+    fn ranked(function: &str, field: &str) -> Value {
+        if function.is_empty() {
+            expression("field_ref", field, "")
+        } else {
+            aggregate_of(function, field)
+        }
+    }
+
+    fn top_filter(value: Value, direction: &str, sheet: Value, others: Value) -> Value {
+        let mut attrs = json!({
+            "rows": ["none:Region:nk"],
+            "columns": ["sum:Sales:qk"],
+            "datasources": ["ds"],
+        });
+        for (key, value) in sheet.as_object().unwrap() {
+            attrs[key] = value.clone();
+        }
+        let mut input = request(
+            attrs,
+            json!({"type-v2": "worksheet"}),
+            json!({"filter_kind": "top_n", "manual_reason": "pending"}),
+        );
+        input["filters"][0]["top_n"] =
+            json!({"expression": value, "direction": direction, "limit": "5"});
+        for (index, (name, attrs)) in others.as_object().unwrap().iter().enumerate() {
+            input["filters"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": name, "attributes": tagged(attrs.clone()), "top_n": null}));
+            input["worksheets"][0]["filters"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(index + 1));
+        }
+        input["model"]["metrics"] = json!([
+            {"name": "Sales", "aggregation": "sum", "entity": "ds"},
+            {"name": "Ratio", "aggregation": "", "entity": "ds"},
+        ]);
+        input["calculations"] = json!([
+            {"name": "[Ratio]", "attributes": tagged(json!({"formula": "SUM([Sales]) / 2"})),
+             "grouped": false, "classification": {"supported": true, "reason": ""}},
+        ]);
+        let fields = input["datasources"][0]["fields"].as_array_mut().unwrap();
+        for name in ["[Ratio]", "[City]"] {
+            fields.push(json!({"name": name, "attributes": tagged(json!({})), "unnamed": []}));
+        }
+        compile(&input).unwrap()
+    }
+
+    #[test]
+    fn top_filters_rank_the_filtered_field_on_its_own() {
+        let two = json!({"rows": ["none:Region:nk", "none:City:nk"]});
+        for (function, field, sheet, target) in [
+            ("sum", "Sales", json!({}), "aggregate:sum:ds.Sales"),
+            ("avg", "Sales", json!({}), "aggregate:avg:ds.Sales"),
+            ("sum", "Sales", two, "aggregate:sum:ds.Sales"),
+            ("", "Ratio", json!({}), "measure:ds.Ratio"),
+        ] {
+            let output = top_filter(ranked(function, field), "desc", sheet, json!({}));
+            assert_eq!(filter_notice(&output), "", "{target}");
+            let query = &output["visuals"][0]["query"];
+            assert_eq!(query["limit"], Value::Null);
+            let predicate = &query["filters"][0];
+            assert_eq!(predicate["op"], "lte");
+            assert_eq!(predicate["values"], json!([["integer", "5"]]));
+            assert_eq!(predicate["expression"]["name"], "rank_desc");
+            let key = &predicate["expression"]["children"][0];
+            assert_eq!(*key, expression("field_ref", "Region", ""));
+            assert_eq!(output["filters"], json!([]));
+            let condition = output["interaction_pages"][0]["filters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|condition| condition["scope"] == "visual")
+                .unwrap();
+            assert_eq!(condition["operator"], "top_n");
+            assert_eq!(condition["target_field"], "ds.Region");
+            assert_eq!(
+                condition["values"],
+                json!([["integer", "5"], ["string", target]])
+            );
+        }
+    }
+
+    #[test]
+    fn top_filters_that_cannot_be_exact_keep_a_notice() {
+        let sales = || ranked("sum", "Sales");
+        let city = json!({"operator": "in", "values": ["Lima"]});
+        let mut context = city.clone();
+        context["context"] = json!("true");
+        let other = |attrs: &Value| json!({"[ds].[none:City:nk]": attrs});
+        for (value, direction, sheet, others) in [
+            (sales(), "asc", json!({}), json!({})),
+            (ranked("max", "Sales"), "desc", json!({}), json!({})),
+            (ranked("avg", "Ratio"), "desc", json!({}), json!({})),
+            (ranked("", "Sales"), "desc", json!({}), json!({})),
+            (ranked("sum", "Missing"), "desc", json!({}), json!({})),
+            (
+                sales(),
+                "desc",
+                json!({"rows": ["none:City:nk"]}),
+                json!({}),
+            ),
+            (sales(), "desc", json!({}), other(&city)),
+        ] {
+            let output = top_filter(value.clone(), direction, sheet, others);
+            assert_eq!(filter_notice(&output), RANKED_FILTER, "{value} {direction}");
+            let query = &output["visuals"][0]["query"];
+            assert_eq!(query["limit"], Value::Null);
+            assert!(!query["filters"].to_string().contains("rank_desc"));
+        }
+        let kept = top_filter(sales(), "desc", json!({}), other(&context));
+        assert_eq!(filter_notice(&kept), "");
     }
 
     #[test]
@@ -5828,6 +6946,9 @@ mod tests {
         .unwrap();
         assert_eq!(action_notice(&elsewhere), FILTER_ACTION);
         assert!(applied(&elsewhere, "filter").is_empty());
+        let rule = &elsewhere["interaction_pages"][0]["cross_filters"][0];
+        assert_eq!(rule["behavior"], "none");
+        assert_eq!(rule["target_visual_ids"], json!([]));
         let output = compile(&action_request(
             json!({"command": "tsc:brush", "command_field_captions": "Area"}),
         ))
@@ -5849,6 +6970,222 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(action_notice(&unplaced), UNPLACED_ACTION);
+    }
+
+    #[test]
+    fn filter_actions_say_when_their_fields_or_clearing_are_lost() {
+        for (extra, reason, rules) in [
+            (json!({"command_special_fields": "all"}), "", 1),
+            (json!({"command_field_captions": "Area"}), "", 1),
+            (json!({"command_field_captions": "City"}), FIELDS_ACTION, 0),
+            (
+                json!({"command_field_captions": "Area,City"}),
+                FIELDS_ACTION,
+                0,
+            ),
+            (json!({"command_special_fields": "dates"}), FIELDS_ACTION, 0),
+            (json!({"auto_clear": true}), "", 1),
+            (json!({"auto_clear": false}), CLEARED_ACTION, 1),
+            (json!({"activation": "on-hover"}), CLICKED_ACTION, 1),
+        ] {
+            let mut action = extra.clone();
+            action["command"] = json!("tsc:tsl-filter");
+            let output = compile(&action_request(action)).unwrap();
+            assert_eq!(action_notice(&output), reason, "{extra}");
+            assert_eq!(applied(&output, "filter").len(), rules, "{extra}");
+        }
+        let brushed = compile(&action_request(
+            json!({"command": "tsc:brush", "activation": "on-hover"}),
+        ))
+        .unwrap();
+        assert_eq!(action_notice(&brushed), CLICKED_ACTION);
+        assert_eq!(applied(&brushed, "highlight").len(), 1);
+    }
+
+    #[test]
+    fn excluded_sheets_keep_their_commas_and_spaces() {
+        let targets = |sheet: &str, exclude: &str| {
+            let mut input =
+                action_request(json!({"command": "tsc:tsl-filter", "command_exclude": exclude}));
+            input["worksheets"][1]["name"] = json!(sheet);
+            input["dashboards"][0]["zones"][1]["name"] = json!(sheet);
+            applied(&compile(&input).unwrap(), "filter").len()
+        };
+        for sheet in ["Other", "Sales, by month", " Other "] {
+            assert_eq!(targets(sheet, sheet), 0, "{sheet}");
+            assert_eq!(targets(sheet, &format!("First,{sheet},Last")), 0);
+            assert_eq!(targets(sheet, "Sales,Else"), 1, "{sheet}");
+        }
+    }
+
+    #[test]
+    fn a_filter_action_on_a_page_with_one_sheet_has_no_rule() {
+        let rules = |exclude: &str, is_alone: bool| {
+            let mut input =
+                action_request(json!({"command": "tsc:tsl-filter", "command_exclude": exclude}));
+            if is_alone {
+                input["dashboards"][0]["zones"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
+            }
+            let rules = compile(&input).unwrap()["interaction_pages"][0]["cross_filters"].clone();
+            let rules = rules.as_array().unwrap().iter();
+            json!(
+                rules
+                    .map(|rule| json!([rule["behavior"], rule["target_visual_ids"]]))
+                    .collect::<Vec<_>>()
+            )
+        };
+        assert_eq!(rules("", false), json!([["filter", ["Dash::Other"]]]));
+        assert_eq!(rules("", true), json!([]));
+        assert_eq!(rules("Other", false), json!([["none", []]]));
+    }
+
+    #[test]
+    fn unsupported_filters_leave_only_explicit_targets_active() {
+        let mut input = action_request(json!({
+            "command": "tsc:tsl-filter", "command_field_captions": "City"
+        }));
+        let mut third = input["worksheets"][1].clone();
+        third["name"] = json!("Third");
+        input["worksheets"].as_array_mut().unwrap().push(third);
+        let mut zone = input["dashboards"][0]["zones"][1].clone();
+        zone["name"] = json!("Third");
+        input["dashboards"][0]["zones"]
+            .as_array_mut()
+            .unwrap()
+            .push(zone);
+        let mut valid = action_request(json!({
+            "command": "tsc:tsl-filter", "command_target": "Other"
+        }))["actions"][0]
+            .clone();
+        valid["name"] = json!("[Action2]");
+        input["actions"].as_array_mut().unwrap().push(valid);
+        let output = compile(&input).unwrap();
+        let combined = &output["interaction_pages"][0]["cross_filters"];
+        assert_eq!(combined.as_array().unwrap().len(), 2);
+        assert_eq!(combined[0]["source_visual_id"], "Dash::Sheet");
+        assert_eq!(combined[0]["behavior"], "none");
+        assert_eq!(combined[0]["target_visual_ids"], json!([]));
+        assert_eq!(combined[1]["source_visual_id"], "Dash::Sheet");
+        assert_eq!(combined[1]["behavior"], "filter");
+        assert_eq!(combined[1]["target_visual_ids"], json!(["Dash::Other"]));
+    }
+
+    #[test]
+    fn a_control_only_filters_the_sheets_that_have_its_filter() {
+        let mut input = action_request(json!({"command": "tsc:brush"}));
+        input["worksheets"][1]["filters"] = json!([]);
+        let targets = |input: &Value, control: Value| {
+            let mut input = input.clone();
+            input["dashboards"][0]["attributes"] = tagged(json!({"controls": [control]}));
+            let output = compile(&input).unwrap();
+            let edges: Vec<_> = output["interactions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["source"] == "Dash::control_0")
+                .map(|item| item["target"].clone())
+                .collect();
+            let condition = &output["interaction_pages"][0]["filters"][0];
+            assert_eq!(condition["target_visual_ids"], json!(edges));
+            json!(edges)
+        };
+        let every = json!(["Dash::Sheet", "Dash::Other"]);
+        let own = targets(&input, json!({"field": "Region"}));
+        assert_eq!(own, json!(["Dash::Sheet"]));
+        for control in [
+            json!({"parameter": "Zone"}),
+            json!({"field": "Sales"}),
+            json!({"field": "Region", "set_parameter": "Chosen"}),
+        ] {
+            assert_eq!(targets(&input, control.clone()), every, "{control}");
+        }
+        input["worksheets"][1]["filters"] = json!([0]);
+        assert_eq!(targets(&input, json!({"field": "Region"})), every);
+    }
+
+    #[test]
+    fn unread_navigators_and_extensions_keep_a_notice() {
+        let placed = |id: &str, key: &str, value: Value| {
+            let mut config = json!({
+                "type": "flat",
+                "parameters": {"fields": []},
+                "worksheet": {"name": "Sheet", "childId": "Region"},
+            });
+            config[key] = value;
+            json!({"instance_id": id, "config": config, "geometry": {"id": "9"}})
+        };
+        let compiled = |navigators: Value| {
+            let mut input = request(json!({"datasources": ["ds"]}), json!({}), json!({}));
+            input["dashboards"][0]["attributes"] =
+                tagged(json!({"hierarchy_navigators": navigators}));
+            let zone = tagged(json!({"type-v2": "dashboard-object", "id": "9"}));
+            input["dashboards"][0]["zones"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": "9", "attributes": zone}));
+            let output = compile(&input).unwrap();
+            let ids: Vec<_> = output["metadata"]["navigation_contracts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["navigation_id"].clone())
+                .collect();
+            let notices: Vec<_> = output["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["kind"] == "dashboard" && item["status"] == "unsupported")
+                .map(|item| item["reason"].clone())
+                .collect();
+            (json!(ids), json!(notices))
+        };
+        assert_eq!(
+            compiled(json!([placed("A", "separator", json!("/"))])),
+            (json!(["A"]), json!([]))
+        );
+        for (key, value) in [("separator", json!(["|"])), ("type", json!("other"))] {
+            assert_eq!(
+                compiled(json!([placed("A", key, value)])),
+                (json!([]), json!([LOST_NAVIGATOR]))
+            );
+        }
+        assert_eq!(
+            compiled(json!([
+                placed("", "type", json!("flat")),
+                placed("", "type", json!("recursive")),
+                placed("", "type", json!("flat")),
+            ])),
+            (json!(["Dash::navigator_0", "Dash::navigator_1"]), json!([]))
+        );
+        assert_eq!(compiled(json!([])), (json!([]), json!([LOST_EXTENSION])));
+        let flat = placed("", "type", json!("flat"));
+        let mut other = flat.clone();
+        other["geometry"]["id"] = json!("10");
+        let mut phone = flat.clone();
+        phone["geometry"]["x"] = json!("20");
+        assert_eq!(
+            compiled(json!([flat, other, phone])),
+            (json!(["Dash::navigator_0", "Dash::navigator_1"]), json!([]))
+        );
+    }
+
+    #[test]
+    fn declared_hierarchies_drill_the_levels_on_one_axis() {
+        let drills = |levels: Value| {
+            let mut input = sheet_with(
+                json!(["sum:Sales:qk"]),
+                json!({"rows": ["none:Region:nk", "none:Customer:nk"]}),
+            );
+            input["datasources"][0]["attributes"] =
+                tagged(json!({"drill_paths": [{"name": "Buyers", "levels": levels}]}));
+            compile(&input).unwrap()["interaction_pages"][0]["drills"].clone()
+        };
+        let found = drills(json!(["Region", "Day", "Customer"]));
+        assert_eq!(found[0]["hierarchy_levels"], json!(["Region", "Customer"]));
+        assert_eq!(drills(json!(["Customer", "Region"])), json!([]));
     }
 
     #[test]
@@ -5938,28 +7275,41 @@ mod tests {
             ("[ds].[none:Region:nk]", json!({"aggregation": "count"})),
             ("[ds].[none:Region:nk]", json!({"activation": "on-hover"})),
         ] {
+            let reason = if extra.get("activation").is_some() {
+                HOVER_ACTION
+            } else {
+                PARAMETER_ACTION
+            };
             let (notice, actions) = changed(pill, extra);
-            assert_ne!(notice, "", "{pill}");
+            assert_eq!(notice, reason, "{pill}");
             assert!(actions.is_empty());
         }
-        let selected = |clear: &str| {
-            let output = compile(&action_request(json!({
+        let selected = |group: &str, clear: &str| {
+            let mut input = action_request(json!({
                 "action_kind": "set",
-                "param_target_group": "[ds].[Chosen]",
+                "param_target_group": group,
                 "param_selection_clear_set_option": clear,
                 "set_field": "Region",
                 "set_mode": "assign",
-            })))
-            .unwrap();
+            }));
+            with_other_source(&mut input);
+            let output = compile(&input).unwrap();
             (action_notice(&output), applied(&output, "set_members"))
         };
-        let (notice, actions) = selected("exclude-all");
+        let (notice, actions) = selected("[ds].[Chosen]", "exclude-all");
         assert_eq!(notice, "");
         assert_eq!(actions[0]["data_role"], "parameter:Chosen");
         assert_eq!(actions[0]["values"][2][1], "field:Region");
-        let (notice, actions) = selected("include-all");
-        assert_eq!(notice, SET_ACTION);
-        assert!(actions.is_empty());
+        assert_eq!(actions[0]["values"][3][1], "assign");
+        assert_eq!(actions[0]["values"][4][1], "exclude-all");
+        for (group, clear) in [
+            ("[ds].[Chosen]", "include-all"),
+            ("[other].[Chosen]", "exclude-all"),
+        ] {
+            let (notice, actions) = selected(group, clear);
+            assert_eq!(notice, SET_ACTION, "{group} {clear}");
+            assert!(actions.is_empty());
+        }
     }
 
     #[test]
@@ -6061,7 +7411,7 @@ mod tests {
             let roles = output["visuals"][0]["data_roles"].clone();
             (filter_notice(&output), roles, output)
         };
-        let (notice, _, output) = shown(json!(["[ds].[max:Sales:qk]"]), "in");
+        let (notice, _, output) = shown(json!(["[ds].[max:Sales:qk]"]), "eq");
         assert_eq!(notice, "");
         assert_eq!(
             output["visuals"][0]["query"]["select"][1]["aggregation"],
@@ -6084,13 +7434,16 @@ mod tests {
             "avg"
         );
         for (members, operator) in [
-            (json!(["[ds].[sum:Sales:qk]"]), "not_in"),
-            (json!(["[ds].[std:Sales:qk]"]), "in"),
-            (json!(["[ds].[pcto:sum:Sales:qk]"]), "in"),
-            (json!(["[ds].[sum:Missing:qk]"]), "in"),
+            (json!(["[ds].[sum:Sales:qk]"]), "ne"),
+            (json!(["[ds].[std:Sales:qk]"]), "eq"),
+            (json!(["[ds].[pcto:sum:Sales:qk]"]), "eq"),
+            (json!(["[ds].[sum:Missing:qk]"]), "eq"),
         ] {
             let (notice, roles, _) = shown(members, operator);
-            assert_ne!(notice, "");
+            assert_eq!(
+                notice,
+                "filters on the list of measures that cannot be read exactly are not applied"
+            );
             assert_eq!(roles, json!({"y_axis": "field:Region"}));
         }
     }
@@ -6100,11 +7453,33 @@ mod tests {
         for (pill, name, prefixes) in [
             ("[ds].[avg:F: Rate (%):qk:1]", "F: Rate (%)", 1),
             ("pcto:sum:F: Rate:qk", "F: Rate", 2),
+            ("pcto:cum:sum:Sales:Region:qk:2", "Sales:Region", 3),
+            ("[ds].[fVal:sum:Sales:qk]", "Sales", 2),
+            ("none:Sales:Region:nk", "Sales:Region", 1),
+            ("usr:Goal:Attainment:qk", "Goal:Attainment", 1),
             ("[ds].[sum:Sales:qk:2]", "Sales", 1),
         ] {
             assert_eq!(logical(pill), name);
             assert_eq!(text::pill_prefixes(pill).len(), prefixes);
         }
+        let mut input = sheet_with(
+            json!(["[ds].[usr:Goal:Attainment:qk:2]"]),
+            json!({"rows": ["none:Sales:Region:nk"]}),
+        );
+        let fields = input["datasources"][0]["fields"].as_array_mut().unwrap();
+        fields.extend(
+            ["[Sales:Region]", "[Goal:Attainment]", "[Attainment]"]
+                .map(|name| json!({"name": name, "attributes": tagged(json!({})), "unnamed": []})),
+        );
+        input["model"]["metrics"] = json!([
+            {"name": "Goal:Attainment", "aggregation": "", "entity": "ds"},
+            {"name": "Attainment", "aggregation": "", "entity": "ds"},
+        ]);
+        let output = compile(&input).unwrap();
+        let query = &output["visuals"][0]["query"];
+        assert_eq!(query["group_by"][0]["name"], "Sales:Region");
+        assert_eq!(query["select"][0]["expression"]["kind"], "measure_ref");
+        assert_eq!(query["select"][0]["expression"]["name"], "Goal:Attainment");
     }
 
     #[test]
@@ -6174,6 +7549,82 @@ mod tests {
         assert_eq!(sorted(&attrs), expected);
     }
 
+    #[test]
+    fn sorts_read_calculations_medians_years_and_fixed_values() {
+        let sorted = |rows: Value, sort: Value| {
+            let input = sheet_with(
+                json!(["sum:Sales:qk"]),
+                json!({"rows": rows, "sorts": [sort]}),
+            );
+            let output = compile(&input).unwrap();
+            let keys = output["visuals"][0]["query"]["sort_by"].clone();
+            (keys, sheet_notices(&output))
+        };
+        let by = |using: &str| {
+            json!({"kind": "computed", "direction": "DESC", "column": "[ds].[none:Region:nk]",
+                   "using": format!("[ds].[{using}]")})
+        };
+        let one = || json!(["none:Region:nk"]);
+        let (keys, notices) = sorted(one(), by("usr:Without Region:qk"));
+        assert_eq!(
+            keys[0]["expression"],
+            expression("measure_ref", "Without Region", "")
+        );
+        assert!(notices.is_empty());
+        let (keys, notices) = sorted(one(), by("med:Sales:qk"));
+        assert_eq!(keys[0]["expression"], aggregate_of("median", "Sales"));
+        assert!(notices.is_empty());
+        let (keys, notices) = sorted(one(), by("avg:By Region:qk"));
+        assert_eq!(
+            keys[0]["expression"],
+            expression("measure_ref", "By Region", "")
+        );
+        assert!(notices.is_empty());
+        for (rows, sort) in [
+            (one(), by("avg:By Customer:qk")),
+            (one(), by("cnt:By Region:qk")),
+            (one(), by("avg:Spread:qk")),
+            (one(), by("std:Sales:qk")),
+            (
+                json!(["yr:Order Date:ok"]),
+                json!({"kind": "computed", "direction": "DESC", "column": "[ds].[yr:Order Date:ok]",
+                       "using": "[ds].[sum:Sales:qk]"}),
+            ),
+        ] {
+            let (keys, notices) = sorted(rows, sort.clone());
+            assert_eq!(keys.as_array().unwrap().len(), 1, "{sort}");
+            assert_eq!(keys[0]["direction"], "asc", "{sort}");
+            assert_eq!(notices, [LOST_SORT], "{sort}");
+        }
+        let shelf = json!({"kind": "shelf", "direction": "DESC", "column": "[ds].[none:Region:nk]",
+                           "using": "[ds].[sum:Sales:qk]"});
+        let (keys, _) = sorted(json!(["yr:Order Date:ok", "none:Region:nk"]), shelf);
+        let names: Vec<_> = keys
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key["expression"]["name"].clone())
+            .collect();
+        assert_eq!(names, ["year", "Sales", "Region"]);
+    }
+
+    #[test]
+    fn hand_orders_keep_the_values_they_can_read() {
+        let input = sheet_with(
+            json!(["sum:Sales:qk"]),
+            json!({"sorts": [{"kind": "manual", "direction": "ASC", "column": "[ds].[none:Region:nk]",
+                              "values": ["\"a\\\\b\"", "#2024-01-01#", "\"c\""]}]}),
+        );
+        let output = compile(&input).unwrap();
+        let rank = &output["visuals"][0]["query"]["sort_by"][0]["expression"]["children"][0];
+        let shown = |rank: &Value| rank["children"][0]["children"][1]["value"].clone();
+        assert_eq!(shown(rank), json!(["string", "a\\b"]));
+        let rest = &rank["children"][2];
+        assert_eq!(shown(rest), json!(["string", "c"]));
+        assert_eq!(rest["children"][2]["value"], json!(["integer", "2"]));
+        assert_eq!(sheet_notices(&output), [LOST_SORT]);
+    }
+
     fn sheet_with(columns: Value, sheet: Value) -> Value {
         let mut attrs = json!({
             "rows": ["[ds].[none:Region:nk]"],
@@ -6216,7 +7667,7 @@ mod tests {
         input
     }
 
-    fn sheet_notices(output: &Value) -> Vec<Value> {
+    pub(super) fn sheet_notices(output: &Value) -> Vec<Value> {
         output["capabilities"]
             .as_array()
             .unwrap()
@@ -6224,6 +7675,220 @@ mod tests {
             .filter(|item| item["kind"] == "worksheet" && item["status"] == "unsupported")
             .map(|item| item["reason"].clone())
             .collect()
+    }
+
+    #[test]
+    fn a_name_that_ends_like_an_aggregation_is_not_a_value() {
+        assert!(text::is_quantitative("[ds].[none:Sales:qk]"));
+        assert!(text::is_quantitative("sum:Sales:nk"));
+        assert!(text::is_quantitative("sum:Sales"));
+        assert!(!text::is_quantitative("[ds].[none:Admin:nk]"));
+        assert!(!text::is_quantitative("[ds].[none:Sum: total:nk]"));
+        let mut input = sheet_with(
+            json!(["[ds].[:Measure Names]"]),
+            json!({"rows": ["[ds].[none:Admin:nk]"],
+                   "encodings": {"text": ["[ds].[Multiple Values]"]},
+                   "measure_values": ["[ds].[sum:Sales:qk]"]}),
+        );
+        let output = compile(&input).unwrap();
+        assert_eq!(output["visuals"][0]["data_roles"]["label"], "measure:Sales");
+        input["worksheets"][0]["mark"] = json!("automatic");
+        input["worksheets"][0]["attributes"] =
+            tagged(json!({"encodings": {"text": ["none:Admin:nk"]}, "datasources": ["ds"]}));
+        let output = compile(&input).unwrap();
+        assert_ne!(output["visuals"][0]["kind"], "kpi");
+    }
+
+    fn along_sheet(formula: &str, columns: Value, sheet: Value) -> Value {
+        let mut attrs = json!({
+            "panes": {"along": [{"pill": "cum:sum:Sales:qk:3", "measure": "Running"}]},
+        });
+        for (key, value) in sheet.as_object().unwrap() {
+            attrs[key] = value.clone();
+        }
+        let mut input = sheet_with(columns, attrs);
+        input["model"]["metrics"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "Running", "aggregation": "", "entity": "ds"}));
+        input["datasources"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "[Running]", "attributes": tagged(json!({})), "unnamed": []}));
+        input["calculations"].as_array_mut().unwrap().push(json!({
+            "name": "[Running]",
+            "attributes": tagged(json!({"formula": formula})),
+            "grouped": false,
+            "classification": {"supported": true, "reason": ""},
+        }));
+        input
+    }
+
+    const RUNNING: &str = "{ALONG [Region] : RUNNING_SUM(SUM([Sales]))}";
+
+    #[test]
+    fn a_table_calculation_shows_its_own_measure() {
+        let input = along_sheet(RUNNING, json!(["[ds].[cum:sum:Sales:qk:3]"]), json!({}));
+        let output = compile(&input).unwrap();
+        assert!(sheet_notices(&output).is_empty());
+        let select = output["visuals"][0]["query"]["select"].as_array().unwrap();
+        assert_eq!(select.len(), 2);
+        assert_eq!(
+            select[0]["expression"],
+            expression("measure_ref", "Running", "")
+        );
+        let listed = json!({
+            "encodings": {"text": ["[ds].[Multiple Values]"]},
+            "measure_values": ["[ds].[sum:Sales:qk]", "[ds].[cum:sum:Sales:qk:3]"],
+        });
+        let input = along_sheet(RUNNING, json!(["[ds].[:Measure Names]"]), listed);
+        let output = compile(&input).unwrap();
+        assert!(sheet_notices(&output).is_empty());
+        assert_eq!(
+            output["visuals"][0]["data_roles"],
+            json!({
+                "y_axis": "field:Region",
+                "label": "measure:Sales",
+                "label_2": "measure:Running",
+            })
+        );
+    }
+
+    #[test]
+    fn a_refused_table_calculation_leaves_the_other_measure_visible() {
+        let refused = json!({
+            "panes": {"along": [{"pill": "cum:sum:Sales:qk:3", "reason": "dates"}]},
+        });
+        let columns = json!(["[ds].[cum:sum:Sales:qk:3]", "[ds].[sum:Sales:qk]"]);
+        let output = compile(&along_sheet(RUNNING, columns, refused)).unwrap();
+        assert_eq!(
+            sheet_notices(&output),
+            [
+                "measures with a table calculation over dates without data that Tableau fills in are not shown"
+            ]
+        );
+        let visual = &output["visuals"][0];
+        assert_eq!(visual["data_roles"]["x_axis"], "measure:Sales");
+        assert_eq!(visual["query"]["select"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_table_calculation_that_cannot_be_exact_says_why() {
+        for (code, reason) in [
+            ("dates", TABLE_DATES),
+            ("direction", TABLE_DIRECTION),
+            ("function", TABLE_FUNCTION),
+            ("names", TABLE_NAMES),
+            ("nested", TABLE_NESTED),
+            ("recursive", TABLE_RECURSIVE),
+            ("sorted", TABLE_SORTED),
+        ] {
+            let refused = json!({
+                "panes": {"along": [{"pill": "cum:sum:Sales:qk:3", "reason": code}]},
+            });
+            let columns = json!(["[ds].[cum:sum:Sales:qk:3]"]);
+            let output = compile(&along_sheet(RUNNING, columns, refused)).unwrap();
+            assert_eq!(sheet_notices(&output), [reason]);
+            assert_eq!(output["visuals"][0]["query"], Value::Null, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_table_calculation_filter_reads_the_calculated_value() {
+        let filtered = |formula: &str, attrs: Value| {
+            let columns = json!(["[ds].[sum:Sales:qk]"]);
+            let mut input = along_sheet(formula, columns, json!({}));
+            input["worksheets"][0]["filters"] = json!([0]);
+            input["filters"][0]["name"] = json!("[ds].[cum:sum:Sales:qk:3]");
+            input["filters"][0]["attributes"] = tagged(attrs);
+            compile(&input).unwrap()
+        };
+        let running = expression("measure_ref", "Running", "");
+        let output = filtered(
+            RUNNING,
+            json!({"filter_kind": "aggregate", "operator": "lte", "values": [900]}),
+        );
+        assert_eq!(filter_notice(&output), "");
+        assert_eq!(
+            output["visuals"][0]["query"]["filters"],
+            json!([
+                {"op": "is_not_null", "expression": running, "values": []},
+                {"op": "lte", "expression": running, "values": [["integer", "900"]]},
+            ])
+        );
+        let member = filtered(RUNNING, json!({"operator": "eq", "values": [1]}));
+        assert_eq!(filter_notice(&member), "");
+        let condition = member["interaction_pages"][0]["filters"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(condition["operator"], "equals");
+        assert_eq!(condition["target_field"], "measure:ds.Running");
+        let several = filtered(RUNNING, json!({"operator": "in", "values": [1, 2]}));
+        assert_eq!(filter_notice(&several), "");
+        assert_eq!(
+            several["visuals"][0]["query"]["filters"],
+            json!([
+                {"op": "is_not_null", "expression": running, "values": []},
+                {"op": "in", "expression": running, "values": [["integer", "1"], ["integer", "2"]]},
+            ])
+        );
+        for (operator, value) in [("ne", json!(3)), ("eq", json!(true)), ("eq", json!("Top"))] {
+            let chosen = filtered(RUNNING, json!({"operator": operator, "values": [value]}));
+            assert_eq!(filter_notice(&chosen), "", "{operator}");
+            let filters = chosen["visuals"][0]["query"]["filters"].as_array().unwrap();
+            assert_eq!(filters.len(), if operator == "ne" { 1 } else { 2 });
+            assert_eq!(filters.last().unwrap()["op"], operator);
+        }
+        let empty = filtered(RUNNING, json!({"operator": "in", "values": [1, null]}));
+        assert_eq!(filter_notice(&empty), AGGREGATED_FILTER);
+    }
+
+    #[test]
+    fn a_share_keeps_its_total_under_a_table_calculation_filter() {
+        let shown = |formula: &str, pill: &str, filter: &str| {
+            let panes = json!({"panes": {
+                "along": [{"pill": "cum:sum:Sales:qk:3", "measure": "Running"}],
+                "totals": [{"pill": "pcto:sum:Sales:qk:4", "measure": "Running"}],
+            }});
+            let mut input = along_sheet(formula, json!([pill]), panes);
+            input["worksheets"][0]["filters"] = json!([0]);
+            input["filters"][0]["name"] = json!(format!("[ds].[{filter}]"));
+            input["filters"][0]["attributes"] =
+                tagged(json!({"filter_kind": "aggregate", "operator": "gte", "values": [5]}));
+            compile(&input).unwrap()
+        };
+        let share = "{ALONG [Region] : SUM([Sales]) / TOTAL(SUM([Sales]))}";
+        let along = shown(share, "cum:sum:Sales:qk:3", "cum:sum:Sales:qk:3");
+        assert_eq!(filter_notice(&along), "");
+        let fixed = "SUM([Sales]) / {EXCLUDE [Region] : SUM([Sales])}";
+        let total = shown(fixed, "pcto:sum:Sales:qk:4", "cum:sum:Sales:qk:3");
+        assert!(sheet_notices(&total).is_empty());
+        assert_eq!(filter_notice(&total), "");
+        let early = shown(fixed, "pcto:sum:Sales:qk:4", "sum:Sales:qk");
+        assert_eq!(filter_notice(&early), AGGREGATED_FILTER);
+    }
+
+    #[test]
+    fn a_value_filter_runs_before_a_table_calculation() {
+        let filtered = |formula: &str| {
+            let columns = json!(["[ds].[cum:sum:Sales:qk:3]"]);
+            let mut input = along_sheet(formula, columns, json!({}));
+            input["worksheets"][0]["filters"] = json!([0]);
+            input["filters"][0]["name"] = json!("[ds].[sum:Sales:qk]");
+            input["filters"][0]["attributes"] =
+                tagged(json!({"filter_kind": "aggregate", "operator": "gte", "values": [5]}));
+            compile(&input).unwrap()
+        };
+        let output = filtered(RUNNING);
+        assert_eq!(filter_notice(&output), "");
+        assert_eq!(
+            output["visuals"][0]["query"]["filters"][1]["expression"],
+            expression("measure_ref", "Sales", "")
+        );
+        let share = "{ALONG [Region] : SUM([Sales]) / TOTAL(SUM([Sales]))}";
+        assert_eq!(filter_notice(&filtered(share)), AGGREGATED_FILTER);
     }
 
     #[test]
@@ -6259,6 +7924,22 @@ mod tests {
             })
         );
         let twice = json!(["[ds].[sum:Sales:qk]", "[ds].[min:Sales:qk]"]);
+        for (placed, expected) in [
+            (json!(["min:Sales:qk"]), Value::Null),
+            (json!(["sum:Sales:qk"]), json!("min")),
+            (json!(["sum:Sales:qk", "min:Sales:qk"]), Value::Null),
+        ] {
+            let input = sheet_with(
+                json!(["[ds].[:Measure Names]"]),
+                json!({
+                    "encodings":{"text":["[ds].[Multiple Values]"]}, "measure_values":twice, "unread_pills":placed
+                }),
+            );
+            let output = compile(&input).unwrap();
+            let select = output["visuals"][0]["query"]["select"].as_array().unwrap();
+            assert_eq!(select.len(), 2);
+            assert_eq!(select[1]["aggregation"], expected, "{placed}");
+        }
         let (roles, notices) = shown(json!({"unread_pills": ["min:Sales:qk"]}), twice.clone());
         assert!(notices.is_empty());
         assert_eq!(
@@ -6392,6 +8073,25 @@ mod tests {
                 .iter()
                 .any(|item| item["kind"] == "dashboard" && item["reason"] == reason);
             assert!(has_notice, "{reason}");
+        }
+    }
+
+    #[test]
+    fn constant_headers_and_marks_need_only_one_row() {
+        let mut input = sheet_with(
+            json!([]),
+            json!({"rows":["none:Sales:ok"],"encodings":{"text":["none:Discount:qk"]}}),
+        );
+        input["calculations"] = json!([]);
+        for (name, formula) in [("[Sales]", "34331.336"), ("[Discount]", "-8156.7777")] {
+            input["calculations"].as_array_mut().unwrap().push(json!({"name":name,"attributes":tagged(json!({"formula":formula})),"grouped":false,"classification":{"supported":true,"reason":""}}));
+        }
+        let output = compile(&input).unwrap();
+        let query = &output["visuals"][0]["query"];
+        assert_eq!(query["group_by"], json!([]));
+        assert_eq!(query["select"].as_array().unwrap().len(), 2);
+        for item in query["select"].as_array().unwrap() {
+            assert_eq!(item["aggregation"], "min");
         }
     }
 
@@ -6644,6 +8344,264 @@ mod tests {
     }
 
     #[test]
+    fn a_calculation_is_read_from_the_source_that_owns_it() {
+        for (owner, notices) in [("other", json!([])), ("ds", json!([PILL_LOD]))] {
+            let mut input = sheet_with(json!(["[ds].[sum:By Region:qk]"]), json!({}));
+            let mut same_name = input["calculations"][0].clone();
+            same_name["name"] = json!("[By Region]");
+            same_name["attributes"] =
+                tagged(json!({"formula": "{FIXED [Customer]: SUM([Sales])}", "owner": owner}));
+            input["calculations"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, same_name);
+            assert_eq!(json!(sheet_notices(&compile(&input).unwrap())), notices);
+        }
+    }
+
+    #[test]
+    fn a_plain_field_ignores_a_calculation_of_another_source() {
+        let shown = |owner: &str| {
+            let mut input = sheet_with(json!(["sum:Sales:qk"]), json!({"rows": ["none:Day:nk"]}));
+            input["calculations"][0] = json!({
+                "name": "[Day]",
+                "attributes": tagged(json!({"formula": "SCRIPT_STR('x')", "owner": owner})),
+                "grouped": false,
+                "classification": {"supported": false, "reason": "unread"},
+            });
+            sheet_notices(&compile(&input).unwrap())
+        };
+        assert!(shown("other").is_empty());
+        assert_eq!(shown("ds"), [UNREAD_CALCULATION]);
+    }
+
+    #[test]
+    fn a_qualified_metric_belongs_to_its_own_source() {
+        for (entity, expected) in [("other", "measure:Sales"), ("ds", "measure:ds.Sales")] {
+            let mut input = sheet_with(json!(["sum:Sales:qk"]), json!({}));
+            input["model"]["metrics"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": "ds.Sales", "aggregation": "sum", "entity": entity}));
+            let output = compile(&input).unwrap();
+            assert_eq!(output["visuals"][0]["data_roles"]["x_axis"], expected);
+        }
+    }
+
+    #[test]
+    fn a_formula_only_calls_the_functions_outside_its_texts_and_names() {
+        for (formula, expected) in [
+            (
+                "SUM([Sales]) + IF 'a TOTAL(x' = \"RANK(\" THEN 1 END",
+                vec!["SUM"],
+            ),
+            (
+                "SUM ([LAST(1)]]]) // INDEX()\n+ avg([Cost])",
+                vec!["SUM", "AVG"],
+            ),
+            ("TOTAL /* of ( all */ (SUM([Sales]))", vec!["TOTAL", "SUM"]),
+            ("'it\\'s SIZE(' + LEFT([Region], 1) + 'FIRST(", vec!["LEFT"]),
+            ("A AND (B) + 'x' (1)", vec!["AND"]),
+        ] {
+            assert_eq!(text::called_functions(formula), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_value_reads_names_with_escaped_brackets() {
+        assert_eq!(
+            text::lod_keys("{FIXED [A]]:B], [Region] : SUM([X])}"),
+            Some(("fixed".into(), vec!["A]]:B".into(), "Region".into()]))
+        );
+        assert_eq!(
+            text::lod_keys("{SUM([Sales])}"),
+            Some(("fixed".into(), vec![]))
+        );
+        assert_eq!(text::lod_keys("{FIXED [A : SUM([X])}"), None);
+    }
+
+    #[test]
+    fn names_end_at_their_own_bracket_in_one_pass() {
+        for (formula, expected) in [
+            ("[a]]b] + [c]", vec!["a]]b", "c"]),
+            ("[a]] b", vec!["a"]),
+            ("[a[b]]c]", vec!["a[b]]c"]),
+            ("[]]] + [] + [d [e]", vec!["]]", "e"]),
+            ("[f", vec![]),
+        ] {
+            assert_eq!(text::bracketed(formula), expected, "{formula}");
+        }
+        for tail in ["", "]"] {
+            let open = "[a".repeat(400_000) + tail;
+            assert_eq!(text::bracketed(&open).len(), tail.len());
+            assert!(text::qualified_matches(&open).is_empty());
+            assert!(text::called_functions(&open).is_empty());
+        }
+    }
+
+    #[test]
+    fn many_roles_get_the_next_free_name() {
+        let mut roles = Roles::new();
+        for index in 0..4_000 {
+            add_role(&mut roles, "detail", format!("field:{index}"));
+        }
+        assert_eq!(roles[0].0, "detail");
+        assert_eq!(roles[3_999].0, "detail_4000");
+    }
+
+    #[test]
+    fn a_long_chain_of_calculations_spends_the_work_budget() {
+        let mut input = sheet_with(json!([]), json!({}));
+        input["calculations"] = (0..50_000)
+            .map(|index| {
+                let formula = if index == 49_999 {
+                    "TOTAL(SUM([Sales]))".to_owned()
+                } else {
+                    format!("[C{}]", index + 1)
+                };
+                json!({"name": format!("[C{index}]"),
+                       "attributes": tagged(json!({"formula": formula})), "grouped": false,
+                       "classification": {"supported": true, "reason": ""}})
+            })
+            .collect();
+        let request = Request::parse(&input).unwrap();
+        let compiler = Compiler::new(&request).unwrap();
+        assert!(compiler.needs_the_whole_view("C0", "ds").unwrap());
+        assert!(compiler.work.get() > 100_000);
+        assert!(!compiler.needs_the_whole_view("Sales", "ds").unwrap());
+        compiler.work.set(MAX_WORK);
+        assert!(compiler.needs_the_whole_view("C0", "ds").is_err());
+    }
+
+    #[test]
+    fn a_dotted_calculation_is_found_in_its_own_source() {
+        let mut input = sheet_with(json!([]), json!({}));
+        input["calculations"] = json!([{
+            "name": "[A.B]",
+            "attributes": tagged(json!({"formula": "1", "owner": "other"})),
+            "grouped": false,
+            "classification": {"supported": true, "reason": ""},
+        }]);
+        let request = Request::parse(&input).unwrap();
+        let compiler = Compiler::new(&request).unwrap();
+        for (name, source, expected) in [
+            ("A.B", "other", true),
+            ("A.B", "ds", false),
+            ("other.A.B", "ds", true),
+            ("x.A.B", "ds", false),
+            ("B", "other", false),
+        ] {
+            let found = compiler.is_calculated(name, source).unwrap();
+            assert_eq!(found, expected, "{name} in {source}");
+        }
+    }
+
+    fn with_other_source(input: &mut Value) {
+        input["datasources"].as_array_mut().unwrap().push(json!({
+            "name": "other",
+            "attributes": tagged(json!({})),
+            "fields": [{"name": "[Region]", "attributes": tagged(json!({"caption": "Zone"})), "unnamed": []},
+                       {"name": "[City]", "attributes": tagged(json!({"caption": "Town"})), "unnamed": []}],
+        }));
+    }
+
+    #[test]
+    fn a_control_ignores_the_filter_of_another_source() {
+        let mut input = request(
+            json!({"columns": ["none:Region:nk"], "rows": ["sum:Sales:qk"], "datasources": ["ds"]}),
+            json!({"type-v2": "worksheet"}),
+            json!({"operator": "in", "values": ["East", "West"]}),
+        );
+        with_other_source(&mut input);
+        let selected = |input: &Value, source: &str| {
+            let mut input = input.clone();
+            input["dashboards"][0]["attributes"] =
+                tagged(json!({"controls": [{"field": "Region", "datasource": source}]}));
+            compile(&input).unwrap()["interaction_pages"][0]["filters"][0].clone()
+        };
+        let own = selected(&input, "ds");
+        assert_eq!(own["operator"], "in");
+        assert_eq!(
+            own["values"],
+            json!([["string", "East"], ["string", "West"]])
+        );
+        assert_eq!(selected(&input, "other")["values"], json!([]));
+        let mut second = input["worksheets"][0].clone();
+        second["name"] = json!("Second");
+        second["filters"] = json!([1]);
+        input["worksheets"].as_array_mut().unwrap().push(second);
+        let zone = json!({"name": "Second", "attributes": tagged(json!({"type-v2": "worksheet"}))});
+        input["dashboards"][0]["zones"]
+            .as_array_mut()
+            .unwrap()
+            .push(zone);
+        let attributes = tagged(json!({"operator": "eq", "values": ["North"]}));
+        input["filters"].as_array_mut().unwrap().push(
+            json!({"name": "[ds].[none:Region:nk]", "attributes": attributes, "top_n": null}),
+        );
+        assert_eq!(selected(&input, "ds")["values"], json!([]));
+    }
+
+    #[test]
+    fn names_belong_to_the_source_of_their_sheet() {
+        let mut input = sheet_with(json!(["sum:Sales:qk"]), json!({"rows": ["none:City:nk"]}));
+        with_other_source(&mut input);
+        input["datasources"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "[City]", "attributes": tagged(json!({})), "unnamed": []}));
+        input["parameters"] = json!([
+            {"name": "[City]", "attributes": tagged(json!({"value": "1"})), "secured": false}
+        ]);
+        let output = compile(&input).unwrap();
+        assert_eq!(output["visuals"][0]["data_roles"]["y_axis"], "field:City");
+        let bindings = output["presentation_pages"][0]["visuals"][0]["bindings"]
+            .as_array()
+            .unwrap();
+        let shown = bindings
+            .iter()
+            .find(|binding| binding["field_name"] == "City")
+            .unwrap();
+        assert_eq!(shown["display_name"], "City");
+        input["datasources"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let output = compile(&input).unwrap();
+        assert_eq!(
+            output["visuals"][0]["data_roles"]["y_axis"],
+            "parameter:City"
+        );
+    }
+
+    #[test]
+    fn a_navigator_reads_the_source_of_a_sheet_with_parameters() {
+        let mut input = request(
+            json!({"datasources": ["ds", "Parameters"]}),
+            json!({}),
+            json!({}),
+        );
+        with_other_source(&mut input);
+        let request = Request::parse(&input).unwrap();
+        let compiler = Compiler::new(&request).unwrap();
+        let sheet = Py::Str("Sheet".to_owned());
+        assert_eq!(compiler.datasource_for_reference(&sheet).unwrap(), "ds");
+    }
+
+    #[test]
+    fn an_attribute_only_stands_for_a_field_that_groups_the_sheet() {
+        let notices = |field: &str| {
+            let input = sheet_with(
+                json!(["sum:Sales:qk"]),
+                json!({"encodings": {"text": [format!("attr:{field}:nk")]}}),
+            );
+            sheet_notices(&compile(&input).unwrap())
+        };
+        assert!(notices("Region").is_empty());
+        assert_eq!(notices("Customer"), [PILL_AGGREGATION]);
+    }
+
+    #[test]
     fn a_control_starts_with_the_filter_saved_in_its_sheets() {
         let mut input = request(
             json!({"rows": ["[ds].[none:Region:nk]"], "columns": ["[ds].[sum:Sales:qk]"], "datasources": ["ds"]}),
@@ -6685,6 +8643,48 @@ mod tests {
         assert_eq!(visuals[1]["kind"], "text_box");
         assert_eq!(visuals[1]["title"], "How to read");
         assert_eq!(output["capabilities"][1]["status"], "unsupported");
+        assert_eq!(sheet_notices(&output), [json!(HIDDEN_SHEET)]);
+        input["dashboards"][0]["zones"]
+            .as_array_mut()
+            .unwrap()
+            .push(
+                json!({"name": "Tooltip", "attributes": tagged(json!({"type-v2": "worksheet"}))}),
+            );
+        assert!(sheet_notices(&compile(&input).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn web_pages_shown_as_links_are_reported() {
+        let mut input = request(
+            json!({"rows": ["[ds].[none:Region:nk]"], "datasources": ["ds"]}),
+            json!({"x": 50000, "w": 50000, "h": 100000, "type-v2": "worksheet"}),
+            json!({}),
+        );
+        let zones = input["dashboards"][0]["zones"].as_array_mut().unwrap();
+        zones.push(json!({"name": "1", "attributes": tagged(json!({
+            "type-v2": "web", "dashboard_image": {"alt": "", "fit": "contain", "href": "https://example.org/"},
+        }))}));
+        let notices = |input: &Value| -> Vec<Value> {
+            compile(input).unwrap()["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["kind"] == "dashboard" && item["status"] != "supported")
+                .map(|item| item["reason"].clone())
+                .collect()
+        };
+        assert_eq!(notices(&input), [json!(LINKED_PAGE)]);
+        input["dashboards"][0]["zones"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "2", "attributes": tagged(json!({"type-v2": "web"}))}));
+        assert_eq!(
+            notices(&input),
+            [
+                json!("web pages on dashboards are not migrated"),
+                json!(LINKED_PAGE)
+            ]
+        );
     }
 
     #[test]
@@ -6692,14 +8692,13 @@ mod tests {
         let output = compile(&request(
             json!({"rows": ["[ds].[none:Region:nk]"], "datasources": ["ds"]}),
             json!({"x": 50000, "w": 100000, "h": 100000, "name": "Sheet", "z_order": "2"}),
-            json!({"relative_date": {"period": "MONTH", "first_period": -1, "last_period": "0"}, "filter_kind": "relative_date"}),
+            json!({"relative_date": {"period": "MONTH", "first_period": "-1", "last_period": "0"}, "filter_kind": "relative_date", "manual_reason": "relative-date execution pending"}),
         ))
         .unwrap();
         let visual = &output["visuals"][0];
         assert_eq!(visual["geometry"]["x"], json!(640.0));
         assert_eq!(visual["geometry"]["height"], json!(720.0));
         assert_eq!(visual["geometry"]["z_index"], json!(2));
-        assert_eq!(iso(739_000).unwrap(), "2024-04-24");
         let filters: Vec<Value> = visual["query"]["filters"]
             .as_array()
             .unwrap()
@@ -6708,25 +8707,99 @@ mod tests {
             .collect();
         assert_eq!(
             json!(filters),
-            json!([
-                ["gte", [["string", "2024-03-01"]]],
-                ["lt", [["string", "2024-05-01"]]],
-            ])
+            json!([[
+                "relative_date",
+                [
+                    ["string", "periods"],
+                    ["integer", "-1"],
+                    ["string", "calendar_month"],
+                    ["integer", "0"]
+                ]
+            ],])
         );
         assert_eq!(output["capabilities"][3]["status"], "supported");
     }
 
     #[test]
-    fn ordinal_round_trip_and_bounds() {
-        for ordinal in [1, 59, 60, 365, 366, 730_120, 739_000, MAX_ORDINAL] {
-            let (year, month, day) = from_ordinal(ordinal).unwrap();
-            assert_eq!(to_ordinal(year, month, day).unwrap(), ordinal);
+    fn relative_weeks_start_on_the_day_the_source_says() {
+        let bounds = |source: Value, first: i64, last: i64| {
+            let mut input = request(
+                json!({"rows": ["[ds].[none:Region:nk]"], "datasources": ["ds"]}),
+                json!({}),
+                json!({"relative_date": {"period": "week", "first_period": first.to_string(),
+                                         "last_period": last.to_string()},
+                       "filter_kind": "relative_date", "manual_reason": "pending"}),
+            );
+            input["datasources"][0]["attributes"] = tagged(source);
+            let output = compile(&input).unwrap();
+            let filters = &output["visuals"][0]["query"]["filters"];
+            filters[0]["values"].clone()
+        };
+        assert_eq!(bounds(json!({}), 0, 0)[2][1], "calendar_week");
+        let monday = || json!({"week_start": "monday"});
+        assert_eq!(bounds(monday(), 0, 0)[2][1], "calendar_week_monday");
+        assert_eq!(
+            bounds(monday(), -2, -1),
+            json!([
+                ["string", "periods"],
+                ["integer", "-2"],
+                ["string", "calendar_week_monday"],
+                ["integer", "-1"]
+            ])
+        );
+    }
+
+    #[test]
+    fn filters_on_a_part_of_a_date_keep_a_notice() {
+        for (part, is_applied) in [("wd", false), ("wk", false), ("hr", false), ("none", true)] {
+            let mut input = request(
+                json!({"rows": ["none:Region:nk"], "datasources": ["ds"]}),
+                json!({}),
+                json!({"operator": "in", "values": [2, 3]}),
+            );
+            input["filters"][0]["name"] = json!(format!("[ds].[{part}:Order Date:ok]"));
+            let output = compile(&input).unwrap();
+            let filters = output["visuals"][0]["query"]["filters"].as_array().unwrap();
+            assert_eq!(filters.len(), usize::from(is_applied), "{part}");
+            let reason = if is_applied { "" } else { DATE_PART_FILTER };
+            assert_eq!(filter_notice(&output), reason, "{part}");
         }
-        assert_eq!(iso(1).unwrap(), "0001-01-01");
-        assert_eq!(iso(MAX_ORDINAL).unwrap(), "9999-12-31");
-        assert!(shift_period(MAX_ORDINAL, "day", 1).is_err());
-        assert!(shift_period(1, "year", -1).is_err());
-        assert!(from_ordinal(0).is_err());
+    }
+
+    #[test]
+    fn relative_quarters_keep_live_offsets_or_a_notice() {
+        for (first, datatype, accepted) in [
+            ("-2", "datetime", true),
+            ("-1001", "date", false),
+            ("-2", "string", false),
+        ] {
+            let mut input = request(
+                json!({"rows":["none:Region:nk"],"datasources":["ds"]}),
+                json!({}),
+                json!({"filter_kind":"relative_date","relative_date":{"period":"quarter","first_period":first,"last_period":"0"}}),
+            );
+            input["filters"][0]["name"] = json!("[ds].[none:Day:qk]");
+            input["datasources"][0]["fields"].as_array_mut().unwrap().push(json!({"name":"[Day]","attributes":tagged(json!({"datatype":datatype})),"unnamed":[]}));
+            let output = compile(&input).unwrap();
+            let filters = output["visuals"][0]["query"]["filters"].as_array().unwrap();
+            if accepted {
+                assert_eq!(
+                    filters[0]["values"],
+                    json!([
+                        ["string", "periods"],
+                        ["integer", "-2"],
+                        ["string", "calendar_quarter"],
+                        ["integer", "0"]
+                    ])
+                );
+            } else {
+                assert!(filters.is_empty());
+                assert_eq!(
+                    filter_notice(&output),
+                    "relative date filters that cannot be read exactly are not applied"
+                );
+            }
+        }
     }
 
     #[test]
@@ -6741,35 +8814,38 @@ mod tests {
         assert!(compile(&bad).is_err());
     }
 
+    fn formatted_visual(columns: Value, formats: Value) -> Value {
+        let mut value = request(
+            json!({"rows": ["[ds].[none:Region:nk]"], "columns": columns, "datasources": ["ds"]}),
+            json!({}),
+            json!({}),
+        );
+        value["model"]["metrics"] = json!([
+            {"name": "Sales", "aggregation": "sum", "entity": "ds"},
+            {"name": "Cost", "aggregation": "sum", "entity": "ds"},
+            {"name": "Rows", "aggregation": "count", "entity": "ds"},
+            {"name": "Foreign", "aggregation": "sum", "entity": "other"},
+        ]);
+        let fields: Vec<Value> = formats
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, pattern)| {
+                json!({
+                    "name": format!("[{name}]"),
+                    "attributes": tagged(json!({"default-format": pattern})),
+                    "unnamed": [],
+                })
+            })
+            .collect();
+        value["datasources"][0]["fields"] = json!(fields);
+        compile(&value).unwrap()["visuals"][0].clone()
+    }
+
     #[test]
     fn visual_format_requires_one_unambiguous_translated_measure_format() {
-        let compiled = |columns: Value, formats: Value| {
-            let mut value = request(
-                json!({"rows": ["[ds].[none:Region:nk]"], "columns": columns, "datasources": ["ds"]}),
-                json!({}),
-                json!({}),
-            );
-            value["model"]["metrics"] = json!([
-                {"name": "Sales", "aggregation": "sum", "entity": "ds"},
-                {"name": "Cost", "aggregation": "sum", "entity": "ds"},
-                {"name": "Rows", "aggregation": "count", "entity": "ds"},
-                {"name": "Foreign", "aggregation": "sum", "entity": "other"},
-            ]);
-            let fields: Vec<Value> = formats
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(name, pattern)| {
-                    json!({
-                        "name": format!("[{name}]"),
-                        "attributes": tagged(json!({"default-format": pattern})),
-                        "unnamed": [],
-                    })
-                })
-                .collect();
-            value["datasources"][0]["fields"] = json!(fields);
-            compile(&value).unwrap()["visuals"][0]["format_string"].clone()
-        };
+        let compiled =
+            |columns, formats| formatted_visual(columns, formats)["format_string"].clone();
         let currency = json!("c\"$\"#,##0.00");
         assert_eq!(
             compiled(json!(["[ds].[sum:Sales:qk]"]), json!({"Sales": currency})),
@@ -6818,29 +8894,11 @@ mod tests {
     #[test]
     fn measures_with_different_formats_keep_their_own() {
         let compiled = |formats: Value| {
-            let mut value = request(
-                json!({"rows": ["[ds].[none:Region:nk]"], "columns": ["[ds].[sum:Sales:qk]", "[ds].[sum:Cost:qk]"], "datasources": ["ds"]}),
-                json!({}),
-                json!({}),
-            );
-            value["model"]["metrics"] = json!([
-                {"name": "Sales", "aggregation": "sum", "entity": "ds"},
-                {"name": "Cost", "aggregation": "sum", "entity": "ds"},
-            ]);
-            let fields: Vec<Value> = formats
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(name, pattern)| {
-                    json!({
-                        "name": format!("[{name}]"),
-                        "attributes": tagged(json!({"default-format": pattern})),
-                        "unnamed": [],
-                    })
-                })
-                .collect();
-            value["datasources"][0]["fields"] = json!(fields);
-            compile(&value).unwrap()["visuals"][0]["role_formats"].clone()
+            formatted_visual(
+                json!(["[ds].[sum:Sales:qk]", "[ds].[sum:Cost:qk]"]),
+                formats,
+            )["role_formats"]
+                .clone()
         };
         assert_eq!(
             compiled(json!({"Sales": "c\"$\"#,##0", "Cost": "p0.0%"})),
@@ -6851,25 +8909,6 @@ mod tests {
             json!({"measure:Cost": "0.0%"})
         );
         assert_eq!(compiled(json!({"Sales": null, "Cost": null})), Value::Null);
-    }
-
-    #[test]
-    fn captions_travel_with_the_fields_that_have_one() {
-        let mut value = request(
-            json!({"rows": ["[ds].[none:Region:nk]"], "columns": ["[ds].[sum:Calculation_1:qk]"], "datasources": ["ds"]}),
-            json!({}),
-            json!({}),
-        );
-        value["model"]["metrics"] =
-            json!([{"name": "Calculation_1", "aggregation": "sum", "entity": "ds"}]);
-        value["datasources"][0]["fields"] = json!([
-            {"name": "[Calculation_1]", "attributes": tagged(json!({"caption": "Profit Ratio"})), "unnamed": []},
-            {"name": "[Region]", "attributes": tagged(json!({})), "unnamed": []},
-        ]);
-        assert_eq!(
-            compile(&value).unwrap()["visuals"][0]["role_labels"],
-            json!({"measure:Calculation_1": "Profit Ratio"})
-        );
     }
 
     #[test]
@@ -6914,6 +8953,35 @@ mod tests {
     }
 
     #[test]
+    fn a_format_for_every_listed_measure_reaches_each_of_them() {
+        let compiled = |own: Option<Value>| {
+            let mut formats = vec![json!({"field": "[ds].[Multiple Values]", "format": "n#,##0"})];
+            formats.extend(own);
+            let mut value = request(
+                json!({"rows": ["[ds].[Multiple Values]"], "columns": ["[ds].[none:Region:nk]"],
+                    "datasources": ["ds"], "formats": formats,
+                    "measure_values": ["[ds].[sum:Sales:qk]", "[ds].[sum:Cost:qk]"]}),
+                json!({}),
+                json!({}),
+            );
+            value["model"]["metrics"] = json!([
+                {"name": "Sales", "aggregation": "sum", "entity": "ds"},
+                {"name": "Cost", "aggregation": "sum", "entity": "ds"},
+            ]);
+            let visual = compile(&value).unwrap()["visuals"][0].clone();
+            (
+                visual["format_string"].clone(),
+                visual["role_formats"].clone(),
+            )
+        };
+        let every = json!({"measure:Sales": "#,##0", "measure:Cost": "#,##0"});
+        assert_eq!(compiled(None), (json!("#,##0"), every));
+        let own = json!({"field": "[ds].[sum:Cost:qk]", "format": "p0%"});
+        let mixed = json!({"measure:Sales": "#,##0", "measure:Cost": "0%"});
+        assert_eq!(compiled(Some(own)), (Value::Null, mixed));
+    }
+
+    #[test]
     fn a_text_measure_on_color_does_not_hide_the_number_format() {
         let compiled = |pill: &str| {
             let sum = "[ds].[sum:Sales:qk]";
@@ -6934,7 +9002,7 @@ mod tests {
     }
 
     #[test]
-    fn roles_dedupe_and_axis_levels() {
+    fn roles_dedupe_and_declared_levels_keep_their_order() {
         let mut roles = Roles::new();
         add_role(&mut roles, "x_axis", "field:A".into());
         add_role(&mut roles, "x_axis", "field:A".into());
@@ -6952,5 +9020,202 @@ mod tests {
             &["C".into(), "A".into()],
             &["A".into(), "B".into(), "C".into()]
         ));
+    }
+
+    fn styled(sheet: Value, zone: Value) -> Value {
+        let mut attrs = json!({"columns": ["[ds].[none:Region:nk]"], "rows": ["[ds].[sum:Sales:qk]"], "datasources": ["ds"], "title": "Sheet"});
+        for (key, value) in sheet.as_object().unwrap() {
+            attrs[key] = value.clone();
+        }
+        let mut place = json!({"x": 0, "y": 0, "w": 300, "h": 200, "type-v2": "worksheet"});
+        for (key, value) in zone.as_object().unwrap() {
+            place[key] = value.clone();
+        }
+        request(attrs, place, json!({}))
+    }
+
+    #[test]
+    fn a_sheet_keeps_the_frame_colors_and_title_of_its_source() {
+        let input = styled(
+            json!({
+                "title_runs": [{"text": "Sheet", "bold": true}],
+                "encodings": {"color": ["[ds].[none:Region:nk]"]},
+                "style": {
+                    "title": {"text_color": "#222222", "bold": false},
+                    "axis": {"[ds].[sum:Sales:qk]": {"show": false, "title": ""}},
+                    "color_encodings": [{"field": "[ds].[none:Region:nk]", "type": "palette", "map": {"East": "#FF0000"}}],
+                },
+            }),
+            json!({
+                "show-title": "false",
+                "zone_style": {
+                    "background_color": "#DFEDEB",
+                    "border_width_px": 1.5,
+                    "border_color": "#4E79A7",
+                    "padding": [0.0, 0.0, 0.0, 2.0],
+                    "margin": [4.0, 4.0, 4.0, 4.0],
+                },
+            }),
+        );
+        let output = compile(&input).unwrap();
+        let shown = &output["presentation_pages"][0]["visuals"][0];
+        assert_eq!(
+            shown["style"],
+            json!({
+                "border_width_px": 1.5,
+                "border_color": "#4E79A7",
+                "background_color": "#DFEDEB",
+                "card_background_color": "#DFEDEB",
+            })
+        );
+        assert_eq!(
+            shown["properties"],
+            json!({
+                "display_style": {"background_color": "#DFEDEB", "text_color": "#222222", "bold": true, "show_title": false},
+                "category_colors": {"East": "#FF0000"},
+                "axes": {"value": {"show": false, "show_title": false}},
+            })
+        );
+        let geometry = &shown["geometry"];
+        let placed = ["x", "y", "width", "height"].map(|key| geometry[key].as_f64().unwrap());
+        assert_eq!(placed, [4.0, 4.0, 292.0, 192.0]);
+        assert_eq!(geometry["padding"], json!([0.0, 0.0, 0.0, 2.0]));
+        assert_eq!(
+            output["visuals"][0]["properties"],
+            json!({"background_color": "#DFEDEB", "text_color": "#222222", "bold": true, "show_title": false})
+        );
+        assert!(output["visuals"][0]["geometry"].get("padding").is_none());
+    }
+
+    #[test]
+    fn a_source_without_styles_adds_none() {
+        for zone in [
+            json!({}),
+            json!({"zone_style": {"background_color": "#FFFFFF"}}),
+            json!({"zone_style": {"background_color": "transparent"}}),
+        ] {
+            let output = compile(&styled(json!({}), zone)).unwrap();
+            let page = &output["presentation_pages"][0];
+            assert!(page.get("properties").is_none());
+            for key in ["style", "properties"] {
+                assert!(page["visuals"][0].get(key).is_none());
+            }
+            assert!(output["visuals"][0].get("properties").is_none());
+        }
+    }
+
+    #[test]
+    fn colors_follow_the_field_that_paints_the_marks() {
+        let encoding = |pill: &str, rest: Value| {
+            let mut encoding = json!({"field": pill});
+            for (key, value) in rest.as_object().unwrap() {
+                encoding[key] = value.clone();
+            }
+            json!({"encodings": {"color": [pill]}, "style": {"mark_color": "#000000", "color_encodings": [encoding]}})
+        };
+        let region = "[ds].[none:Segment:nk]";
+        let sales = "[ds].[sum:Sales:qk]";
+        for (sheet, key, expected) in [
+            (
+                encoding(
+                    region,
+                    json!({"type": "palette", "map": {"Home": "#FF0000"}}),
+                ),
+                "series_colors",
+                json!({"Home": "#FF0000"}),
+            ),
+            (
+                encoding(
+                    sales,
+                    json!({"type": "interpolated", "palette": "red_gold_10_0"}),
+                ),
+                "color_scale",
+                json!({"min_color": "#F4D166", "max_color": "#B71D3E"}),
+            ),
+            (
+                encoding(
+                    sales,
+                    json!({"type": "custom-interpolated", "colors": ["#111111", "#222222", "#333333"]}),
+                ),
+                "color_scale",
+                json!({"min_color": "#111111", "mid_color": "#222222", "max_color": "#333333"}),
+            ),
+            (
+                json!({"style": {"mark_color": "#D0DBE8"}}),
+                "display_style",
+                json!({"color": "#D0DBE8"}),
+            ),
+        ] {
+            let output = compile(&styled(sheet, json!({}))).unwrap();
+            let properties = &output["presentation_pages"][0]["visuals"][0]["properties"];
+            assert_eq!(*properties, json!({ key: expected }));
+        }
+        let unknown = encoding(
+            sales,
+            json!({"type": "interpolated", "palette": "unlisted"}),
+        );
+        let output = compile(&styled(unknown, json!({}))).unwrap();
+        let shown = &output["presentation_pages"][0]["visuals"][0];
+        assert!(shown.get("properties").is_none() && shown.get("style").is_none());
+    }
+
+    #[test]
+    fn titles_and_blank_zones_keep_their_look() {
+        let mut input = styled(json!({}), json!({}));
+        input["workbook_style"] = tagged(json!({"style": {
+            "all": {"font_family": "Arial", "text_color": "#111111"},
+            "dash_title": {"text_color": "#333333"},
+        }}));
+        input["dashboards"][0]["attributes"] = tagged(json!({
+            "style": {"dashboard": {"background_color": "#F0F0F0"}, "dash_title": {"text_align": "center"}},
+            "title_runs": [{"text": "Big\nsmall", "font_size_pt": 36.5}],
+        }));
+        let zone = |kind: &str, style: Value| {
+            let attrs = json!({"type-v2": kind, "w": 100, "h": 100, "zone_style": style});
+            json!({"name": "", "attributes": tagged(attrs)})
+        };
+        input["dashboards"][0]["zones"] = json!([
+            zone("title", json!({})),
+            zone("empty", json!({"background_color": "#DC561B"})),
+            zone("empty", json!({"margin": [4.0, 4.0, 4.0, 4.0]})),
+        ]);
+        let output = compile(&input).unwrap();
+        let page = &output["presentation_pages"][0];
+        assert_eq!(page["properties"], json!({"background_color": "#F0F0F0"}));
+        assert_eq!(page["visuals"].as_array().unwrap().len(), 2);
+        let title = &page["visuals"][0];
+        assert_eq!(title["title"], "Big\nsmall");
+        assert_eq!(
+            title["properties"]["display_style"],
+            json!({"font_family": "Arial", "text_color": "#333333", "text_align": "center", "font_size_pt": 36.5})
+        );
+        assert_eq!(
+            title["properties"]["paragraphs"],
+            json!([
+                {"align": "center", "runs": [{"font_size_pt": 36.5, "text": "Big"}]},
+                {"align": "center", "runs": [{"font_size_pt": 36.5, "text": "small"}]},
+            ])
+        );
+        let shape = json!({"form": "rectangle", "fill_opacity": 1.0, "stroke_width": 0.0, "fill": "#DC561B"});
+        assert_eq!(page["visuals"][1]["intent"], "shape");
+        assert_eq!(page["visuals"][1]["properties"], json!({"shape": shape}));
+        assert_eq!(output["visuals"][1]["shape"], shape);
+    }
+
+    #[test]
+    fn layers_take_the_color_of_their_measure() {
+        let roles = [("y_axis", "measure:Sales"), ("y_axis_2", "measure:Profit")]
+            .map(|(role, reference)| (role.to_owned(), reference.to_owned()));
+        let mut spec = Some(json!({"layers": [
+            {"y_role": "y_axis"},
+            {"y_role": "y_axis_2"},
+            {"y_role": "y_axis", "color_role": "color"},
+        ]}));
+        let colors = HashMap::from([("Sales".to_owned(), "#59A14F".to_owned())]);
+        styles::paint_layers(&mut spec, &roles, &colors);
+        let spec = spec.unwrap();
+        let layers = &spec["layers"];
+        assert_eq!(layers[0]["color"], "#59A14F");
+        assert!(layers[1]["color"].is_null() && layers[2]["color"].is_null());
     }
 }

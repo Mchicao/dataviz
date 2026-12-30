@@ -1,0 +1,517 @@
+namespace dv.core_pbi_analyzers
+
+pub const MAX_THEME_CANDIDATES: u64 = 4
+priv const MAX_DATA_COLORS: u64 = 64
+priv const MAX_VISUAL_STYLES: u64 = 128
+priv const MAX_COLOR_TEXT: u64 = 64
+priv const TEXT_BOX_SIZE_PT: f64 = 10.5
+priv const MAX_TRANSPARENCY_TEXT: u64 = 32
+priv const MAX_THEME_NAME: u64 = 128
+priv const MAX_INLINE_MEASURES: u64 = 8
+
+priv fn theme_unquote(raw: str) -> str {
+    if raw.len() >= 2 && raw.starts_with("'") && raw.ends_with("'") {
+        return raw[1..raw.len() - 1].clone().replace("''", "'")
+    }
+    raw.clone().replace("''", "'")
+}
+
+priv fn bounded_text(raw: str, max_len: u64) -> Option<str> {
+    let trimmed = raw.trim().clone()
+    if !trimmed.is_empty() && trimmed.len() <= max_len { .Some(trimmed) } else { .None }
+}
+
+priv fn bg_color_value(color: std.json.Value) -> Option<std.json.Value> {
+    let inner = along(color, ["solid", "color"])
+    if inner.as_str() is .Some(raw) {
+        if bounded_text(raw, MAX_COLOR_TEXT) is .Some(clean) { return .Some(text(clean)) }
+        return .None
+    }
+    let expr = at(inner, "expr")
+    if along(expr, ["Literal", "Value"]).as_str() is .Some(raw) {
+        if bounded_text(theme_unquote(raw), MAX_COLOR_TEXT) is .Some(clean) { return .Some(text(clean)) }
+        return .None
+    }
+    let theme = at(expr, "ThemeDataColor")
+    let id = as_u64(at(theme, "ColorId"))?
+    let percent = as_f64(at(theme, "Percent")) ?? 0.0
+    if !std.f64.is_finite(percent) { percent = 0.0 }
+    .Some(record([("ColorId", count(id)), ("Percent", std.json.Value.from_f64(percent))]))
+}
+
+priv fn raw_bg_show(value: std.json.Value) -> Option<std.json.Value> {
+    if value.as_bool() is .Some(shown) { return .Some(flag(shown)) }
+    if along(value, ["expr", "Literal", "Value"]).as_str() is .Some(raw) {
+        if raw == "true" || raw == "false" { return .Some(text(raw.clone())) }
+    }
+    .None
+}
+
+priv fn raw_bg_transparency(value: std.json.Value) -> Option<std.json.Value> {
+    if as_f64(value) is .Some(number) && std.f64.is_finite(number) {
+        return .Some(std.json.Value.from_f64(std.f64.clamp(number, 0.0, 100.0)))
+    }
+    if along(value, ["expr", "Literal", "Value"]).as_str() is .Some(raw) {
+        if !raw.is_empty() && raw.len() <= MAX_TRANSPARENCY_TEXT { return .Some(text(raw.clone())) }
+    }
+    .None
+}
+
+pub fn visual_payload(config: std.json.Value) -> Option<std.json.Value> {
+    let objects = if at(config, "singleVisual").is_null() { along(config, ["singleVisualGroup", "objects"]) } else { along(config, ["singleVisual", "vcObjects"]) }
+    background_payload(at(head(at(objects, "background")), "properties"), true)
+}
+
+pub fn background_payload(properties: std.json.Value, include_show: bool) -> Option<std.json.Value> {
+    if !properties.is_object() { return .None }
+    let out = std.json.object()
+    if include_show {
+        if raw_bg_show(at(properties, "show")) is .Some(show) { out.push("show", show) }
+    }
+    if bg_color_value(at(properties, "color")) is .Some(color) { out.push("color", color) }
+    if raw_bg_transparency(at(properties, "transparency")) is .Some(transparency) {
+        out.push("transparency", transparency)
+    }
+    let built = out.finish()
+    if built.len() == 0 { .None } else { .Some(built) }
+}
+
+priv fn merge_bg_rule(
+    mut rules: std.BTreeMap<str, std.json.Value>,
+    key: str,
+    entry: std.json.Value,
+    include_show: bool,
+) {
+    let .Some(patch) = background_payload(entry, include_show) else { return }
+    let current = rules.get_cloned(key) ?? std.json.object().finish()
+    if patch is .Object { keys, values } {
+        for i in 0..keys.len() { current = with_member(current, keys.get(i), values.get(i).clone()) }
+    }
+    rules.insert(key.clone(), current)
+}
+
+priv fn text_literal(props: std.json.Value, key: str) -> str {
+    let value = at(props, key)
+    let raw = value.as_str() ?? (along(value, ["expr", "Literal", "Value"]).as_str() ?? "")
+    if raw.len() > 256 { return "" }
+    std.text.ascii_lower_str(theme_unquote(raw))
+}
+
+priv fn text_points(props: std.json.Value) -> Option<f64> {
+    if as_f64(at(props, "fontSize")) is .Some(size) { return .Some(size) }
+    let raw = text_literal(props, "fontSize")
+    let end = raw.len()
+    if raw.ends_with("pt") || raw.ends_with("px") { end -= 2 }
+    while end > 0 && (raw.byte(end - 1) == 'd' || raw.byte(end - 1) == 'l' || raw.byte(end - 1) == 'm') { end -= 1 }
+    let size = std.num.parse_f64(raw[0..end]) catch { std.Malformed { .. } => return .None }
+    .Some(if raw.ends_with("px") { size * 0.75 } else { size })
+}
+
+priv fn text_properties(props: std.json.Value, mut out: std.json.Value) {
+    if bg_color_value(at(props, "fontColor")) is .Some(color) { out = with_member(out, "text_color", color) }
+    if text_points(props) is .Some(size) && size >= 1.0 && size <= 400.0 {
+        out = with_member(out, "font_size_pt", std.json.Value.from_f64(size))
+    }
+    let family = text_literal(props, "fontFamily")
+    if !family.is_empty() { out = with_member(out, "bold", flag(family.contains("bold"))) }
+    for pair in [("fontWeight", "bold"), ("fontStyle", "italic")] {
+        let value = text_literal(props, pair.0)
+        if !value.is_empty() { out = with_member(out, pair.1, flag(value == pair.1)) }
+        if raw_bg_show(at(props, pair.1)) is .Some(shown) {
+            out = with_member(out, pair.1, flag(shown.as_bool() == .Some(true) || shown.as_str() == .Some("true")))
+        }
+    }
+    for key in ["alignment", "horizontalAlignment", "horizontalTextAlignment"] {
+        let align = text_literal(props, key)
+        if align == "left" || align == "center" || align == "right" { out = with_member(out, "text_align", text(align)) }
+    }
+    let vertical = text_literal(props, "verticalAlignment")
+    if vertical == "top" || vertical == "middle" || vertical == "bottom" { out = with_member(out, "vertical_align", text(vertical)) }
+}
+
+priv fn first_run(paragraphs: std.json.Value) -> Option<std.json.Value> {
+    for paragraph in list_or_empty(paragraphs) {
+        for run in list_or_empty(at(paragraph, "runs")) {
+            if !(at(run, "text").as_str() ?? "").trim().is_empty() { return .Some(run.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn container_title_properties(single: std.json.Value) -> std.json.Value {
+    let container = if has(single, "vcObjects") { at(single, "vcObjects") } else { at(single, "visualContainerObjects") }
+    at(head(at(container, "title")), "properties")
+}
+
+priv struct InlineMeasure {
+    entity: str
+    property: str
+    format_string: Option<str>
+}
+
+priv fn inline_value(measure: InlineMeasure) -> std.json.Value {
+    let inline = record([("entity", text(measure.entity)), ("property", text(measure.property))])
+    if measure.format_string is .Some(found) { inline = with_member(inline, "format_string", text(found)) }
+    inline
+}
+
+priv fn has_only_keys(value: std.json.Value, allowed: [str]) -> bool {
+    let .Object { keys, .. } = value else { return false }
+    for i in 0..keys.len() {
+        let known = false
+        for name in allowed { if keys.get(i) == name { known = true } }
+        if !known { return false }
+    }
+    true
+}
+
+priv fn only_item(value: std.json.Value) -> Option<std.json.Value> {
+    if value.is_array() && value.len() == 1 { .Some(head(value)) } else { .None }
+}
+
+priv fn filled_text(value: std.json.Value) -> Option<str> {
+    let found = value.as_str()?
+    if found.trim().is_empty() { .None } else { .Some(found.clone()) }
+}
+
+priv fn inline_measures(single: std.json.Value) -> Option<Vec<InlineMeasure>> {
+    if !is_text(at(single, "visualType"), "textbox") { return .None }
+    let objects = at(single, "objects")
+    let general = only_item(at(objects, "general"))?
+    let runs: Vec<std.json.Value> = []
+    for paragraph in list(along(general, ["properties", "paragraphs"]))? {
+        for candidate in list(at(paragraph, "textRuns"))? {
+            if has(candidate, "cases") { return .None }
+            if at(candidate, "value").as_str().is_none() { runs.push(candidate.clone()) }
+        }
+    }
+    let entries = list(at(objects, "values"))?
+    if runs.len() > MAX_INLINE_MEASURES || runs.len() != entries.len() { return .None }
+    let measures: Vec<InlineMeasure> = []
+    for run in runs {
+        let selector = along(run, ["value", "selector"])
+        let entry: std.json.Value = .Null
+        for candidate in entries {
+            if equal(at(candidate, "selector"), selector) { entry = candidate.clone() }
+        }
+        let measure = inline_measure(run, entry)?
+        let name = std.text.ascii_lower_str(measure.property)
+        for known in measures {
+            if std.text.ascii_lower_str(known.property) == name { return .None }
+        }
+        measures.push(measure)
+    }
+    .Some(measures)
+}
+
+priv fn inline_measure(run: std.json.Value, entry: std.json.Value) -> Option<InlineMeasure> {
+    let shown = at(run, "value")
+    let target = at(shown, "propertyIdentifier")
+    let selector = at(shown, "selector")
+    let _ = filled_text(at(selector, "id"))?
+    if !has_only_keys(run, ["value", "textStyle"]) || !has_only_keys(shown, ["propertyIdentifier", "selector"]) { return .None }
+    if !has_only_keys(target, ["objectName", "propertyName"]) || !has_only_keys(selector, ["id"]) { return .None }
+    if !is_text(at(target, "objectName"), "values") || !is_text(at(target, "propertyName"), "expr") { return .None }
+
+    let properties = at(entry, "properties")
+    if !has_only_keys(entry, ["properties", "selector"]) || !equal(at(entry, "selector"), selector) { return .None }
+    if !has_only_keys(properties, ["expr", "formatString"]) || !has_only_keys(at(properties, "expr"), ["expr"]) { return .None }
+    if has(properties, "formatString") && along(properties, ["formatString", "expr", "Literal", "Value"]).as_str().is_none() { return .None }
+
+    let expr = along(properties, ["expr", "expr"])
+    let aggregation = at(expr, "Aggregation")
+    let column = along(aggregation, ["Expression", "Column"])
+    let subquery = along(column, ["Expression", "Subquery"])
+    let query = at(subquery, "Query")
+    if !has_only_keys(expr, ["Aggregation", "Annotations"]) || !has_only_keys(aggregation, ["Expression", "Function"]) { return .None }
+    if !is_number(at(aggregation, "Function"), 3) || !has_only_keys(at(aggregation, "Expression"), ["Column"]) { return .None }
+    if !has_only_keys(column, ["Expression", "Property"]) || !has_only_keys(at(column, "Expression"), ["Subquery"]) { return .None }
+    if !has_only_keys(subquery, ["Query"]) || !has_only_keys(query, ["Version", "From", "Select"]) { return .None }
+    if !is_number(at(query, "Version"), 2) { return .None }
+
+    let source = only_item(at(query, "From"))?
+    let selected = only_item(at(query, "Select"))?
+    let measure = at(selected, "Measure")
+    let alias = filled_text(at(source, "Name"))?
+    if !has_only_keys(source, ["Name", "Entity", "Type"]) || (has(source, "Type") && !is_number(at(source, "Type"), 0)) { return .None }
+    if !has_only_keys(selected, ["Measure", "Name", "NativeReferenceName"]) || !has_only_keys(measure, ["Expression", "Property"]) { return .None }
+    if filled_text(at(selected, "Name"))? != filled_text(at(column, "Property"))? { return .None }
+    if !equal(at(measure, "Expression"), record([("SourceRef", record([("Source", text(alias))]))])) { return .None }
+    let format_string: Option<str> = .None
+    if along(properties, ["formatString", "expr", "Literal", "Value"]).as_str() is .Some(raw) && raw.len() <= 256 {
+        format_string = .Some(theme_unquote(raw))
+    }
+    .Some(InlineMeasure { entity: filled_text(at(source, "Entity"))?, property: filled_text(at(measure, "Property"))?, format_string })
+}
+
+priv fn styled_paragraphs(single: std.json.Value, measures: Vec<InlineMeasure>) -> Option<std.json.Value> {
+    let _ = text_box_title(single)?
+    let title_props = container_title_properties(single)
+    let styles: Vec<str> = []
+    let lines = std.buf.new<std.json.Value>()
+    let next: u64 = 0
+    for source in text_box(single)?.lines {
+        let heading = source.paragraph.is_null()
+        let line = std.json.object().finish()
+        text_properties(if heading { title_props } else { source.paragraph }, mut line)
+        let runs = std.buf.new<std.json.Value>()
+        for shown_run in source.runs {
+            let run = shown_run.source
+            let part = shown_run.words
+            let visible = !part.trim().is_empty()
+            let is_heading_run = heading && run.is_null()
+            let found = std.json.object().finish()
+            text_properties(if is_heading_run { title_props } else { at(run, "textStyle") }, mut found)
+            let style = std.json.object()
+            let size = at(found, "font_size_pt").as_f64() ?? TEXT_BOX_SIZE_PT
+            style.push("font_size_pt", std.json.Value.from_f64(size))
+            for key in ["bold", "italic"] {
+                if at(found, key).as_bool() is .Some(value) { style.push(key, flag(value)) }
+            }
+            if along(run, ["textStyle", "textDecoration"]).as_str() == .Some("underline") { style.push("underline", flag(true)) }
+            if is_heading_run {
+                if has(found, "text_color") { style.push("color", at(found, "text_color")) }
+            } else if bounded_text(along(run, ["textStyle", "color"]).as_str() ?? "", MAX_COLOR_TEXT) is .Some(hex) {
+                style.push("color", text(hex))
+            }
+            let shown = style.finish()
+            let key = std.json.encode(shown)
+            if visible && !styles.contains(key) { styles.push(key) }
+            let worded = with_member(shown, "text", text(part))
+            if next < measures.len() && at(run, "value").is_object() {
+                worded = with_member(worded, "measure_ref", text("measure:${measures[next].property}"))
+                next += 1
+            }
+            runs.push(worded)
+        }
+        let built = std.json.object()
+        built.push("runs", std.json.Value.List { items: runs })
+        if has(line, "text_align") { built.push("align", at(line, "text_align")) }
+        lines.push(built.finish())
+    }
+    if !measures.is_empty() || styles.len() > 1 { .Some(std.json.Value.List { items: lines }) } else { .None }
+}
+
+pub fn text_style(single: std.json.Value, mut out: std.json.Value) {
+    let objects = at(single, "objects")
+    let kind = at(single, "visualType").as_str() ?? ""
+    if kind == "textbox" || (kind == "aiNarratives" && text_box(single).is_some()) {
+        let weights = std.BTreeMap.new<str, u64>()
+        let longest: u64 = 0
+        let most: u64 = 0
+        let color = ""
+        for paragraph in list_or_empty(along(head(at(objects, "general")), ["properties", "paragraphs"])) {
+            for run in list_or_empty(at(paragraph, "textRuns")) {
+                let part = clean_run_text(at(run, "value").as_str() ?? "")
+                let length: u64 = 0
+                for _ in part.trim().chars() { length += 1 }
+                if length == 0 { continue }
+                let style = at(run, "textStyle")
+                if length > longest {
+                    longest = length
+                    out = std.json.object().finish()
+                    text_properties(style, mut out)
+                    text_properties(paragraph, mut out)
+                }
+                if bounded_text(at(style, "color").as_str() ?? "", MAX_COLOR_TEXT) is .Some(hex) {
+                    let key = std.text.ascii_upper_str(hex)
+                    let weight = (weights.get_cloned(key) ?? 0) + length
+                    weights.insert(key, weight)
+                    if weight > most {
+                        most = weight
+                        color = hex.clone()
+                    }
+                }
+            }
+        }
+        if !color.is_empty() { out = with_member(out, "text_color", text(color)) }
+        let measures = inline_measures(single) ?? []
+        if styled_paragraphs(single, measures) is .Some(paragraphs) {
+            let look = std.json.object()
+            for key in ["text_align", "vertical_align"] {
+                if has(out, key) { look.push(key, at(out, key)) }
+            }
+            if first_run(paragraphs) is .Some(run) {
+                for pair in [("text_color", "color"), ("font_size_pt", "font_size_pt"), ("bold", "bold"), ("italic", "italic")] {
+                    if has(run, pair.1) { look.push(pair.0, at(run, pair.1)) }
+                }
+            }
+            look.push("paragraphs", paragraphs)
+            if measures.len() == 1 {
+                look.push("inline_measure", inline_value(measures[0]))
+            } else if measures.len() > 1 {
+                let inline: Vec<std.json.Value> = []
+                for measure in measures { inline.push(inline_value(measure)) }
+                look.push("inline_measures", array(inline))
+            }
+            out = look.finish()
+        }
+    } else if kind == "actionButton" {
+        for entry in list_or_empty(at(objects, "text")) {
+            if !has(entry, "selector") || is_text(along(entry, ["selector", "id"]), "default") { text_properties(at(entry, "properties"), mut out) }
+        }
+    } else {
+        let props = container_title_properties(single)
+        if props.is_object() && text_literal(props, "show") != "false" { text_properties(props, mut out) }
+    }
+    if (kind == "textbox" || kind == "aiNarratives") && text_box(single) is .Some(found) && found.has_calculated_values {
+        out = with_member(out, "calculated_text", flag(true))
+    }
+}
+
+priv fn apply_theme_doc(
+    doc: std.json.Value,
+    mut colors: std.BTreeMap<str, str>,
+    mut data_colors: Vec<std.json.Value>,
+    mut rules: std.BTreeMap<str, std.json.Value>,
+    mut text_rules: std.BTreeMap<str, std.json.Value>,
+) {
+    if !doc.is_object() { return }
+    for key in [
+        "background", "foreground", "secondaryBackground", "backgroundLight",
+        "backgroundNeutral", "backgroundDark", "tableAccent",
+        "foregroundNeutralSecondary", "foregroundNeutralTertiary", "minimum", "center", "maximum",
+    ] {
+        if at(doc, key).as_str() is .Some(raw) {
+            if bounded_text(raw, MAX_COLOR_TEXT) is .Some(clean) { colors.insert(key.clone(), clean) }
+        }
+    }
+    if doc.get_view("dataColors") is .Some(items) && items.is_array() {
+        let slots = std.num.min<u64>(items.len(), MAX_DATA_COLORS)
+        while data_colors.len() < slots { data_colors.push(.Null) }
+        for i in 0..slots {
+            let entry: std.json.Value = .Null
+            if items.at_view(i) is .Some(item) && item.as_str() is .Some(raw) {
+                if bounded_text(raw, MAX_COLOR_TEXT) is .Some(clean) { entry = text(clean) }
+            }
+            data_colors[i] = entry
+        }
+    }
+    let styles = at(doc, "visualStyles")
+    if styles is .Object { keys, values } {
+        let seen: u64 = 0
+        for i in 0..keys.len() {
+            if seen == MAX_VISUAL_STYLES { break }
+            seen += 1
+            let visual_type = keys.get(i).clone()
+            if visual_type.is_empty() || visual_type.len() > MAX_THEME_NAME { continue }
+            let star = at(values.get(i).clone(), "*")
+            if !star.is_object() { continue }
+            let bg = head(at(star, "background"))
+            if bg.is_object() { merge_bg_rule(mut rules, visual_type, bg, visual_type != "page") }
+            let key = if visual_type == "actionButton" { "text" } else { "title" }
+            let entry = head(at(star, key))
+            if entry.is_object() {
+                let current = text_rules.get_cloned(visual_type) ?? std.json.object().finish()
+                text_properties(entry, mut current)
+                if current.len() > 0 { text_rules.insert(visual_type.clone(), current) }
+            }
+            if visual_type == "page" {
+                let outspace = head(at(star, "outspace"))
+                if outspace.is_object() { merge_bg_rule(mut rules, "page_outspace", outspace, false) }
+            }
+        }
+    }
+}
+
+priv fn safe_relative(path: str) -> Option<str> {
+    let normalized = path.replace("\\", "/")
+    let start: u64 = 0
+    while start < normalized.len() && normalized.byte(start) == '/' { start += 1 }
+    let trimmed = normalized[start..].clone()
+    if trimmed.is_empty() || trimmed.contains("\0") || trimmed.contains(":") { return .None }
+    for part in trimmed.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return .None }
+    }
+    .Some(trimmed)
+}
+
+priv fn push_candidate(mut out: Vec<str>, mut seen: std.BTreeSet<str>, raw: str) {
+    if seen.len() >= MAX_THEME_CANDIDATES { return }
+    if safe_relative(raw) is .Some(rel) {
+        if seen.insert(std.text.ascii_lower_str(rel)) { out.push(rel) }
+    }
+}
+
+priv fn theme_candidates(resource_packages: std.json.Value, ref_obj: std.json.Value, mut seen: std.BTreeSet<str>) -> Vec<str> {
+    let .Some(ref_name) = at(ref_obj, "name").as_str() else { return [] }
+    if ref_name.is_empty() || ref_name.len() > MAX_THEME_NAME { return [] }
+    let out: Vec<str> = []
+    let suffix = "/$ref_name.json"
+    let exact_json = "$ref_name.json"
+    for entry in list_or_empty(resource_packages) {
+        if seen.len() >= MAX_THEME_CANDIDATES { break }
+        let pkg = if has(entry, "resourcePackage") { at(entry, "resourcePackage") } else { entry.clone() }
+        let .Some(pkg_name) = at(pkg, "name").as_str() else { continue }
+        if pkg_name.len() > 128 { continue }
+        for item in list_or_empty(at(pkg, "items")) {
+            if seen.len() >= MAX_THEME_CANDIDATES { break }
+            let item_name = at(item, "name").as_str() ?? ""
+            let .Some(item_path) = at(item, "path").as_str() else { continue }
+            if item_path.len() > 1024 { continue }
+            if item_name == ref_name || item_path == ref_name || item_path == exact_json || item_path.ends_with(suffix) {
+                push_candidate(mut out, mut seen, "$pkg_name/$item_path")
+            }
+        }
+    }
+    let ref_type = at(ref_obj, "type")
+    if as_u64(ref_type) == .Some(2) || ref_type.as_str() == .Some("SharedResources") {
+        push_candidate(mut out, mut seen, "SharedResources/BaseThemes/$ref_name.json")
+        push_candidate(mut out, mut seen, "SharedResources/BuiltInThemes/$ref_name.json")
+    } else if as_u64(ref_type) == .Some(1) || ref_type.as_str() == .Some("RegisteredResources") {
+        push_candidate(mut out, mut seen, "RegisteredResources/$ref_name")
+        if !std.text.ascii_lower_str(ref_name).ends_with(".json") {
+            push_candidate(mut out, mut seen, "RegisteredResources/$ref_name.json")
+        }
+    }
+    out
+}
+
+pub fn report_theme_paths(collection: std.json.Value, packages: std.json.Value) -> (Vec<str>, Vec<str>) {
+    let seen = std.BTreeSet.new<str>()
+    let base = theme_candidates(packages, at(collection, "baseTheme"), mut seen)
+    let custom = theme_candidates(packages, at(collection, "customTheme"), mut seen)
+    (base, custom)
+}
+
+pub fn merge_report_theme(
+    base_name: Option<str>,
+    base_doc: Option<std.json.Value>,
+    custom_doc: Option<std.json.Value>,
+) -> Option<std.json.Value> {
+    if base_name.is_none() && base_doc.is_none() && custom_doc.is_none() { return .None }
+    let colors = std.BTreeMap.new<str, str>()
+    let data_colors: Vec<std.json.Value> = []
+    let rules = std.BTreeMap.new<str, std.json.Value>()
+    let text_rules = std.BTreeMap.new<str, std.json.Value>()
+    if base_doc is .Some(doc) { apply_theme_doc(doc, mut colors, mut data_colors, mut rules, mut text_rules) }
+    if custom_doc is .Some(doc) { apply_theme_doc(doc, mut colors, mut data_colors, mut rules, mut text_rules) }
+    let out = std.json.object()
+    if !text_rules.is_empty() {
+        let styles = std.json.object()
+        for k in text_rules.keys_cloned() {
+            if text_rules.get_cloned(k) is .Some(v) { styles.push(k, v) }
+        }
+        out.push("visual_text", styles.finish())
+    }
+    if base_name is .Some(name) && !name.is_empty() && name.len() <= MAX_THEME_NAME {
+        out.push("base_name", text(name))
+    }
+    if !colors.is_empty() {
+        let color_obj = std.json.object()
+        for k in colors.keys_cloned() {
+            if colors.get_cloned(k) is .Some(v) { color_obj.push(k, text(v)) }
+        }
+        out.push("colors", color_obj.finish())
+    }
+    if !data_colors.is_empty() { out.push("data_colors", array(data_colors)) }
+    if !rules.is_empty() {
+        let rule_obj = std.json.object()
+        for k in rules.keys_cloned() {
+            if rules.get_cloned(k) is .Some(v) { rule_obj.push(k, v) }
+        }
+        out.push("visual_backgrounds", rule_obj.finish())
+    }
+    let built = out.finish()
+    if built.len() == 0 { .None } else { .Some(built) }
+}

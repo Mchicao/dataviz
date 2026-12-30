@@ -1,5 +1,6 @@
+#[cfg(test)]
+mod along_tests;
 mod arrow;
-mod artifacts;
 #[cfg(test)]
 mod blank_tests;
 #[cfg(test)]
@@ -23,6 +24,8 @@ mod materializer;
 mod model;
 #[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+mod period_tests;
 mod relationships;
 mod rls;
 mod s3;
@@ -34,7 +37,6 @@ mod sql;
 #[cfg(test)]
 mod tests;
 
-pub use artifacts::*;
 pub use collection::CollectionScan;
 pub use dataset::*;
 pub use dataviz_dataset_snapshot::{PhysicalField, PhysicalType, TimestampUnit};

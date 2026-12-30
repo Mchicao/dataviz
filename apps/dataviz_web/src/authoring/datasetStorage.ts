@@ -73,7 +73,7 @@ export function loadLocalDataset(
   try {
     const parsed: unknown = JSON.parse(raw);
     validateLocalDataset(parsed, limits);
-    return cloneDataset(parsed);
+    return parsed;
   } catch {
     try {
       storage.setItem(`${key}.corrupt`, raw);
@@ -89,11 +89,7 @@ export function saveLocalDataset(
   limits: CsvLimits = DEFAULT_CSV_LIMITS,
 ): void {
   validateLocalDataset(dataset, limits);
-  storage.setItem(key, JSON.stringify(cloneDataset(dataset)));
-}
-
-function cloneDataset(dataset: LocalDataset): LocalDataset {
-  return JSON.parse(JSON.stringify(dataset)) as LocalDataset;
+  storage.setItem(key, JSON.stringify(dataset));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -9,6 +9,7 @@ import type {
   SemanticModel,
   VisualLayoutSpec,
   VisualOperation,
+  Version,
 } from './types';
 import { customVisualOpsCostWarnings } from '../visuals/custom/costWarnings';
 import type { CustomVisualSpec } from '../visuals/custom/spec';
@@ -26,11 +27,12 @@ const COMBINED_CUSTOM_SPEC: CustomVisualSpec = {
   schema_version: '1.0.0',
 };
 
-export function planAgentProposal(document: Document, prompt: string): AgentProposal {
-  const head = getHeadVersion(document);
+export function planAgentProposal(document: Document, prompt: string, presentation?: PresentationSnapshot): AgentProposal {
+  const saved = getHeadVersion(document);
+  const head = presentation ? { ...saved, presentation } : saved;
   const normalized = normalize(prompt);
   if (!head.model.metrics.some((metric) => metric.name === 'Sales')) {
-    return planDatasetProposal(document, prompt, normalized);
+    return planDatasetProposal(head, prompt, normalized);
   }
   const semanticOps: Operation[] = [];
   const visualOps: VisualOperation[] = [];
@@ -177,8 +179,7 @@ export function planAgentProposal(document: Document, prompt: string): AgentProp
   };
 }
 
-function planDatasetProposal(document: Document, prompt: string, normalized: string): AgentProposal {
-  const head = getHeadVersion(document);
+function planDatasetProposal(head: Version, prompt: string, normalized: string): AgentProposal {
   const fields = head.model.entities.flatMap((entity) => entity.fields);
   const metricRef = head.presentation.visuals.find((visual) => visual.data_roles.value?.startsWith('measure:'))?.data_roles.value
     ?? (head.model.metrics[0] ? `measure:${head.model.metrics[0].name}` : undefined);

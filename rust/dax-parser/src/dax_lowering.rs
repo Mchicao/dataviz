@@ -257,6 +257,7 @@ struct Context {
     digits: HashMap<char, char>,
     types: RefCell<HashMap<String, &'static str>>,
     english: bool,
+    separators: (char, char),
     calendars: HashMap<(String, String), String>,
     started: Instant,
     work: Cell<usize>,
@@ -278,10 +279,14 @@ impl Context {
         output
     }
 
+    fn expired(&self) -> bool {
+        self.started.elapsed() >= DEADLINE
+    }
+
     fn spend(&self) -> Lowered<()> {
         let work = self.work.get() + 1;
         self.work.set(work);
-        if work > REQUEST_WORK || self.started.elapsed() >= DEADLINE {
+        if work > REQUEST_WORK || self.expired() {
             return Err(Fail::Exhausted);
         }
         Ok(())
@@ -1234,6 +1239,7 @@ fn compile(request: Value) -> Result<Value, ()> {
         digits: HashMap::new(),
         types: RefCell::new(HashMap::new()),
         english: false,
+        separators: ('.', ','),
         calendars: HashMap::new(),
         started: Instant::now(),
         work: Cell::new(0),

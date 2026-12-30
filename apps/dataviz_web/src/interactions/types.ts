@@ -32,12 +32,18 @@ export function validateInteractionValues(operator: unknown, values: unknown = [
   if (operator !== 'relative_date') {return;}
   if (!Array.isArray(values) || values.length !== 4) {throw new Error('relative_date requires four values');}
   const [direction, count, unit, today] = values;
+  const calendar = ['calendar_week', 'calendar_week_monday', 'calendar_month', 'calendar_quarter', 'calendar_year'].includes(unit);
+  if (direction === 'periods') {
+    if ((unit === 'day' || calendar) && Number.isInteger(count) && Number.isInteger(today) &&
+      count >= -1000 && count <= today && today <= 1000) {return;}
+    throw new Error('Invalid relative_date range');
+  }
   if (!['last', 'this', 'next'].includes(direction) ||
     !Number.isInteger(count) || count < 1 || count > 1000 ||
-    !['day', 'week', 'month', 'year', 'calendar_week', 'calendar_month', 'calendar_year'].includes(unit) ||
+    (!calendar && !['day', 'week', 'month', 'year'].includes(unit)) ||
     typeof today !== 'boolean' || (direction === 'this'
-      ? count !== 1 || !today || (unit !== 'day' && !unit.startsWith('calendar_'))
-      : unit.startsWith('calendar_') && today)) {
+      ? count !== 1 || !today || (unit !== 'day' && !calendar)
+      : calendar && today)) {
     throw new Error('Invalid relative_date range');
   }
 }
@@ -51,7 +57,8 @@ type NavigationKind =
   | 'url_nav'
   | 'back'
   | 'bookmark'
-  | 'clear_filters';
+  | 'clear_filters'
+  | 'apply_filters';
 
 interface SelectionContract {
   selection_id: string;
@@ -136,6 +143,12 @@ export interface ActiveSelection {
   mode: SelectionMode;
   selected_values: unknown[];
   is_cleared_on_deselect: boolean;
+}
+
+export interface SelectedField {
+  readonly target_entity?: string;
+  readonly target_field: string;
+  readonly value: unknown;
 }
 
 export interface ActiveDrill {

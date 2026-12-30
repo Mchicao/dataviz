@@ -1,11 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
-import {
-  loadLocalDataset,
-  parseLocalCsv,
-  saveLocalDataset,
-  validateLocalDataset,
-} from '../src/authoring';
+import { loadLocalDataset, saveLocalDataset, validateLocalDataset } from '../src/authoring/datasetStorage';
+import { parseLocalCsv } from '../src/authoring/csv';
 
 afterEach(() => window.localStorage.clear());
 

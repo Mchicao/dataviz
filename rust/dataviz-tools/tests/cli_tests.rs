@@ -645,6 +645,7 @@ fn validate_semantic_refuses_python_execution_and_reports_empty() {
     ]);
     assert_eq!(code, 1);
     assert!(err.contains("Python/pandas runtime"));
+    assert!(!err.contains("scripts/"));
 }
 
 #[test]
@@ -677,4 +678,62 @@ fn migrate_rejects_unsupported_flags_loudly() {
         assert!(!err.contains("not yet supported"), "stderr: {err}");
     }
     assert!(!dir.path().join("out").exists());
+}
+
+#[test]
+fn migrate_and_rescore_refuse_symlink_tableau_sources() {
+    let dir = tempdir().unwrap();
+    let real_twb = dir.path().join("real.twb");
+    write_file(&real_twb, minimal_twb());
+    let link_twb = dir.path().join("link.twb");
+    #[cfg(unix)]
+    let link_result = std::os::unix::fs::symlink(&real_twb, &link_twb);
+    #[cfg(windows)]
+    let link_result = std::os::windows::fs::symlink_file(&real_twb, &link_twb);
+    if let Err(error) = link_result {
+        if error.kind() == std::io::ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(1314)
+        {
+            return;
+        }
+        panic!("failed creating symlink fixture: {error}");
+    }
+
+    let (code, _, err) = invoke(&[
+        "migrate",
+        "--twb",
+        link_twb.to_str().unwrap(),
+        "--analyze-only",
+    ]);
+    assert_eq!(code, 1);
+    assert!(err.contains("symlink or junction"), "stderr: {err}");
+
+    let payload_path = dir.path().join("payload.json");
+    write_file(
+        &payload_path,
+        r#"{"plan":{"pages":[],"visuals":[],"interactions":[]},"results":{"visuals":{}}}"#,
+    );
+    let pairings_path = dir.path().join("pairings.json");
+    write_file(
+        &pairings_path,
+        &json!([{
+            "case_id": "linked",
+            "source_artifact": "link.twb",
+            "actual_payload_path": "payload.json"
+        }])
+        .to_string(),
+    );
+    let (code, _, err) = invoke(&[
+        "rescore-visual",
+        "--pairings",
+        pairings_path.to_str().unwrap(),
+        "--oracle-dir",
+        dir.path().join("oracles").to_str().unwrap(),
+        "--output",
+        dir.path().join("rescore.json").to_str().unwrap(),
+        "--root",
+        dir.path().to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(err.contains("symlink or junction"), "stderr: {err}");
 }

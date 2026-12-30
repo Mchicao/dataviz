@@ -15,8 +15,6 @@ import { DEFAULT_CSV_LIMITS, LOCAL_DATASET_SCHEMA_VERSION } from './dataset';
 import type { CsvLimits, LocalDataset, LocalDatasetColumn } from './dataset';
 import { tr } from '../uiText';
 
-export * from './dataset';
-
 const CASE_FOLD_LOCALE = 'en';
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 

@@ -3,44 +3,77 @@ namespace dv.dax_query_generator
 @derive(Copy)
 priv struct Skip {}
 
-priv fn symbol(op: str, filter: bool) -> str fails { Skip } {
+priv fn shared_op(op: str) -> Option<str> {
     match op {
-        "eq" => "=",
-        "ne" => "<>",
-        "gt" => ">",
-        "lt" => "<",
-        "gte" if filter => ">=",
-        "lte" if filter => "<=",
-        _ if filter => fail Skip {},
-        "add" => "+",
-        "sub" => "-",
-        "mul" => "*",
-        "div" => "/",
-        "concat" => "&",
-        "le" => "<=",
-        "ge" => ">=",
-        "and" => "&&",
-        "or" => "||",
-        _ => fail Skip {},
+        "eq" | "ne" | "lt" | "gt" => .Some(op.clone()),
+        "lte" => .Some("le"),
+        "gte" => .Some("ge"),
+        _ => .None,
     }
+}
+
+priv fn is_text(value: dv.dax_oracle.Scalar) -> bool {
+    match value {
+        .Str(_) => true,
+        _ => false,
+    }
+}
+
+priv fn is_word(value: dv.dax_oracle.Scalar) -> bool {
+    match value {
+        .Str(text) => !text.is_empty(),
+        _ => false,
+    }
+}
+
+priv fn blank_order(value: dv.dax_oracle.Scalar) -> Option<i64> {
+    match value {
+        .Null => .Some(0),
+        .Bool(flag) => .Some(if flag { -1 } else { 0 }),
+        .Int(raw) => .Some(if raw == "0" { 0 } else if raw.starts_with("-") { 1 } else { -1 }),
+        .Float(number) => .Some(if number < 0.0 { 1 } else if number > 0.0 { -1 } else { 0 }),
+        .Str(text) => .Some(if text.is_empty() { 0 } else { -1 }),
+        .Nonfinite(_) => .None,
+    }
+}
+
+priv fn guarded(may_blank: bool, col: str, plain: str) -> str {
+    if may_blank { dv.pbip_dax.unless_blank(col, plain) } else { plain }
+}
+
+priv fn same_as(op: str, col: str, may_blank: bool, value: dv.dax_oracle.Scalar) -> str fails { Skip } {
+    let lit = literal(value)
+    if !(value is .Null) && !is_word(value) && !(may_blank && blank_order(value) == Option.Some(0)) {
+        let .Some(joined) = dv.pbip_dax.binary(op, col, lit) else { fail Skip {} }
+        return joined
+    }
+    let same = if value is .Null {
+        "ISBLANK($col)"
+    } else if is_word(value) {
+        dv.pbip_dax.exact(col, lit)
+    } else {
+        dv.pbip_dax.strict_same(col, lit)
+    }
+    if op == "ne" { "NOT $same" } else { same }
+}
+
+priv fn ordered(op: str, col: str, may_blank: bool, value: dv.dax_oracle.Scalar) -> str fails { Skip } {
+    let .Some(shared) = shared_op(op) else { fail Skip {} }
+    let lit = literal(value)
+    let .Some(plain) = dv.pbip_dax.binary(shared, col, lit) else { fail Skip {} }
+    let .Some(order) = blank_order(value) else { return guarded(may_blank, col, plain) }
+    let boundary = if op == "lt" || op == "lte" { -1 } else { 1 }
+    let passes = order == boundary || (order == 0 && (op == "lte" || op == "gte"))
+    if passes { guarded(may_blank, col, plain) } else { plain }
 }
 
 priv fn function_name(name: str, aggregate: bool) -> str fails { Skip } {
     if aggregate {
-        return match name {
-            "sum" | "count" | "min" | "max" | "median" => dv.pycompat.upper(name),
-            "avg" => "AVERAGE",
-            "count_distinct" => "DISTINCTCOUNT",
-            _ => fail Skip {},
-        }
+        let .Some(mapped) = dv.pbip_dax.aggregate_name(name) else { fail Skip {} }
+        return mapped
     }
+    if dv.pbip_dax.scalar_name(name) is .Some(mapped) { return mapped }
     match name {
-        "abs" | "round" | "floor" | "coalesce" | "lower" | "upper" | "trim" | "year" | "month"
-            | "day" | "quarter" | "today" | "now" => dv.pycompat.upper(name),
-        "ceil" => "CEILING",
-        "is_blank" => "ISBLANK",
-        "substring" => "MID",
-        "length" => "LEN",
         "date_add" => "DATEADD",
         "date_diff" => "DATEDIFF",
         "contains" => "CONTAINSSTRING",
@@ -49,7 +82,7 @@ priv fn function_name(name: str, aggregate: bool) -> str fails { Skip } {
     }
 }
 
-priv fn quote(s: str) -> str { "'${s.replace("'", "''")}'" }
+priv fn quote(s: str) -> str { dv.pbip_dax.quote_table(s) }
 
 priv fn literal(value: dv.dax_oracle.Scalar) -> str {
     match value {
@@ -111,14 +144,22 @@ priv fn expression(expr: dv.dax_oracle.Expr, mut work: dv.dax_oracle.Work) -> st
             if expr.children.len() != 2 { fail Skip {} }
             let a = expression(expr.children[0], mut work)?
             let b = expression(expr.children[1], mut work)?
-            let op = symbol(expr.op, false)?
-            "($a $op $b)"
+            let .Some(joined) = dv.pbip_dax.binary(expr.op, a, b) else { fail Skip {} }
+            joined
         }
         "func" | "conditional" => {
             if expr.kind == "conditional" && expr.children.len() != 3 { fail Skip {} }
-            let name = if expr.kind == "conditional" { "IF" } else { function_name(expr.name, false)? }
             let args: Vec<str> = []
             for child in expr.children { args.push(expression(child, mut work)?) }
+            if dv.pbip_dax.identity_cast(expr.name, args) is .Some(value) { return value }
+            let name = if expr.kind == "conditional" { "IF" } else { function_name(expr.name, false)? }
+            if expr.name == "contains" && args.len() == 2 {
+                let literal_text = match expr.children[1].value {
+                    .Str(s) => expr.children[1].kind == "literal" && !s.is_empty(),
+                    _ => false,
+                }
+                return dv.pbip_dax.contains_text(args[0], args[1], literal_text)
+            }
             "$name(${std.text.join(args, ", ")})"
         }
         "agg" => {
@@ -137,41 +178,45 @@ priv fn expression(expr: dv.dax_oracle.Expr, mut work: dv.dax_oracle.Work) -> st
     }
 }
 
-priv fn first(pred: Predicate) -> str fails { dv.dax_oracle.Rejected } {
-    if pred.values.is_empty() { fail dv.dax_oracle.reject("invalid_predicate_values") }
-    literal(pred.values[0])
-}
-
 priv fn condition(pred: Predicate, source: str, mut work: dv.dax_oracle.Work) -> str fails { Skip, dv.dax_oracle.Rejected } {
     work.tick()?
+    let may_blank = pred.expression.kind != "literal" || pred.expression.value is .Null
     let col = if pred.expression.kind == "field_ref" && pred.expression.entity.is_empty() && !source.is_empty() {
         column(source, pred.expression.name)
     } else { expression(pred.expression, mut work)? }
     match pred.op {
         "in" | "not_in" => {
             let values = [literal(v) for v in pred.values]
-            let test_text = "$col IN {${std.text.join(values, ", ")}}"
+            let words = !values.is_empty()
+            for value in pred.values {
+                if !is_text(value) { words = false }
+            }
+            let test_text = if words { dv.pbip_dax.one_of(col, values) } else { "$col IN {${std.text.join(values, ", ")}}" }
             if pred.op == "in" { test_text } else { "NOT $test_text" }
         }
         "between" => {
             if pred.values.len() != 2 { fail Skip {} }
-            "$col >= ${literal(pred.values[0])} && $col <= ${literal(pred.values[1])}"
+            let low = ordered("gte", col, may_blank, pred.values[0])?
+            let high = ordered("lte", col, may_blank, pred.values[1])?
+            "$low && $high"
         }
         "is_null" => "ISBLANK($col)",
         "is_not_null" => "NOT ISBLANK($col)",
         "contains" | "not_contains" | "starts_with" | "ends_with" => {
-            let s = first(pred)?
-            match pred.op {
-                "starts_with" => "LEFT($col, LEN($s)) = $s",
-                "ends_with" => "RIGHT($col, LEN($s)) = $s",
-                "contains" => "CONTAINSSTRING($col, $s)",
-                _ => "NOT CONTAINSSTRING($col, $s)",
+            if pred.values.is_empty() { fail dv.dax_oracle.reject("invalid_predicate_values") }
+            let needle = literal(pred.values[0])
+            let found = match pred.op {
+                "starts_with" => dv.pbip_dax.starts_with(col, needle),
+                "ends_with" => dv.pbip_dax.ends_with(col, needle),
+                _ => dv.pbip_dax.contains_text(col, needle, is_word(pred.values[0])),
             }
+            if pred.op == "not_contains" { "NOT $found" } else { found }
         }
         _ => {
-            let op = symbol(pred.op, true)?
-            let s = first(pred)?
-            "$col $op $s"
+            if shared_op(pred.op).is_none() { fail Skip {} }
+            if pred.values.is_empty() { fail dv.dax_oracle.reject("invalid_predicate_values") }
+            let value = pred.values[0]
+            if pred.op == "eq" || pred.op == "ne" { same_as(pred.op, col, may_blank, value)? } else { ordered(pred.op, col, may_blank, value)? }
         }
     }
 }

@@ -1,0 +1,89 @@
+namespace dv.tableau_formula
+
+priv struct TableCall {
+    op: str
+    taken: u64
+}
+
+priv fn called(op: str, taken: u64) -> Option<TableCall> { .Some(TableCall { op: op.clone(), taken }) }
+
+priv fn frame_place(node: Node) -> Option<str> {
+    if node.kind == "literal" {
+        let .Some(place) = node.value.as_i64() else { return .None }
+        return .Some("$place")
+    }
+    if node.kind == "window" && (node.op == "first" || node.op == "last") { return .Some(node.op.clone()) }
+    .None
+}
+
+priv fn frame_bound(node: Node, unbounded: str) -> Option<str> {
+    let .Some(place) = frame_place(node) else { return .None }
+    if place == unbounded { return .Some("*") }
+    if place == "first" || place == "last" { return .None }
+    .Some(place)
+}
+
+priv fn table_frame(name: str, args: Vec<Node>) -> Option<TableCall> {
+    if args.len() == 1 { return called("$name:*:*", 1) }
+    if args.len() != 3 { return .None }
+    let .Some(from) = frame_bound(args[1], "first") else { return .None }
+    let .Some(to) = frame_bound(args[2], "last") else { return .None }
+    if from != "*" && to != "*" && (args[1].value.as_i64() ?? 0) > (args[2].value.as_i64() ?? 0) { return .None }
+    called("$name:$from:$to", 1)
+}
+
+priv fn table_rank(method: str, args: Vec<Node>) -> Option<TableCall> {
+    let label = match method {
+        "" => "competition",
+        "_dense" => "dense",
+        "_modified" => "modified",
+        "_unique" => "unique",
+        "_percentile" => "percentile",
+        _ => return .None,
+    }
+    if args.is_empty() || args.len() > 2 { return .None }
+    let direction = if args.len() == 2 {
+        std.text.ascii_lower_str(args[1].value.as_str() ?? "")
+    } else if label == "percentile" {
+        "asc"
+    } else {
+        "desc"
+    }
+    if direction != "asc" && direction != "desc" { return .None }
+    called("rank:$label:$direction", 1)
+}
+
+priv fn is_framed(name: str) -> bool {
+    match name {
+        "sum" | "avg" | "min" | "max" | "count" => true,
+        _ => false,
+    }
+}
+
+priv fn table_call(function: str, args: Vec<Node>) -> Option<TableCall> {
+    let count = args.len()
+    if function.starts_with("running_") {
+        let name = function["running_".len()..].clone()
+        return if (is_framed(name) || name == "product") && count == 1 { called("$name:*:0", 1) } else { .None }
+    }
+    if function.starts_with("window_") {
+        let name = function["window_".len()..].clone()
+        return if is_framed(name) || name == "median" { table_frame(name, args) } else { .None }
+    }
+    if function.starts_with("rank") { return table_rank(function["rank".len()..].clone(), args) }
+    match function {
+        "index" | "first" | "last" | "size" => if count == 0 { called(function, 0) } else { .None },
+        "total" => if count == 1 { called(function, 1) } else { .None },
+        "lookup" => {
+            if count == 1 { return called("lookup:0", 1) }
+            if count != 2 { return .None }
+            let .Some(place) = frame_place(args[1]) else { return .None }
+            called("lookup:$place", 1)
+        }
+        _ => .None,
+    }
+}
+
+priv fn window(mut p: Parser, op: str, move children: Vec<Node>) -> Node fails { Fail } {
+    node(mut p, "window", .Null, "unknown", "lookup", op, move children)?
+}

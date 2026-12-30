@@ -30,11 +30,11 @@ pub use projection::{
 };
 pub use rag::{
     CandidateRow, DEFAULT_SNIPPET_CHARS, DocumentChunk, MAX_CANDIDATES, PreparedQuery, RankedHit,
-    chunk_document, fuse_rrf, prepare_query, rank_and_snippet,
+    chunk_document, prepare_query, rank_and_snippet,
 };
 pub use read::{
-    AssetEnvelope, AssetListEnvelope, DEFAULT_LIST_LIMIT, KnowledgeReadRepository,
-    KnowledgeReadService, LINEAGE_DEPTH_LIMIT, MAX_LINEAGE_EDGES, MAX_LIST_LIMIT, MetricEnvelope,
+    AssetEnvelope, AssetListEnvelope, KnowledgeReadRepository, KnowledgeReadService,
+    LINEAGE_DEPTH_LIMIT, MAX_LINEAGE_EDGES, MAX_LIST_LIMIT, MetricEnvelope,
 };
 pub use refresh::{
     EnterpriseRefreshHandler, JOB_TYPE_ENTERPRISE_REFRESH, PostgresRefreshScheduler,

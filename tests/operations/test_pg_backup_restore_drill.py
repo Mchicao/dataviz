@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -19,9 +20,19 @@ from psycopg2.extensions import make_dsn
 from scripts.deploy import pg_backup_restore_drill as drill
 
 ROOT = Path(__file__).resolve().parents[2]
-MIGRATIONS = sorted(
-    int(path.name[:4]) for path in (ROOT / "rust/service-store/migrations").glob("0*.sql")
-)
+MIGRATION_FILES = sorted((ROOT / "rust/service-store/migrations").glob("0*.sql"))
+MIGRATIONS = [int(path.name[:4]) for path in MIGRATION_FILES]
+MIGRATED_TABLES = {
+    table
+    for path in MIGRATION_FILES
+    for table in re.findall(
+        r"^CREATE TABLE (?:IF NOT EXISTS )?(?:public\.)?(\w+)",
+        path.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+}
+POSTGRES_MAJORS = (17, 16)
+INITDB_VERSION = re.compile(rb"\(PostgreSQL\) (?:16|17)\.")
 
 
 @pytest.mark.parametrize(
@@ -39,12 +50,70 @@ def test_unsafe_target_never_starts_dump(monkeypatch, tmp_path, name):
     connect.assert_not_called()
 
 
+@pytest.mark.parametrize("rejected", [0, 1])
+def test_transport_checked_before_connecting_without_forwarding_credentials(
+    monkeypatch, tmp_path, rejected
+):
+    monkeypatch.setenv("DRILL_SOURCE_DSN", "sensitive")
+    monkeypatch.setattr(drill, "_dataviz_tools_binary", lambda: Path("dataviz-tools"))
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda *_a, **_kw: [(0, 0, 0, "", ("203.0.113.4", 5432))]
+    )
+    checked = []
+
+    def check(command, *, input, env, **kwargs):
+        assert command == ["dataviz-tools", "check-postgres"]
+        assert "DRILL_SOURCE_DSN" not in env and "PGPASSWORD" not in env
+        checked.append(drill.parse_dsn(input))
+        return subprocess.CompletedProcess(
+            command, int(len(checked) > rejected), stderr="add sslmode=verify-full\n"
+        )
+
+    monkeypatch.setattr(subprocess, "run", check)
+    monkeypatch.setattr(
+        drill.psycopg2, "connect", Mock(side_effect=AssertionError("unsafe connection"))
+    )
+    report = drill.run_drill(
+        "host=db.example user=hidden password=sensitive dbname=source sslmode=verify-full",
+        "host=db user=hidden password=sensitive dbname=restore",
+        tmp_path / "backup",
+    )
+    assert (
+        checked
+        == [
+            {"host": "db.example", "hostaddr": "203.0.113.4", "sslmode": "verify-full"},
+            {"host": "db", "hostaddr": "203.0.113.4"},
+        ][: rejected + 1]
+    )
+    assert report["failed_stage"] == "configuration" and report["hint"] == "add sslmode=verify-full"
+    assert "hidden" not in json.dumps(report) and "sensitive" not in json.dumps(report)
+
+
 @pytest.mark.parametrize("state", [("wrong", True), ("restore", False), None])
 def test_refuses_unverified_or_occupied_target(state):
     cursor = Mock()
     cursor.fetchone.return_value = state
     with pytest.raises(ValueError):
         drill.check_target(cursor, "restore")
+
+
+def test_isolation_refuses_a_table_without_forced_row_security():
+    cursor = Mock()
+    cursor.fetchall.return_value = [
+        ("projects", "tenant_id"),
+        ("schema_migrations", None),
+        ("upload_links", None),
+    ]
+    with pytest.raises(ValueError, match=r"\['upload_links'\]"):
+        drill._isolation(cursor)
+
+
+def test_isolation_refuses_rows_hidden_from_their_own_tenant():
+    cursor = Mock()
+    cursor.fetchall.return_value = [("projects", "tenant_id"), ("schema_migrations", None)]
+    cursor.fetchone.side_effect = [("alpha",), ("beta",), (2,), (1,), (False, False), (1, 0)]
+    with pytest.raises(ValueError, match="differ from its stored rows"):
+        drill._isolation(cursor)
 
 
 def test_cli_error_report_does_not_disclose_credentials(monkeypatch, capsys, tmp_path: Path):
@@ -71,30 +140,39 @@ def test_cli_error_report_does_not_disclose_credentials(monkeypatch, capsys, tmp
 
 @contextmanager
 def _cluster_directory(tmp_path, monkeypatch):
-    bin_dir = Path("/usr/lib/postgresql/16/bin")
+    root = Path("/usr/lib/postgresql")
     if os.name == "nt":
-        bin_dir = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "PostgreSQL/16/bin"
-    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
-    if shutil.which("initdb") and b" 16." in subprocess.check_output(["initdb", "--version"]):
+        root = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "PostgreSQL"
+    for major in POSTGRES_MAJORS:
+        bin_dir = str(root / str(major) / "bin")
+        if shutil.which("initdb", path=bin_dir):
+            monkeypatch.setenv("PATH", bin_dir + os.pathsep + os.environ["PATH"])
+            break
+    if shutil.which("initdb") and INITDB_VERSION.search(
+        subprocess.check_output(["initdb", "--version"])
+    ):
         if os.name != "nt" and os.geteuid() == 0:
             pytest.skip("initdb requires a non-root user")
         yield (), tmp_path.as_posix()
         return
     if os.name != "nt" or not shutil.which("wsl.exe"):
-        pytest.skip("PostgreSQL 16 binaries unavailable")
-    prefix = (
-        "wsl.exe",
-        "-d",
-        "Ubuntu",
-        "--cd",
-        "/tmp",
-        "--",
-        "env",
-        "PATH=/usr/lib/postgresql/16/bin:/usr/bin:/bin",
-    )
-    version = subprocess.run([*prefix, "initdb", "--version"], capture_output=True)
-    if version.returncode or b" 16." not in version.stdout:
-        pytest.skip("PostgreSQL 16 unavailable locally or in WSL Ubuntu")
+        pytest.skip("PostgreSQL 16 or 17 binaries unavailable")
+    for major in POSTGRES_MAJORS:
+        prefix = (
+            "wsl.exe",
+            "-d",
+            "Ubuntu",
+            "--cd",
+            "/tmp",
+            "--",
+            "env",
+            f"PATH=/usr/lib/postgresql/{major}/bin:/usr/bin:/bin",
+        )
+        version = subprocess.run([*prefix, "initdb", "--version"], capture_output=True)
+        if not version.returncode and INITDB_VERSION.search(version.stdout):
+            break
+    else:
+        pytest.skip("PostgreSQL 16 or 17 unavailable locally or in WSL Ubuntu")
     temporary = (
         "import pathlib,tempfile\n"
         "root=pathlib.Path('/tmp/dataviz-wave7')\n"
@@ -199,7 +277,7 @@ def cluster(tmp_path, monkeypatch):
             with closing(admin), admin.cursor() as cursor:
                 admin.autocommit = True
                 cursor.execute("SELECT current_setting('data_directory'), current_user")
-                if cursor.fetchone() != (data, user) or admin.server_version // 10000 != 16:
+                if cursor.fetchone() != (data, user) or admin.server_version // 10000 not in POSTGRES_MAJORS:
                     pytest.fail("Refusing to initialize an unverified cluster")
                 cursor.execute("CREATE DATABASE drill_source TEMPLATE template0")
                 cursor.execute("CREATE DATABASE drill_restore TEMPLATE template0")
@@ -341,21 +419,21 @@ def test_live_backup_restore_and_knowledge_search(cluster, tmp_path):
     assert report["dump_sha256"] == hashlib.sha256(dump.read_bytes()).hexdigest()
     assert report["dump_bytes"] == dump.stat().st_size > 0
     assert report["migrations"] == MIGRATIONS
-    assert (
-        report["table_counts"]["source"]
-        == report["table_counts"]["restored"]
-        == {
-            "schema_migrations": len(MIGRATIONS),
-            "tenants": 2,
-            "role_assignments": 2,
-            "permission_assignments": 2,
-            "projects": 2,
-            "versions": 2,
-            "enterprise_documents": 2,
-            "enterprise_document_chunks": 2,
-            "enterprise_source_bindings": 2,
-        }
-    )
+    counts = report["table_counts"]["restored"]
+    assert report["table_counts"]["source"] == counts
+    assert counts.keys() == MIGRATED_TABLES
+    assert report["leaked_rows"].keys() == MIGRATED_TABLES - {"schema_migrations"}
+    assert {table: count for table, count in counts.items() if count} == {
+        "schema_migrations": len(MIGRATIONS),
+        "tenants": 2,
+        "role_assignments": 2,
+        "permission_assignments": 2,
+        "projects": 2,
+        "versions": 2,
+        "enterprise_documents": 2,
+        "enterprise_document_chunks": 2,
+        "enterprise_source_bindings": 2,
+    }
     assert report["table_digests"]["source"] == report["table_digests"]["restored"]
     assert report["isolation_verified"] and sum(report["leaked_rows"].values()) == 0
     assert options["password"] not in json.dumps(report)

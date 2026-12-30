@@ -61,7 +61,9 @@ priv fn translate(source: str, dialect: Dialect) -> std.json.Value fails { Unsup
     let columns: Vec<PolicyColumn> = [policy_field("Region", "string"), policy_field("Manager", "string"), policy_field("Units", "integer"), policy_field("Active", "boolean"), policy_field("Day", "date")]
     let scope = PolicyScope { owner: "Sales", migrated: true, columns, source: .None }
     let hidden = std.BTreeMap.new<str, str>()
-    to_expression(parse_policy(source, dialect, scope, mut hidden, 0)?)?
+    let translated = std.BTreeMap.new<str, PolicyTranslation>()
+    let work = UNLIMITED_WORK
+    to_expression(parse_policy(source, dialect, scope, mut hidden, mut translated, mut work, 0)?)?
 }
 
 priv fn visible(source: str, dialect: Dialect, record: std.json.Value, email: str, roles: [str]) -> bool {
@@ -248,6 +250,45 @@ test "untranslatable tableau policies hide the data" {
     assert !sees(secured.model, row(r#"{"Region":"Ana"}"#), "ana@example.com", ["any"])
 }
 
+priv fn chained(steps: u64, growing: bool) -> str {
+    let columns = "<column name='[Chain 0]' datatype='boolean'><calculation formula='ISMEMBEROF(&quot;Admins&quot;)'/></column>"
+    for step in 1..steps + 1 {
+        let before = step - 1
+        let previous = "[Chain $before]"
+        let formula = if growing { "$previous AND [Region] = &quot;a${step}&quot; OR $previous AND [Region] = &quot;b${step}&quot;" } else { "$previous OR $previous" }
+        columns = "$columns<column name='[Chain $step]' datatype='boolean'><calculation formula='$formula'/></column>"
+    }
+    "$HEADER${columns}<filter class='categorical' column='[Chain $steps]'><groupfilter function='member' level='[Chain $steps]' member='true'/></filter>$FOOTER"
+}
+
+priv fn review_of(outcome: SecurityOutcome) -> Option<std.json.Value> {
+    for entry in outcome.diagnostics {
+        if text_of(entry, "code") == "SECURITY_POLICY_REQUIRES_REVIEW" { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+test "a calculation is translated once per depth" {
+    let once = migrate(chained(30, false))?
+    assert once.outcome.policies == 1
+    assert review_of(once.outcome).is_none()
+    assert once.outcome.roles.to_vec_cloned() == ["Admins"]
+    let west = row(r#"{"Region":"West"}"#)
+    assert sees(once.model, west, "x@example.com", ["Admins"])
+    assert !sees(once.model, west, "x@example.com", [])
+
+    let deep = migrate(chained(34, false))?
+    assert text_of(review_of(deep.outcome) ?? empty_object(), "message").contains("nested too deeply")
+}
+
+test "a calculation beyond the work budget hides the data" {
+    let secured = migrate(chained(20, true))?
+    assert secured.outcome.policies == 1
+    assert secured.outcome.roles.to_vec_cloned() == []
+    assert text_of(review_of(secured.outcome) ?? empty_object(), "message").contains("needs more work")
+    assert !sees(secured.model, row(r#"{"Region":"West"}"#), "x@example.com", ["Admins"])
+}
+
 priv fn role_document(roles: [(str, str)]) -> SourceAst {
     let children: Vec<SourceNode> = []
     for (name, attributes) in roles { children.push(tom_node("filter", "security_role", name, row(attributes), [])) }
@@ -278,12 +319,13 @@ test "power bi roles over different tables do not combine" {
     assert sees(products, row(r#"{"Name":"Cars"}"#), person, ["West"])
     assert sees(regions, row(r#"{"Name":"East"}"#), person, ["West", "East"])
     assert !sees(regions, row(r#"{"Name":"North"}"#), person, ["West", "East"])
-    for (table, name) in [("Regions", "West"), ("Regions", "East"), ("Products", "Bikes"), ("Products", "Cars")] {
-        let model_part = if table == "Regions" { regions.clone() } else { products.clone() }
-        let record = row("{\"Name\":\"$name\"}")
-        assert !sees(model_part, record, person, ["West", "Bikes"])
-        assert sees(model_part, record, person, ["West", "Bikes", "All"])
-        assert !sees(model_part, record, person, [])
+    for (model_part, names) in [(regions, ["West", "East"]), (products, ["Bikes", "Cars"])] {
+        for name in names {
+            let record = row("{\"Name\":\"$name\"}")
+            assert !sees(model_part, record, person, ["West", "Bikes"])
+            assert sees(model_part, record, person, ["West", "Bikes", "All"])
+            assert !sees(model_part, record, person, [])
+        }
     }
     let warned = false
     for entry in secured.outcome.diagnostics {

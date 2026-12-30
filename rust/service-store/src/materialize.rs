@@ -3,15 +3,12 @@ use dataviz_service_core::{ServiceError, ServiceResult};
 use serde_json::{Map, Value};
 use tokio_postgres::Client;
 
-use crate::canonical::canonical_sha256;
-use crate::catalog::json_column;
-use crate::errors::runtime_materialization;
 use crate::external_sources::replace_external_sources;
 use crate::ir::{CanonicalIr, IrSnapshot, blocking, validate_cross_ir_consistency};
 use crate::jobs::{
     POPULATED_VERSION_COLUMNS, is_populated_version, is_untouched_start, lock_running_job,
 };
-use crate::snapshots::{PreparedSnapshots, snapshot_binding_digest};
+use crate::snapshots::PreparedSnapshots;
 use crate::store::PostgresStore;
 
 #[derive(Debug, Clone, Default)]
@@ -134,21 +131,6 @@ fn canonical_snapshot(
         .map_err(ServiceError::bad_request)?;
     validate_cross_ir_consistency(&ir)?;
     ir.snapshot()
-}
-
-fn is_legacy_dataset_wire(raw: Option<&Value>) -> bool {
-    let Some(raw) = raw else {
-        return true;
-    };
-    raw.as_object().is_some_and(|datasets| {
-        datasets.values().all(|dataset| {
-            dataset.as_object().is_some_and(|dataset| {
-                ["name", "columns", "rows"]
-                    .iter()
-                    .all(|key| dataset.contains_key(*key))
-            })
-        })
-    })
 }
 
 async fn persist(
@@ -486,90 +468,6 @@ impl PostgresStore {
         self.finish_lease(lease, true).await?;
         Ok(completed)
     }
-
-    pub async fn backfill_dataset_snapshots(
-        &self,
-        tenant_id: &str,
-        version_id: &str,
-    ) -> ServiceResult<String> {
-        let mut lease = self.publication_lease(tenant_id, version_id).await?;
-        let storage = self
-            .storage()
-            .ok_or_else(|| ServiceError::internal("Snapshot storage is not configured"))?;
-        let transaction = self.lease_transaction(&mut lease, tenant_id).await?;
-        let row = transaction
-            .query_opt(
-                "SELECT datasets, dataset_binding_sha256 FROM versions WHERE tenant_id=$1 AND id=$2",
-                &[&tenant_id, &version_id],
-            )
-            .await?;
-        transaction.commit().await?;
-        let row = row.ok_or_else(|| ServiceError::not_found("Version", version_id))?;
-        if let Some(bound) = row.try_get::<_, Option<String>>("dataset_binding_sha256")? {
-            self.finish_lease(lease, false).await?;
-            return Ok(bound);
-        }
-        let raw = json_column(&row, "datasets")?;
-        if !is_legacy_dataset_wire(raw.as_ref()) {
-            return Err(runtime_materialization(
-                "Legacy dataset payload is invalid for snapshot backfill.",
-            ));
-        }
-        let raw = raw.unwrap_or(Value::Null);
-        let (raw, fingerprint) = blocking(move || {
-            let fingerprint = canonical_sha256(&raw)?;
-            Ok((raw, fingerprint))
-        })
-        .await?;
-        let mut legacy = Map::new();
-        let mut restored = Map::new();
-        let mut prepared = PreparedSnapshots::new();
-        for (name, dataset) in raw.as_object().into_iter().flatten() {
-            let dataset = storage.normalize_dataset(name, dataset).await?;
-            prepared.insert(
-                name.clone(),
-                storage.prepare(tenant_id, name, &dataset).await?,
-            );
-            legacy.insert(name.clone(), dataset);
-        }
-        for (name, item) in &prepared {
-            restored.insert(
-                name.clone(),
-                storage
-                    .load(
-                        tenant_id,
-                        &item.manifest,
-                        &item.dataset_name,
-                        &item.manifest_sha256,
-                    )
-                    .await?,
-            );
-        }
-        if !Self::same_dataset_wire(Value::Object(legacy), Value::Object(restored)).await? {
-            return Err(runtime_materialization(
-                "Snapshot backfill requires exact scalar wire equality; version remains on legacy reads.",
-            ));
-        }
-        let transaction = self.lease_transaction(&mut lease, tenant_id).await?;
-        let current = transaction
-            .query_opt(
-                "SELECT datasets FROM versions WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
-                &[&tenant_id, &version_id],
-            )
-            .await?
-            .ok_or_else(|| ServiceError::not_found("Version", version_id))?;
-        let current = json_column(&current, "datasets")?.unwrap_or(Value::Null);
-        if blocking(move || canonical_sha256(&current)).await? != fingerprint {
-            return Err(ServiceError::idempotency_conflict(
-                "Legacy dataset changed during snapshot backfill.",
-            ));
-        }
-        self.bind_prepared_snapshots(&transaction, tenant_id, version_id, &prepared)
-            .await?;
-        transaction.commit().await?;
-        self.finish_lease(lease, false).await?;
-        snapshot_binding_digest(&prepared)
-    }
 }
 
 #[cfg(test)]
@@ -607,20 +505,5 @@ mod tests {
             partial.require_canonical_set().unwrap_err().message,
             "canonical version materialization requires all three IRs together"
         );
-    }
-
-    #[test]
-    fn legacy_dataset_wire_requires_name_columns_and_rows() {
-        let complete = json!({"sales": {"name": "sales", "columns": [], "rows": []}});
-        assert!(is_legacy_dataset_wire(None));
-        assert!(is_legacy_dataset_wire(Some(&json!({}))));
-        assert!(is_legacy_dataset_wire(Some(&complete)));
-        for malformed in [
-            json!([]),
-            json!({"sales": []}),
-            json!({"sales": {"name": "sales", "rows": []}}),
-        ] {
-            assert!(!is_legacy_dataset_wire(Some(&malformed)), "{malformed}");
-        }
     }
 }

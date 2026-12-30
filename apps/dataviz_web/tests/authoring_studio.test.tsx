@@ -2,11 +2,14 @@ import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, test, vi } from 'vitest';
 
-import { AuthoringEntry, VisualAuthoringEditor, createAuthoringDocument, createVisual, getHeadVersion } from '../src/authoring';
-import type { PresentationIR, RemoteAuthoringState } from '../src/authoring';
+import AuthoringEntry from '../src/authoring/AuthoringEntry';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
+import { createAuthoringDocument, createVisual } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
+import type { PresentationIR, RemoteAuthoringState } from '../src/authoring/types';
 import { remoteHeadDocument } from '../src/authoring/versioning';
 import { presentationFromIR, presentationToIR, updatePresentationIRFromSnapshot, visualToIR } from '../src/authoring/presentationBridge';
-import { CANONICAL_CONTRACT, validateCanonicalInteractionIR, validateCanonicalOperation, validateCanonicalPageInteraction, validateCanonicalPresentationIR, validateRemoteInteractionOperation, validateRemotePresentationOperation } from '../src/authoring/types';
+import { CANONICAL_CONTRACT, validateCanonicalInteractionIR, validateCanonicalOperation, validateCanonicalPageInteraction, validateCanonicalPresentationIR, validateRemotePresentationOperation } from '../src/authoring/types';
 import { RENDER_PLAN_SCHEMA_VERSION, RUNTIME_RESULTS_SCHEMA_VERSION } from '../src/runtime/types';
 
 beforeEach(() => { window.localStorage.setItem('dataviz-demo-lang', 'es'); });
@@ -151,6 +154,7 @@ function stateWithHistoryEntry(
 const checksumA = 'a'.repeat(64);
 const checksumB = 'b'.repeat(64);
 const checksumC = 'c'.repeat(64);
+const checksumD = 'd'.repeat(64);
 
 describe('VisualAuthoringEditor user flows', () => {
   it.each([
@@ -208,10 +212,10 @@ describe('VisualAuthoringEditor user flows', () => {
     expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
-  it('previews, rejects, and applies an agent proposal explicitly', () => {
+  it('previews, rejects, and applies an agent proposal explicitly', async () => {
     render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Diseña un resumen ejecutivo' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Diseña un resumen ejecutivo' }));
     expect(screen.getByText('Vista previa, sin aplicar')).toBeTruthy();
     expect(screen.getByText('Publicación no disponible')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: /Editar / })).toHaveLength(4);
@@ -487,9 +491,12 @@ describe('Remote Studio mode (CMVP-04B)', () => {
         authoringGets += 1;
         if (authoringGets === 1) {return jsonResponse(200, remoteState(1, checksumA));}
         if (authoringGets === 2) {return jsonResponse(200, stateWithVisual(2, checksumB, 'visual-1'));}
-        return reloadGate.then(() => jsonResponse(200, stateWithVisual(3, checksumC, 'visual-1')));
+        return reloadGate.then(() => jsonResponse(200, stateWithVisual(4, checksumD, 'visual-1')));
       },
-      '/authoring/drafts': () => jsonResponse(201, durableVersion(2, checksumB)),
+      '/authoring/drafts': (init) => {
+        const base = JSON.parse(String(init?.body)).base_version as number;
+        return jsonResponse(201, durableVersion(base + 1, [checksumB, checksumC, checksumD][base - 1]));
+      },
     });
     render(
       <VisualAuthoringEditor
@@ -509,12 +516,17 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     expect(screen.getByText('Guardando en el servicio…')).toBeTruthy();
 
     fireEvent.keyDown(frame, { key: 'ArrowRight' });
-    expect(screen.getByText('Espera a que el servicio confirme el guardado actual.')).toBeTruthy();
-    expect(script.calls).toHaveLength(5);
+    expect(screen.queryByText('Espera a que el servicio confirme el guardado actual.')).toBeNull();
+    await waitFor(() => expect(script.calls).toHaveLength(7));
+    expect(screen.getByText('Guardando en el servicio…')).toBeTruthy();
+    const body = JSON.parse(String(script.calls[5].init?.body));
+    expect(body).toMatchObject({ base_checksum: checksumC, base_version: 3 });
+    expect(body.presentation_ops[0].payload.geometry.x)
+      .toBe(JSON.parse(String(script.calls[3].init?.body)).presentation_ops[0].payload.geometry.x + 8);
 
     releaseReload!();
     await waitFor(() => expect(screen.getByText('Guardado en el servicio')).toBeTruthy());
-    expect(script.calls).toHaveLength(5);
+    expect(script.calls).toHaveLength(7);
     expect(screen.getByRole('button', { name: 'Editar Indicador principal' }).getAttribute('aria-pressed')).toBe('true');
     expect(screen.queryByTestId('remote-stale-banner')).toBeNull();
   });
@@ -751,6 +763,21 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     await waitFor(() => expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy());
     expect(window.localStorage.getItem('iso-remote')).toBe(preExisting);
     expect(window.localStorage.getItem('iso-remote.dataset')).toBeNull();
+  });
+
+  it('warns before leaving a failed local save and retries the current version', () => {
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {throw new Error('quota');});
+    try {
+      render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} storageKey="quota-draft" />);
+      expect(screen.getByText(/Borrador sin guardar/)).toBeTruthy();
+      expect(screen.queryByText('Guardado local')).toBeNull();
+      expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+      write.mockRestore();
+      fireEvent.click(screen.getByRole('button', { name: 'Reintentar guardado' }));
+      expect(window.localStorage.getItem('quota-draft')).toBeTruthy();
+      expect(screen.getByText('Guardado local')).toBeTruthy();
+      expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+    } finally {write.mockRestore();}
   });
 
   it('persists local drafts to localStorage in local mode', async () => {
@@ -1159,7 +1186,7 @@ describe('Remote Studio mode (CMVP-04B)', () => {
       expect(href).toContain('mode=viewer');
       expect(href).toContain('project=p-rem');
       expect(href).toContain('version=v-head-1');
-      expect(href).toContain('endpoint=https%3A%2F%2Fdataviz.example.com');
+      expect(href).toContain('endpoint=https%3A%2F%2Fdataviz.example.com%2Fapi%2Fversions%2Fv-head-1%2Fruntime');
       expect(href).toContain('publication=1');
       expect(href).not.toContain('localVersion');
     } finally {
@@ -1167,7 +1194,7 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     }
   });
 
-  it('rejects unknown fields in operations across semantic, presentation, and interaction boundaries', () => {
+  it('rejects unknown fields in operations across semantic and presentation boundaries', () => {
     expect(() =>
       validateCanonicalOperation({
         extra_carrier: 'MALICIOUS',
@@ -1186,15 +1213,6 @@ describe('Remote Studio mode (CMVP-04B)', () => {
         target: 'visual',
       }),
     ).toThrow(/unknown field "injected"/);
-
-    expect(() =>
-      validateRemoteInteractionOperation({
-        kind: 'remove',
-        name: 'gf-1',
-        raw_sql: 'DROP TABLE',
-        target: 'global_filter',
-      }),
-    ).toThrow(/unknown field "raw_sql"/);
   });
 
   it('rejects forbidden carrier keys inside PresentationIR metadata, InteractionIR metadata, and navigation parameters', () => {

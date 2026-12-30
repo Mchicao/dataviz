@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConnectionsApi } from '../src/connections/api';
+import { connectionCopy } from '../src/connections/copy';
 import { DataConnectionsPanel } from '../src/connections/DataConnectionsPanel';
 
 const state = {
@@ -90,6 +91,64 @@ describe('managed CSV connections', () => {
     await expect(api.reimport('orders', new Blob(['amount\n2\n']), state, 'key', signal)).rejects.toThrow('integridad');
   });
 
+  const conflicted = () => {
+    let base = 2;
+    const writes: { url: URL; key: string | null }[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (init?.method !== 'POST') { return Response.json({ ...state, base_version: base }); }
+      if (url.pathname.endsWith('/preview')) { return Response.json({ row_count: 2, schema: [{ name: 'amount', physical_type: 'string', nullable: true }] }); }
+      writes.push({ url, key: new Headers(init.headers).get('Idempotency-Key') });
+      if (writes.length === 1) { base = 5; return Response.json({ error: 'TABULAR_CONFLICT' }, { status: 409 }); }
+      return Response.json({ version, replayed: false, source_rows: 2, target_rows: 2 }, { status: 201 });
+    }));
+    return writes;
+  };
+  const accepted = (writes: { url: URL; key: string | null }[]) => {
+    expect(writes.map(({ url }) => url.searchParams.get('base_version'))).toEqual(['2', '5']);
+    expect(writes[1].key).not.toBe(writes[0].key);
+  };
+
+  it('reimports on the current version after a conflict without choosing the file again', async () => {
+    const writes = conflicted();
+    const onImported = vi.fn();
+    render(<DataConnectionsPanel {...config} canImport onImported={onImported} />);
+    await screen.findByRole('option', { name: 'Orders' });
+    fireEvent.change(screen.getByLabelText('CSV de reemplazo'), { target: { files: [new File(['amount\n2\n'], 'orders.csv')] } });
+    fireEvent.click(screen.getByRole('button', { name: 'Reimportar CSV' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('entró en conflicto');
+    await screen.findByText(/versión 5/);
+    fireEvent.click(screen.getByRole('button', { name: 'Reimportar CSV' }));
+    await waitFor(() => expect(onImported).toHaveBeenCalledOnce());
+    accepted(writes);
+  });
+
+  it('creates a source on the current version after a conflict and keeps what was typed', async () => {
+    const writes = conflicted();
+    const onImported = vi.fn();
+    render(<DataConnectionsPanel {...config} canImport onImported={onImported} />);
+    await screen.findByRole('option', { name: 'Orders' });
+    fireEvent.change(screen.getByLabelText('Nombre de la fuente'), { target: { value: 'Amounts' } });
+    fireEvent.change(screen.getByLabelText('Archivo CSV'), { target: { files: [new File(['amount\n2\n'], 'amounts.csv')] } });
+    fireEvent.click(screen.getByRole('button', { name: 'Revisar columnas' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Crear fuente' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('entró en conflicto');
+    await screen.findAllByText(/versión 5/);
+    fireEvent.click(screen.getByRole('button', { name: 'Crear fuente' }));
+    await waitFor(() => expect(onImported).toHaveBeenCalledOnce());
+    accepted(writes);
+  });
+
+  it('asks to wait when other loads are running', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(state))
+      .mockResolvedValueOnce(Response.json({ error: 'DATA_SOURCES_BUSY' }, { status: 429 })));
+    render(<DataConnectionsPanel {...config} canImport onImported={() => {}} />);
+    await screen.findByRole('option', { name: 'Orders' });
+    fireEvent.change(screen.getByLabelText('CSV de reemplazo'), { target: { files: [new File(['amount\n2\n'], 'orders.csv')] } });
+    fireEvent.click(screen.getByRole('button', { name: 'Reimportar CSV' }));
+    expect((await screen.findByRole('alert')).textContent).toBe('Hay otras cargas en curso. Inténtalo de nuevo en unos minutos.');
+  });
+
   it('reports a saved draft separately when the parent project reload fails', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(state))
       .mockResolvedValueOnce(Response.json({ version, replayed: false, source_rows: 2, target_rows: 2 })));
@@ -152,5 +211,16 @@ describe('managed CSV connections', () => {
     await waitFor(() => expect(onImported).toHaveBeenCalledOnce());
     expect(fetcher.mock.calls[2][1].headers['Idempotency-Key']).toBe(fetcher.mock.calls[3][1].headers['Idempotency-Key']);
     expect(fetcher.mock.calls[2][0]).toBe(fetcher.mock.calls[3][0]);
+  });
+
+  it.each(['en', 'es'] as const)('names the cause of every refused request in %s instead of its status', (locale) => {
+    const { http, migrated } = connectionCopy(locale);
+    for (const status of [400, 401, 403, 404, 408, 409, 413, 429, 500, 502, 503, 504, 418, 522]) {
+      expect(http(status)).not.toMatch(/HTTP|\b\d{3}\b/);
+    }
+    expect(http(429)).toBe(locale === 'es' ? 'Se hicieron demasiadas solicitudes en poco tiempo. Espera un minuto y reintenta.' : 'Too many requests were made in a short time. Wait a minute and retry.');
+    expect(http(522)).toBe(http(418));
+    expect(migrated.errors.INVALID_DATA_SOURCE_REQUEST).toBeTruthy();
+    expect(migrated.errors.TABULAR_INPUT_TOO_LARGE).toBe(migrated.errors.TABULAR_BUDGET_EXCEEDED);
   });
 });

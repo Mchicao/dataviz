@@ -1,6 +1,7 @@
-use crate::{Failure, INVALID, Result, contracts::python_repr, json_input, string, truthy};
+use crate::{Failure, INVALID, Result, json_input, string};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -31,18 +32,6 @@ fn node(
 ) -> Value {
     json!({"node_id": id, "kind": kind, "origin_kind": "power_bi", "origin_tag": tag,
            "name": name, "attributes": attributes, "raw_payload": raw, "children": children})
-}
-
-fn visual_type(visual: &Value) -> String {
-    let config = &visual["config"];
-    let parsed = config
-        .as_str()
-        .and_then(|text| json_input::parse_embedded(text.as_bytes()));
-    let single = &parsed.as_ref().unwrap_or(config)["singleVisual"];
-    single.get("visualType").map_or_else(String::new, |kind| {
-        kind.as_str()
-            .map_or_else(|| python_repr(kind), str::to_owned)
-    })
 }
 
 fn embedded_json(text: &str) -> Result<Value> {
@@ -398,6 +387,13 @@ fn bindings(single: &Value, query: &Value, binding: Option<&Value>) -> Option<Sh
             used.insert(index);
             let mut binding = projection(&select[index], &aliases)?;
             binding["role"] = json!(role);
+            let reference = item["queryRef"].as_str().unwrap_or_default();
+            if let Some(name) = identifier(&single["columnProperties"][reference]["displayName"]) {
+                binding["display_name"] = json!(name);
+            }
+            if hides_level_total(&single["objects"], reference) {
+                binding["hides_total"] = json!(true);
+            }
             output.push(binding);
         }
     }
@@ -429,6 +425,16 @@ fn bindings(single: &Value, query: &Value, binding: Option<&Value>) -> Option<Sh
     shape.unsupported = (hidden || grouped) && !shape.blank_groups && !display;
     shape.empty_items = shows_items_without_data(binding) && !shape.unsupported && !display;
     Some(shape)
+}
+
+fn hides_level_total(objects: &Value, reference: &str) -> bool {
+    objects["subTotals"].as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry["selector"]["metadata"] == reference
+                && entry["properties"]["levelSubtotalEnabled"]["expr"]["Literal"]["Value"]
+                    == "false"
+        })
+    })
 }
 
 fn suppresses_only_hidden(binding: &Value, used: &HashSet<usize>) -> bool {
@@ -625,7 +631,17 @@ fn order_by(query: &Value, bindings: &[Value], kind: &str) -> Option<Vec<Value>>
     Some(keys)
 }
 
-const STYLE_LITERALS: [(&str, &str, &str); 11] = [
+const STYLE_LITERALS: [(&str, &str, &str); 21] = [
+    ("tableEx", "total", "totals"),
+    ("pivotTable", "subTotals", "rowSubtotals"),
+    ("pivotTable", "subTotals", "columnSubtotals"),
+    ("pivotTable", "subTotals", "perRowLevel"),
+    ("pivotTable", "subTotals", "perColumnLevel"),
+    ("pivotTable", "subTotals", "rowSubtotalsPosition"),
+    ("pivotTable", "subTotals", "rowSubtotalsPositionV2"),
+    ("pivotTable", "rowHeaders", "stepped"),
+    ("pivotTable", "general", "layout"),
+    ("slicer", "header", "show"),
     ("slicer", "data", "mode"),
     ("slicer", "selection", "singleSelect"),
     ("slicer", "selection", "strictSingleSelect"),
@@ -638,6 +654,27 @@ const STYLE_LITERALS: [(&str, &str, &str); 11] = [
     ("lineClusteredColumnComboChart", "valueAxis", "secStart"),
     ("lineClusteredColumnComboChart", "valueAxis", "secEnd"),
 ];
+
+const AXIS_OBJECTS: [&str; 2] = ["valueAxis", "categoryAxis"];
+const LINE_PROPERTIES: [&str; 3] = ["lineChartType", "interpolationStep", "stepped"];
+
+fn line_styles(objects: &Value) -> Option<Value> {
+    let entries: Vec<Value> = objects["lineStyles"]
+        .as_array()?
+        .iter()
+        .filter_map(|entry| {
+            let shape: Map<String, Value> = LINE_PROPERTIES
+                .iter()
+                .filter_map(|name| {
+                    let value = entry["properties"].get(*name)?;
+                    Some(((*name).to_owned(), value.clone()))
+                })
+                .collect();
+            (!shape.is_empty()).then(|| json!({"properties": shape, "selector": entry["selector"]}))
+        })
+        .collect();
+    (!entries.is_empty()).then_some(Value::Array(entries))
+}
 
 fn level_order(bindings: &[Value]) -> Vec<Value> {
     bindings
@@ -913,17 +950,52 @@ fn clean_condition<'a>(
     Some((target, clean))
 }
 
+fn filter_level<'a>(
+    field: &'a Value,
+    aliases: &HashMap<&str, &'a str>,
+) -> Option<(Target<'a>, &'a str)> {
+    let level = &field["HierarchyLevel"];
+    let hierarchy = &level["Expression"]["Hierarchy"];
+    let owner = &hierarchy["Expression"];
+    if level.as_object()?.len() != 2
+        || level["Expression"].as_object()?.len() != 1
+        || hierarchy.as_object()?.len() != 2
+        || owner.as_object()?.len() != 1
+        || owner["SourceRef"].as_object()?.len() != 1
+    {
+        return None;
+    }
+    Some((
+        Target {
+            kind: "Column",
+            function: None,
+            entity: source_entity(owner, aliases)?,
+            property: identifier(&level["Level"])?,
+        },
+        identifier(&hierarchy["Hierarchy"])?,
+    ))
+}
+
 fn ranking_filter(
     condition: &Value,
     query: &Value,
     aliases: &HashMap<&str, &str>,
     card: Option<Target<'_>>,
+    hierarchy: Option<&str>,
 ) -> Option<Value> {
     let body = &condition["In"];
     let [column] = body["Expressions"].as_array()?.as_slice() else {
         return None;
     };
-    let target = filter_target(column, aliases)?;
+    let target = if let Some(name) = hierarchy {
+        let target = card?;
+        if column.as_object()?.len() != 1 || filter_level(column, aliases)? != (target, name) {
+            return None;
+        }
+        target
+    } else {
+        filter_target(column, aliases)?
+    };
     if body.as_object()?.len() != 2
         || target.kind != "Column"
         || target.function.is_some()
@@ -947,7 +1019,14 @@ fn ranking_filter(
     ) else {
         return None;
     };
-    if filter_column(&json!({"Column":select["Column"]}), &sources)?
+    if let Some(name) = hierarchy {
+        if select.as_object()?.len() != 2
+            || select.get("Name").is_none()
+            || filter_level(select, &sources)? != (target, name)
+        {
+            return None;
+        }
+    } else if filter_column(&json!({"Column":select["Column"]}), &sources)?
         != (target.entity, target.property)
     {
         return None;
@@ -1045,6 +1124,7 @@ fn names_auto_date_level(field: &Value, aliases: &HashMap<&str, &str>) -> bool {
 fn projected_filters(query: &Value, owner: Option<&Value>) -> Option<Vec<Value>> {
     let aliases = sources(query)?;
     let mut card = None;
+    let mut hierarchy = None;
     if let Some(owner) = owner {
         if owner["type"] == "RelativeTime"
             || owner.get("anchorDate").is_some()
@@ -1057,6 +1137,15 @@ fn projected_filters(query: &Value, owner: Option<&Value>) -> Option<Vec<Value>>
             .filter_map(|key| owner.get(*key))
         {
             if names_auto_date_level(field, &aliases) {
+                continue;
+            }
+            if field.get("HierarchyLevel").is_some() {
+                if field.as_object()?.len() != 1 || card.is_some() {
+                    return None;
+                }
+                let (target, name) = filter_level(field, &aliases)?;
+                card = Some(target);
+                hierarchy = Some(name);
                 continue;
             }
             let target = filter_target(field, &aliases)?;
@@ -1073,7 +1162,7 @@ fn projected_filters(query: &Value, owner: Option<&Value>) -> Option<Vec<Value>>
         .iter()
         .any(|key| query.get(*key).is_some())
     {
-        if query.get("Where").is_some() {
+        if hierarchy.is_some() || query.get("Where").is_some() {
             return None;
         }
         let column = match card {
@@ -1096,10 +1185,15 @@ fn projected_filters(query: &Value, owner: Option<&Value>) -> Option<Vec<Value>>
                 pending.push(&and["Right"]);
                 pending.push(&and["Left"]);
             } else if condition["In"].get("Table").is_some() {
-                result.push(ranking_filter(condition, query, &aliases, card)?);
+                result.push(ranking_filter(condition, query, &aliases, card, hierarchy)?);
             } else {
                 result.push(filter_atom(condition, &aliases, card)?);
             }
+        }
+    }
+    if let Some(name) = hierarchy {
+        for filter in &mut result {
+            filter["pbix_hierarchy"] = json!(name);
         }
     }
     (!result.is_empty()).then_some(result)
@@ -1181,19 +1275,83 @@ fn append_filters(
     Ok(())
 }
 
-fn text_box_title(single: &Value) -> Option<String> {
+const CALCULATED_VALUE: &str = "…";
+
+pub(crate) struct TextLine<'a> {
+    pub(crate) paragraph: &'a Value,
+    pub(crate) runs: Vec<(&'a Value, Cow<'a, str>)>,
+}
+
+pub(crate) struct TextBox<'a> {
+    pub(crate) lines: Vec<TextLine<'a>>,
+    pub(crate) has_calculated_values: bool,
+}
+
+pub(crate) fn clean_run_text(raw: &str) -> Cow<'_, str> {
+    if raw.contains('\u{feff}') {
+        Cow::Owned(raw.replace('\u{feff}', ""))
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+pub(crate) fn text_box(single: &Value) -> Option<TextBox<'_>> {
     let paragraphs = single["objects"]["general"][0]["properties"]["paragraphs"].as_array()?;
-    let mut title = String::new();
+    let mut lines = Vec::new();
+    let (mut has_calculated_values, mut has_text) = (false, false);
     for paragraph in paragraphs {
+        let source = paragraph["textRuns"].as_array()?;
+        let mut runs = Vec::new();
+        let (mut has_conditional, mut has_visible) = (false, false);
+        for run in source {
+            if let Some(raw) = run["value"].as_str() {
+                let text = clean_run_text(raw);
+                let visible = !text.trim().is_empty();
+                has_text |= visible;
+                has_visible |= visible;
+                runs.push((run, text));
+            } else if run["value"]["propertyIdentifier"].is_object() {
+                has_calculated_values = true;
+                has_visible = true;
+                runs.push((run, CALCULATED_VALUE.into()));
+            } else if run["cases"].is_array() {
+                has_calculated_values = true;
+                has_conditional = true;
+            } else {
+                return None;
+            }
+        }
+        if !has_conditional || has_visible {
+            lines.push(TextLine { paragraph, runs });
+        }
+    }
+    if has_calculated_values
+        && container_title(single)["show"]["expr"]["Literal"]["Value"] == "true"
+        && let Some(title) = title_text(single)
+    {
+        let heading = TextLine {
+            paragraph: &Value::Null,
+            runs: vec![(&Value::Null, title.into())],
+        };
+        lines.insert(0, heading);
+    }
+    (has_text || !has_calculated_values).then_some(TextBox {
+        lines,
+        has_calculated_values,
+    })
+}
+
+pub fn text_box_title(single: &Value) -> Option<String> {
+    let mut title = String::new();
+    for line in text_box(single)?.lines {
         if !title.is_empty() {
             title.push('\n');
         }
-        for run in paragraph["textRuns"].as_array()? {
-            let text = run["value"].as_str()?;
+        for (_, text) in line.runs {
             if title.len() + text.len() > 4096 || text.contains('\0') {
                 return None;
             }
-            title.push_str(text);
+            title.push_str(&text);
         }
     }
     Some(title.trim().to_owned())
@@ -1234,7 +1392,9 @@ fn bound_chart_title(fields: &[Value]) -> Option<String> {
         let mut matches = fields.iter().filter(|field| field["role"] == role);
         let field = matches.next()?;
         let name = field["property"].as_str()?;
-        let shown = if field["kind"] == SHARE {
+        let shown = if let Some(name) = field["display_name"].as_str() {
+            name.to_owned()
+        } else if field["kind"] == SHARE {
             format!("%GT {name}")
         } else {
             name.to_owned()
@@ -1249,7 +1409,7 @@ fn bound_chart_title(fields: &[Value]) -> Option<String> {
     Some(format!("{value} · {category}"))
 }
 
-fn visual_title(single: &Value, kind: &str) -> Option<String> {
+pub fn visual_title(single: &Value, kind: &str) -> Option<String> {
     if matches!(kind, "textbox" | "aiNarratives")
         && let Some(body) = text_box_title(single).filter(|title| !title.is_empty())
     {
@@ -1261,7 +1421,17 @@ fn visual_title(single: &Value, kind: &str) -> Option<String> {
     if matches!(kind, "shape" | "basicShape") {
         return None;
     }
-    let properties = &single["vcObjects"]["title"][0]["properties"];
+    title_text(single)
+}
+
+fn container_title(single: &Value) -> &Value {
+    &single
+        .get("vcObjects")
+        .unwrap_or(&single["visualContainerObjects"])["title"][0]["properties"]
+}
+
+fn title_text(single: &Value) -> Option<String> {
+    let properties = container_title(single);
     if properties["show"]["expr"]["Literal"]["Value"] == "false" {
         return None;
     }
@@ -1275,6 +1445,7 @@ fn visual_title(single: &Value, kind: &str) -> Option<String> {
 }
 
 const TOOLTIP_PAGE: i64 = 1;
+const HIDDEN_PAGE: i64 = 1;
 const UNSUPPORTED_STATE: &str = "bookmark state is not supported";
 const DATA_STATE: &str = "bookmark changes data state";
 const DISPLAY_STATE: &str = "bookmark changes display state";
@@ -1299,6 +1470,8 @@ type Checked<T> = std::result::Result<T, &'static str>;
 #[derive(Default)]
 struct BookmarkEffect {
     target: Option<String>,
+    resets_data: bool,
+    reset_visuals: Option<BTreeSet<String>>,
     shown: BTreeSet<String>,
     hidden: BTreeSet<String>,
 }
@@ -1396,19 +1569,133 @@ fn bookmark_targets(options: &Value) -> Checked<Option<HashSet<&str>>> {
         .map(Some)
 }
 
-fn authored_visuals(report: &Report, page_id: &str) -> HashMap<String, Value> {
+fn authored_filters(saved: &Value, raw: &Value) -> Option<bool> {
+    let entries = saved.get("byExpr")?.as_array()?;
+    if saved.as_object()?.len() != 1 || entries.iter().any(|item| !item.is_object()) {
+        return None;
+    }
+    let cards = embedded(raw)?;
+    let mut active = cards
+        .as_array()?
+        .iter()
+        .filter(|item| !item["filter"].is_null());
+    for item in entries.iter().filter(|item| !item["filter"].is_null()) {
+        let card = active.next()?;
+        if !item["filter"].is_object()
+            || !item
+                .as_object()?
+                .iter()
+                .all(|(key, value)| card.get(key) == Some(value))
+        {
+            return None;
+        }
+    }
+    Some(active.next().is_none())
+}
+
+fn matches_query(saved: &Value, definition: &Value, aliases: &HashMap<&str, &str>) -> bool {
+    match (saved, definition) {
+        (Value::Object(a), Value::Object(b)) => {
+            if let Some(source) = b.get("SourceRef") {
+                return b.len() == 1
+                    && a.len() == 1
+                    && source.as_object().is_some_and(|s| s.len() == 1)
+                    && saved["SourceRef"].as_object().is_some_and(|s| s.len() == 1)
+                    && source_entity(definition, aliases)
+                        .is_some_and(|entity| saved["SourceRef"]["Entity"] == entity);
+            }
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| {
+                    b.get(key)
+                        .is_some_and(|other| matches_query(value, other, aliases))
+                })
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| matches_query(x, y, aliases))
+        }
+        _ => saved == definition,
+    }
+}
+
+fn authored_query(key: &str, saved: &Value, (visual, container): (&Value, &Value)) -> Option<bool> {
+    if !query_agrees(key, saved, visual, &visual["prototypeQuery"])? {
+        return Some(false);
+    }
+    let data = embedded(&container["query"])?;
+    let command = &data["Commands"][0]["SemanticQueryDataShapeCommand"]["Query"];
+    if command.is_null() || (key == "orderBy" && command.get("OrderBy").is_none()) {
+        return Some(true);
+    }
+    query_agrees(key, saved, visual, command)
+}
+
+fn query_agrees(key: &str, saved: &Value, visual: &Value, query: &Value) -> Option<bool> {
+    let aliases = sources(query)?;
+    if key == "orderBy" {
+        return Some(
+            !saved.as_array()?.is_empty() && matches_query(saved, query.get("OrderBy")?, &aliases),
+        );
+    }
+    let mut fields = HashMap::new();
+    for field in query["Select"].as_array()? {
+        let mut expression = field.as_object()?.clone();
+        expression.remove("Name");
+        if fields
+            .insert(identifier(&field["Name"])?, Value::Object(expression))
+            .is_some()
+        {
+            return None;
+        }
+    }
+    let mut count = 0;
+    for (role, bindings) in visual["projections"].as_object()? {
+        let mut index = 0;
+        for binding in bindings.as_array()? {
+            if binding["active"] != true {
+                continue;
+            }
+            let field = fields.get(identifier(&binding["queryRef"])?)?;
+            if !matches_query(saved[role].get(index)?, field, &aliases) {
+                return None;
+            }
+            index += 1;
+        }
+        if index > 0 {
+            if index != saved[role].as_array()?.len() {
+                return None;
+            }
+            count += 1;
+        }
+    }
+    Some(count > 0 && count == saved.as_object()?.len())
+}
+
+fn authored_page<'a>(report: &Report<'a>, page_id: &str) -> &'a Value {
     let page = report.pages.iter().enumerate().find(|(index, page)| {
         label(&page["name"], &format!("section_{index}")).is_ok_and(|id| id == page_id)
     });
-    page.and_then(|(_, page)| page["visualContainers"].as_array())
+    page.map_or(&Value::Null, |(_, page)| page)
+}
+
+fn authored_visuals(page: &Value) -> HashMap<String, (Value, &Value)> {
+    page["visualContainers"]
+        .as_array()
         .into_iter()
         .flatten()
         .filter_map(|visual| {
             let mut config = embedded(&visual["config"])?.into_owned();
             let name = config["name"].as_str()?.to_owned();
-            Some((name, config.get_mut("singleVisual")?.take()))
+            Some((name, (config.get_mut("singleVisual")?.take(), visual)))
         })
         .collect()
+}
+
+fn has_slicer_filter(objects: &Value) -> bool {
+    objects["general"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|entry| entry["properties"]["filter"].is_object())
 }
 
 fn changed_objects(objects: &Value, authored: &Value, data: bool, display: bool) -> Checked<()> {
@@ -1422,18 +1709,18 @@ fn changed_objects(objects: &Value, authored: &Value, data: bool, display: bool)
         for (card, entries) in cards.as_object().ok_or(UNSUPPORTED_STATE)? {
             for entry in entries.as_array().ok_or(UNSUPPORTED_STATE)? {
                 for (name, value) in entry["properties"].as_object().ok_or(UNSUPPORTED_STATE)? {
-                    if card == "general" && name == "filter" {
-                        if data {
-                            return Err(DATA_STATE);
-                        }
-                        continue;
-                    }
                     let unchanged = authored["objects"][card].as_array().is_some_and(|items| {
                         items.iter().any(|item| {
                             item.get("selector") == entry.get("selector")
                                 && item["properties"].get(name) == Some(value)
                         })
                     });
+                    if card == "general" && name == "filter" {
+                        if data && !unchanged {
+                            return Err(DATA_STATE);
+                        }
+                        continue;
+                    }
                     if display && !unchanged {
                         return Err(DISPLAY_STATE);
                     }
@@ -1446,26 +1733,34 @@ fn changed_objects(objects: &Value, authored: &Value, data: bool, display: bool)
 
 fn visual_state<'a>(
     visual: &Value,
-    authored: impl Fn() -> &'a Value,
+    authored: impl Fn() -> (&'a Value, &'a Value),
     data: bool,
     display: bool,
 ) -> Checked<bool> {
     let mut hidden = false;
     for (key, value) in visual.as_object().ok_or(UNSUPPORTED_STATE)? {
         match key.as_str() {
-            "filters" if data && !neutral_filters(value) => return Err(DATA_STATE),
+            "filters"
+                if data
+                    && !neutral_filters(value)
+                    && authored_filters(value, &authored().1["filters"]) != Some(true) =>
+            {
+                return Err(DATA_STATE);
+            }
             "filters" => {}
             "singleVisual" => {
                 for (name, item) in value.as_object().ok_or(UNSUPPORTED_STATE)? {
                     match name.as_str() {
                         "visualType" => {}
                         "objects" if empty_object(item) || !(data || display) => {}
-                        "objects" => changed_objects(item, authored(), data, display)?,
+                        "objects" => changed_objects(item, authored().0, data, display)?,
                         "display" if display => match item["mode"].as_str() {
                             Some("hidden") => hidden = true,
                             _ => return Err(DISPLAY_STATE),
                         },
                         "display" => {}
+                        "activeProjections" | "orderBy"
+                            if data && authored_query(name, item, authored()) == Some(true) => {}
                         "activeProjections" | "orderBy" | "expansionStates" if data => {
                             return Err(DATA_STATE);
                         }
@@ -1542,9 +1837,10 @@ fn bookmark_effect(bookmark: &Value, report: &Report, page_id: &str) -> Checked<
             "sections" => {
                 for (name, entry) in value.as_object().ok_or(UNSUPPORTED_STATE)? {
                     if !report.sections.contains_key(name) {
-                        return Err(MISSING_PAGE);
+                        continue;
                     }
-                    let authored = LazyCell::new(|| authored_visuals(report, name));
+                    let page = LazyCell::new(|| authored_page(report, name));
+                    let authored = LazyCell::new(|| authored_visuals(*page));
                     let before = effect.shown.len() + effect.hidden.len();
                     for (part, item) in entry.as_object().ok_or(UNSUPPORTED_STATE)? {
                         match part.as_str() {
@@ -1558,7 +1854,12 @@ fn bookmark_effect(bookmark: &Value, report: &Report, page_id: &str) -> Checked<
                                     }
                                     let hidden = visual_state(
                                         visual,
-                                        || authored.get(id).unwrap_or(&Value::Null),
+                                        || {
+                                            authored.get(id).map_or(
+                                                (&Value::Null, &Value::Null),
+                                                |(single, container)| (single, *container),
+                                            )
+                                        },
                                         data,
                                         display,
                                     )?;
@@ -1567,7 +1868,13 @@ fn bookmark_effect(bookmark: &Value, report: &Report, page_id: &str) -> Checked<
                                     }
                                 }
                             }
-                            "filters" if data && !neutral_filters(item) => return Err(DATA_STATE),
+                            "filters"
+                                if data
+                                    && !neutral_filters(item)
+                                    && authored_filters(item, &page["filters"]) != Some(true) =>
+                            {
+                                return Err(DATA_STATE);
+                            }
                             "filters" => {}
                             "visualContainerGroups" if display => {
                                 group_state(item, targets.as_ref(), 0, &mut effect)?;
@@ -1589,16 +1896,36 @@ fn bookmark_effect(bookmark: &Value, report: &Report, page_id: &str) -> Checked<
             .get("activeSection")
             .and_then(Value::as_str)
             .ok_or(MISSING_PAGE)?;
-        match report.sections.get(target) {
-            Some(section) if section.kind != TOOLTIP_PAGE => {
-                effect.target = Some(target.to_owned());
-            }
-            _ => return Err(MISSING_PAGE),
+        let Some(section) = report.sections.get(target) else {
+            return Ok(BookmarkEffect {
+                target: Some(target.to_owned()),
+                ..Default::default()
+            });
+        };
+        if section.kind == TOOLTIP_PAGE {
+            return Err(MISSING_PAGE);
         }
+        effect.target = Some(target.to_owned());
     }
     let opened = effect.target.as_deref().unwrap_or(page_id);
     if changed_pages.iter().any(|page| *page != opened) {
         return Err(OTHER_PAGE);
+    }
+    if data && let Some(saved) = state.get("sections").and_then(|pages| pages.get(opened)) {
+        for (id, (single, _)) in authored_visuals(authored_page(report, opened)) {
+            let kept = &saved["visualContainers"][id.as_str()]["singleVisual"]["objects"]["merge"];
+            if single["visualType"] == "slicer"
+                && targets
+                    .as_ref()
+                    .is_none_or(|targets| targets.contains(id.as_str()))
+                && has_slicer_filter(&single["objects"])
+                && !has_slicer_filter(kept)
+            {
+                return Err(DATA_STATE);
+            }
+        }
+        effect.resets_data = true;
+        effect.reset_visuals = targets.map(|names| names.into_iter().map(str::to_owned).collect());
     }
     Ok(effect)
 }
@@ -1616,6 +1943,12 @@ fn bookmark_action(bookmark: Option<&Value>, report: &Report, page_id: &str) -> 
             });
             if !effect.shown.is_empty() || !effect.hidden.is_empty() {
                 found["visibility"] = json!({"shown": effect.shown, "hidden": effect.hidden});
+            }
+            if effect.resets_data {
+                found["resets_data"] = json!(true);
+                if let Some(names) = effect.reset_visuals {
+                    found["reset_visuals"] = json!(names);
+                }
             }
             found
         }
@@ -1709,6 +2042,8 @@ fn visual_action(single: &Value, report: &Report, page_id: &str) -> Option<Value
     };
     match kind.as_str() {
         "Back" => action("back", None, vec![], None),
+        "ClearAllSlicers" => action("clear_filters", None, vec![], None),
+        "ApplyAllSlicers" => action("apply_filters", None, vec![], None),
         "PageNavigation" => match destination("navigationSection") {
             Some(target)
                 if report
@@ -1789,7 +2124,9 @@ pub(crate) fn saved_selections<'a>(single: &'a Value, kind: &str) -> Vec<&'a Val
         .collect()
 }
 
-fn page_interactions(page: &Value) -> Value {
+use crate::theme::background_payload;
+
+fn page_payload(page: &Value) -> Value {
     let Some(config) = embedded(&page["config"]) else {
         return Value::Null;
     };
@@ -1807,10 +2144,38 @@ fn page_interactions(page: &Value) -> Value {
             Some(json!({"source": rule["source"], "target": rule["target"], "type": kind}))
         })
         .collect();
-    if rules.is_empty() {
-        return Value::Null;
+    let mut payload = Map::new();
+    if !rules.is_empty() {
+        payload.insert("visualInteractions".to_owned(), rules.into());
     }
-    json!({ "visualInteractions": rules })
+    if config["visibility"] == HIDDEN_PAGE {
+        payload.insert("visibility".to_owned(), "HiddenInViewMode".into());
+    }
+    if let Some(bg) = background_payload(&config["objects"]["background"][0]["properties"], false) {
+        payload.insert("pbix_background".to_owned(), bg);
+    }
+    if let Some(outspace) =
+        background_payload(&config["objects"]["outspace"][0]["properties"], false)
+    {
+        payload.insert("pbix_outspace".to_owned(), outspace);
+    }
+    let pictures: Map<String, Value> = ["background", "outspace"]
+        .into_iter()
+        .filter_map(|key| {
+            let picture = &config["objects"][key][0]["properties"]["image"];
+            picture
+                .is_object()
+                .then(|| (key.to_owned(), picture.clone()))
+        })
+        .collect();
+    if !pictures.is_empty() {
+        payload.insert("pbix_page_images".to_owned(), pictures.into());
+    }
+    if payload.is_empty() {
+        Value::Null
+    } else {
+        payload.into()
+    }
 }
 
 fn report_visual(
@@ -1844,24 +2209,62 @@ fn report_visual(
         label(&single["visualType"], "")?
     };
     let mut text = visual_title(single, kind);
-    let mut position = geometry(visual, &["x", "y", "width", "height", "z", "tabOrder"])?;
+    let mut position = geometry(visual, &["x", "y", "width", "height", "z"])?;
+    let flat = visual
+        .get("tabOrder")
+        .filter(|value| value.as_f64().is_some_and(f64::is_finite));
+    let desktop = config["layouts"]
+        .as_array()
+        .and_then(|layouts| layouts.iter().find(|layout| layout["id"] == 0))
+        .and_then(|layout| layout["position"].get("tabOrder"));
+    if desktop.is_some() && position.get("z").is_none() {
+        position["z"] = flat.cloned().unwrap_or_else(|| json!(0));
+    }
+    if let Some(order) = desktop
+        .or(flat)
+        .filter(|value| value.as_f64().is_some_and(f64::is_finite))
+    {
+        position["tabOrder"] = order.clone();
+    }
     if matches!(kind, "shape" | "basicShape") && single["objects"].is_object() {
         position["visual"] = json!({"objects":single["objects"]});
     }
-    let style: Map<String, Value> = STYLE_LITERALS
+    let axes = AXIS_OBJECTS
+        .into_iter()
+        .filter(|_| kind.ends_with("Chart"))
+        .map(|object| (object, "invertAxis"));
+    let mut style: Map<String, Value> = STYLE_LITERALS
         .iter()
         .filter(|(native, _, _)| {
             kind == *native || (*native == "slicer" && kind.starts_with("ChicletSlicer"))
         })
-        .filter_map(|(_, object, property)| {
-            let value =
-                &single["objects"][object][0]["properties"][property]["expr"]["Literal"]["Value"];
+        .map(|(_, object, property)| (*object, *property))
+        .chain(axes)
+        .filter_map(|(object, property)| {
+            let entries = single["objects"][object].as_array()?;
+            let entry = entries
+                .iter()
+                .find(|entry| {
+                    entry["selector"].is_null() && !entry["properties"][property].is_null()
+                })
+                .or_else(|| entries.first())?;
+            let value = &entry["properties"][property]["expr"]["Literal"]["Value"];
             let text = value.as_str().filter(|text| text.len() <= 64)?;
             Some((format!("{object}.{property}"), json!(text)))
         })
         .collect();
+    if let Some(lines) = line_styles(&single["objects"]).filter(|_| kind.ends_with("Chart")) {
+        style.insert("lineStyles".to_owned(), lines);
+    }
+    style.extend(crate::theme::text_style(single));
     if !style.is_empty() {
         position["pbix_style"] = Value::Object(style);
+    }
+    if let Some(bg) = crate::theme::visual_payload(config) {
+        position["pbix_background"] = bg;
+    }
+    if let Some(format) = crate::formatting::native_format(single) {
+        position["pbix_format"] = format;
     }
     if kind.to_ascii_lowercase().starts_with("deneb")
         || kind.to_ascii_lowercase().starts_with("betadeneb")
@@ -2046,7 +2449,10 @@ fn resolve_groups(visuals: &mut [Value]) -> Result<()> {
 }
 
 fn project_report(payload: &Value) -> Result<Value> {
-    let data = layout_json(string(&payload["layout_json"])?)?;
+    let mut data = layout_json(string(&payload["layout_json"])?)?;
+    if let Some(sections) = data.get_mut("sections").and_then(Value::as_array_mut) {
+        sections.sort_by_key(|page| page["ordinal"].as_i64().unwrap_or(0));
+    }
     let sections = crate::array(&data["sections"])?;
     if sections.is_empty() {
         return Err(INVALID);
@@ -2098,7 +2504,7 @@ fn project_report(payload: &Value) -> Result<Value> {
             "page",
             label(&page["displayName"], id)?,
             attrs,
-            page_interactions(page),
+            page_payload(page),
             visuals,
         ));
     }
@@ -2128,6 +2534,26 @@ fn project_report(payload: &Value) -> Result<Value> {
 pub fn report_layout(payload: &Value) -> Result<Value> {
     project_report(payload)
         .map_err(|_| Failure::Domain("ValueError", "Unsupported PBIX report layout".into()))
+}
+
+#[test]
+fn a_renamed_projection_keeps_the_name_of_the_visual() {
+    let query = json!({"From":[{"Name":"s","Entity":"Sales","Type":0}],
+        "Select":[{"Name":"Sales.Month","Column":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Month"}},
+                  {"Name":"Sales.Profit","Measure":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Profit"}}]});
+    let single = json!({"projections":{"Category":[{"queryRef":"Sales.Month"}],"Y":[{"queryRef":"Sales.Profit"}]},
+        "columnProperties":{"Sales.Profit":{"displayName":"Total Profit"},"Sales.Month":{"formatString":"0"}}});
+    let shape = bindings(&single, &query, None).unwrap();
+    let names: Vec<&Value> = shape
+        .fields
+        .iter()
+        .map(|field| &field["display_name"])
+        .collect();
+    assert_eq!(names, [&Value::Null, &json!("Total Profit")]);
+    assert_eq!(
+        bound_chart_title(&shape.fields).as_deref(),
+        Some("Total Profit · Month")
+    );
 }
 
 #[test]
@@ -2325,6 +2751,116 @@ fn a_trend_keeps_the_measure_that_sorts_it() {
 }
 
 #[test]
+fn bookmark_accepts_only_the_authored_query_and_filters() {
+    let field = json!({"Column":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Region"}});
+    let mut selected = field.clone();
+    selected["Name"] = json!("original");
+    let single = json!({
+        "prototypeQuery":{"From":[{"Name":"s","Entity":"Sales","Type":0}],"Select":[selected],"OrderBy":[{"Direction":1,"Expression":field}]},
+        "projections":{"Category":[{"queryRef":"original","active":true}]}
+    });
+    let card = json!({"filter":{"Where":[{"Condition":{"In":{"Values":[[{"Literal":{"Value":"'East'"}}]]}}}]}});
+    let mut locked = card.clone();
+    locked["isLockedInViewMode"] = json!(true);
+    let filters = json!([locked]).to_string();
+    let page = json!({"name":"p","filters":filters,"visualContainers":[{"filters":filters,"config":{"name":"v","singleVisual":single}}]});
+    let report = Report {
+        sections: HashMap::from([("p".to_owned(), section(&page))]),
+        pages: std::slice::from_ref(&page),
+        bookmarks: &Value::Null,
+    };
+    let saved =
+        json!({"Column":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Region"}});
+    let visual = json!({"filters":{"byExpr":[card]},"singleVisual":{"orderBy":[{"Direction":1,"Expression":saved}],"activeProjections":{"Category":[saved]},"display":{"mode":"hidden"}}});
+    let action = |visual: &Value, filter: &Value| {
+        let bookmark = json!({"explorationState":{"activeSection":"p","sections":{"p":{"filters":{"byExpr":[filter]},"visualContainers":{"v":visual}}}}});
+        bookmark_action(Some(&bookmark), &report, "p")
+    };
+    let accepted = action(&visual, &card);
+    assert!(accepted["reason"].is_null());
+    assert_eq!(accepted["visibility"]["hidden"], json!(["v"]));
+    let mut command = single["prototypeQuery"].clone();
+    command["OrderBy"][0]["Direction"] = json!(2);
+    let container =
+        json!({"query":{"Commands":[{"SemanticQueryDataShapeCommand":{"Query":command}}]}});
+    assert_ne!(
+        authored_query(
+            "orderBy",
+            &visual["singleVisual"]["orderBy"],
+            (&single, &container)
+        ),
+        Some(true)
+    );
+    let changed = json!({"filter":{"Where":[]}});
+    assert_eq!(action(&visual, &changed)["reason"], DATA_STATE);
+    for (path, value) in [
+        ("/filters/byExpr/0", changed),
+        ("/singleVisual/orderBy/0/Direction", json!(2)),
+        (
+            "/singleVisual/activeProjections/Category/0/Column/Expression/SourceRef/Entity",
+            json!("Other"),
+        ),
+    ] {
+        let mut different = visual.clone();
+        *different.pointer_mut(path).unwrap() = value;
+        assert_eq!(action(&different, &card)["reason"], DATA_STATE);
+    }
+    let mut expanded = visual;
+    expanded["singleVisual"]["expansionStates"] = json!([]);
+    assert_eq!(action(&expanded, &card)["reason"], DATA_STATE);
+}
+
+#[test]
+fn bookmark_with_data_returns_its_visuals_to_the_authored_state() {
+    let filter = |region: &str| json!({"filter":{"Where":[{"Condition":{"In":{"Values":[[{"Literal":{"Value":region}}]]}}}]}});
+    let general = |region: &str| json!({"general":[{"properties":{"filter":filter(region)}}]});
+    let page = json!({"name":"p","visualContainers":[
+        {"config":{"name":"s","singleVisual":{"visualType":"slicer","objects":general("'East'")}}},
+        {"config":{"name":"v","singleVisual":{"visualType":"card"}}}
+    ]});
+    let report = Report {
+        sections: HashMap::from([("p".to_owned(), section(&page))]),
+        pages: std::slice::from_ref(&page),
+        bookmarks: &Value::Null,
+    };
+    let action = |options: Value, slicer: Value| {
+        let bookmark = json!({"options":options,"explorationState":{"activeSection":"p","sections":{"p":{"visualContainers":{"s":slicer}}}}});
+        bookmark_action(Some(&bookmark), &report, "p")
+    };
+    let saved = |region: &str| json!({"singleVisual":{"objects":{"merge":general(region)}}});
+    let only = |name: &str| json!({"applyOnlyToTargetVisuals":true,"targetVisualNames":[name]});
+    let all = action(json!({}), saved("'East'"));
+    assert_eq!(all["resets_data"], true);
+    assert!(all["reason"].is_null() && all.get("reset_visuals").is_none());
+    assert_eq!(
+        action(only("s"), saved("'East'"))["reset_visuals"],
+        json!(["s"])
+    );
+    assert_eq!(action(only("v"), json!({}))["reset_visuals"], json!(["v"]));
+    let quiet = action(json!({"suppressData":true}), saved("'West'"));
+    assert!(quiet["reason"].is_null() && quiet.get("resets_data").is_none());
+    for refused in [saved("'West'"), json!({})] {
+        assert_eq!(action(json!({}), refused)["reason"], DATA_STATE);
+    }
+}
+
+#[test]
+fn bookmark_ignores_deleted_sections_and_keeps_the_destination() {
+    for target in ["p", "gone"] {
+        let mut sections = json!({"old":{"visualContainers":{"removed":{}}}});
+        if target == "gone" {
+            sections["p"] = json!({"visualContainers":{"other":{}}});
+        }
+        let bookmarks = json!([{"name":"a","displayName":"Go","explorationState":{"activeSection":target,"sections":sections}}]);
+        let actions = pbir_navigator(&json!({}), &bookmarks, &[("p".to_owned(), false)], "p");
+        assert_eq!(
+            actions[0],
+            json!({"kind":"bookmark","target_page":target,"fields":[],"reason":null,"label":"Go"})
+        );
+    }
+}
+
+#[test]
 fn a_bookmark_navigator_lists_the_bookmarks_of_its_group() {
     let bookmark = |name: &str| json!({"name":name,"displayName":format!("Go {name}"),"explorationState":{"activeSection":"p"}});
     let mut refused = bookmark("b");
@@ -2412,6 +2948,28 @@ fn measure_and_ranking_filters_survive_projection() {
         "Where":[{"Condition":{"In":{"Expressions":[column],"Table":{"SourceRef":{"Source":"sub"}}}}}]});
     let result = projected_filters(&ranking, None).unwrap();
     assert_eq!(result[0]["type"], "TopN");
+    let selected = level("s", "Region", false);
+    let field = json!({"HierarchyLevel": selected["HierarchyLevel"]});
+    let owner = json!({"expression":field});
+    let mut by_level = ranking.clone();
+    by_level["Where"][0]["Condition"]["In"]["Expressions"][0] = field;
+    by_level["From"][0]["Expression"]["Subquery"]["Query"]["Select"][0] = selected;
+    let mut expected = result[0].clone();
+    expected["pbix_hierarchy"] = json!("Dates");
+    assert_eq!(
+        projected_filters(&by_level, Some(&owner)),
+        Some(vec![expected])
+    );
+    by_level["From"][0]["Expression"]["Subquery"]["Query"]["Select"][0] =
+        level("s", "Other", false);
+    assert!(projected_filters(&by_level, Some(&owner)).is_none());
+    let categorical = json!({"From":[{"Name":"s","Entity":"Sales"}],"Where":[{"Condition":{"In":{"Expressions":[column],"Values":[[{"Literal":{"Value":"'East'"}}]]}}}]});
+    let projected = projected_filters(&categorical, Some(&owner)).unwrap();
+    assert_eq!(projected[0]["pbix_hierarchy"], "Dates");
+    assert_eq!(
+        projected[0]["filter"]["Where"][0]["Condition"]["In"]["Values"][0][0]["Literal"]["Value"],
+        "'East'"
+    );
     for (function, kind) in [(0, "TopN"), (5, "TopN"), (3, ""), (4, "")] {
         let mut summed = ranking.clone();
         summed["From"][0]["Expression"]["Subquery"]["Query"]["OrderBy"][0]["Expression"] = json!({"Aggregation":{"Function":function,
@@ -2428,6 +2986,25 @@ fn measure_and_ranking_filters_survive_projection() {
 }
 
 #[test]
+fn tab_order_uses_the_desktop_layout_and_ignores_invalid_values() {
+    let layout = json!({"sections":[{"name":"p","visualContainers":[
+        {"config":{"name":"a","layouts":[{"id":1,"position":{"tabOrder":8}},{"id":0,"position":{"tabOrder":-4}}]}},
+        {"config":{"name":"b"},"tabOrder":0},
+        {"config":{"name":"c"},"tabOrder":"bad"},
+        {"config":{"name":"d","layouts":[{"id":0,"position":{"tabOrder":1}}]},"tabOrder":7}
+    ]}]});
+    let projected =
+        report_layout(&json!({"name":"synthetic","layout_json":layout.to_string()})).unwrap();
+    let visuals = &projected["children"][0]["children"][0]["children"];
+    assert_eq!(visuals[0]["raw_payload"]["tabOrder"], -4);
+    assert_eq!(visuals[0]["raw_payload"]["z"], 0);
+    assert_eq!(visuals[1]["raw_payload"]["tabOrder"], 0);
+    assert!(visuals[2]["raw_payload"].get("tabOrder").is_none());
+    assert_eq!(visuals[3]["raw_payload"]["tabOrder"], 1);
+    assert_eq!(visuals[3]["raw_payload"]["z"], 7);
+}
+
+#[test]
 fn retains_shape_objects_and_bounded_deneb_literals() {
     let layout = json!({"sections":[{"name":"p","visualContainers":[{"config":{"name":"a","singleVisual":{"visualType":"shape","objects":{"fill":[]}}}},{"config":{"name":"b","singleVisual":{"visualType":"deneb7E15","objects":{"vega":[{"properties":{"jsonSpec":{"expr":{"Literal":{"Value":"'{}'"}}}}}]}}}}]}]});
     let projected =
@@ -2438,6 +3015,71 @@ fn retains_shape_objects_and_bounded_deneb_literals() {
         json!([])
     );
     assert_eq!(visuals[1]["raw_payload"]["deneb_spec"], "'{}'");
+}
+
+#[test]
+fn pages_follow_the_saved_ordinal_and_a_missing_one_is_zero() {
+    let order = |ordinals: &[Value]| {
+        let sections: Vec<Value> = ordinals
+            .iter()
+            .enumerate()
+            .map(|(index, ordinal)| {
+                let mut page = json!({"name": format!("p{index}")});
+                if !ordinal.is_null() {
+                    page["ordinal"] = ordinal.clone();
+                }
+                page
+            })
+            .collect();
+        let layout = json!({ "sections": sections }).to_string();
+        let report = report_layout(&json!({"name": "synthetic", "layout_json": layout})).unwrap();
+        let pages = report["children"][0]["children"].as_array().unwrap();
+        let ids: Vec<&str> = pages
+            .iter()
+            .map(|page| page["attributes"]["page_id"].as_str().unwrap())
+            .collect();
+        ids.join(" ")
+    };
+    assert_eq!(order(&[json!(1), json!(2), Value::Null]), "p2 p0 p1");
+    assert_eq!(order(&[json!(10), json!(9), json!(0)]), "p2 p1 p0");
+    assert_eq!(
+        order(&[json!(1), json!(0), json!(1), json!(0)]),
+        "p1 p3 p0 p2"
+    );
+    assert_eq!(order(&[Value::Null, Value::Null, Value::Null]), "p0 p1 p2");
+}
+
+#[test]
+fn hidden_pages_are_named_as_in_pbir() {
+    let configs = [
+        json!({}),
+        json!({"visibility": 0, "type": 2}),
+        json!({"visibility": 1}),
+        json!({"type": 1}),
+        json!({"visibility": 1, "type": 1, "relationships": [{"source": "a", "target": "b", "type": 3}]}),
+    ];
+    let sections: Vec<Value> = configs
+        .iter()
+        .enumerate()
+        .map(|(index, config)| json!({"name": format!("p{index}"), "config": config.to_string()}))
+        .collect();
+    let layout = json!({ "sections": sections }).to_string();
+    let projected = report_layout(&json!({"name": "synthetic", "layout_json": layout})).unwrap();
+    let pages = projected["children"][0]["children"].as_array().unwrap();
+    let payloads: Vec<&Value> = pages.iter().map(|page| &page["raw_payload"]).collect();
+    assert_eq!(
+        json!(payloads),
+        json!([
+            null,
+            null,
+            {"visibility": "HiddenInViewMode"},
+            null,
+            {
+                "visualInteractions": [{"source": "a", "target": "b", "type": "NoFilter"}],
+                "visibility": "HiddenInViewMode",
+            },
+        ])
+    );
 }
 
 #[test]
@@ -2505,155 +3147,221 @@ fn projects_scoped_filters_without_leaking_raw_metadata_or_dropping_conjuncts() 
     );
 }
 
-fn artifact_node_id(payload: &Value, tag: &str) -> Result<String> {
-    if let Some(id) = payload["node_ids"].get(tag) {
-        let id = string(id)?;
-        if let Some(hex) = id.strip_prefix("sn_")
-            && hex.len() == 16
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            return Ok(id.to_owned());
-        }
-        return Err(INVALID);
-    }
-    node_id(&["pbix", string(&payload["name"])?, tag])
-}
-
-fn layout(data: &Value, id: String, meta: &mut Value) -> std::result::Result<Value, &'static str> {
-    let mut pages = Vec::new();
-    let mut visuals = 0;
-    let sections = match data.get("sections") {
-        None => &[][..],
-        Some(Value::Array(sections)) => sections,
-        Some(value @ (Value::Object(_) | Value::String(_))) if !truthy(value) => &[],
-        Some(Value::Object(_) | Value::String(_)) => return Err("AttributeError"),
-        _ => return Err("TypeError"),
+#[test]
+fn inverted_axes_and_line_types_survive_projection() {
+    let literal = |value: &str| json!({"expr": {"Literal": {"Value": value}}});
+    let selector = json!({"metadata": "Sum(Sales.Amount)"});
+    let objects = json!({
+        "valueAxis": [{"properties": {"invertAxis": literal("true")}}],
+        "categoryAxis": [{"properties": {"invertAxis": literal("false")}}],
+        "lineStyles": [
+            {"properties": {"lineChartType": literal("'step'"), "strokeWidth": literal("3L")}},
+            {"properties": {"interpolationStep": literal("'after'")}, "selector": selector},
+            {"properties": {"showMarker": literal("true")}},
+        ],
+    });
+    let style = |kind: &str| {
+        let config = json!({"name": "v", "singleVisual": {"visualType": kind, "objects": objects}});
+        let layout = json!({"sections": [{"name": "p", "visualContainers": [{"config": config}]}]});
+        let projected =
+            report_layout(&json!({"name": "synthetic", "layout_json": layout.to_string()}))
+                .unwrap();
+        projected["children"][0]["children"][0]["children"][0]["raw_payload"]["pbix_style"].clone()
     };
-    for (idx, page) in sections.iter().enumerate() {
-        if !page.is_object() {
-            return Err("AttributeError");
-        }
-        let index = idx.to_string();
-        let fallback = json!(format!("section_{idx}"));
-        let name = page
-            .get("displayName")
-            .filter(|v| truthy(v))
-            .or_else(|| page.get("name"))
-            .unwrap_or(&fallback)
-            .as_str()
-            .ok_or("ValueError")?;
-        let mut children = Vec::new();
-        match page.get("visualContainers") {
-            Some(Value::Array(containers)) => {
-                for (idx, visual) in containers.iter().enumerate() {
-                    if !visual.is_object() {
-                        return Err("AttributeError");
-                    }
-                    let ordinal = idx.to_string();
-                    let kind = visual_type(visual);
-                    let placeholder = format!("visual_{idx}");
-                    let name = if kind.is_empty() { &placeholder } else { &kind };
-                    let mut attrs = json!({"visual_type": kind});
-                    if let Some(config) = visual["config"].as_str().filter(|c| !c.is_empty()) {
-                        attrs["config"] = json!(config);
-                    }
-                    children.push(node(
-                        node_id(&["pbix_section", &index, "visual", &ordinal])
-                            .map_err(|_| "ValueError")?,
-                        "visual",
-                        "visual",
-                        name,
-                        attrs,
-                        visual.clone(),
-                        vec![],
-                    ));
-                }
-            }
-            None => {}
-            Some(value @ (Value::Object(_) | Value::String(_))) if !truthy(value) => {}
-            Some(Value::Object(_) | Value::String(_)) => return Err("AttributeError"),
-            _ => return Err("TypeError"),
-        }
-        visuals += children.len();
-        pages.push(node(
-            node_id(&["pbix_section", &index, name]).map_err(|_| "ValueError")?,
-            "page",
-            "page",
-            name,
-            json!({}),
-            page.clone(),
-            children,
-        ));
-    }
-    meta["pages"] = json!(pages.len());
-    meta["visuals"] = json!(visuals);
-    Ok(node(
-        id,
-        "datasource",
-        "report_layout",
-        "ReportLayout",
-        json!({"format": "layout"}),
-        if truthy(data) {
-            data.clone()
-        } else {
-            Value::Null
-        },
-        pages,
-    ))
+    assert_eq!(
+        style("lineChart"),
+        json!({
+            "valueAxis.invertAxis": "true",
+            "categoryAxis.invertAxis": "false",
+            "lineStyles": [
+                {"properties": {"lineChartType": literal("'step'")}, "selector": null},
+                {"properties": {"interpolationStep": literal("'after'")}, "selector": selector},
+            ],
+        })
+    );
+    assert_eq!(style("card"), Value::Null);
 }
 
-pub fn build(payload: &Value) -> Result<Value> {
-    let name = string(&payload["name"])?;
-    let data_model_present = payload["data_model_member_present"]
-        .as_bool()
-        .ok_or(INVALID)?;
-    let mut meta = payload["layout_meta"].clone();
-    let member_present = meta["member_present"].as_bool().ok_or(INVALID)?;
-    let mut unsupported = crate::array(&payload["unsupported"])?.to_vec();
-    let mut children = Vec::new();
-    let data = &payload["sanitized_layout"];
-    if !data.is_null() {
-        let built = if data.is_object() {
-            layout(data, artifact_node_id(payload, "report_layout")?, &mut meta)
-        } else {
-            Err("ValueError")
-        };
-        match built {
-            Ok(node) => children.push(node),
-            Err(class) => unsupported.push(json!({"element": "report_layout", "status": "unsupported", "cause": format!("layout_unreadable: {class}")})),
-        }
-    }
-    if !member_present && !unsupported.iter().any(|v| v["element"] == "report_layout") {
-        unsupported.push(json!({"element": "report_layout", "status": "missing", "cause": "report_layout_member_absent"}));
-    }
-    let status = "unsupported_data_model";
-    let cause = "vertipaq_binary_model";
-    unsupported.push(json!({
-        "element": "data_model", "status": status, "cause": cause, "member_present": data_model_present,
-        "detail": "El modo parcial de PBIX conserva el diseño del informe sin leer el modelo binario VertiPaq."
-    }));
-    children.push(node(
-        artifact_node_id(payload, "data_model")?,
-        "unknown",
-        "data_model",
-        "DataModel",
-        json!({"status": status, "cause": cause}),
-        Value::Null,
-        vec![],
-    ));
-    let root = node(
-        node_id(&["pbix", name])?,
-        "document",
-        "pbix",
-        name,
-        json!({"format": "pbix", "mode": "partial"}),
-        Value::Null,
-        children,
+#[test]
+fn page_pictures_are_kept_where_the_report_declares_them() {
+    let picture = json!({"image": {"scaling": "'Fit'", "url": {"expr": {"ResourcePackageItem": {
+        "PackageName": "RegisteredResources", "PackageType": 1, "ItemName": "sky.png"
+    }}}}});
+    let page = |objects: Value| page_payload(&json!({"config": {"objects": objects}}));
+    assert_eq!(
+        page(json!({"background": [{"properties": {"image": picture}}]})),
+        json!({"pbix_page_images": {"background": picture}})
     );
-    Ok(json!({"root": root, "metadata": {
-        "source_name": name, "format": "pbix", "mode": "partial", "layout": meta,
-        "unsupported_elements": unsupported,
-    }}))
+    assert_eq!(
+        page(
+            json!({"outspace": [{"properties": {"image": picture, "transparency": {"expr": {"Literal": {"Value": "0D"}}}}}]})
+        ),
+        json!({"pbix_outspace": {"transparency": "0D"}, "pbix_page_images": {"outspace": picture}})
+    );
+    assert_eq!(
+        page(json!({"background": [{"properties": {}}]})),
+        Value::Null
+    );
+}
+
+#[test]
+fn slicer_buttons_keep_their_action() {
+    let report = Report {
+        sections: Default::default(),
+        pages: &[],
+        bookmarks: &Value::Null,
+    };
+    let literal = |value: &str| json!({"expr": {"Literal": {"Value": value}}});
+    for (native, kind) in [
+        ("'ClearAllSlicers'", "clear_filters"),
+        ("'ApplyAllSlicers'", "apply_filters"),
+    ] {
+        let link =
+            json!({"show": literal("true"), "type": literal(native), "bookmark": literal("'old'")});
+        let single = json!({"vcObjects": {"visualLink": [{"properties": link}]}});
+        assert_eq!(
+            visual_action(&single, &report, "p"),
+            Some(json!({"kind": kind, "target_page": null, "fields": [], "reason": null}))
+        );
+    }
+}
+
+#[test]
+fn visual_and_page_backgrounds_are_extracted_with_theme_colors() {
+    let page_cfg = json!({
+        "objects": {
+            "background": [{"properties": {
+                "color": {"solid": {"color": {"expr": {"Literal": {"Value": "'#222431'"}}}}},
+                "transparency": {"expr": {"Literal": {"Value": "0D"}}},
+            }}],
+            "outspace": [{"properties": {
+                "color": {"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": 0, "Percent": -0.1}}}}},
+                "transparency": {"expr": {"Literal": {"Value": "10D"}}},
+            }}],
+        }
+    });
+    let btn_cfg = json!({
+        "name": "btn",
+        "singleVisual": {
+            "visualType": "actionButton",
+            "vcObjects": {"background": [{"properties": {
+                "show": {"expr": {"Literal": {"Value": "false"}}},
+                "color": {"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": 9, "Percent": 0.0}}}}},
+                "transparency": {"expr": {"Literal": {"Value": "70D"}}},
+            }}]}
+        }
+    });
+    let card_cfg = json!({
+        "name": "card",
+        "singleVisual": {
+            "visualType": "card",
+            "vcObjects": {"background": [{"properties": {
+                "show": {"expr": {"Literal": {"Value": "true"}}},
+                "color": {"solid": {"color": {"expr": {"Literal": {"Value": "'#E6E6E6'"}}}}},
+            }}]}
+        }
+    });
+    let layout = json!({
+        "sections": [{
+            "name": "p",
+            "config": page_cfg.to_string(),
+            "visualContainers": [
+                {"config": btn_cfg.to_string()},
+                {"config": card_cfg.to_string()},
+            ]
+        }]
+    });
+    let projected =
+        report_layout(&json!({"name": "synthetic", "layout_json": layout.to_string()})).unwrap();
+    let page = &projected["children"][0]["children"][0];
+    assert_eq!(
+        page["raw_payload"],
+        json!({
+            "pbix_background": {"color": "#222431", "transparency": "0D"},
+            "pbix_outspace": {"color": {"ColorId": 0, "Percent": -0.1}, "transparency": "10D"},
+        })
+    );
+    let visuals = page["children"].as_array().unwrap();
+    assert_eq!(
+        visuals[0]["raw_payload"]["pbix_background"],
+        json!({"show": "false", "color": {"ColorId": 9, "Percent": 0.0}, "transparency": "70D"})
+    );
+    assert_eq!(
+        visuals[1]["raw_payload"]["pbix_background"],
+        json!({"show": "true", "color": "#E6E6E6"})
+    );
+}
+
+#[test]
+fn the_totals_settings_of_tables_and_matrices_survive_projection() {
+    let off = json!({"expr": {"Literal": {"Value": "false"}}});
+    let style = |kind: &str, objects: Value| {
+        let config = json!({"name": "v", "singleVisual": {"visualType": kind, "objects": objects}});
+        let layout = json!({"sections": [{"name": "p", "visualContainers": [{"config": config}]}]});
+        let projected =
+            report_layout(&json!({"name": "synthetic", "layout_json": layout.to_string()}))
+                .unwrap();
+        projected["children"][0]["children"][0]["children"][0]["raw_payload"]["pbix_style"].clone()
+    };
+    assert_eq!(
+        style(
+            "tableEx",
+            json!({"total": [{"properties": {"totals": off}}]})
+        ),
+        json!({"total.totals": "false"})
+    );
+    assert_eq!(
+        style(
+            "pivotTable",
+            json!({"subTotals": [
+                {"properties": {"levelSubtotalEnabled": off}, "selector": {"metadata": "Region"}},
+                {"properties": {"columnSubtotals": off}}
+            ]})
+        ),
+        json!({"subTotals.columnSubtotals": "false"})
+    );
+    let literal = |value: &str| json!({"expr": {"Literal": {"Value": value}}});
+    assert_eq!(
+        style(
+            "pivotTable",
+            json!({
+                "general": [{"properties": {"layout": literal("'Tabular'")}}],
+                "rowHeaders": [{"properties": {"stepped": off}}],
+                "subTotals": [{"properties": {
+                    "rowSubtotalsPosition": literal("'Top'"),
+                    "rowSubtotalsPositionV2": literal("'Bottom'")
+                }}]
+            })
+        ),
+        json!({
+            "general.layout": "'Tabular'",
+            "rowHeaders.stepped": "false",
+            "subTotals.rowSubtotalsPosition": "'Top'",
+            "subTotals.rowSubtotalsPositionV2": "'Bottom'"
+        })
+    );
+}
+
+#[test]
+fn a_level_without_its_total_is_marked_in_its_binding() {
+    let source = json!({"SourceRef": {"Source": "s"}});
+    let column =
+        |name: &str| json!({"Name": name, "Column": {"Expression": source, "Property": name}});
+    let query = json!({"From": [{"Name": "s", "Entity": "Sales"}],
+        "Select": [column("Region"), column("Month"),
+            {"Name": "Profit", "Measure": {"Expression": source, "Property": "Profit"}}]});
+    let single = json!({
+        "projections": {"Rows": [{"queryRef": "Region"}, {"queryRef": "Month"}], "Values": [{"queryRef": "Profit"}]},
+        "objects": {"subTotals": [{"properties": {}}, {
+            "properties": {"levelSubtotalEnabled": {"expr": {"Literal": {"Value": "false"}}}},
+            "selector": {"metadata": "Region"}
+        }]}
+    });
+    let shape = bindings(&single, &query, None).unwrap();
+    let marked: Vec<bool> = shape
+        .fields
+        .iter()
+        .map(|field| field["hides_total"] == true)
+        .collect();
+    assert_eq!(marked, [true, false, false]);
 }

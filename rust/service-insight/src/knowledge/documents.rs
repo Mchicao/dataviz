@@ -661,41 +661,6 @@ impl EnterpriseKnowledgeService {
         document.metadata()
     }
 
-    pub async fn synchronize(
-        &self,
-        principal: &Principal,
-        resource: &ResourceRef,
-        source_id: &str,
-        documents: &[EnterpriseDocument],
-        complete: bool,
-    ) -> ServiceResult<()> {
-        self.authorize(principal, resource, Permission::ManageConnections)
-            .await?;
-        if !complete {
-            return Err(ServiceError::bad_request(
-                "Snapshot parcial: no puede reemplazar el índice",
-            ));
-        }
-        if is_reserved_source(source_id) {
-            return Err(ServiceError::bad_request("Reserved document source."));
-        }
-        let project_id = resource
-            .project_id
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| {
-                ServiceError::bad_request("Origen vacío o límite de ingestión excedido")
-            })?;
-        if source_id.trim().is_empty() || documents.len() > 10_000 {
-            return Err(ServiceError::bad_request(
-                "Origen vacío o límite de ingestión excedido",
-            ));
-        }
-        self.repository
-            .replace_source(&resource.tenant_id, project_id, source_id, documents)
-            .await
-    }
-
     pub async fn revoke_source(
         &self,
         principal: &Principal,

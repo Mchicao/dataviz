@@ -5,13 +5,13 @@ use crate::scalar::{
     CanonicalKey, DEFAULT_DECIMAL_PREC, DateTimeKind, DecimalValue, MAX_BIGINT_DIGITS, Scalar,
     add_timedelta_to_date, add_timedelta_to_datetime, bigint_to_f64, bigint_true_div_f64,
     cmp_scalars, eq_scalars, format_python_float, parse_date_diff_operand, parse_iso_datetime,
-    python_date_fromisoformat,
+    parse_wire_date, python_date_fromisoformat,
 };
 use crate::text::{python_casefold, python_lower, python_strip, python_upper};
 use chrono::{Datelike, NaiveDate, Timelike};
 use num_bigint::{BigInt, BigUint, Sign};
 use num_integer::Integer;
-use num_traits::{One, Signed, ToPrimitive, Zero};
+use num_traits::{Signed, ToPrimitive, Zero};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
@@ -54,6 +54,8 @@ impl Budget {
 }
 
 const MAX_EVAL_DEPTH: usize = 128;
+const MAX_FLOAT_EXPONENT: i32 = 308;
+const WHOLE_FLOATS: f64 = 4_503_599_627_370_496.0;
 const MAP_ENTRY_SLACK: usize = 2;
 
 fn depth_error() -> RuntimeError {
@@ -516,6 +518,8 @@ fn is_supported_func(name: &str) -> bool {
             | "second"
             | "date_add"
             | "date_diff"
+            | "parse_date"
+            | "parse_datetime"
             | "date_trunc"
             | "cast"
             | "contains"
@@ -556,6 +560,7 @@ fn is_supported_binary(op: &str) -> bool {
             | "sub"
             | "mul"
             | "div"
+            | "mod"
             | "concat"
             | "eq"
             | "ne"
@@ -725,61 +730,31 @@ fn round_f64_half_even(f: f64, ndigits: i32) -> Result<f64, RuntimeError> {
     if !f.is_finite() {
         return Err(RuntimeError::invalid_request("non-finite float"));
     }
-    if ndigits > 323 {
+    if ndigits < -MAX_FLOAT_EXPONENT {
+        return Ok(0.0_f64.copysign(f));
+    }
+    if ndigits > MAX_FLOAT_EXPONENT {
         return Ok(f);
     }
-    if ndigits < -308 {
-        return Ok(if f.is_sign_negative() { -0.0 } else { 0.0 });
-    }
-    let bits = f.to_bits();
-    let sign = (bits >> 63) != 0;
-    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
-    let frac = bits & ((1u64 << 52) - 1);
-    if exp_bits == 0 && frac == 0 {
+    let unit: f64 = format!("1e{}", ndigits.unsigned_abs())
+        .parse()
+        .map_err(|_| RuntimeError::evaluation("rounding unit out of range"))?;
+    let scaled = if ndigits < 0 { f / unit } else { f * unit };
+    if scaled.abs() >= WHOLE_FLOATS {
         return Ok(f);
     }
-    let (mant, e2) = if exp_bits == 0 {
-        (frac, -1074i32)
+    let whole = scaled.round_ties_even();
+    let rounded = if ndigits < 0 {
+        whole * unit
     } else {
-        ((1u64 << 52) | frac, exp_bits - 1075)
+        whole / unit
     };
-    let (num, den) = if ndigits >= 0 {
-        let p = pow10_biguint(ndigits as usize);
-        if e2 >= 0 {
-            ((BigUint::from(mant) * &p) << (e2 as usize), BigUint::one())
-        } else {
-            (BigUint::from(mant) * &p, BigUint::one() << ((-e2) as usize))
-        }
+    if rounded.is_finite() {
+        Ok(rounded)
     } else {
-        let p = pow10_biguint((-ndigits) as usize);
-        if e2 >= 0 {
-            (BigUint::from(mant) << (e2 as usize), p)
-        } else {
-            (BigUint::from(mant), p << ((-e2) as usize))
-        }
-    };
-    let (mut q, rem) = num.div_rem(&den);
-    let twice_rem: BigUint = &rem << 1usize;
-    let round_up = match twice_rem.cmp(&den) {
-        Ordering::Greater => true,
-        Ordering::Equal => q.is_odd(),
-        Ordering::Less => false,
-    };
-    if round_up {
-        q += 1u32;
-    }
-    if q.is_zero() {
-        return Ok(if sign { -0.0 } else { 0.0 });
-    }
-    let signed_q = BigInt::from_biguint(if sign { Sign::Minus } else { Sign::Plus }, q);
-    if ndigits >= 0 {
-        let p = BigInt::from_biguint(Sign::Plus, pow10_biguint(ndigits as usize));
-        bigint_true_div_f64(&signed_q, &p)
-            .map_err(|_| RuntimeError::evaluation("rounded value too large to represent"))
-    } else {
-        let p = BigInt::from_biguint(Sign::Plus, pow10_biguint((-ndigits) as usize));
-        bigint_to_f64(&(signed_q * p))
-            .map_err(|_| RuntimeError::evaluation("rounded value too large to represent"))
+        Err(RuntimeError::evaluation(
+            "rounded value too large to represent",
+        ))
     }
 }
 
@@ -921,6 +896,7 @@ fn python_arith(
             "add" => a.add_with_prec(&b, DEFAULT_DECIMAL_PREC),
             "sub" => a.sub_with_prec(&b, DEFAULT_DECIMAL_PREC),
             "mul" => a.mul_with_prec(&b, DEFAULT_DECIMAL_PREC),
+            "mod" => a.remainder(&b),
             "div" => a.div_with_prec(&b, DEFAULT_DECIMAL_PREC),
             _ => return Err(RuntimeError::unsupported("unsupported binary op")),
         };
@@ -936,6 +912,7 @@ fn python_arith(
             "add" => a + b,
             "sub" => a - b,
             "mul" => a * b,
+            "mod" => a % b,
             "div" if b == 0.0 => return Err(RuntimeError::evaluation("float division by zero")),
             "div" => a / b,
             _ => return Err(RuntimeError::unsupported("unsupported binary op")),
@@ -947,6 +924,7 @@ fn python_arith(
             "add" => a + b,
             "sub" => a - b,
             "mul" => a * b,
+            "mod" => a % b,
             "div" => {
                 return bigint_true_div_f64(&a, &b)
                     .map(|f| Some(Scalar::Float(f)))
@@ -1205,6 +1183,7 @@ impl<'a> Engine<'a> {
                     )));
                 }
             }
+            "window" if !expr.op.is_empty() => return Err(unsupported_kind(expr)),
             "window" => {}
             "opaque" | "principal" => {
                 return Err(RuntimeError::unsupported(format!(
@@ -1337,6 +1316,24 @@ impl<'a> Engine<'a> {
         Some(Cow::Borrowed(operand))
     }
 
+    fn zoned_operand(op: &str, operand: &Scalar) -> Result<Scalar, RuntimeError> {
+        let moment = match operand {
+            Scalar::Null | Scalar::DateTime(DateTimeKind::Fixed(_)) => return Ok(operand.clone()),
+            Scalar::String(raw) => parse_iso_datetime(raw)
+                .filter(|moment| matches!(moment, DateTimeKind::Fixed(_)))
+                .or_else(|| {
+                    parse_wire_date(raw)
+                        .filter(|_| matches!(op, "gte" | "lt"))
+                        .and_then(|day| day.and_hms_opt(0, 0, 0))
+                        .map(|start| DateTimeKind::Fixed(start.and_utc().fixed_offset()))
+                }),
+            _ => None,
+        };
+        moment.map(Scalar::DateTime).ok_or_else(|| {
+            RuntimeError::unsupported("filter value does not fit a timestamp with a time zone")
+        })
+    }
+
     fn predicate_ok(
         &mut self,
         pred: &crate::protocol::PredicatePayload,
@@ -1377,28 +1374,39 @@ impl<'a> Engine<'a> {
                 matches
             });
         }
+        let zoned: Vec<Scalar>;
+        let operands = if matches!(value, Scalar::DateTime(DateTimeKind::Fixed(_))) {
+            zoned = pred
+                .values
+                .iter()
+                .map(|raw| Self::zoned_operand(op, raw))
+                .collect::<Result<_, _>>()?;
+            &zoned
+        } else {
+            &pred.values
+        };
         match op {
-            "eq" => Ok(match pred.values.first() {
+            "eq" => Ok(match operands.first() {
                 Some(raw) => matches!(
                     Self::filter_operand(&value, raw),
                     Some(op0) if eq_scalars(&value, op0.as_ref())
                 ),
                 None => false,
             }),
-            "ne" => Ok(match pred.values.first() {
+            "ne" => Ok(match operands.first() {
                 Some(raw) => match Self::filter_operand(&value, raw) {
                     Some(op0) => !eq_scalars(&value, op0.as_ref()),
                     None => true,
                 },
                 None => false,
             }),
-            "in" => Ok(pred.values.iter().any(|raw| {
+            "in" => Ok(operands.iter().any(|raw| {
                 matches!(
                     Self::filter_operand(&value, raw),
                     Some(op0) if eq_scalars(&value, op0.as_ref())
                 )
             })),
-            "not_in" => Ok(!pred.values.iter().any(|raw| {
+            "not_in" => Ok(!operands.iter().any(|raw| {
                 matches!(
                     Self::filter_operand(&value, raw),
                     Some(op0) if eq_scalars(&value, op0.as_ref())
@@ -1409,17 +1417,14 @@ impl<'a> Engine<'a> {
                     return Ok(false);
                 }
                 if op == "between" {
-                    let Some(Some(lo)) = pred
-                        .values
+                    let Some(Some(lo)) = operands
                         .first()
                         .map(|raw| Self::filter_operand(&value, raw))
                     else {
                         return Ok(false);
                     };
-                    let Some(Some(hi)) = pred
-                        .values
-                        .get(1)
-                        .map(|raw| Self::filter_operand(&value, raw))
+                    let Some(Some(hi)) =
+                        operands.get(1).map(|raw| Self::filter_operand(&value, raw))
                     else {
                         return Ok(false);
                     };
@@ -1436,8 +1441,7 @@ impl<'a> Engine<'a> {
                         )
                     ));
                 }
-                let Some(Some(op0)) = pred
-                    .values
+                let Some(Some(op0)) = operands
                     .first()
                     .map(|raw| Self::filter_operand(&value, raw))
                 else {
@@ -2207,8 +2211,8 @@ impl<'a> Engine<'a> {
                     _ => matches!(ord, Ordering::Less | Ordering::Equal),
                 }))
             }
-            "div" if is_numeric_zero(&right) => Ok(Scalar::Null),
-            "add" | "sub" | "mul" | "div" => {
+            "div" | "mod" if is_numeric_zero(&right) => Ok(Scalar::Null),
+            "add" | "sub" | "mul" | "div" | "mod" => {
                 Ok(python_arith(op, &left, &right, max_cell_bytes)?.unwrap_or(Scalar::Null))
             }
             _ => Err(RuntimeError::unsupported("unsupported binary op")),
@@ -2439,6 +2443,55 @@ impl<'a> Engine<'a> {
                 })?;
                 Ok(Scalar::Int(BigInt::from(days)))
             }
+            "parse_date" | "parse_datetime" => {
+                let [_, Scalar::String(mode)] = values else {
+                    return Err(RuntimeError::invalid_request("date format required"));
+                };
+                let patterns = dataviz_relative_date::written::patterns(mode);
+                if patterns.is_empty() {
+                    return Err(RuntimeError::invalid_request("unsupported date format"));
+                }
+                let parsed = match first {
+                    Scalar::String(raw) => {
+                        let raw = if mode.starts_with("auto") {
+                            raw.trim_matches(' ')
+                        } else {
+                            raw.as_str()
+                        };
+                        patterns.iter().find_map(|p| {
+                            let input = p.format.replace("%-", "%");
+                            let t = if input.contains("%H") {
+                                chrono::NaiveDateTime::parse_from_str(raw, &input).ok()?
+                            } else {
+                                NaiveDate::parse_from_str(raw, &input)
+                                    .ok()?
+                                    .and_hms_opt(0, 0, 0)?
+                            };
+                            (((t.year(), t.month()) >= (1900, 3) && t.year() <= 9999)
+                                && (mode != "auto"
+                                    || p.separator != "/"
+                                    || t.day() > 12
+                                    || t.day() == t.month())
+                                && t.nanosecond() < 1_000_000_000
+                                && t.format(p.format).to_string().eq_ignore_ascii_case(raw))
+                            .then_some(t)
+                        })
+                    }
+                    Scalar::Date(d) if mode.starts_with("auto") => d.and_hms_opt(0, 0, 0),
+                    Scalar::DateTime(DateTimeKind::Naive(t)) if mode.starts_with("auto") => {
+                        Some(*t)
+                    }
+                    Scalar::DateTime(DateTimeKind::Fixed(t)) if mode.starts_with("auto") => {
+                        Some(t.naive_local())
+                    }
+                    _ => None,
+                };
+                Ok(match parsed {
+                    None => Scalar::Null,
+                    Some(t) if name == "parse_date" => Scalar::Date(t.date()),
+                    Some(t) => Scalar::DateTime(DateTimeKind::Naive(t)),
+                })
+            }
             "date_trunc" => {
                 if first.is_null() {
                     return Ok(Scalar::Null);
@@ -2512,11 +2565,15 @@ impl<'a> Engine<'a> {
                 }
                 let integer = match first {
                     Scalar::String(raw) => {
-                        let number = raw.trim().parse::<f64>().ok().filter(|n| n.is_finite());
-                        if op == "exact" && number.is_some_and(|n| n.fract() != 0.0) {
+                        let number = DecimalValue::parse(raw.trim()).ok();
+                        if op == "exact"
+                            && number
+                                .as_ref()
+                                .is_some_and(|n| n.floor_bigint() != n.ceil_bigint())
+                        {
                             return Err(RuntimeError::unsupported("text has a fractional part"));
                         }
-                        number.and_then(|n| n.round_ties_even().to_i64())
+                        number.and_then(|n| n.round_half_away().to_i64())
                     }
                     _ => python_int_argument(first).ok(),
                 };
@@ -2753,4 +2810,51 @@ pub fn execute_request(
     }
 
     Ok((out_names, output_rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floats_round_on_the_decimal_digits_the_reader_sees() {
+        for (value, digits, expected) in [
+            (2.675, 2, "2.68"),
+            (-2.675, 2, "-2.68"),
+            (1.15, 1, "1.2"),
+            (-1.15, 1, "-1.2"),
+            (2.665, 2, "2.66"),
+            (0.125, 2, "0.12"),
+            (2.5, 0, "2.0"),
+            (-3.5, 0, "-4.0"),
+            (-0.125, 0, "-0.0"),
+            (25.0, -1, "20.0"),
+            (-35.0, -1, "-40.0"),
+            (1250.5, -2, "1300.0"),
+            (4.0e15, 3, "4000000000000000.0"),
+            (0.1, 400, "0.1"),
+            (-7.0, -400, "-0.0"),
+        ] {
+            let rounded = round_f64_half_even(value, digits).unwrap();
+            assert_eq!(format_python_float(rounded), expected, "{value} {digits}");
+        }
+        assert!(round_f64_half_even(1.7e308, -308).is_err());
+        for (value, digits, expected) in [(250, -2, 200), (-350, -2, -400), (7, 3, 7)] {
+            let rounded = round_bigint_half_even(&BigInt::from(value), digits).unwrap();
+            assert_eq!(rounded, BigInt::from(expected));
+        }
+    }
+}
+
+#[cfg(test)]
+mod remainder_tests {
+    use super::*;
+
+    #[test]
+    fn remainder_preserves_integer_precision_and_dividend_sign() {
+        for (x, y, expected) in [(9007199254740995_i64, -2, 1), (-7, 5, -2), (-7, -5, -2)] {
+            let actual = python_arith("mod", &Scalar::Int(x.into()), &Scalar::Int(y.into()), 32);
+            assert_eq!(actual.unwrap(), Some(Scalar::Int(expected.into())));
+        }
+    }
 }

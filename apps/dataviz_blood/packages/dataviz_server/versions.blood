@@ -1,11 +1,13 @@
 namespace dv.dataviz_server
 
-priv const MAX_VERSIONS: u64 = 4
+priv const MAX_VERSIONS: u64 = 32
+priv const MAX_WEIGHT: u64 = 16777216
 
 priv linear struct VersionEntry<T> {
     tenant: str
     version: str
     revision: str
+    weight: u64
     value: std.sync.Shared<T>
 }
 
@@ -30,19 +32,66 @@ priv fn find_version<T: std.Portable + std.Shareable>(mut table: VersionTable<T>
     .None
 }
 
-priv fn keep_version<T: std.Portable + std.Shareable>(mut table: VersionTable<T>, move entry: VersionEntry<T>) -> Option<VersionEntry<T>> {
-    let slot = table.entries.len()
-    for i in 0..table.entries.len() {
-        if is_version(table.entries[i], entry.tenant, entry.version) { slot = i }
+priv fn weight_of<T: std.Portable + std.Shareable>(entry: Option<VersionEntry<T>>) -> u64 {
+    if entry is .Some(found) { found.weight } else { 0 }
+}
+
+priv fn keep_version<T: std.Portable + std.Shareable>(mut table: VersionTable<T>, move entry: VersionEntry<T>) -> Vec<Option<VersionEntry<T>>> {
+    let first: u64 = 0
+    let held = entry.weight
+    let count: u64 = 1
+    for n in 0..table.entries.len() {
+        let at = table.entries.len() - 1 - n
+        if is_version(table.entries[at], entry.tenant, entry.version) { continue }
+        held = held.saturating_add(weight_of(table.entries[at]))
+        count += 1
+        if first == 0 && (held > MAX_WEIGHT || count > MAX_VERSIONS) { first = at + 1 }
     }
-    if slot == MAX_VERSIONS { slot = 0 }
-    if slot == table.entries.len() {
-        table.entries.push(.Some(move entry))
-        return .None
+    let earlier = std.mem.replace<Vec<Option<VersionEntry<T>>>>(mut table.entries, [])
+    let displaced: Vec<Option<VersionEntry<T>>> = []
+    let at: u64 = 0
+    for old in move earlier {
+        if at < first || is_version(old, entry.tenant, entry.version) { displaced.push(move old) } else { table.entries.push(move old) }
+        at += 1
     }
-    let displaced = std.mem.replace<Option<VersionEntry<T>>>(mut table.entries[slot], .Some(move entry))
-    for next in slot + 1..table.entries.len() { table.entries.swap(next - 1, next) }
-    move displaced
+    table.entries.push(.Some(move entry))
+    displaced
+}
+
+priv fn json_weight(value: std.json.Value) -> u64 {
+    match value {
+        .Null | .Bool { .. } => 96
+        .Number { value: number } => 96 + number.text.len()
+        .Str { value: text } => 96 + text.len()
+        .List { items } => {
+            let total: u64 = 96
+            for i in 0..items.len() { total += json_weight(items.get(i)) }
+            total
+        }
+        .Object { keys, values } => {
+            let total: u64 = 96
+            for i in 0..keys.len() { total += 96 + keys.get(i).len() + json_weight(values.get(i)) }
+            total
+        }
+    }
+}
+
+priv fn stored_weight(value: Option<std.json.Value>) -> u64 {
+    if value is .Some(found) { json_weight(found) } else { 0 }
+}
+
+priv fn binding_key(version: str, datasource: str) -> str { "${version.len()}:$version:$datasource" }
+
+priv fn binding_weight(binding: dv.service_query.SnapshotBinding) -> u64 {
+    let manifest: Option<std.json.Value> = .None
+    if binding.snapshot is .Some(s) { manifest = .Some(s.manifest.clone()) }
+    json_weight(binding.binding_identity) + stored_weight(manifest)
+}
+
+priv fn page_weight(row: dv.store_authoring.RuntimePage) -> u64 { stored_weight(row.runtime_results) + stored_weight(row.credential_scan) }
+
+priv fn content_weight(content: dv.store_authoring.VersionContent) -> u64 {
+    stored_weight(content.version.semantic_model) + stored_weight(content.version.presentation_ir) + stored_weight(content.version.interaction_ir) + stored_weight(content.render_plan)
 }
 
 priv fn drop_entry<T: std.Portable + std.Shareable>(move entry: Option<VersionEntry<T>>) {
@@ -55,10 +104,14 @@ priv fn drop_entry<T: std.Portable + std.Shareable>(move entry: Option<VersionEn
     }
 }
 
+priv fn drop_entries<T: std.Portable + std.Shareable>(move entries: Vec<Option<VersionEntry<T>>>) {
+    for entry in move entries { drop_entry(move entry) }
+}
+
 priv fn drop_table<T: std.Portable + std.Shareable>(move table: std.sync.Shared<std.sync.Mutex<VersionTable<T>>>) {
     std.sync.Shared.release_mutex_with<VersionTable<T>>(move table, |move held: VersionTable<T>| {
         let VersionTable { entries } = move held
-        for entry in move entries { drop_entry(move entry) }
+        drop_entries(move entries)
     })
 }
 
@@ -66,11 +119,11 @@ priv fn cached<T: std.Portable + std.Shareable>(table: std.sync.Shared<std.sync.
     std.sync.Shared.with_mutex<VersionTable<T>, Option<std.sync.Shared<T>>>(table, |mut held: VersionTable<T>| -> Option<std.sync.Shared<T>> { find_version(mut held, tenant, version, revision) })
 }
 
-priv fn cache<T: std.Portable + std.Shareable>(table: std.sync.Shared<std.sync.Mutex<VersionTable<T>>>, tenant: str, version: str, revision: str, move value: T) -> std.sync.Shared<T> {
+priv fn cache<T: std.Portable + std.Shareable>(table: std.sync.Shared<std.sync.Mutex<VersionTable<T>>>, tenant: str, version: str, revision: str, weight: u64, move value: T) -> std.sync.Shared<T> {
     let kept = std.sync.Shared.new<T>(move value)
-    let entry = VersionEntry<T> { tenant: tenant.clone(), version: version.clone(), revision: revision.clone(), value: kept.share() }
-    let displaced = std.sync.Shared.with_mutex<VersionTable<T>, Option<VersionEntry<T>>>(table, |mut held: VersionTable<T>| -> Option<VersionEntry<T>> { keep_version(mut held, move entry) })
-    drop_entry(move displaced)
+    let entry = VersionEntry<T> { tenant: tenant.clone(), version: version.clone(), revision: revision.clone(), weight, value: kept.share() }
+    let displaced = std.sync.Shared.with_mutex<VersionTable<T>, Vec<Option<VersionEntry<T>>>>(table, |mut held: VersionTable<T>| -> Vec<Option<VersionEntry<T>>> { keep_version(mut held, move entry) })
+    drop_entries(move displaced)
     kept
 }
 
@@ -99,13 +152,19 @@ pub fn VersionModel.queryable(version: VersionModel) -> view dv.service_query.Se
 
 pub shareable service VersionCache {
     fn loaded(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<dv.service_query.LoadedVersion>>;
-    fn keep_loaded(tenant: str, version: str, revision: str, move value: dv.service_query.LoadedVersion) -> std.sync.Shared<dv.service_query.LoadedVersion>;
+    fn keep_loaded(tenant: str, version: str, revision: str, weight: u64, move value: dv.service_query.LoadedVersion) -> std.sync.Shared<dv.service_query.LoadedVersion>;
     fn model(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<VersionModel>>;
-    fn keep_model(tenant: str, version: str, revision: str, move value: VersionModel) -> std.sync.Shared<VersionModel>;
+    fn keep_model(tenant: str, version: str, revision: str, weight: u64, move value: VersionModel) -> std.sync.Shared<VersionModel>;
     fn documents(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<dv.store_authoring.IrDocuments>>;
     fn keep_documents(tenant: str, version: str, revision: str, move value: dv.store_authoring.IrDocuments) -> std.sync.Shared<dv.store_authoring.IrDocuments>;
-    fn page(tenant: str, page: str, revision: str) -> Option<std.sync.Shared<dv.store_authoring.RuntimeRow>>;
-    fn keep_page(tenant: str, page: str, revision: str, move value: dv.store_authoring.RuntimeRow) -> std.sync.Shared<dv.store_authoring.RuntimeRow>;
+    fn page(tenant: str, page: str, revision: str) -> Option<std.sync.Shared<dv.store_authoring.RuntimePage>>;
+    fn keep_page(tenant: str, page: str, revision: str, move value: dv.store_authoring.RuntimePage) -> std.sync.Shared<dv.store_authoring.RuntimePage>;
+    fn content(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<dv.store_authoring.VersionContent>>;
+    fn keep_content(tenant: str, version: str, revision: str, move value: dv.store_authoring.VersionContent) -> std.sync.Shared<dv.store_authoring.VersionContent>;
+    fn results(tenant: str, page: str, stamp: str) -> Option<std.sync.Shared<std.json.Value>>;
+    fn keep_results(tenant: str, page: str, stamp: str, weight: u64, move value: std.json.Value) -> std.sync.Shared<std.json.Value>;
+    fn binding(tenant: str, version: str, datasource: str, revision: str) -> Option<std.sync.Shared<Option<dv.service_query.SnapshotBinding>>>;
+    fn keep_binding(tenant: str, version: str, datasource: str, revision: str, weight: u64, move value: dv.service_query.SnapshotBinding) -> std.sync.Shared<Option<dv.service_query.SnapshotBinding>>;
 }
 
 priv fn drop_rows(move table: std.sync.Shared<std.sync.Mutex<VersionTable<dv.service_query.LoadedVersion>>>) { drop_table<dv.service_query.LoadedVersion>(move table) }
@@ -114,7 +173,13 @@ priv fn drop_models(move table: std.sync.Shared<std.sync.Mutex<VersionTable<Vers
 
 priv fn drop_documents(move table: std.sync.Shared<std.sync.Mutex<VersionTable<dv.store_authoring.IrDocuments>>>) { drop_table<dv.store_authoring.IrDocuments>(move table) }
 
-priv fn drop_pages(move table: std.sync.Shared<std.sync.Mutex<VersionTable<dv.store_authoring.RuntimeRow>>>) { drop_table<dv.store_authoring.RuntimeRow>(move table) }
+priv fn drop_pages(move table: std.sync.Shared<std.sync.Mutex<VersionTable<dv.store_authoring.RuntimePage>>>) { drop_table<dv.store_authoring.RuntimePage>(move table) }
+
+priv fn drop_contents(move table: std.sync.Shared<std.sync.Mutex<VersionTable<dv.store_authoring.VersionContent>>>) { drop_table<dv.store_authoring.VersionContent>(move table) }
+
+priv fn drop_results(move table: std.sync.Shared<std.sync.Mutex<VersionTable<std.json.Value>>>) { drop_table<std.json.Value>(move table) }
+
+priv fn drop_bindings(move table: std.sync.Shared<std.sync.Mutex<VersionTable<Option<dv.service_query.SnapshotBinding>>>>) { drop_table<Option<dv.service_query.SnapshotBinding>>(move table) }
 
 pub layer VersionCache.Memory: VersionCache {
     let rows: std.sync.Shared<std.sync.Mutex<VersionTable<dv.service_query.LoadedVersion>>> = std.sync.Shared.new_mutex<VersionTable<dv.service_query.LoadedVersion>>(new_table<dv.service_query.LoadedVersion>())
@@ -123,24 +188,44 @@ pub layer VersionCache.Memory: VersionCache {
     defer drop_models(move models)
     let heads: std.sync.Shared<std.sync.Mutex<VersionTable<dv.store_authoring.IrDocuments>>> = std.sync.Shared.new_mutex<VersionTable<dv.store_authoring.IrDocuments>>(new_table<dv.store_authoring.IrDocuments>())
     defer drop_documents(move heads)
-    let pages: std.sync.Shared<std.sync.Mutex<VersionTable<dv.store_authoring.RuntimeRow>>> = std.sync.Shared.new_mutex<VersionTable<dv.store_authoring.RuntimeRow>>(new_table<dv.store_authoring.RuntimeRow>())
+    let pages: std.sync.Shared<std.sync.Mutex<VersionTable<dv.store_authoring.RuntimePage>>> = std.sync.Shared.new_mutex<VersionTable<dv.store_authoring.RuntimePage>>(new_table<dv.store_authoring.RuntimePage>())
     defer drop_pages(move pages)
+    let contents: std.sync.Shared<std.sync.Mutex<VersionTable<dv.store_authoring.VersionContent>>> = std.sync.Shared.new_mutex<VersionTable<dv.store_authoring.VersionContent>>(new_table<dv.store_authoring.VersionContent>())
+    defer drop_contents(move contents)
+    let recomputed: std.sync.Shared<std.sync.Mutex<VersionTable<std.json.Value>>> = std.sync.Shared.new_mutex<VersionTable<std.json.Value>>(new_table<std.json.Value>())
+    defer drop_results(move recomputed)
+    let bindings: std.sync.Shared<std.sync.Mutex<VersionTable<Option<dv.service_query.SnapshotBinding>>>> = std.sync.Shared.new_mutex<VersionTable<Option<dv.service_query.SnapshotBinding>>>(new_table<Option<dv.service_query.SnapshotBinding>>())
+    defer drop_bindings(move bindings)
 
     fn loaded(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<dv.service_query.LoadedVersion>> { cached<dv.service_query.LoadedVersion>(rows, tenant, version, revision) }
-    fn keep_loaded(tenant: str, version: str, revision: str, move value: dv.service_query.LoadedVersion) -> std.sync.Shared<dv.service_query.LoadedVersion> {
-        cache<dv.service_query.LoadedVersion>(rows, tenant, version, revision, move value)
+    fn keep_loaded(tenant: str, version: str, revision: str, weight: u64, move value: dv.service_query.LoadedVersion) -> std.sync.Shared<dv.service_query.LoadedVersion> {
+        cache<dv.service_query.LoadedVersion>(rows, tenant, version, revision, weight, move value)
     }
     fn model(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<VersionModel>> { cached<VersionModel>(models, tenant, version, revision) }
-    fn keep_model(tenant: str, version: str, revision: str, move value: VersionModel) -> std.sync.Shared<VersionModel> {
-        cache<VersionModel>(models, tenant, version, revision, move value)
+    fn keep_model(tenant: str, version: str, revision: str, weight: u64, move value: VersionModel) -> std.sync.Shared<VersionModel> {
+        cache<VersionModel>(models, tenant, version, revision, weight, move value)
     }
     fn documents(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<dv.store_authoring.IrDocuments>> { cached<dv.store_authoring.IrDocuments>(heads, tenant, version, revision) }
     fn keep_documents(tenant: str, version: str, revision: str, move value: dv.store_authoring.IrDocuments) -> std.sync.Shared<dv.store_authoring.IrDocuments> {
-        cache<dv.store_authoring.IrDocuments>(heads, tenant, version, revision, move value)
+        cache<dv.store_authoring.IrDocuments>(heads, tenant, version, revision, json_weight(value.semantic) + json_weight(value.presentation) + json_weight(value.interaction), move value)
     }
-    fn page(tenant: str, page: str, revision: str) -> Option<std.sync.Shared<dv.store_authoring.RuntimeRow>> { cached<dv.store_authoring.RuntimeRow>(pages, tenant, page, revision) }
-    fn keep_page(tenant: str, page: str, revision: str, move value: dv.store_authoring.RuntimeRow) -> std.sync.Shared<dv.store_authoring.RuntimeRow> {
-        cache<dv.store_authoring.RuntimeRow>(pages, tenant, page, revision, move value)
+    fn page(tenant: str, page: str, revision: str) -> Option<std.sync.Shared<dv.store_authoring.RuntimePage>> { cached<dv.store_authoring.RuntimePage>(pages, tenant, page, revision) }
+    fn keep_page(tenant: str, page: str, revision: str, move value: dv.store_authoring.RuntimePage) -> std.sync.Shared<dv.store_authoring.RuntimePage> {
+        cache<dv.store_authoring.RuntimePage>(pages, tenant, page, revision, page_weight(value), move value)
+    }
+    fn content(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<dv.store_authoring.VersionContent>> { cached<dv.store_authoring.VersionContent>(contents, tenant, version, revision) }
+    fn keep_content(tenant: str, version: str, revision: str, move value: dv.store_authoring.VersionContent) -> std.sync.Shared<dv.store_authoring.VersionContent> {
+        cache<dv.store_authoring.VersionContent>(contents, tenant, version, revision, content_weight(value), move value)
+    }
+    fn results(tenant: str, page: str, stamp: str) -> Option<std.sync.Shared<std.json.Value>> { cached<std.json.Value>(recomputed, tenant, page, stamp) }
+    fn keep_results(tenant: str, page: str, stamp: str, weight: u64, move value: std.json.Value) -> std.sync.Shared<std.json.Value> {
+        cache<std.json.Value>(recomputed, tenant, page, stamp, weight, move value)
+    }
+    fn binding(tenant: str, version: str, datasource: str, revision: str) -> Option<std.sync.Shared<Option<dv.service_query.SnapshotBinding>>> {
+        cached<Option<dv.service_query.SnapshotBinding>>(bindings, tenant, binding_key(version, datasource), revision)
+    }
+    fn keep_binding(tenant: str, version: str, datasource: str, revision: str, weight: u64, move value: dv.service_query.SnapshotBinding) -> std.sync.Shared<Option<dv.service_query.SnapshotBinding>> {
+        cache<Option<dv.service_query.SnapshotBinding>>(bindings, tenant, binding_key(version, datasource), revision, weight, .Some(move value))
     }
 }
 

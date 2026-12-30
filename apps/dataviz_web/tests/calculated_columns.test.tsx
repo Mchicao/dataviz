@@ -3,23 +3,15 @@ import { resolve } from 'node:path';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InspectorPanel } from '../src/authoring/InspectorPanel';
-import {
-  addMetric,
-  applyOps,
-  buildRemoteDraftRequest,
-  createVisual,
-  datasetFingerprint,
-  diff,
-  getHeadVersion,
-  initDocument,
-  materialize,
-  parseLocalCsv,
-  previewResultsFor,
-  rollback,
-  semanticModelForDataset,
-  validateCanonicalOperation,
-} from '../src/authoring';
-import type { Entity, Expression, Operation, SemanticModel } from '../src/authoring';
+import { addMetric, materialize } from '../src/authoring/operations';
+import { applyOps, buildRemoteDraftRequest, getHeadVersion, initDocument, rollback } from '../src/authoring/versioning';
+import { createVisual } from '../src/authoring/seed';
+import { datasetFingerprint } from '../src/authoring/dataset';
+import { diff } from '../src/authoring/diff';
+import { parseLocalCsv, semanticModelForDataset } from '../src/authoring/csv';
+import { previewResultsFor } from '../src/authoring/preview';
+import { validateCanonicalOperation } from '../src/authoring/types';
+import type { Entity, Expression, Operation, SemanticModel } from '../src/authoring/types';
 import { updateEntity, updateMetric } from '../src/authoring/operations';
 import { preflightModelOperations } from '../src/authoring/modeling/expression';
 

@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackagedErrorKind {
     SizeLimit,
+    HyperEngine,
     Other,
 }
 
@@ -27,6 +28,13 @@ pub struct PackagedDataError {
 }
 
 impl PackagedDataError {
+    pub(crate) fn hyper_engine(message: String) -> Self {
+        Self {
+            message,
+            kind: PackagedErrorKind::HyperEngine,
+        }
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -157,19 +165,13 @@ pub fn dataset_parquet_filename(name: &str, index: usize) -> String {
     format!("dataset_{index}_{}.parquet", &digest[..16])
 }
 
-pub fn write_parquet_batches(
-    path: &Path,
-    schema: SchemaRef,
-    batches: &[RecordBatch],
-) -> ServiceResult<usize> {
-    write_parquet_stream(path, schema, batches.iter().cloned().map(Ok))
-}
-
 pub(crate) fn write_parquet_stream(
     path: &Path,
     schema: SchemaRef,
     batches: impl Iterator<Item = ServiceResult<RecordBatch>>,
+    max_cells: Option<usize>,
 ) -> ServiceResult<usize> {
+    let width = schema.fields().len();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(ServiceError::internal)?;
     }
@@ -192,8 +194,13 @@ pub(crate) fn write_parquet_stream(
         let mut total_rows = 0usize;
         for batch in batches {
             let batch = batch?;
-            writer.write(&batch).map_err(ServiceError::internal)?;
             total_rows += batch.num_rows();
+            if max_cells.is_some_and(|limit| total_rows.saturating_mul(width) > limit) {
+                drop(writer);
+                std::fs::remove_file(&tmp_path).map_err(ServiceError::internal)?;
+                return Ok(total_rows);
+            }
+            writer.write(&batch).map_err(ServiceError::internal)?;
         }
         writer.close().map_err(ServiceError::internal)?;
         std::fs::rename(&tmp_path, path).map_err(ServiceError::internal)?;

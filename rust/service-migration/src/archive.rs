@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use dataviz_service_core::{ServiceError, ServiceResult};
 
-use crate::errors::invalid_migration_input;
+use crate::errors::migration_input_error;
 use crate::paths::safe_archive_path;
 
 pub const ZIP_STORED: u16 = 0;
@@ -81,8 +81,8 @@ pub struct ArchiveLimits {
 
 fn archive_failure(error: ArchiveError, invalid: &'static str) -> ServiceError {
     match error {
-        ArchiveError::Invalid => invalid_migration_input(invalid),
-        ArchiveError::TooLarge => invalid_migration_input(TOO_LARGE),
+        ArchiveError::Invalid => migration_input_error("ARCHIVE", invalid),
+        ArchiveError::TooLarge => migration_input_error("TOO_LARGE", TOO_LARGE),
         ArchiveError::Unsupported | ArchiveError::Io => {
             ServiceError::internal("archive member could not be read")
         }
@@ -99,10 +99,10 @@ fn bounded_directory(
         .directory(archive, u64::MAX, u64::MAX)
         .map_err(|error| archive_failure(error, invalid))?;
     if directory.files().count() as u64 > limits.max_files {
-        return Err(invalid_migration_input(TOO_MANY_FILES));
+        return Err(migration_input_error("TOO_MANY_FILES", TOO_MANY_FILES));
     }
     if directory.declared_size() > limits.max_expanded_bytes {
-        return Err(invalid_migration_input(TOO_LARGE));
+        return Err(migration_input_error("TOO_LARGE", TOO_LARGE));
     }
     Ok(directory)
 }
@@ -115,8 +115,8 @@ pub fn validate_pbit_archive(
     let directory = bounded_directory(reader, archive, limits, INVALID_TEMPLATE)?;
     let mut remaining = limits.max_expanded_bytes;
     for (index, entry) in directory.files() {
-        let relative =
-            safe_archive_path(&entry.name).ok_or_else(|| invalid_migration_input(UNSAFE_PATH))?;
+        let relative = safe_archive_path(&entry.name)
+            .ok_or_else(|| migration_input_error("UNSAFE_PATH", UNSAFE_PATH))?;
         let relative = relative.to_string_lossy().replace('\\', "/").to_lowercase();
         if matches!(relative.as_str(), "datamodelschema" | "report/layout") {
             let content = reader
@@ -124,7 +124,7 @@ pub fn validate_pbit_archive(
                 .map_err(|error| archive_failure(error, INVALID_TEMPLATE))?;
             remaining = remaining
                 .checked_sub(content.len() as u64)
-                .ok_or_else(|| invalid_migration_input(TOO_LARGE))?;
+                .ok_or_else(|| migration_input_error("TOO_LARGE", TOO_LARGE))?;
         }
     }
     Ok(())
@@ -139,15 +139,15 @@ pub fn extract_powerbi_archive(
     fs::create_dir_all(destination).map_err(ServiceError::internal)?;
     let directory = bounded_directory(reader, archive, limits, INVALID_PROJECT)?;
     for (index, entry) in directory.entries.iter().enumerate() {
-        let relative =
-            safe_archive_path(&entry.name).ok_or_else(|| invalid_migration_input(UNSAFE_PATH))?;
+        let relative = safe_archive_path(&entry.name)
+            .ok_or_else(|| migration_input_error("UNSAFE_PATH", UNSAFE_PATH))?;
         let target = destination.join(relative);
         if entry.is_dir {
             fs::create_dir_all(&target).map_err(ServiceError::internal)?;
             continue;
         }
         if target == destination {
-            return Err(invalid_migration_input(UNSAFE_PATH));
+            return Err(migration_input_error("UNSAFE_PATH", UNSAFE_PATH));
         }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(ServiceError::internal)?;
@@ -163,7 +163,8 @@ pub fn locate_powerbi_project(root: &Path) -> ServiceResult<PathBuf> {
     let mut entries = Vec::new();
     collect_pbip_entries(root, &mut entries).map_err(ServiceError::internal)?;
     if entries.len() > 1 {
-        return Err(invalid_migration_input(
+        return Err(migration_input_error(
+            "PROJECT",
             "The Power BI archive must contain exactly one PBIP project.",
         ));
     }
@@ -177,7 +178,8 @@ pub fn locate_powerbi_project(root: &Path) -> ServiceResult<PathBuf> {
     candidates.retain(|path| path.join("Model").is_dir() && path.join("Report").is_dir());
     match candidates.as_slice() {
         [project] => Ok(project.clone()),
-        _ => Err(invalid_migration_input(
+        _ => Err(migration_input_error(
+            "PROJECT",
             "The ZIP does not contain a recognizable PBIP/PbixProj project.",
         )),
     }
@@ -189,7 +191,10 @@ fn collect_pbip_entries(directory: &Path, entries: &mut Vec<PathBuf>) -> std::io
         for entry in fs::read_dir(current)? {
             let entry = entry?;
             let path = entry.path();
-            if entry.file_name().to_string_lossy().ends_with(".pbip") {
+            if path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("pbip"))
+            {
                 entries.push(path.clone());
             }
             if entry.file_type()?.is_dir() {
@@ -198,4 +203,18 @@ fn collect_pbip_entries(directory: &Path, entries: &mut Vec<PathBuf>) -> std::io
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_uppercase_project_file_locates_its_project() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("Project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("Sales.PBIP"), "{}").unwrap();
+        assert_eq!(locate_powerbi_project(root.path()).unwrap(), project);
+    }
 }

@@ -1,0 +1,472 @@
+namespace dv.tableau_importer
+
+priv const MAX_FORMULA: u64 = 16384
+priv const MAX_NESTED: u64 = 8
+
+priv struct Inexact {
+    reason: str
+}
+
+priv struct TableSpec {
+    attributes: std.BTreeMap<str, str>
+    order: Vec<str>
+    offset: Option<str>
+    is_plain: bool
+}
+
+priv struct Along {
+    base: str
+    operation: str
+    label: str
+    formula: str
+    fields: Vec<str>
+    kind: str
+}
+
+priv struct Dimension {
+    continuous: bool
+    key: str
+    field: str
+    label: str
+    base: str
+    shelf: str
+}
+
+priv struct Placed {
+    dimensions: Vec<Dimension>
+    names: str
+    filled: std.BTreeMap<str, ()>
+}
+
+priv struct Address {
+    scope: str
+    label: str
+    fields: Vec<str>
+    is_whole: bool
+}
+
+priv struct QuickFormula {
+    label: str
+    formula: str
+    kind: str
+}
+
+priv struct TableFunction {
+    name: str
+    end: u64
+}
+
+priv fn inexact(reason: str) -> Inexact { Inexact { reason: reason.clone() } }
+
+priv fn is_name_list(pill: str) -> bool { pill == ":Measure Names" || pill == "Measure Names" }
+
+priv fn date_base(name: str) -> str {
+    let .Some(at) = last(name, " (") else { return name.clone() }
+    for part in DATE_PARTS {
+        if name[at + 2..] == "${part.label})" { return name[0..at].clone() }
+    }
+    name.clone()
+}
+
+priv fn dimension_key(prefix: str, name: str) -> Option<str> {
+    if prefix == "none" { return .Some("[$name]") }
+    if prefix == "yr" { return .Some("YEAR([$name])") }
+    .None
+}
+
+priv fn dimension_index(found: Vec<Dimension>, key: str) -> Option<u64> {
+    for i in 0..found.len() {
+        if found[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn place_shelf(mut placed: Placed, shelf: str, pills: Vec<str>) fails { Inexact } {
+    for pill in pills {
+        if is_name_list(pill) {
+            if placed.names.is_empty() { placed.names = shelf.clone() }
+            continue
+        }
+        if is_virtual_pill(pill) { continue }
+        let .Some(found) = pill_of(pill) else { fail inexact("direction") }
+        if found.prefix.is_empty() || found.base.is_empty() { fail inexact("direction") }
+        if listed(AGGREGATES, found.prefix) || is_running(found.prefix) { continue }
+        let .Some(key) = dimension_key(found.prefix, found.base) else { fail inexact("direction") }
+        if has_bracket(found.base) { fail inexact("direction") }
+        if dimension_index(placed.dimensions, key).is_some() { continue }
+        placed.dimensions.push(Dimension {
+            continuous: pill.ends_with(":qk") || pill.contains(":qk:"),
+            key,
+            field: found.base.clone(),
+            label: if found.prefix == "yr" { "${found.base} (year)" } else { found.base.clone() },
+            base: date_base(found.base),
+            shelf: shelf.clone(),
+        })
+    }
+}
+
+priv fn read_placed(view: ShareView, filled: std.BTreeMap<str, ()>) -> Placed fails { Inexact } {
+    let placed = Placed { dimensions: [], names: "", filled: filled.clone() }
+    place_shelf(mut placed, "rows", view.rows)?
+    place_shelf(mut placed, "columns", view.columns)?
+    place_shelf(mut placed, "marks", view.marks)?
+    placed
+}
+
+priv fn on_shelf(placed: Placed, shelf: str) -> Vec<Dimension> {
+    let out: Vec<Dimension> = []
+    for dimension in placed.dimensions {
+        if dimension.shelf == shelf { out.push(dimension.clone()) }
+    }
+    out
+}
+
+priv fn near_shelf(placed: Placed, shelf: str) -> Vec<Dimension> fails { Inexact } {
+    if placed.names == shelf { fail inexact("names") }
+    on_shelf(placed, shelf)
+}
+
+priv fn or_marks(placed: Placed, move found: Vec<Dimension>) -> Vec<Dimension> {
+    if found.is_empty() { on_shelf(placed, "marks") } else { found }
+}
+
+priv fn only_last(move found: Vec<Dimension>) -> Vec<Dimension> {
+    let out: Vec<Dimension> = []
+    if !found.is_empty() { out.push(found[found.len() - 1].clone()) }
+    out
+}
+
+priv fn named_dimensions(placed: Placed, field: str) -> Vec<Dimension> fails { Inexact } {
+    if is_name_list(field) { fail inexact("names") }
+    let key: Option<str> = .None
+    let is_pill = false
+    if pill_of(field) is .Some(found) && !found.prefix.is_empty() && !found.base.is_empty() {
+        is_pill = true
+        key = dimension_key(found.prefix, found.base)
+    }
+    let out: Vec<Dimension> = []
+    for dimension in placed.dimensions {
+        let is_named = if is_pill { (key ?? "") == dimension.key } else { dimension.base == field }
+        if is_named { out.push(dimension.clone()) }
+    }
+    out
+}
+
+priv fn listed_dimensions(placed: Placed, spec: TableSpec) -> Vec<Dimension> fails { Inexact } {
+    let fields = spec.order.clone()
+    if spec.attributes.get_cloned("ordering-field") is .Some(field) { fields.push(field) }
+    let out: Vec<Dimension> = []
+    for field in fields {
+        for dimension in named_dimensions(placed, field)? {
+            if dimension_index(out, dimension.key).is_none() { out.push(dimension.clone()) }
+        }
+    }
+    out
+}
+
+priv fn level_position(placed: Placed, along: Vec<Dimension>, field: str) -> u64 fails { Inexact } {
+    let found = named_dimensions(placed, field)?
+    for i in 0..along.len() {
+        if dimension_index(found, along[i].key).is_some() { return i }
+    }
+    fail inexact("direction")
+}
+
+priv fn joined_dimensions(found: Vec<Dimension>, is_label: bool) -> str {
+    let texts: Vec<str> = []
+    for dimension in found { texts.push(if is_label { dimension.label.clone() } else { dimension.key.clone() }) }
+    std.text.join(texts, ", ")
+}
+
+priv fn addressed(placed: Placed, spec: TableSpec) -> Vec<Dimension> fails { Inexact } {
+    match spec.attributes.get_cloned("ordering-type") ?? "" {
+        "Rows" => or_marks(placed, near_shelf(placed, "columns")?),
+        "Columns" => or_marks(placed, near_shelf(placed, "rows")?),
+        "RowInPane" => only_last(near_shelf(placed, "columns")?),
+        "ColumnInPane" => only_last(near_shelf(placed, "rows")?),
+        "CellInPane" => on_shelf(placed, "marks"),
+        "Field" => listed_dimensions(placed, spec)?,
+        _ => fail inexact("direction"),
+    }
+}
+
+priv fn read_address(placed: Placed, spec: TableSpec) -> Address fails { Inexact } {
+    if !spec.is_plain { fail inexact("sorted") }
+    let found = addressed(placed, spec)?
+    let from: u64 = 0
+    if spec.attributes.get_cloned("level-break") is .Some(field) { from = level_position(placed, found, field)? + 1 }
+    let kept: Vec<Dimension> = []
+    for i in from..found.len() { kept.push(found[i].clone()) }
+    let along = kept.clone()
+    if spec.attributes.get_cloned("level-address") is .Some(field) {
+        along.truncate(level_position(placed, kept, field)? + 1)
+    }
+    if along.is_empty() { fail inexact("direction") }
+    let check_grid = false
+    for dimension in along {
+        if placed.filled.contains(dimension.base) { fail inexact("dates") }
+        if dimension.shelf != "marks" && (along.len() > 1 || !dimension.continuous) { check_grid = true }
+    }
+    let every: Vec<Dimension> = []
+    for dimension in placed.dimensions {
+        if dimension_index(along, dimension.key).is_some() { continue }
+        let is_apart = check_grid
+        for other in along { if other.shelf == dimension.shelf { is_apart = false } }
+        if is_apart || dimension_index(kept, dimension.key).is_some() { every.push(dimension.clone()) }
+    }
+    let scope = "ALONG ${joined_dimensions(along, false)}"
+    let label = "along ${joined_dimensions(along, true)}"
+    if !every.is_empty() {
+        scope.push(" EVERY ${joined_dimensions(every, false)}")
+        label.push(" every ${joined_dimensions(every, true)}")
+    }
+    let is_whole = placed.dimensions.len() == along.len()
+    let fields: Vec<str> = []
+    for dimension in along { fields.push(dimension.field.clone()) }
+    for dimension in every { fields.push(dimension.field.clone()) }
+    Address { scope, label, fields, is_whole }
+}
+
+priv fn argument_count(text: str, from: u64) -> u64 {
+    let depth: u64 = 0
+    let count: u64 = 1
+    let quote: u8 = 0
+    for i in from..text.len() {
+        let c = text.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '\'' || c == '"' {
+            quote = c
+        } else if c == '[' {
+            quote = ']'
+        } else if c == '(' || c == '{' {
+            depth += 1
+        } else if c == ')' || c == '}' {
+            if depth == 0 { return count }
+            depth -= 1
+        } else if c == ',' && depth == 0 {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn table_functions(rules: Rules, formula: str) -> Vec<TableFunction> {
+    let out: Vec<TableFunction> = []
+    let at: u64 = 0
+    loop {
+        let rest = formula[at..].clone()
+        let .Some(found) = rules.table_function.captures(rest) else { return out }
+        let .Some(whole) = found.get(0) else { return out }
+        let .Some(name) = found.get(1) else { return out }
+        at += whole.hi
+        out.push(TableFunction { name: dv.pycompat.upper(rest[name.lo..name.hi].clone()), end: at })
+    }
+}
+
+priv fn reaches_table(rules: Rules, formulas: std.BTreeMap<str, str>, name: str, depth: u64) -> bool {
+    let .Some(formula) = formulas.get_cloned(name) else { return false }
+    if regex.is_match(rules.table_function, formula) { return true }
+    if depth >= MAX_NESTED { return false }
+    for nested in formulas.keys_cloned() {
+        if nested != name && formula.contains("[$nested]") && reaches_table(rules, formulas, nested, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn inlined(rules: Rules, formulas: std.BTreeMap<str, str>, name: str, depth: u64) -> str fails { Inexact } {
+    let .Some(formula) = formulas.get_cloned(name) else { fail inexact("function") }
+    let text = accumulated(formula) ?? formula
+    if depth > MAX_NESTED { fail inexact("nested") }
+    for nested in formulas.keys_cloned() {
+        let reference = "[$nested]"
+        if nested != name && text.contains(reference) && reaches_table(rules, formulas, nested, 0) {
+            let inner = inlined(rules, formulas, nested, depth + 1)?
+            text = text.replace(reference, "(\n$inner\n)")
+        }
+        if text.len() > MAX_FORMULA { fail inexact("function") }
+    }
+    text
+}
+
+priv fn is_computed_whole(rules: Rules, formula: str) -> bool {
+    for found in table_functions(rules, formula) {
+        let is_known = match found.name {
+            "SIZE" => true,
+            "WINDOW_MAX" | "WINDOW_MIN" | "WINDOW_SUM" => argument_count(formula, found.end) == 1,
+            _ => false,
+        }
+        if !is_known { return false }
+    }
+    true
+}
+
+priv fn is_table_function(name: str) -> bool {
+    match name {
+        "FIRST" | "INDEX" | "LAST" | "LOOKUP" | "SIZE" | "TOTAL" => true,
+        "RANK" | "RANK_DENSE" | "RANK_MODIFIED" | "RANK_PERCENTILE" | "RANK_UNIQUE" => true,
+        "RUNNING_AVG" | "RUNNING_COUNT" | "RUNNING_MAX" | "RUNNING_MIN" | "RUNNING_PRODUCT" | "RUNNING_SUM" => true,
+        "WINDOW_AVG" | "WINDOW_COUNT" | "WINDOW_MAX" | "WINDOW_MEDIAN" | "WINDOW_MIN" | "WINDOW_SUM" => true,
+        _ => false,
+    }
+}
+
+priv fn check_functions(rules: Rules, formula: str) fails { Inexact } {
+    for found in table_functions(rules, formula) {
+        if found.name == "PREVIOUS_VALUE" { fail inexact("recursive") }
+        if !is_table_function(found.name) { fail inexact("function") }
+    }
+}
+
+priv fn single_values(rules: Rules, placed: Placed, formula: str) -> str {
+    let out = ""
+    let rest = formula.clone()
+    loop {
+        let .Some(found) = rules.attribute_call.captures(rest) else { break }
+        let .Some(whole) = found.get(0) else { break }
+        let .Some(name) = found.get(1) else { break }
+        let key = "[${rest[name.lo..name.hi]}]"
+        out.push(rest[0..whole.lo])
+        out.push(if dimension_index(placed.dimensions, key).is_some() { "MIN($key)" } else { rest[whole.lo..whole.hi].clone() })
+        rest = rest[whole.hi..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+priv fn whole_number(text: str) -> i64 fails { Inexact } {
+    let value = dv.tableau_parser.trim(text)
+    let parsed: Option<i64> = (try std.num.parse_i64(if value.starts_with("+") { value[1..].clone() } else { value })).ok()
+    let .Some(number) = parsed else { fail inexact("function") }
+    if number > 2147483647 || number < -2147483648 { fail inexact("function") }
+    number
+}
+
+priv fn quick_rank(options: str, value: str) -> QuickFormula fails { Inexact } {
+    let parts = dv.pycompat.lower(options).split(",")
+    if parts.len() != 2 { fail inexact("function") }
+    let method = parts[0].clone()
+    let function = match method {
+        "competition" => "RANK",
+        "dense" => "RANK_DENSE",
+        "modified" => "RANK_MODIFIED",
+        "unique" => "RANK_UNIQUE",
+        _ => fail inexact("function"),
+    }
+    let order = match parts[1].clone() {
+        "ascending" => "asc",
+        "descending" => "desc",
+        _ => fail inexact("function"),
+    }
+    QuickFormula { label: "$method rank $order", formula: "$function($value, '$order')", kind: "place" }
+}
+
+priv fn quick_formula(spec: TableSpec, value: str) -> QuickFormula fails { Inexact } {
+    let aggregation = dv.pycompat.upper(spec.attributes.get_cloned("aggregation") ?? "")
+    let name = dv.pycompat.lower(aggregation)
+    let is_framed = aggregation == "SUM" || aggregation == "AVG" || aggregation == "MIN" || aggregation == "MAX"
+    match spec.attributes.get_cloned("type") ?? "" {
+        "CumTotal" => {
+            if !is_framed { fail inexact("function") }
+            QuickFormula { label: "running $name", formula: "RUNNING_$aggregation($value)", kind: "value" }
+        }
+        "Difference" | "PctDiff" => {
+            let .Some(given) = spec.offset else { fail inexact("function") }
+            if (spec.attributes.get_cloned("diff-options") ?? "") != "Relative" { fail inexact("function") }
+            let offset = whole_number(given)?
+            let other = "LOOKUP(ZN($value), $offset)"
+            let difference = "ZN($value) - $other"
+            if (spec.attributes.get_cloned("type") ?? "") == "Difference" {
+                QuickFormula { label: "difference $offset", formula: difference, kind: "value" }
+            } else {
+                QuickFormula { label: "% difference $offset", formula: "($difference) / ABS($other)", kind: "percent" }
+            }
+        }
+        "PctTotal" => QuickFormula { label: "% of total", formula: "$value / TOTAL($value)", kind: "percent" },
+        "Rank" => quick_rank(spec.attributes.get_cloned("rank-options") ?? "", value)?,
+        "WindowTotal" => {
+            if !is_framed || (spec.attributes.get_cloned("window-options") ?? "") != "IncludeCurrent" { fail inexact("function") }
+            let from = whole_number(spec.attributes.get_cloned("from") ?? "")?
+            let to = whole_number(spec.attributes.get_cloned("to") ?? "")?
+            QuickFormula { label: "window $name $from to $to", formula: "WINDOW_$aggregation($value, $from, $to)", kind: "value" }
+        }
+        _ => fail inexact("function"),
+    }
+}
+
+priv fn quick_title(prefix: str) -> str {
+    match prefix {
+        "cum" => "Running total of ",
+        "diff" => "Difference in ",
+        "pcdf" => "% Difference in ",
+        "pcto" => "% of Total ",
+        "rank" => "Rank of ",
+        _ => "Moving calculation of ",
+    }
+}
+
+priv fn along_scope(address: Address, formula: str) -> str {
+    let out = "{"
+    out.push(address.scope)
+    out.push(" : ")
+    out.push(formula)
+    out.push("\n}")
+    out
+}
+
+priv fn read_address_of(placed: Placed, specs: Vec<TableSpec>) -> Address fails { Inexact } {
+    if specs.is_empty() { fail inexact("direction") }
+    let address = read_address(placed, specs[0])?
+    for i in 1..specs.len() {
+        let other = read_address(placed, specs[i])?
+        if other.scope != address.scope { fail inexact("nested") }
+    }
+    address
+}
+
+priv fn read_quick(
+    rules: Rules, formulas: std.BTreeMap<str, str>, pill: str, specs: Vec<TableSpec>, address: Address,
+) -> Along fails { Inexact } {
+    let .Some(colon) = find(pill, ":", 0) else { fail inexact("function") }
+    let .Some(inner) = pill_of(pill[colon + 1..].clone()) else { fail inexact("function") }
+    if inner.prefix.is_empty() || inner.base.is_empty() { fail inexact("function") }
+    let .Some(label) = share_label(inner.prefix) else { fail inexact("function") }
+    if specs.len() != 1 { fail inexact("nested") }
+    if has_bracket(inner.base) { fail inexact("function") }
+    if reaches_table(rules, formulas, inner.base, 0) { fail inexact("nested") }
+    let value = if label.function.is_empty() { "[${inner.base}]" } else { "${label.function}([${inner.base}])" }
+    let quick = quick_formula(specs[0], value)?
+    let title = quick_title(pill[0..colon].clone())
+    Along {
+        base: inner.base.clone(),
+        operation: "$title${label.label}",
+        label: "${inner.prefix} ${quick.label} ${address.label}",
+        formula: along_scope(address, quick.formula),
+        fields: address.fields.clone(),
+        kind: quick.kind.clone(),
+    }
+}
+
+priv fn read_along(
+    rules: Rules, formulas: std.BTreeMap<str, str>, pill: str, specs: Vec<TableSpec>, view: ShareView, filled: std.BTreeMap<str, ()>, is_filter: bool,
+) -> Option<Along> fails { Inexact } {
+    let .Some(found) = pill_of(pill) else { return .None }
+    if found.prefix.is_empty() || found.base.is_empty() { return .None }
+    let is_calculation = found.prefix == "usr"
+    if is_calculation && !reaches_table(rules, formulas, found.base, 0) { return .None }
+    let formula = if is_calculation { inlined(rules, formulas, found.base, 0)? } else { "" }
+    let placed = read_placed(view, filled)?
+    if is_calculation && placed.dimensions.is_empty() { return .None }
+    let address = read_address_of(placed, specs)?
+    if !is_calculation { return .Some(read_quick(rules, formulas, pill, specs, address)?) }
+    check_functions(rules, formula)?
+    if !is_filter && address.is_whole && is_computed_whole(rules, formula) { return .None }
+    .Some(Along {
+        base: found.base.clone(),
+        operation: "",
+        label: "table ${address.label}",
+        formula: along_scope(address, single_values(rules, placed, formula)),
+        fields: address.fields.clone(),
+        kind: "calculation",
+    })
+}

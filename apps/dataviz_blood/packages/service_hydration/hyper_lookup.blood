@@ -75,6 +75,7 @@ priv struct Relationship {
     first: str
     second: str
     keys: Option<LookupKeys>
+    unique: (bool, bool)
 }
 
 priv fn column_key(operand: std.json.Value, table: str, bindings: std.BTreeMap<str, ColumnReference>) -> Option<str> {
@@ -96,6 +97,10 @@ priv fn relationship_keys(parts: Vec<std.json.Value>, first: str, second: str, b
 
 priv fn endpoint(parts: Vec<std.json.Value>, tag: str) -> Option<str> { attribute(tagged(parts, tag)?, "object-id") }
 
+priv fn is_unique_end(parts: Vec<std.json.Value>, tag: str) -> bool {
+    if tagged(parts, tag) is .Some(end) { attribute(end, "unique-key") == .Some("true") } else { false }
+}
+
 priv fn relationships(graph: std.json.Value, bindings: std.BTreeMap<str, ColumnReference>) -> Vec<Relationship> {
     let out: Vec<Relationship> = []
     let sections: Vec<std.json.Value> = list_at(graph, "children") ?? []
@@ -108,7 +113,7 @@ priv fn relationships(graph: std.json.Value, bindings: std.BTreeMap<str, ColumnR
             let .Some(first) = endpoint(parts, "first-end-point") else { continue }
             let .Some(second) = endpoint(parts, "second-end-point") else { continue }
             let keys = relationship_keys(parts, first, second, bindings)
-            out.push(Relationship { first, second, keys })
+            out.push(Relationship { first, second, keys, unique: (is_unique_end(parts, "first-end-point"), is_unique_end(parts, "second-end-point")) })
         }
     }
     out
@@ -116,7 +121,10 @@ priv fn relationships(graph: std.json.Value, bindings: std.BTreeMap<str, ColumnR
 
 priv fn relationship_root(edges: Vec<Relationship>, current: str) -> str {
     if edges.is_empty() { return current.clone() }
-    for table in [current.clone(), edges[0].first.clone(), edges[0].second.clone()] {
+    let unique = edges[0].unique
+    let has_many = edges.len() == 1 && unique.0 != unique.1
+    let many = if !has_many { current.clone() } else if unique.0 { edges[0].second.clone() } else { edges[0].first.clone() }
+    for table in [many, current.clone(), edges[0].first.clone(), edges[0].second.clone()] {
         let is_center = true
         for edge in edges { if edge.first != table && edge.second != table { is_center = false } }
         if is_center { return table.clone() }
@@ -140,10 +148,6 @@ priv fn lookup_keys(edges: Vec<Relationship>, root: str) -> std.BTreeMap<str, Lo
         out.insert(table, if is_first { keys } else { LookupKeys { left: keys.right.clone(), right: keys.left.clone() } })
     }
     out
-}
-
-pub fn parse_hyper_lookup_keys(graph: std.json.Value, root: str, bindings: std.BTreeMap<str, ColumnReference>) -> std.BTreeMap<str, LookupKeys> {
-    lookup_keys(relationships(graph, bindings), root)
 }
 
 priv fn mismatched() -> PackagedDataError { packaged("Federation tables do not match the Hyper extract") }

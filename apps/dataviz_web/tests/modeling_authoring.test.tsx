@@ -1,16 +1,12 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InspectorPanel } from '../src/authoring/InspectorPanel';
-import {
-  addMetric,
-  createSeedModel,
-  createVisual,
-  materialize,
-  parseLocalCsv,
-  previewResultsFor,
-  validateCanonicalOperation,
-} from '../src/authoring';
-import type { Metric, Operation, Relationship, SemanticModel } from '../src/authoring';
+import { addMetric, materialize } from '../src/authoring/operations';
+import { createSeedModel, createVisual } from '../src/authoring/seed';
+import { parseLocalCsv } from '../src/authoring/csv';
+import { previewResultsFor } from '../src/authoring/preview';
+import { validateCanonicalOperation } from '../src/authoring/types';
+import type { Metric, Operation, Relationship, SemanticModel } from '../src/authoring/types';
 
 afterEach(() => {
   cleanup();

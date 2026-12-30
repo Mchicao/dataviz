@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { validateCanonicalExpression } from '../../authoring/types';
 import type { InterpretedVisual, RenderPlan, Scalar, VisualSpec } from '../../runtime/types';
+import { seriesColor } from './chartPrimitives';
 import { renderPlan } from './registry';
 import { addition } from './RowTotals';
 import type { VisualProps } from './types';
@@ -159,6 +160,12 @@ describe('slicers drawn as the author chose', () => {
     expect(change.mock.calls.map((call) => call.slice(1))).toEqual([['B', 'B'], ['', null]]);
   });
 
+  it('shows the value of each button', () => {
+    draw('power_bi', 'slicer', { ...codes, label: ['measure:Sales', [52504260.68, 1500, null]] },
+      { format_string: '$#,##0', selection_mode: 'multi', slicer_style: 'buttons' }, vi.fn());
+    expect(screen.getAllByRole('button').map((button) => button.textContent)).toEqual(['All', 'A$52.5M', 'B$1,500', 'C—']);
+  });
+
   it('opens a dropdown with several choices and names the chosen ones', () => {
     const container = draw('power_bi', 'slicer', codes, { selection_mode: 'multi', slicer_style: 'dropdown' }, vi.fn(), 'dv:["A","C"]');
     const button = container.querySelector<HTMLButtonElement>('.dv-slicer-open');
@@ -257,5 +264,85 @@ describe('stored window expressions', () => {
       expect(() => validateCanonicalExpression(lookup(value))).toThrow(/window value/);
     }
     expect(() => validateCanonicalExpression({ ...one, value: {} })).toThrow('measure_ref expression must not have a value');
+  });
+});
+
+describe('the look a workbook declares', () => {
+  const fills = (container: HTMLElement, selector = '.dv-bar') => [...container.querySelectorAll(selector)].map((mark) => mark.getAttribute('fill'));
+  const regions: Column = ['field:Region', ['East', 'West']];
+  const sales: Column = ['measure:Sales', [10, 20]];
+  const split: Roles = { series: ['field:Kind', ['A', 'B']], x_axis: ['field:Month', ['Jan', 'Jan']], y_axis: sales };
+
+  it('paints members by name in marks and legend and the rest from the palette', () => {
+    const container = draw('tableau', 'stacked_column', split, { look: { color_palette: ['#1F77B4', '#FF7F0E'], series_colors: { A: '#AD631E' } } });
+    expect(fills(container)).toEqual(['#AD631E', '#FF7F0E']);
+    expect(fills(container, 'rect[width="9"]')).toEqual(['#AD631E', '#FF7F0E']);
+  });
+
+  it('paints categories by name', () => {
+    expect(fills(draw('tableau', 'bar', { x_axis: sales, y_axis: regions }, { look: { category_colors: { East: '#AD631E', West: '#77B9FF' } } }))).toEqual(['#AD631E', '#77B9FF']);
+  });
+
+  it('paints and names the texts a measure returns', () => {
+    const roles: Roles = { color: ['measure:Sign', ['Positive', 'Negative']], x_axis: ['measure:Profit', [10, -20]], y_axis: regions };
+    const container = draw('tableau', 'bar', roles, { look: { series_colors: { Negative: '#F28E2B', Positive: '#4E79A7' } } });
+    expect(fills(container)).toEqual(['#4E79A7', '#F28E2B']);
+    expect(container.querySelector('[data-member-color]')?.textContent).toBe('NegativePositive');
+  });
+
+  it('passes through the middle color of a scale with three colors', () => {
+    const roles: Roles = { color: ['measure:Rate', [-1, 0, 1]], x_axis: ['measure:Sales', [1, 2, 3]], y_axis: ['field:Region', ['East', 'North', 'West']] };
+    const [low, middle, high] = fills(draw('tableau', 'bar', roles, { look: { color_scale: { max_color: '#49525E', mid_color: '#FFFFFF', min_color: '#AE123A' } } }));
+    expect([low, middle, high]).toEqual(['rgb(174, 18, 58)', 'rgb(255, 255, 255)', 'rgb(73, 82, 94)']);
+  });
+
+  it('shades the numbers of a matrix with the declared scale', () => {
+    const roles: Roles = { column: ['field:Kind', ['A', 'B']], row: ['field:Region', ['East', 'East']], value: ['measure:Rate', [-1, 1]] };
+    const shaded = (look?: VisualSpec['look']) => [...draw('tableau', 'matrix', roles, { look }).querySelectorAll('td')].map((cell) => cell.style.background).filter(Boolean);
+    expect(shaded({ color_scale: { max_color: '#49525E', mid_color: '#FFFFFF', min_color: '#AE123A' } })).toEqual(expect.arrayContaining(['rgb(174, 18, 58)', 'rgb(73, 82, 94)']));
+    cleanup();
+    expect(shaded()).toEqual([]);
+  });
+
+  it('hides the axes and writes the titles the workbook declares', () => {
+    const roles: Roles = { x_axis: ['field:Month', ['Jan', 'Feb']], y_axis: sales };
+    const plain = texts(draw('tableau', 'column', roles, { properties: { show_data_labels: false } }));
+    expect(plain).toContain('Jan');
+    cleanup();
+    const hidden = draw('tableau', 'column', roles, { look: { axes: { category: { show: false }, value: { show: false } } }, properties: { show_data_labels: false } });
+    expect(texts(hidden).filter(Boolean)).toEqual([]);
+    cleanup();
+    const titled = draw('tableau', 'column', roles, { look: { axes: { category: { title: 'Month of order' }, value: { show_title: false, title: 'Unseen' } } } });
+    expect(titled.querySelector('[data-axis-title="bottom"]')?.textContent).toBe('Month of order');
+    expect(titled.querySelector('[data-axis-title="side"]')).toBeNull();
+  });
+
+  it.each([
+    ['pie', 'svg path', (mark: Element) => mark.getAttribute('fill')],
+    ['treemap', '[style*="background"]', (mark: Element) => (mark as HTMLElement).style.background],
+  ])('paints the members of a %s by name', (kind, selector, colorOf) => {
+    const container = draw('tableau', kind, { category: regions, value: sales }, { look: { category_colors: { East: '#AD631E', West: '#77B9FF' } } });
+    const drawn = [...container.querySelectorAll(selector)].map(colorOf);
+    const [east, west] = kind === 'pie' ? ['#AD631E', '#77B9FF'] : ['rgb(173, 99, 30)', 'rgb(119, 185, 255)'];
+    expect(drawn).toEqual(expect.arrayContaining([east, west]));
+  });
+
+  it('paints the points of a map by member, by scale and with the mark color', () => {
+    const points: Roles = { latitude: ['field:Lat', [10, 40]], longitude: ['field:Lon', [-60, 20]] };
+    const drawn = (roles: Roles, look: VisualSpec['look']) => {
+      const container = draw('tableau', 'map', { ...points, ...roles }, { look });
+      const found = fills(container, 'circle');
+      cleanup();
+      return found;
+    };
+    expect(drawn({ color: ['measure:Sign', ['Positive', 'Negative']] }, { series_colors: { Negative: '#F28E2B', Positive: '#4E79A7' } })).toEqual(expect.arrayContaining(['#4E79A7', '#F28E2B']));
+    expect(drawn({ color: ['measure:Rate', [1, 2]] }, { color_scale: { max_color: '#FFFFFF', min_color: '#000000' } })).toEqual(expect.arrayContaining(['rgb(0, 0, 0)', 'rgb(255, 255, 255)']));
+    expect(drawn({}, { color: '#D0DBE8' })).toContain('#D0DBE8');
+  });
+
+  it('leaves a visual without a look as it was', () => {
+    const container = draw('power_bi', 'stacked_column', split);
+    expect(fills(container)).toEqual([seriesColor(0), seriesColor(1)]);
+    expect(container.querySelector('[data-zone-border], [data-axis-title], [data-member-color]')).toBeNull();
   });
 });

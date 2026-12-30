@@ -50,7 +50,7 @@ export function SideScroll({ children, frame, room }: {
   };
   return (
     <div className="dv-side-scroll" style={{ width: room.width }}>
-      <span>{children}</span>
+      <span title={typeof children === 'string' ? children : undefined}>{children}</span>
       <button aria-disabled={!room.before} aria-label={tr('Ver columnas anteriores', 'Show previous columns')} onClick={() => move(-1)} type="button">‹</button>
       <button aria-disabled={!room.after} aria-label={tr('Ver más columnas', 'Show more columns')} onClick={() => move(1)} type="button">›</button>
     </div>

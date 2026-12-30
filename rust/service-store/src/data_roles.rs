@@ -115,10 +115,10 @@ impl PostgresStore {
         }
         let list = |members: &BTreeSet<String>| members.iter().cloned().collect::<Vec<String>>();
         let transaction = self.transaction(tenant_id).await?;
+        workspace_lock(&transaction, tenant_id).await?;
         ProjectAccess::new(tenant_id, actor_id, project_id)
             .require(&transaction, Permission::ManageRls.as_str(), &[])
             .await?;
-        workspace_lock(&transaction, tenant_id).await?;
         transaction
             .execute(
                 "DELETE FROM data_role_members

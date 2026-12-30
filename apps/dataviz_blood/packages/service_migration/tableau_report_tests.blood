@@ -38,7 +38,7 @@ test "blended visuals need every source and are reported when not exported" {
     assert split.live == ["blended"]
     assert names_of(items_of(split.executable, "visuals")) == ["plain"]
     let model = parse_json(r#"{"metrics":[{"name":"Amount","expression":{"kind":"agg","name":"sum","children":[]}},{"name":"Attainment","expression":{"kind":"binary","op":"div","children":[{"kind":"modify","name":"blend","entity":"Targets","children":[]}]}}]}"#)?
-    let message = first_message(report_unexported(model, empty_object(), empty_object()))
+    let message = first_message(with_diagnostics(empty_object(), unexported(model, empty_object())))
     assert message.contains("1 measures")
     assert message.contains("Attainment")
 }
@@ -47,7 +47,7 @@ test "context filters warn only for visuals with fixed totals" {
     let fixed = r#"{"kind":"lod","name":"fixed","children":[{"kind":"agg","name":"sum","children":[{"kind":"field_ref","entity":"Sales","name":"Amount","children":[]}]}]}"#
     let model = parse_json("{\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Region\"},{\"name\":\"Amount\"},{\"name\":\"FixedCalc\",\"expression\":$fixed}]}],\"metrics\":[{\"name\":\"Total\",\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[]}},{\"name\":\"FixedSales\",\"expression\":$fixed},{\"name\":\"Share\",\"expression\":{\"kind\":\"measure_ref\",\"name\":\"FixedSales\",\"children\":[]}}],\"filters\":[{\"name\":\"ctx\",\"context\":true,\"applies_to\":[\"visual:v_fixed\",\"visual:v_plain\",\"visual:v_calc\",\"visual:v_ref\"]},{\"name\":\"reg\",\"context\":false,\"applies_to\":[\"visual:v_regular\"]}]}")?
     let presentation = parse_json(r#"{"pages":[{"page_id":"p1","name":"Overview","visuals":[{"visual_id":"v_fixed","title":"Fixed Chart","bindings":[{"field_name":"FixedSales"}]},{"visual_id":"v_ref","title":"Share Chart","bindings":[{"field_name":"Share"}]},{"visual_id":"v_calc","title":"","bindings":[{"field_name":"FixedCalc"}]},{"visual_id":"v_plain","title":"Plain Chart","bindings":[{"field_name":"Total"}]},{"visual_id":"v_regular","title":"Regular Filter Chart","bindings":[{"field_name":"FixedSales"}]},{"visual_id":"v_other","title":"Other Fixed Chart","bindings":[{"field_name":"FixedSales"}]}]}]}"#)?
-    let results = report_unexported(model, presentation, empty_object())
+    let results = with_diagnostics(empty_object(), unexported(model, presentation))
     let diagnostics = items_of(results, "diagnostics")
     assert diagnostics.len() == 1
     assert text_of(diagnostics[0], "code") == "TABLEAU_FEATURE_NOT_MIGRATED"
@@ -58,13 +58,38 @@ test "context filters warn only for visuals with fixed totals" {
     assert !message.contains("Regular Filter Chart")
     assert !message.contains("Other Fixed Chart")
     let no_ctx = parse_json("{\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Region\"},{\"name\":\"Amount\"},{\"name\":\"FixedCalc\",\"expression\":$fixed}]}],\"metrics\":[{\"name\":\"FixedSales\",\"expression\":$fixed}],\"filters\":[{\"name\":\"reg\",\"context\":false,\"applies_to\":[\"visual:v_fixed\"]}]}")?
-    assert items_of(report_unexported(no_ctx, presentation, empty_object()), "diagnostics").is_empty()
+    assert items_of(with_diagnostics(empty_object(), unexported(no_ctx, presentation)), "diagnostics").is_empty()
+}
+
+test "chained calculations are read once when looking for fixed totals" {
+    let metrics: Vec<str> = [r#"{"name":"C0","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","entity":"Sales","name":"Amount","children":[]}]}}"#]
+    for level in 1..35 {
+        let previous = "C${level - 1}"
+        metrics.push("{\"name\":\"C$level\",\"expression\":{\"kind\":\"binary\",\"op\":\"add\",\"children\":[{\"kind\":\"measure_ref\",\"name\":\"$previous\",\"children\":[]},{\"kind\":\"measure_ref\",\"name\":\"$previous\",\"children\":[]}]}}")
+    }
+    let model = parse_json("{\"metrics\":[${std.text.join(metrics, ",")}],\"filters\":[{\"name\":\"ctx\",\"context\":true,\"applies_to\":[\"visual:v_chain\"]}]}")?
+    let presentation = parse_json(r#"{"pages":[{"visuals":[{"visual_id":"v_chain","title":"Chain","bindings":[{"field_name":"C34"},{"field_name":"No Fixed"},{"field_name":"Sales.Total"}]}]}]}"#)?
+    assert with_diagnostics(empty_object(), unexported(model, presentation)).encode() == "{}"
+}
+
+test "fixed totals are found in tables with dots in their name" {
+    let model = parse_json(r#"{"entities":[{"name":"sales.north","fields":[{"name":"Fixed","expression":{"kind":"lod","name":"fixed","children":[]}},{"name":"Plain"}]}],"filters":[{"name":"ctx","context":true,"applies_to":["report"]}]}"#)?
+    let presentation = parse_json(r#"{"pages":[{"visuals":[{"visual_id":"a","title":"Fixed","bindings":[{"field_name":"sales.north.Fixed"}]},{"visual_id":"b","title":"Plain","bindings":[{"field_name":"sales.north.Plain"}]}]}]}"#)?
+    assert first_message(with_diagnostics(empty_object(), unexported(model, presentation))) == "Not exported to Power BI: context filters before FIXED totals on 1 visuals (Fixed)."
+}
+
+test "circular calculations are reported as fixed totals" {
+    let model = parse_json(r#"{"metrics":[{"name":"A","expression":{"kind":"measure_ref","name":"B","children":[]}},{"name":"B","expression":{"kind":"binary","op":"add","children":[{"kind":"measure_ref","name":"A","children":[]},{"kind":"field_ref","entity":"Sales","name":"Amount","children":[]}]}},{"name":"Total","expression":{"kind":"agg","name":"sum","children":[]}}],"filters":[{"name":"ctx","context":true,"applies_to":["visual:v_cycle","visual:v_cycle_again","visual:v_plain"]}]}"#)?
+    let presentation = parse_json(r#"{"pages":[{"visuals":[{"visual_id":"v_cycle","title":"Cycle","bindings":[{"field_name":"A"}]},{"visual_id":"v_cycle_again","title":"Cycle again","bindings":[{"field_name":"A"}]},{"visual_id":"v_plain","title":"Plain","bindings":[{"field_name":"Total"}]}]}]}"#)?
+    let diagnostics = items_of(with_diagnostics(empty_object(), unexported(model, presentation)), "diagnostics")
+    assert diagnostics.len() == 1
+    assert text_of(diagnostics[0], "message") == "Not exported to Power BI: context filters before FIXED totals on 2 visuals (Cycle, Cycle again)."
 }
 
 test "a filter on a removed field does not block the report" {
     let model = parse_json(r#"{"entities":[{"name":"Sales","fields":[{"name":"Region"},{"name":"Amount"}]},{"name":"Targets","fields":[{"name":"Region"}]}],"metrics":[{"name":"Total"}]}"#)?
     let presentation = parse_json(r#"{"pages":[{"visuals":[{"visual_id":"bar","bindings":[{"field_name":"Sales.Region"},{"field_name":"Amount"},{"field_name":"Total"}],"properties":{}},{"visual_id":"gone","bindings":[{"field_name":"Removed"}],"properties":{}},{"visual_id":"unclear","bindings":[{"field_name":"Region"}],"properties":{}}]}]}"#)?
-    let interaction = parse_json(r#"{"pages":[{"filters":[{"target_field":"Removed"},{"target_field":"Region"}]}]}"#)?
+    let interaction = parse_json(r#"{"pages":[{"filters":[{"target_field":"Removed"},{"target_field":"Region"},{"target_field":"measure:Sales.Total"},{"target_field":"measure:Sales.Removed"},{"target_field":"aggregate:avg:Sales.Amount"},{"target_field":"aggregate:avg:Sales.Removed"}]}]}"#)?
     let detached = detach_unknown_fields(model, presentation, interaction, no_titles(), empty_object())
     let visuals = items_of(first_of(member(detached.presentation, "pages")), "visuals")
     assert items_of(visuals[0], "bindings").len() == 3
@@ -73,7 +98,9 @@ test "a filter on a removed field does not block the report" {
         assert items_of(visuals[index], "bindings").is_empty()
         assert !text_of(member(visuals[index], "properties"), "query_unavailable_reason").is_empty()
     }
-    assert member(first_of(member(detached.interaction, "pages")), "filters").encode() == r#"[{"target_field":"Region"}]"#
+    assert text_of(member(visuals[1], "properties"), "query_unavailable_reason") == LOST_FIELD
+    assert text_of(member(visuals[2], "properties"), "query_unavailable_reason") == AMBIGUOUS_FIELD
+    assert member(first_of(member(detached.interaction, "pages")), "filters").encode() == r#"[{"target_field":"Region"},{"target_field":"measure:Sales.Total"},{"target_field":"aggregate:avg:Sales.Amount"}]"#
     assert items_of(detached.results, "diagnostics").len() == 1
     let message = first_message(detached.results)
     assert message.contains("1 visuals")
@@ -126,6 +153,29 @@ test "an ignored data source filter is reported once" {
     assert applied_row_filters(filters).is_empty()
 }
 
+test "a filter column shared by two capabilities is left supported" {
+    let filters: Vec<DataSourceFilter> = [refused_filter("orders"), refused_filter("external")]
+    let report = parse_json(r#"{"capabilities":[{"kind":"filter","name":"[Day]","status":"supported","reason":""},{"kind":"filter","name":"[Day]","status":"supported","reason":""}]}"#)?
+    let filtered = report_ignored_filters(filters, materialized(["orders"]), report, parse_json(r#"{"visuals":{}}"#)?)
+    let capabilities = items_of(filtered.capability_report, "capabilities")
+    assert text_of(capabilities[0], "status") == "supported"
+    assert text_of(capabilities[1], "status") == "supported"
+    assert items_of(filtered.results, "diagnostics").len() == 1
+}
+
+test "shortened lists say how many names are left out" {
+    let settings = std.text.join(["\"setting$i\"" for i in 1..11], ",")
+    let root = tableau_source("root", "{\"unrecognized_elements\":[$settings]}")
+    root.kind = "document"
+    let source = SourceAst { origin_kind: "tableau", root, provenance: .None, metadata: empty_object() }
+    assert first_message(report_unrecognized(source, empty_object())) == "Not kept from Tableau: internal settings of Tableau (10). Compare the sheets with the original and adjust them in the editor."
+    let gone = std.text.join(["{\"field_name\":\"Gone$i\"}" for i in 1..11], ",")
+    let model = parse_json(r#"{"entities":[{"name":"Sales","fields":[{"name":"Region"}]}],"metrics":[{"name":"Total"}]}"#)?
+    let presentation = parse_json("{\"pages\":[{\"visuals\":[{\"visual_id\":\"gone\",\"bindings\":[$gone],\"properties\":{}}]}]}")?
+    let detached = detach_unknown_fields(model, presentation, parse_json(r#"{"pages":[]}"#)?, no_titles(), empty_object())
+    assert first_message(detached.results) == "1 visuals or filters use fields that their data source no longer has (Gone1, Gone10, Gone2, Gone3, Gone4, Gone5, Gone6, Gone7 and 2 more)."
+}
+
 test "the relationship strategy requires a materialized join" {
     let source = tableau_document([tableau_source("Sales", r#"{"federation":{"kind":"join","join":"left"}}"#)])
     assert tableau_relationship_strategy(source, materialized([])) == ""
@@ -158,6 +208,31 @@ test "the serving mode reports what was really materialized" {
     assert tableau_serving_mode(tableau_document([tableau_source("Warehouse", "{}")]), materialized([])) == "live"
 }
 
+test "measures that lose their default format are named" {
+    let source = tableau_source("[sales]", "{}")
+    for (name, attributes) in [
+        ("[Amount]", r##"{"default-format":"n#,##0"}"##),
+        ("[Hours]", r#"{"default-format":"*00:00","caption":"Worked hours"}"#),
+        ("[Code]", r#"{"default-format":"*000"}"#),
+        ("[Orders]", r#"{"default-format":"n0","aggregation":"CountD"}"#),
+        ("[Day]", r#"{"default-format":"*yyyy"}"#),
+        ("[Plain]", "{}"),
+    ] {
+        let field = tableau_source(name, attributes)
+        field.kind = "field"
+        source.children.push(field)
+    }
+    let document = tableau_document([source])
+    let titles = field_titles(document)
+    let metrics: Vec<str> = []
+    for (name, format) in [("Amount", "#,##0"), ("Hours", ""), ("sales.Code", ""), ("Orders", ""), ("Plain", "")] {
+        metrics.push("{\"name\":\"$name\",\"entity\":\"sales\",\"format_string\":\"$format\"}")
+    }
+    let model = parse_json("{\"metrics\":[${std.text.join(metrics, ",")}]}")?
+    assert first_message(report_unformatted(document, model, titles, empty_object())) == "Not migrated from Tableau: the default format of 2 measures (Code, Worked hours)."
+    assert !has_member(report_unformatted(document, empty_object(), titles, empty_object()), "diagnostics")
+}
+
 test "omitted columns are named once" {
     let empty = parse_json("{}")?
     let datasets = materialized(["Sales", "Targets"])
@@ -168,7 +243,7 @@ test "omitted columns are named once" {
         changed.omitted_columns = ["Shape", "Photo", "[Año].[unmatched rows]"]
         reported.insert(name.clone(), move changed)
     }
-    assert first_message(report_omitted_columns(reported, empty)) == "Not migrated from Tableau: binary, spatial or ambiguous columns (Photo, Shape)."
+    assert first_message(report_omitted_columns(reported, empty)) == "Not migrated from Tableau: columns with images, map shapes or repeated names (Photo, Shape)."
 }
 
 test "calculations with missing references are removed with their dependents" {

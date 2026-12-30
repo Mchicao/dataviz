@@ -6,7 +6,6 @@ use std::io::Write;
 use std::path::Path;
 
 use arrow_array::{Array, Float64Array, Int64Array, StringArray};
-use dataviz_service_pbix::is_valid_naive_temporal;
 use dataviz_service_pbix::vertipaq::{ColumnSchemaEntry, DictionaryValues, parse_dictionary};
 use dataviz_service_pbix::xmhuffman::{
     HuffmanTable, decode_page_raw, decompress_encode_array, swap_bytes,
@@ -15,15 +14,16 @@ use dataviz_service_pbix::xpress8;
 use dataviz_service_pbix::{
     DecodeBudget, HydrationLimits, MetadataLimits, PbixRejectionCode, TempSqliteDb,
     decode_layout_bytes, decode_model_cache_sync, decode_pbix_model_sync, decode_scaled_value,
-    extract_metadata, import_powerbi_pbix_partial_sync, invalid_measure_expression,
-    is_allowed_diagnostic, prepare_scaled_offsets, sanitize_layout, sanitize_model,
+    extract_metadata, invalid_measure_expression, prepare_scaled_offsets, sanitize_model,
     scan_dax_measure_references, verify_measures, verify_model_scan,
 };
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use synthetic_model::{
-    DECIMAL, INTEGER, ModelColumn, NULL_ID, Storage, TEXT, integer_dictionary, pbix_archive,
-    raw_model, read_column, text_dictionary,
+    BitPacked, DECIMAL, INTEGER, ModelColumn, NULL_ID, Storage, TEXT, integer_dictionary,
+    pbix_archive, raw_model, raw_model_with_packed, read_column, text_dictionary,
 };
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
@@ -105,7 +105,8 @@ fn xpress8_matches_python_vectors() {
     ];
     for (hex_in, expected) in cases {
         let out = xpress8::decompress(&from_hex(hex_in), expected.len(), &budget).expect("decode");
-        assert_eq!(out, expected);
+        assert_eq!(*out, expected);
+        assert_eq!(budget.current_allocated(), expected.len());
     }
 
     let mut mixed_expected = vec![b'A'; 100];
@@ -119,7 +120,9 @@ fn xpress8_matches_python_vectors() {
         &budget,
     )
     .expect("mixed");
-    assert_eq!(mixed, mixed_expected);
+    assert_eq!(*mixed, mixed_expected);
+    drop(mixed);
+    assert_eq!(budget.current_allocated(), 0);
 
     let mut chunked_expected = mixed_expected;
     chunked_expected.extend_from_slice(b"hello");
@@ -129,7 +132,7 @@ fn xpress8_matches_python_vectors() {
         &budget,
     )
     .expect("chunked");
-    assert_eq!(chunked, chunked_expected);
+    assert_eq!(*chunked, chunked_expected);
 }
 
 #[test]
@@ -161,11 +164,11 @@ fn xmhuffman_matches_python_vectors() {
 
     let two = decode_page_raw(&[0x00, 0x58], &enc_abc, &[0, 3], 5, true, None, &budget)
         .expect("decode 2");
-    assert_eq!(two, vec![b"AB".to_vec(), b"C".to_vec()]);
+    assert_eq!(*two, vec![b"AB".to_vec(), b"C".to_vec()]);
 
     let single = decode_page_raw(&[0x00, 0x58], &enc_abc, &[0], 5, true, Some(0x04), &budget)
         .expect("decode single");
-    assert_eq!(single, vec![b"A\x04B\x04C\x04".to_vec()]);
+    assert_eq!(*single, vec![b"A\x04B\x04C\x04".to_vec()]);
 
     assert!(decode_page_raw(&[0x00, 0x58], &enc_abc, &[4, 2], 5, true, None, &budget).is_err());
     assert!(decode_page_raw(&[0x00, 0x58], &enc_abc, &[0], 17, true, None, &budget).is_err());
@@ -178,6 +181,9 @@ fn model_roles_are_extracted_with_their_filters() {
         "INSERT INTO Role VALUES (1, 'West', 2);
          INSERT INTO Role VALUES (2, 'Everyone', 2);
          INSERT INTO Role VALUES (3, 'NoColumns', 2);
+         INSERT INTO Role VALUES (4, 'Refreshers', 3);
+         INSERT INTO Role VALUES (5, 'Admins', 5);
+         INSERT INTO Role VALUES (6, 'Unknown', 9);
          INSERT INTO RoleMembership VALUES (1);
          INSERT INTO TablePermission VALUES (1, 1, 1, '[Amount] > 5', 0);
          INSERT INTO TablePermission VALUES (2, 3, 1, NULL, 0);
@@ -193,6 +199,9 @@ fn model_roles_are_extracted_with_their_filters() {
             {"name": "Everyone", "modelPermission": "read", "tablePermissions": []},
             {"name": "NoColumns", "modelPermission": "read", "objectPermissions": true,
              "tablePermissions": [{"name": "Sales", "filterExpression": ""}]},
+            {"name": "Refreshers", "modelPermission": "readRefresh", "tablePermissions": []},
+            {"name": "Admins", "modelPermission": "administrator", "tablePermissions": []},
+            {"name": "Unknown", "modelPermission": "none", "tablePermissions": []},
         ])
     );
     let open = extract_metadata(&base_metadata_conn(), &default_meta_limits()).expect("extract");
@@ -340,12 +349,42 @@ fn calculation_groups_are_left_out_with_the_measures_that_use_them() {
         [
             (Some("Total"), None),
             (Some("Last Year"), Some("measure_calculation_group")),
-            (Some("Growth"), Some("measure_state_dependency_error")),
+            (Some("Growth"), Some("measure_calculation_group")),
             (Some("Clock"), None),
             (Some("Picked"), Some("measure_calculation_group")),
         ]
     );
     assert_eq!(verify_measures(&extracted.model).expect("verify").len(), 3);
+    conn.execute_batch(
+        "CREATE TABLE CalculationItem (ID INTEGER, CalculationGroupID INTEGER, Name TEXT, State INTEGER, Expression TEXT);
+         CREATE TABLE CalculationExpression (ID INTEGER, CalculationGroupID INTEGER, Expression TEXT);
+         INSERT INTO CalculationItem VALUES (1, 1, 'LY', 1, 'CALCULATE(SELECTEDMEASURE(), Sales[Amount] = 1)');
+         INSERT INTO CalculationExpression VALUES (1, 2, 'SELECTEDMEASURE()');",
+    )
+    .expect("seed calculation items");
+    let shown = |conn: &Connection| {
+        let model = extract_metadata(conn, &default_meta_limits())
+            .expect("extract")
+            .model;
+        let measures = model["tables"][0]["measures"].as_array().expect("measures");
+        measures[1..3]
+            .iter()
+            .map(|m| m["expression"].as_str().expect("expression").to_owned())
+            .collect::<Vec<_>>()
+    };
+    let converted = [
+        "CALCULATE([Total], Sales[Amount] = 1)",
+        "[Total] - [Last Year]",
+    ];
+    let refused = vec![r#"ERROR("pbix_invalid_measure:measure_calculation_group")"#; 2];
+    assert_eq!(shown(&conn), converted);
+    for change in [
+        "UPDATE CalculationItem SET State = 5",
+        "UPDATE CalculationItem SET State = 1; UPDATE CalculationExpression SET Expression = '0'",
+    ] {
+        conn.execute_batch(change).expect("change");
+        assert_eq!(shown(&conn), refused);
+    }
 }
 
 #[test]
@@ -360,20 +399,23 @@ fn a_stored_column_may_use_a_measure_left_out_with_its_calculation_group() {
              INSERT INTO Measure VALUES (1, 1, 'Shifted', 'CALCULATE(1, Shift[Item] = \"A\")', '', 0, 1);
              INSERT INTO Measure VALUES (2, 1, 'Nested', '[Shifted] + 1', '', 0, 1);
              INSERT INTO Measure VALUES (3, 1, 'Broken', 'SUM(Sales[Amount])', '', 0, 5);
+             INSERT INTO Measure VALUES (4, 1, 'Mixed', '[Nested] + [Broken]', '', 0, 1);
              INSERT INTO [Column] VALUES (11, 1, 'Calc', NULL, 2, 1, 6, 19, NULL, '{expression}', 0, 0, '', 2, NULL);"
         ))
         .expect("seed");
         extract_metadata(&conn, &default_meta_limits())
     };
     let mut model = extract("[Shifted] * 2").expect("extract").model;
+    let nested = extract("[Nested] * 2").expect("extract").model;
+    assert_eq!(verify_measures(&nested).expect("verify").len(), 4);
     let column = model["tables"][0]["columns"]
         .as_array()
         .and_then(|columns| columns.iter().position(|column| column["name"] == "Calc"))
         .expect("column");
-    assert_eq!(verify_measures(&model).expect("verify").len(), 3);
+    assert_eq!(verify_measures(&model).expect("verify").len(), 4);
     for expression in [
         "[Broken]",
-        "[Nested]",
+        "[Mixed]",
         "[Shifted] + [Broken]",
         "[Shifted] + \"open",
     ] {
@@ -465,7 +507,6 @@ fn invalid_measures_neutralized_transitively() {
         scan_dax_measure_references("SUM(Sales[Amount])", &measures_cf, &cols_cf, None),
         Some(HashSet::new())
     );
-    let _ = TempSqliteDb::open_memory_for_test(conn).expect("temp wrapper");
 }
 
 #[test]
@@ -540,7 +581,7 @@ fn binary_columns_are_omitted_with_their_references() {
 }
 
 #[test]
-fn tenths_magnitude_and_naive_temporal_checks() {
+fn a_tenths_magnitude_decodes_at_its_limits() {
     let base = 9_007_194_959_773_695_i64;
     let schema = vec![ColumnSchemaEntry {
         table_name: "T".to_owned(),
@@ -563,14 +604,6 @@ fn tenths_magnitude_and_naive_temporal_checks() {
         90_071_992_547_409_900
     );
     assert!(decode_scaled_value(u64::from(u32::MAX) + 1, offsets["T"]["A"]).is_err());
-
-    assert!(is_valid_naive_temporal("2024-03-15T00:00:00"));
-    assert!(is_valid_naive_temporal("2024-02-29T23:59:59.999999"));
-    assert!(!is_valid_naive_temporal("2024-03-15T00:00:00+00:00"));
-    assert!(!is_valid_naive_temporal("2024-03-15T00:00:00Z"));
-    assert!(!is_valid_naive_temporal("2023-02-29T00:00:00"));
-    assert!(!is_valid_naive_temporal("2024-03-15 00:00:00"));
-    assert!(!is_valid_naive_temporal("2024-03-15"));
 }
 
 #[test]
@@ -592,7 +625,7 @@ fn sanitize_model_redacts_secrets_and_parameters() {
 }
 
 #[test]
-fn corrupt_model_and_partial_import_behave_safely() {
+fn corrupt_model_is_refused_and_utf16_layout_decodes() {
     let dir = TempDir::new().expect("tempdir");
     let path = dir.path().join("synthetic_marker.pbix");
     {
@@ -611,28 +644,9 @@ fn corrupt_model_and_partial_import_behave_safely() {
     assert_eq!(err.code, PbixRejectionCode::Invalid);
     assert_eq!(err.reason, "pbix_model_invalid");
 
-    let ast = import_powerbi_pbix_partial_sync(&path, Some(dir.path())).expect("partial");
-    assert_eq!(ast.metadata["mode"], Value::String("partial".to_owned()));
-    assert!(
-        ast.metadata["unsupported_elements"]
-            .as_array()
-            .expect("unsupported")
-            .iter()
-            .any(|item| item["status"] == "unsupported_data_model")
-    );
-
     let (utf16_text, enc) = decode_layout_bytes(&[0xff, 0xfe, b'{', 0, b'}', 0]).expect("utf16");
     assert_eq!(utf16_text, "{}");
     assert_eq!(enc, "utf-16-bom");
-
-    assert!(is_allowed_diagnostic(
-        PbixRejectionCode::Security,
-        "security_role"
-    ));
-    assert!(!is_allowed_diagnostic(
-        PbixRejectionCode::Security,
-        "ClientRole"
-    ));
 }
 
 #[test]
@@ -686,7 +700,8 @@ fn a_raw_model_cache_decodes_like_the_same_model_in_a_pbix() {
     let (cached, packed) = (&cached["Sales"], &packed["Sales"]);
     assert_eq!(cached.schema, packed.schema);
     assert_eq!(cached.row_count, packed.row_count);
-    assert_eq!(cached.file_sha256, packed.file_sha256);
+    let stored = |path: &Path| std::fs::read(path).expect("parquet");
+    assert_eq!(stored(&cached.parquet_path), stored(&packed.parquet_path));
 
     let amounts = Int64Array::from(vec![Some(-4), Some(-4), None, Some(70), Some(70)]);
     assert_eq!(read_column(cached, "Amount").to_data(), amounts.to_data());
@@ -703,6 +718,82 @@ fn a_raw_model_cache_decodes_like_the_same_model_in_a_pbix() {
     let prices = Float64Array::from(vec![Some(-2.0), Some(-2.0), None, Some(1.25), Some(1.25)]);
     assert_eq!(read_column(cached, "Price").to_data(), prices.to_data());
     assert_eq!(read_column(cached, "Empty").null_count(), 5);
+}
+
+#[test]
+fn imported_layout_keeps_custom_roles_and_marks_only_whole_days() {
+    let date = |name, magnitude| ModelColumn {
+        name,
+        data_type: 9,
+        storage: Storage::Encoded {
+            hierarchy: false,
+            base_id: 45000.0,
+            magnitude,
+        },
+        runs: vec![(3, 3), (7, 2)],
+    };
+    let raw = raw_model(
+        &base_metadata_conn(),
+        &[date("Day", 1.0), date("Moment", 2.0)],
+    );
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("roles.pbix");
+    let mut zip = ZipWriter::new(File::create(&path).unwrap());
+    for (name, body) in [
+        ("Report/definition/report.json", "{}"),
+        (
+            "Report/definition/pages/pages.json",
+            r#"{"pageOrder":["p1"]}"#,
+        ),
+        ("Report/definition/pages/p1/page.json", r#"{"name":"p1"}"#),
+        (
+            "Report/definition/pages/p1/visuals/v1/visual.json",
+            r#"{"name":"v1","position":{"x":1,"y":2},"visual":{"visualType":"gantt1"}}"#,
+        ),
+        (
+            "Report/CustomVisuals/gantt1/resources/gantt1.pbiviz.json",
+            r#"{"capabilities":{"dataRoles":[{"name":"task","kind":"Grouping"}]}}"#,
+        ),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.start_file(
+        "DataModel",
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+    )
+    .unwrap();
+    zip.write_all(&raw).unwrap();
+    drop(zip.finish().unwrap());
+    let imported =
+        dataviz_service_pbix::import_pbix_with_security_sync(&path, &Default::default(), None)
+            .unwrap();
+    let root = imported.ast.root;
+    let page = root.children[0]
+        .children
+        .iter()
+        .find(|node| node.kind == "page")
+        .unwrap();
+    let visual = page
+        .children
+        .iter()
+        .find(|node| node.kind == "visual")
+        .unwrap();
+    assert_eq!(
+        visual.raw_payload.as_ref().unwrap()["dataRoles"],
+        json!([{"name":"task","kind":"Grouping"}])
+    );
+    let fields = &root.children.last().unwrap().children[0].children;
+    let marked = |name: &str| {
+        fields
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap()
+            .attributes
+            .get("snapshot_whole_days")
+    };
+    assert_eq!(marked("Day"), Some(&Value::Bool(true)));
+    assert_eq!(marked("Moment"), None);
 }
 
 #[test]
@@ -746,10 +837,110 @@ fn value_encoded_columns_decode_without_a_hierarchy_file() {
     assert_eq!(read_column(sales, "Empty").null_count(), 5);
 }
 
+fn sales_model(conn: &Connection) -> Vec<u8> {
+    raw_model(
+        conn,
+        &[ModelColumn {
+            name: "Region",
+            data_type: TEXT,
+            storage: Storage::Dictionary(text_dictionary(&[(&["West", "East"], 2)])),
+            runs: vec![(3, 2), (4, 3)],
+        }],
+    )
+}
+
+#[test]
+fn the_unpacked_model_counts_towards_the_memory_limit() {
+    let dir = TempDir::new().expect("tempdir");
+    let cache = dir.path().join("cache.abf");
+    let raw = sales_model(&base_metadata_conn());
+    std::fs::write(&cache, &raw).expect("cache");
+    let decode = |max_memory_bytes| {
+        let limits = HydrationLimits {
+            max_memory_bytes,
+            ..HydrationLimits::default()
+        };
+        decode_model_cache_sync(&cache, &limits, None).map(|_| ())
+    };
+    decode(raw.len() + 4_096).expect("the model fits");
+    let error = decode(raw.len()).expect_err("must be refused");
+    assert_eq!(error.code, PbixRejectionCode::Budget);
+    assert_eq!(error.detail.as_deref(), Some("MemoryError"));
+}
+
+#[test]
+fn a_column_without_encoding_is_blank_only_when_its_ids_are() {
+    let dir = TempDir::new().expect("tempdir");
+    let cache = dir.path().join("cache.abf");
+    let decode = |id| {
+        let raw = raw_model(
+            &base_metadata_conn(),
+            &[ModelColumn {
+                name: "Lost",
+                data_type: INTEGER,
+                storage: Storage::Blank,
+                runs: vec![(id, 5)],
+            }],
+        );
+        std::fs::write(&cache, raw).expect("cache");
+        decode_model_cache_sync(&cache, &HydrationLimits::default(), None)
+    };
+    let output = decode(NULL_ID).expect("blank");
+    let lost = read_column(&output.hydration.datasets["Sales"], "Lost");
+    assert_eq!(lost.null_count(), 5);
+    let error = decode(3).map(|_| ()).expect_err("must be refused");
+    assert_eq!(error.code, PbixRejectionCode::Unsupported);
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("column_values_without_encoding")
+    );
+}
+
+#[test]
+fn a_view_never_stands_in_for_a_metadata_table() {
+    let dir = TempDir::new().expect("tempdir");
+    let cache = dir.path().join("cache.abf");
+    let decode = |sql: &str| {
+        let conn = base_metadata_conn();
+        conn.execute_batch(sql).expect("view");
+        std::fs::write(&cache, sales_model(&conn)).expect("cache");
+        decode_model_cache_sync(&cache, &HydrationLimits::default(), None).map(|_| ())
+    };
+    decode("CREATE VIEW Unrelated AS SELECT 1").expect("an unread view is harmless");
+    let error = decode(
+        "DROP TABLE Expression;
+         CREATE VIEW Expression AS WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n)
+         SELECT x AS ID, 'n' || x AS Name, 0 AS Kind, '1' AS Expression FROM n;",
+    )
+    .expect_err("must be refused");
+    assert_eq!(error.code, PbixRejectionCode::Invalid);
+    assert_eq!(error.detail.as_deref(), Some("SQLError"));
+}
+
+#[test]
+fn metadata_queries_stop_at_the_deadline() {
+    let budget = DecodeBudget::new(&HydrationLimits {
+        max_seconds: 0.2,
+        ..HydrationLimits::default()
+    })
+    .expect("budget");
+    let db = TempSqliteDb::open_from_bytes(&[], &budget).expect("open");
+    let endless = db.conn().query_row(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n) SELECT COUNT(*) FROM n",
+        [],
+        |row| row.get::<_, i64>(0),
+    );
+    assert!(endless.is_err());
+    let error = budget.check_deadline().expect_err("expired");
+    assert_eq!(error.detail.as_deref(), Some("timeout"));
+}
+
 #[test]
 fn dictionary_pages_must_hold_the_strings_they_declare() {
     let parse = |pages: &[(&[&str], u64)]| {
-        parse_dictionary(&text_dictionary(pages), &default_budget()).map_err(|error| error.detail)
+        parse_dictionary(&text_dictionary(pages), &default_budget())
+            .map(|values| values.into_parts().0)
+            .map_err(|error| error.detail)
     };
     let Ok(DictionaryValues::Strings(texts)) = parse(&[(&["a", ""], 2), (&[], 0), (&["b"], 1)])
     else {
@@ -760,6 +951,14 @@ fn dictionary_pages_must_hold_the_strings_they_declare() {
         let error = parse(&[(&["a", "b"], declared), (&["c"], 1)]).unwrap_err();
         assert_eq!(error.as_deref(), Some("vertipaq_page_strings"));
     }
+
+    let mut stray = text_dictionary(&[(&["a"], 1)]);
+    stray.truncate(stray.len() - 12);
+    stray.extend(1_u64.to_le_bytes());
+    stray.extend(8_u32.to_le_bytes());
+    stray.extend([0_u32, 5].map(u32::to_le_bytes).concat());
+    let error = parse_dictionary(&stray, &default_budget()).unwrap_err();
+    assert_eq!(error.detail.as_deref(), Some("vertipaq_page_strings"));
 
     let mut compressed = 2_i32.to_le_bytes().to_vec();
     compressed.extend([0_u8; 24 + 8 + 1 + 8]);
@@ -829,24 +1028,164 @@ fn a_pbix_over_the_archive_limits_is_not_reported_as_damaged() {
 }
 
 #[test]
-fn sanitize_layout_matches_python_json_dumps() {
-    let layout = json!({
-        "sections": [
-            {
-                "visualContainers": [
-                    {
-                        "config": "{\"title\": \"Año — café\", \"password\": \"synthetic_marker_secret\", \"count\": 42, \"unit\": 1.0, \"big\": 100000.0, \"tiny\": 1e-05, \"huge\": 1e+20, \"neg_zero\": -0.0, \"items\": [true, false, null, \"a\\nb\\t\\\"c\\\\d\"]}"
-                    }
-                ]
-            }
-        ]
-    });
-    let safe = sanitize_layout(&layout).expect("sanitize layout");
-    let config = safe["sections"][0]["visualContainers"][0]["config"]
-        .as_str()
-        .expect("config str");
-    assert_eq!(
-        config,
-        "{\"title\": \"Año — café\", \"password\": \"[REDACTED]\", \"count\": 42, \"unit\": 1.0, \"big\": 100000.0, \"tiny\": 1e-05, \"huge\": 1e+20, \"neg_zero\": -0.0, \"items\": [true, false, null, \"a\\nb\\t\\\"c\\\\d\"]}"
+fn large_segment_decodes_across_windows_under_tight_memory_cap() {
+    const TOTAL_ROWS: usize = 300_000;
+    const PACKED_COUNT: usize = 103_410;
+    let raw_for = |k: usize| -> u64 {
+        if k.is_multiple_of(5) {
+            0
+        } else {
+            (k % 15 + 1) as u64
+        }
+    };
+    let mut words = vec![0_u64; PACKED_COUNT.div_ceil(16)];
+    for k in 0..PACKED_COUNT {
+        words[k / 16] |= raw_for(k) << ((k % 16) * 4);
+    }
+    let packed = BitPacked {
+        bit_width: 4,
+        count: PACKED_COUNT as u64,
+        words,
+    };
+    let runs = vec![
+        (10, 65_530),
+        (u32::MAX, 30),
+        (12, 65_500),
+        (NULL_ID, 30),
+        (15, 65_530),
+        (u32::MAX - 30, 103_380),
+    ];
+    let dict_values: Vec<i64> = (1..=15).map(|n| n * 100).collect();
+    let encoded_col = ModelColumn {
+        name: "EncodedVal",
+        data_type: INTEGER,
+        storage: Storage::Encoded {
+            hierarchy: false,
+            base_id: -3.0,
+            magnitude: 1.0,
+        },
+        runs: runs.clone(),
+    };
+    let dict_col = ModelColumn {
+        name: "DictVal",
+        data_type: INTEGER,
+        storage: Storage::Dictionary(integer_dictionary(&dict_values)),
+        runs,
+    };
+    let conn = base_metadata_conn();
+    conn.execute(
+        "UPDATE SegmentMapStorage SET RecordCount = ?1",
+        [TOTAL_ROWS as i64],
+    )
+    .expect("count");
+    let raw = raw_model_with_packed(
+        &conn,
+        &[(&encoded_col, Some(&packed)), (&dict_col, Some(&packed))],
     );
+    let dir = TempDir::new().expect("tempdir");
+    let cache = dir.path().join("windowed.abf");
+    std::fs::write(&cache, raw).expect("cache");
+    let limits = HydrationLimits {
+        max_memory_bytes: 7 * 1024 * 1024,
+        ..HydrationLimits::default()
+    };
+    let out = decode_model_cache_sync(&cache, &limits, None).expect("windowed decode");
+    let sales = &out.hydration.datasets["Sales"];
+    assert_eq!(sales.row_count, TOTAL_ROWS);
+
+    let expected_id = |r: usize| -> Option<u64> {
+        if r < 65_530 {
+            Some(10)
+        } else if r < 65_560 {
+            let raw = raw_for(r - 65_530);
+            (raw != 0).then_some(raw + 2)
+        } else if r < 131_060 {
+            Some(12)
+        } else if r < 131_090 {
+            None
+        } else if r < 196_620 {
+            Some(15)
+        } else {
+            let raw = raw_for(30 + (r - 196_620));
+            (raw != 0).then_some(raw + 2)
+        }
+    };
+
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new(File::open(&sales.parquet_path).expect("parquet"))
+            .expect("builder")
+            .build()
+            .expect("reader");
+    let mut row = 0usize;
+    for batch in reader {
+        let batch = batch.expect("batch");
+        let enc = batch
+            .column_by_name("EncodedVal")
+            .expect("EncodedVal")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64");
+        let dict = batch
+            .column_by_name("DictVal")
+            .expect("DictVal")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64");
+        for i in 0..batch.num_rows() {
+            let id = expected_id(row);
+            let exp_enc = id.map(|v| v as i64 - 3);
+            let exp_dict = id.map(|v| (v as i64 - 2) * 100);
+            let got_enc = enc.is_valid(i).then(|| enc.value(i));
+            let got_dict = dict.is_valid(i).then(|| dict.value(i));
+            assert_eq!(got_enc, exp_enc, "EncodedVal row={row}");
+            assert_eq!(got_dict, exp_dict, "DictVal row={row}");
+            row += 1;
+        }
+    }
+    assert_eq!(row, TOTAL_ROWS);
+}
+
+#[test]
+#[ignore = "synthetic 1M x 40 memory measurement"]
+fn synthetic_1m_by_40_numeric_model() {
+    const NAMES: [&str; 40] = [
+        "C00", "C01", "C02", "C03", "C04", "C05", "C06", "C07", "C08", "C09", "C10", "C11", "C12",
+        "C13", "C14", "C15", "C16", "C17", "C18", "C19", "C20", "C21", "C22", "C23", "C24", "C25",
+        "C26", "C27", "C28", "C29", "C30", "C31", "C32", "C33", "C34", "C35", "C36", "C37", "C38",
+        "C39",
+    ];
+    let columns: Vec<ModelColumn> = NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, &name)| ModelColumn {
+            name,
+            data_type: INTEGER,
+            storage: Storage::Encoded {
+                hierarchy: false,
+                base_id: i as f64,
+                magnitude: 1.0,
+            },
+            runs: vec![
+                (3 + i as u32, 250_000),
+                (4 + i as u32, 250_000),
+                (5 + i as u32, 250_000),
+                (6 + i as u32, 250_000),
+            ],
+        })
+        .collect();
+    let conn = base_metadata_conn();
+    conn.execute("UPDATE SegmentMapStorage SET RecordCount = 1000000", [])
+        .expect("count");
+    let raw = raw_model(&conn, &columns);
+    let dir = TempDir::new().expect("tempdir");
+    let cache = dir.path().join("1m40.abf");
+    std::fs::write(&cache, raw).expect("cache");
+    let out =
+        decode_model_cache_sync(&cache, &HydrationLimits::default(), None).expect("decode 1M x 40");
+    let sales = &out.hydration.datasets["Sales"];
+    assert_eq!(sales.row_count, 1_000_000);
+    let sha = hex::encode(Sha256::digest(
+        std::fs::read(&sales.parquet_path).expect("parquet"),
+    ));
+    println!("rows={} parquet_sha256={sha}", sales.row_count);
 }

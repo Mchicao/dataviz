@@ -1,9 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App, interactionIRFromPlan } from './app';
-import { InteractionEngine } from './interactions';
+import { InteractionEngine } from './interactions/engine';
 import { fetchRuntime } from './runtime/client';
-import { deriveBookmarkScopeKey } from './report';
+import { deriveBookmarkScopeKey } from './report/bookmarkScope';
 import { saveScopedBookmarks } from './report/bookmarks';
 import type { RuntimeFetch, RuntimePayload } from './runtime/client';
 import { RENDER_PLAN_SCHEMA_VERSION } from './runtime/types';
@@ -103,7 +103,7 @@ describe('report interactions', () => {
       {},
     );
     const engine = new InteractionEngine(interactionIRFromPlan(plan));
-    engine.select('A', 'Region', ['North']);
+    engine.select('A', 'Region', 'North');
     expect(engine.generateAllowlistedQueries('B')).toEqual([{ field: 'Region', operator: 'in', source: 'cross_filter', values: ['North'] }]);
     expect(engine.generateAllowlistedQueries('C')).toEqual([]);
     expect(engine.generateAllowlistedQueries('D')).toEqual([]);
@@ -273,7 +273,7 @@ describe('plan styles', () => {
   it('keeps every style of a visual when the plan is read', async () => {
     const payload = filterFixture();
     const styles = {
-      connect_by: 'field:Year', horizontal: true, role_aggregations: { 'measure:Total': 'sum' }, second_axis: { end: 1.5, show: true, start: 0 },
+      connect_by: 'field:Year', horizontal: true, role_aggregations: { 'measure:Total': 'sum' }, second_axis: { end: 1.5, show: true, start: 0 }, totals: { columns: [], rows: [0, 1] },
       selection_mode: 'multi', slicer_style: 'buttons', stacked: true,
     };
     const [first, ...others] = payload.plan.visuals;

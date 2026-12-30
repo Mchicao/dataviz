@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { createAuthoringDocument, getHeadVersion, VisualAuthoringEditor } from './authoring';
+import { createAuthoringDocument } from './authoring/seed';
+import { getHeadVersion } from './authoring/versioning';
+import { VisualAuthoringEditor } from './authoring/VisualAuthoringEditor';
 
 beforeEach(() => { localStorage.setItem('dataviz-demo-lang', 'es'); document.title = 'DataVIZ Studio'; });
 afterEach(() => { cleanup(); localStorage.clear(); });

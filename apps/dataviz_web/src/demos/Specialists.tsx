@@ -234,6 +234,7 @@ export default function Specialists() {
   const agentDisplayName = agent.names?.[lang] ?? agent.name;
   const agentDescription = agent.descriptions?.[lang] ?? agent.description;
   const agentPrompts = agent.localized_prompts?.[lang] ?? agent.prompts;
+  const activeFilterSummary = [clinicLabels(lang).branches[(BRANCHES as readonly string[]).indexOf(branch)], month].filter(Boolean).join(" · ");
 
   return <div className="specialists-app">
     <DemoNav current="agents" />
@@ -245,10 +246,11 @@ export default function Specialists() {
         <div className="specialists-list">{visibleAgents.map((item) => {
           const itemDisplayName = item.names?.[lang] ?? item.name;
           const itemDesc = item.descriptions?.[lang] ?? item.description;
+          const itemPreview = [...(threads[`${profile}/${item.id}/${branch}/${month}`] ?? [])].reverse().find((message) => message.role === "assistant")?.text ?? itemDesc;
           return (
             <button type="button" key={item.id} aria-pressed={item.id === agent.id} onClick={() => setSelected(item.id)}>
               <span className="specialist-avatar" style={{ backgroundColor: item.color }}>{item.initials}</span>
-              <span><strong>{itemDisplayName}</strong><small>{[...(threads[`${profile}/${item.id}/${branch}/${month}`] ?? [])].reverse().find((message) => message.role === "assistant")?.text ?? itemDesc}</small></span>
+              <span><strong>{itemDisplayName}</strong><small title={itemPreview}>{itemPreview}</small></span>
             </button>
           );
         })}</div>
@@ -264,7 +266,7 @@ export default function Specialists() {
         <header className="specialist-thread-heading"><span className="specialist-avatar" style={{ backgroundColor: agent.color }}>{agent.initials}</span>
           <div><h2>{agentDisplayName}</h2></div>
           <div className="specialist-thread-tools">
-            {(branch || month) && <span className="specialist-active-filters">{[clinicLabels(lang).branches[(BRANCHES as readonly string[]).indexOf(branch)], month].filter(Boolean).join(" · ")}</span>}
+            {activeFilterSummary && <span className="specialist-active-filters" title={activeFilterSummary}>{activeFilterSummary}</span>}
             <button type="button" aria-label={t.filters_btn} title={t.filters_btn} aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}><Icon name="filters" /></button>
             <button type="button" aria-label={t.sources_btn} title={t.sources_btn} aria-expanded={showEvidence} disabled={!evidence} onClick={() => showEvidence ? closeEvidence() : openEvidence()}><Icon name="evidence" /></button>
           </div>

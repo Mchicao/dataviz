@@ -145,7 +145,7 @@ impl LocalTables {
         });
         let service = Arc::new(q::QueryService::new(
             Arc::new(LocalReads {
-                version: Arc::new(version),
+                version: Arc::new(q::LoadedVersion::new(version)),
                 identity,
                 snapshots,
             }),
@@ -264,7 +264,7 @@ impl ObjectBackend for LocalFiles {
 }
 
 struct LocalReads {
-    version: Arc<Value>,
+    version: Arc<q::LoadedVersion>,
     identity: Value,
     snapshots: BTreeMap<String, q::PreparedSnapshot>,
 }
@@ -288,7 +288,7 @@ impl q::QueryReads for LocalReads {
         t: &str,
         v: &str,
         _: Option<&str>,
-    ) -> ServiceResult<Arc<Value>> {
+    ) -> ServiceResult<Arc<q::LoadedVersion>> {
         if t != TENANT || v != VERSION {
             return Err(ServiceError::access_denied());
         }
@@ -299,15 +299,18 @@ impl q::QueryReads for LocalReads {
         t: &str,
         v: &str,
         name: &str,
+        _: Option<&str>,
     ) -> ServiceResult<Option<q::SnapshotBinding>> {
-        let row = self.query_version_row(t, v, None).await?;
+        let loaded = self.query_version_row(t, v, None).await?;
         let Some(s) = self.snapshots.get(name) else {
             return Ok(None);
         };
         Ok(Some(q::SnapshotBinding {
             runtime_revision: VERSION.into(),
             checksum: None,
-            dataset_binding_sha256: row["dataset_binding_sha256"].as_str().map(str::to_owned),
+            dataset_binding_sha256: loaded.row["dataset_binding_sha256"]
+                .as_str()
+                .map(str::to_owned),
             binding_identity: self.identity.clone(),
             snapshot: Some(q::BoundSnapshot {
                 manifest: serde_json::to_value(&s.manifest).map_err(ServiceError::internal)?,
@@ -321,10 +324,11 @@ impl q::QueryReads for LocalReads {
         t: &str,
         v: &str,
         names: &[String],
+        _: Option<&str>,
     ) -> ServiceResult<Vec<ServiceResult<Option<q::SnapshotBinding>>>> {
         let mut found = Vec::with_capacity(names.len());
         for name in names {
-            found.push(self.snapshot_query_metadata(t, v, name).await);
+            found.push(self.snapshot_query_metadata(t, v, name, None).await);
         }
         Ok(found)
     }

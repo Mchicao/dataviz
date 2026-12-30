@@ -99,7 +99,7 @@ pub(crate) fn normalize_stored_numbers(root: &mut Value) {
     }
 }
 
-fn escape(text: &str, ascii: bool, out: &mut Vec<u8>) {
+fn escape(text: &str, out: &mut Vec<u8>) {
     out.push(b'"');
     for character in text.chars() {
         match character {
@@ -111,14 +111,7 @@ fn escape(text: &str, ascii: bool, out: &mut Vec<u8>) {
             '\u{c}' => out.extend_from_slice(b"\\f"),
             '\r' => out.extend_from_slice(b"\\r"),
             control if u32::from(control) < 0x20 => unit(u32::from(control) as u16, out),
-            '\u{7f}' if ascii => unit(0x7f, out),
             plain if plain.is_ascii() => out.push(plain as u8),
-            wide if ascii => {
-                let mut buffer = [0u16; 2];
-                for code in wide.encode_utf16(&mut buffer) {
-                    unit(*code, out);
-                }
-            }
             wide => {
                 let mut buffer = [0u8; 4];
                 out.extend_from_slice(wide.encode_utf8(&mut buffer).as_bytes());
@@ -153,7 +146,7 @@ pub fn canonical_json(root: &Value) -> ServiceResult<Vec<u8>> {
             Emit::Value(Value::Number(number)) => {
                 out.extend_from_slice(number_text(number)?.as_bytes());
             }
-            Emit::Value(Value::String(text)) => escape(text, false, &mut out),
+            Emit::Value(Value::String(text)) => escape(text, &mut out),
             Emit::Value(Value::Array(items)) => {
                 out.push(b'[');
                 stack.push(Emit::Array(items, 0));
@@ -179,7 +172,7 @@ pub fn canonical_json(root: &Value) -> ServiceResult<Vec<u8>> {
                     if index > 0 {
                         out.push(b',');
                     }
-                    escape(key, false, &mut out);
+                    escape(key, &mut out);
                     out.push(b':');
                     stack.push(Emit::Object(entries, index + 1));
                     stack.push(Emit::Value(item));
@@ -193,25 +186,6 @@ pub fn canonical_json(root: &Value) -> ServiceResult<Vec<u8>> {
 
 pub fn canonical_sha256(value: &Value) -> ServiceResult<String> {
     Ok(sha256_hex(&canonical_json(value)?))
-}
-
-pub fn runtime_materialization_token(
-    tenant_id: &str,
-    version_id: &str,
-    runtime_revision: &str,
-) -> String {
-    let mut encoded = vec![b'['];
-    for (index, part) in [tenant_id, version_id, runtime_revision]
-        .into_iter()
-        .enumerate()
-    {
-        if index > 0 {
-            encoded.extend_from_slice(b", ");
-        }
-        escape(part, true, &mut encoded);
-    }
-    encoded.push(b']');
-    sha256_hex(&encoded)
 }
 
 fn shift_left(digits: &mut Vec<u32>, bits: u32) {

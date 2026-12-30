@@ -29,6 +29,8 @@ priv fn later() -> u64 { std.perf.now_ns() + 5000000000 }
 
 test "hashes and scalar JSON match the Python wire format" {
     assert runtime_materialization_token("tenant", "v1", "1:(0,1)") == "d76efe28369cb566db3ab6b1289ce8ded405bfbee508fced1b7b5f5191643dd7"
+    assert runtime_materialization_token("ten\"ñ", "v😀", "12:(0,1)") == "6fb21fc9c708df6e0f6d09a78aa49a97dcf57cb647e6901705873eba82ff8dac"
+    assert runtime_materialization_token("t\u{7f}", "v", "1:(0,1)") == "cae2bb8f6d644bf217592a350717d0ea77647a0056ef33d6b220675c005b566c"
     assert canonical_json(j("{'z':[1.0,0.000001,-0.0],'a':'café'}"))? == "{\"a\":\"café\",\"z\":[1.0,1e-06,-0.0]}"
     let raw = "{'name':'t','columns':['money','day','instant','when'],'rows':[{'money':'1.2300','day':'2026-01-01','instant':'2026-01-01T00:00:00.123456789+00:00','when':'2026-01-01T00:00:00.000123'}],'scalar_encoding_version':1,'scalar_types':{'0':{'money':'decimal','day':'date','instant':'timestamp','when':'datetime'}}}"
     assert canonical_json(decode_dataset(j(raw), "t")?.to_value()?)? == canonical_json(j(raw))?
@@ -43,6 +45,13 @@ test "relative dates share one anchor and policy limits reach the plan" {
     q.expand_relative_dates(model, std.time.Date { year: 2024, month: 3, day: 1 })?
     assert q.filters.len() == 2
     assert q.filters[0].values[0].as_str() == .Some("2024-02-29") && q.filters[1].values[0].as_str() == .Some("2024-03-02")
+    let live = QuerySpec.from_value(j("{'from_datasource':'fact','filters':[{'op':'relative_date','expression':{'kind':'field_ref','name':'day'},'values':['periods',-2,'calendar_quarter',0]}]}"))?
+    for item in [("2024-03-31", "2023-07-01", "2024-04-01"), ("2024-04-01", "2023-10-01", "2024-07-01")] {
+        let resolved = live.clone()
+        resolved.expand_relative_dates(model, std.time.parse_date(item.0)?)?
+        assert resolved.filters[0].op == "gte" && resolved.filters[0].values[0].as_str() == .Some(item.1.clone())
+        assert resolved.filters[1].op == "lt" && resolved.filters[1].values[0].as_str() == .Some(item.2.clone())
+    }
     let policy = QueryPolicy { default_limit: .Some(2), max_limit: .Some(3) }
     assert plan_query(q.clone(), policy)?.query.limit == .Some(2)
     let many = totals()?
@@ -58,19 +67,42 @@ test "text equality ignores case like the snapshot engine" {
 }
 
 test "sorting by a name two outputs share needs an alias" {
+    let model = SemanticModel.from_value(j("{'entities':[{'name':'fact','fields':[{'name':'name'}]},{'name':'dim','fields':[{'name':'name'}]}]}"))?
     let own = "{'kind':'field_ref','entity':'fact','name':'name'}"
     let other = "{'kind':'field_ref','entity':'dim','name':'name'}"
     let sorted = "'sort_by':[{'expression':$other,'direction':'asc'}]"
     let plain = QuerySpec.from_value(j("{'from_datasource':'fact','select':[{'expression':$own},{'expression':$other}],$sorted}"))?
     plain.sort_by_outputs()
-    assert (try check_sort_names(plain)) is .Err(e) && e.status == 422 && e.code == "UNSUPPORTED_QUERY"
+    assert (try check_sort_names(model, plain)) is .Err(e) && e.status == 422 && e.code == "UNSUPPORTED_QUERY"
     let named = QuerySpec.from_value(j("{'from_datasource':'fact','select':[{'alias':'own','expression':$own},{'alias':'other','expression':$other}],$sorted}"))?
     named.sort_by_outputs()
-    check_sort_names(named)?
+    check_sort_names(model, named)?
     assert named.sort_by[0].expression.name == "other"
     let twice = QuerySpec.from_value(j("{'from_datasource':'fact','select':[{'expression':{'kind':'field_ref','name':'name'}},{'expression':$own}],'sort_by':[{'expression':$own,'direction':'asc'}]}"))?
     twice.sort_by_outputs()
-    check_sort_names(twice)?
+    check_sort_names(model, twice)?
+}
+
+test "sorting by another table's column does not use the shown one" {
+    let model = SemanticModel.from_value(j("{'entities':[{'name':'fact','fields':[{'name':'name'}]},{'name':'dim','fields':[{'name':'name'}]}]}"))?
+    let other = "{'kind':'field_ref','entity':'dim','name':'name'}"
+    let sorted = "'sort_by':[{'expression':$other,'direction':'asc'}]"
+    let hidden = QuerySpec.from_value(j("{'from_datasource':'fact','select':[{'expression':{'kind':'field_ref','entity':'fact','name':'name'}}],$sorted}"))?
+    assert (try check_sort_names(model, hidden)) is .Err(e) && e.status == 422 && e.message.contains("dim.name")
+    let upper = QuerySpec.from_value(j("{'from_datasource':'fact','select':[{'alias':'name','expression':{'kind':'func','name':'upper','children':[$other]}}],$sorted}"))?
+    check_sort_names(model, upper)?
+}
+
+test "a measure sorts by its own value when another output has its name" {
+    let field = "{'kind':'field_ref','name':'k'}"
+    let cost = "{'kind':'agg','name':'sum','children':[{'kind':'field_ref','name':'cost'}]}"
+    let model = SemanticModel.from_value(j("{'entities':[{'name':'fact','fields':[{'name':'k'},{'name':'sales'},{'name':'cost'}]}],'metrics':[{'name':'Total','entity':'fact','expression':{'kind':'agg','name':'sum','children':[{'kind':'field_ref','name':'sales'}]}}]}"))?
+    let cases: Vec<(str, u64, str)> = [("Total", 1, "__sort_0"), ("Other", 0, "Other")]
+    for (name, hidden, sorted) in cases {
+        let q = QuerySpec.from_value(j("{'from_datasource':'fact','group_by':[$field],'select':[{'alias':'k','expression':$field},{'alias':'$name','expression':$cost}],'sort_by':[{'expression':{'kind':'measure_ref','name':'$name'},'direction':'desc'}]}"))?
+        assert project_sort_keys(model, mut q) == hidden
+        assert q.sort_by[0].expression.name == sorted
+    }
 }
 
 test "row policies apply before grouping and use only granted roles" {
@@ -168,19 +200,24 @@ test "tenants cannot leave their storage prefix" {
     for name in ["", "..", "a/b", "a\\b"] { assert (try snapshot_prefix(name)).is_err() }
 }
 
-test "artifacts are immutable and stay in their tenant" {
-    provide { std.sys.MemFs, std.sys.Clock.Live } {
-        provide { ObjectBackend.Memory } {
-            let p = viewer("u")
-            let r = ArtifactRef { resource: ResourceRef { tenant_id: "tenant", organization_id: "org", project_id: .Some("p"), version_id: .Some("v1") }, name: "data" }
-            assert put_artifact(p, r, std.bytes.of_str("abc"))?.object_key == "tenant/org/p/v1/data"
-            assert (try put_artifact(p, r, std.bytes.of_str("def"))) is .Err(e) && e.code == "ARTIFACT_IMMUTABLE"
-            assert (try delete_artifact(p, r)) is .Err(e) && e.status == 409
-            r.resource.tenant_id = "other"
-            assert (try get_artifact(p, r)) is .Err(e) && e.status == 403
-            r.name = "../escape"
-            assert (try r.object_key()).is_err()
-        }
+test "queried tables follow metric owners and calculated fields" {
+    let names = ["fact", "sales", "price", "stock", "spare"]
+    let fields = "{'name':'amount'},{'name':'priced','expression':{'kind':'field_ref','entity':'price','name':'amount'}},{'name':'nested','expression':{'kind':'field_ref','name':'priced'}},{'name':'listed','expression':{'kind':'set_membership','entity':'nested','name':'s'}},{'name':'named','expression':{'kind':'lookup_map','name':'priced','value':{'a':'b'}}},{'name':'again','expression':{'kind':'field_ref','name':'again'}}"
+    let entities: Vec<str> = ["{'name':'$name','fields':[$fields]}" for name in names]
+    let total = "{'kind':'agg','name':'sum','children':[{'kind':'field_ref','name':'amount'}]}"
+    let stock = "{'kind':'agg','name':'sum','children':[{'kind':'field_ref','entity':'stock','name':'amount'}]}"
+    let metrics = "{'name':'owned','entity':'sales','expression':$total},{'name':'free','expression':$total},{'name':'through','entity':'sales','expression':{'kind':'measure_ref','name':'free'}},{'name':'elsewhere','entity':'spare','expression':$stock}"
+    let model = SemanticModel.from_value(j("{'entities':[${joined(entities, ",")}],'metrics':[$metrics]}"))?
+    let cases: Vec<(str, str)> = [
+        ("{'kind':'field_ref','name':'amount'}", "fact"), ("{'kind':'measure_ref','name':'owned'}", "fact,sales"), ("{'kind':'measure_ref','name':'free'}", "fact"),
+        ("{'kind':'binary','op':'add','children':[{'kind':'measure_ref','name':'free'},{'kind':'measure_ref','name':'through'}]}", "fact,sales"),
+        ("{'kind':'measure_ref','name':'elsewhere'}", "fact,stock"), ("{'kind':'field_ref','name':'nested'}", "fact,price"),
+        ("{'kind':'field_ref','name':'listed'}", "fact,price"), ("{'kind':'field_ref','name':'named'}", "fact,price"),
+        ("{'kind':'field_ref','entity':'stock','name':'again'}", "fact,stock"),
+    ]
+    for entry in cases {
+        let q = QuerySpec.from_value(j("{'from_datasource':'fact','select':[{'expression':${entry.0}}]}"))?
+        assert joined(queried_entities(model, q), ",") == entry.1
     }
 }
 
@@ -267,6 +304,25 @@ test "text becomes an integer by rounding or only when it is whole" {
     whole.children = [Expression { kind: "field_ref", name: "n" }]
     whole.op = ""
     assert render(sql, mut b, whole)? == "TRY_CAST(trunc(\"n\") AS BIGINT)"
+}
+
+test "a zoned column takes a date only where midnight splits whole days" {
+    let cases: Vec<(str, bool)> = [("gte", true), ("lt", true), ("gt", false), ("lte", false), ("eq", false), ("ne", false), ("in", false)]
+    for (unit, name) in [(TimestampUnit.Us, "TIMESTAMPTZ"), (TimestampUnit.Ns, "TIMESTAMPTZ_NS")] {
+        let fields = std.BTreeMap.new<str, PhysicalField>()
+        fields.insert("ts", PhysicalField { name: "ts", physical_type: .Timestamp, time_unit: .Some(unit), timezone: .Some("UTC") })
+        let sql = Sql { fields, parameters: std.BTreeMap.new<str, std.json.Value>(), group_by: [] }
+        for (op, whole) in cases {
+            for (text, accepted) in [("2024-04-30", whole), ("2024-04-30T00:00:00+00:00", true), ("2024-04-30T00:00:00", false)] {
+                let q = QuerySpec.from_value(j("{'from_datasource':'fact','filters':[{'op':'$op','expression':{'kind':'field_ref','name':'ts'},'values':['$text']}]}"))?
+                let b = Bindings { items: [] }
+                assert (try filter_sql(sql, mut b, q.filters[0])).is_ok() == accepted
+            }
+        }
+        let q = QuerySpec.from_value(j("{'from_datasource':'fact','filters':[{'op':'lt','expression':{'kind':'field_ref','name':'ts'},'values':['2024-05-01']}]}"))?
+        let b = Bindings { items: [] }
+        assert filter_sql(sql, mut b, q.filters[0])? == "(\"ts\") < CAST($$1 AS $name)"
+    }
 }
 
 test "long relabels look their labels up in two lists" {

@@ -3,22 +3,26 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, expect, test, vi } from 'vitest';
 import { App } from './app';
 import { evaluateExpression } from './authoring/modeling/evaluate';
+import { formulaText, parseRowFormula, retypeCalculatedColumns } from './authoring/modeling/expression';
 import { modelLabel } from './authoring/modelLabel';
 import { contentCounts, versionStatus } from './authoring/historyLabels';
-import { remoteCanvasRender } from './authoring/CanvasVisuals';
-import { createAuthoringDocument, getHeadVersion } from './authoring';
+import { remoteCanvasRender, renderCanvasVisuals } from './authoring/CanvasVisuals';
+import { createAuthoringDocument, createVisual } from './authoring/seed';
+import { getHeadVersion } from './authoring/versioning';
 import { validateCanonicalSemanticModel } from './authoring/types';
 import { MigrationNotes } from './connections/MigrationNotes';
 import { errorDetailOf } from './errorDetail';
-import type { InterpretedVisual, QueryResult } from './runtime/types';
+import type { InterpretedVisual, QueryResult, VisualSpec } from './runtime/types';
 import { RENDER_PLAN_SCHEMA_VERSION, RUNTIME_RESULTS_SCHEMA_VERSION } from './runtime/types';
 import { counted, pageLabel } from './uiText';
 import { usePanelFocus } from './usePanelFocus';
 import { MapVisualAdvanced } from './visuals/advanced/MapVisualAdvanced';
+import { MatrixVisual } from './visuals/advanced/MatrixVisual';
 import { CardVisual } from './visuals/base/CardVisual';
 import { CartesianVisual } from './visuals/base/CartesianVisual';
 import { formatScalar } from './visuals/base/data';
 import { TableVisual } from './visuals/base/TableVisual';
+import { importedVisualTitle } from './visuals/base/title';
 import { TextVisual } from './visuals/base/TextVisual';
 import { TreemapVisual } from './visuals/base/TreemapVisual';
 
@@ -118,6 +122,16 @@ test('each measure is written in its own format when a visual mixes them', () =>
   expect(table.textContent).toContain('$1,200');
 });
 
+test('a renamed field shows its new name in titles, headers and factors', () => {
+  const labels = { 'field:Sales.Region': 'Area', 'measure:Profit': 'Total Profit' };
+  const spec = { bounds: { height: 300, width: 400, x: 0, y: 0 }, data_roles: { value: 'measure:Profit' }, kind: 'kpi_card', role_labels: labels, title: 'card', visual_id: 'v' } as unknown as VisualSpec;
+  expect(importedVisualTitle(spec, 'power_bi')).toBe('Total Profit');
+  const matrix: InterpretedVisual = { ...visual('pivot_matrix', {
+    column: ['field:Year', ['2024']], row: ['field:Sales.Region', ['North']], value: ['measure:Profit', [5]],
+  }), role_labels: labels };
+  expect(render(<MatrixVisual visual={matrix} />).container.querySelector('thead')!.textContent).toContain('Area');
+});
+
 test('measures placed side by side get a panel each, named after their caption', () => {
   const onDataSelect = vi.fn();
   const shown: InterpretedVisual = { ...visual('bar', {
@@ -210,6 +224,16 @@ test('server notices are translated by code and keep the original text only as d
   expect(container.textContent).not.toMatch(/Assign members/);
 });
 
+test.each([['es', /formato antiguo de Tableau.*impórtalo de nuevo/], ['en', /old Tableau format/]] as const)('an old extract says that its data is missing without opening the details (%s)', (locale, advice) => {
+  const { container } = render(<MigrationNotes locale={locale} warnings={[{ code: 'TABLEAU_OLD_EXTRACT', message: 'Sales' }]} />);
+  expect(container.querySelector('strong')?.textContent).toMatch(advice);
+});
+
+test.each(['TABLEAU_FORMULA_NOT_CONVERTED', 'TABLEAU_FILTER_NOT_APPLIED', 'TABLEAU_ACTION_NOT_MIGRATED', 'TABLEAU_SETTINGS_NOT_KEPT'])('%s has its own text in both languages', (code) => {
+  const titles = (['es', 'en'] as const).map((locale) => render(<MigrationNotes locale={locale} warnings={[{ code, message: 'Sales' }]} />).container.querySelector('strong')?.textContent);
+  expect(new Set([...titles, 'Aviso de la migración.', 'Migration notice.']).size).toBe(4);
+});
+
 test('only authors can read the detail of a rejected query', () => {
   expect(errorDetailOf({ detail: ' Unknown field ', error: 'INVALID_QUERY' })).toBe('Unknown field');
   expect(errorDetailOf({ detail: 4, error: 'INVALID_QUERY' })).toBeUndefined();
@@ -227,6 +251,19 @@ test.each([
   expect(() => validateCanonicalSemanticModel({ ...model, entities: [{ ...entity, fields: [...entity.fields, { data_type: 'date', expression, name: 'Period' }] }, ...rest] })).not.toThrow();
 });
 
+test.each([['parse_date', 'date', 'auto'], ['parse_datetime', 'datetime', 'MM/dd/yyyy']] as const)('imported %s survives validation and formula editing', (name, dataType, mask) => {
+  const { model } = getHeadVersion(createAuthoringDocument());
+  const [entity, ...rest] = model.entities;
+  const expression = { children: [{ kind: 'field_ref' as const, name: 'Order Date' }, { kind: 'literal' as const, value: mask }], kind: 'func' as const, name };
+  const imported = validateCanonicalSemanticModel({ ...model, entities: [{ ...entity, fields: [...entity.fields, { data_type: 'string', name: 'Order Date' }, { data_type: dataType, expression, name: 'Parsed' }] }, ...rest] });
+  const formula = formulaText(expression);
+  expect(formula.editable).toBe(true);
+  const edited = parseRowFormula(formula.text, imported, entity.name, 'Parsed');
+  expect(edited).toMatchObject(expression);
+  const updated = retypeCalculatedColumns(imported, imported.entities[0], 'Parsed', edited);
+  expect(updated.fields.find((field) => field.name === 'Parsed')?.data_type).toBe(dataType);
+});
+
 test('a text box shows its text in the editor without waiting for data', () => {
   const { model, presentation } = getHeadVersion(createAuthoringDocument());
   const text = { data_roles: {}, format_settings: { show_title: true }, geometry: { height: 60, visibility: 'visible', width: 300, x: 0, y: 0 }, id: 'note', kind: 'text_box', name: 'note', title: 'First line\nSecond line' };
@@ -235,6 +272,41 @@ test('a text box shows its text in the editor without waiting for data', () => {
   }, status: 'ready' });
   expect(states).toEqual(['ready']);
   expect(plan.visuals[0]).toMatchObject({ kind: 'text_box', title: 'First line\nSecond line' });
+});
+
+test('a bound text box uses only the current remote measure in the editor', () => {
+  const { model, presentation } = getHeadVersion(createAuthoringDocument());
+  const note = createVisual('text_box', 0, { id: 'note', title: 'Sales', data_roles: { value: 'measure:Sales' } });
+  const snapshot = { ...presentation, visuals: [note] };
+  const data = { 'measure:Sales': [42] };
+  const payload = {
+    plan: { schema_version: RENDER_PLAN_SCHEMA_VERSION, visuals: [{ name: 'note', kind: 'text_box', data_roles: note.data_roles }] },
+    results: { schema_version: RUNTIME_RESULTS_SCHEMA_VERSION, visuals: { note: data } },
+  } as const;
+  const runtime = { baseline: [note], payload, status: 'ready' as const };
+  expect(remoteCanvasRender(snapshot, model, runtime).results[note.name]).toEqual(data);
+  const pending = remoteCanvasRender(snapshot, model, { ...runtime, modelChanged: true });
+  expect(pending.states).toEqual(['pending-change']);
+  expect(pending.results).toEqual({});
+});
+
+test('the editor shows the saved numeric slicer value even when its display name differs from its ID', () => {
+  const { model, presentation } = getHeadVersion(createAuthoringDocument());
+  const pick = createVisual('slicer', 0, { id: 'pick', name: 'Adjustment', data_roles: { value: 'field:Rate' } });
+  const expression = { kind: 'field_ref', name: 'Rate', entity: 'Options' };
+  const payload = {
+    plan: { schema_version: RENDER_PLAN_SCHEMA_VERSION, visuals: [
+      { name: 'pick', kind: 'slicer', data_roles: pick.data_roles, query: { from_datasource: 'Options', select: [{ alias: 'Rate', expression }] } },
+      { name: 'note', kind: 'text_box', query: { from_datasource: 'Options', filters: [{ expression, op: 'eq', values: [0] }] } },
+    ] },
+    results: { schema_version: RUNTIME_RESULTS_SCHEMA_VERSION, visuals: { pick: { 'field:Rate': [0, 10] } } },
+  } as const;
+  const visuals = [pick];
+  const elements = renderCanvasVisuals({ model, presentation: { ...presentation, visuals }, runtime: { status: 'ready', baseline: visuals, payload } });
+  render(<>{elements}</>);
+  const select = screen.getByRole<HTMLSelectElement>('combobox');
+  expect(select.disabled).toBe(true);
+  expect(select.selectedOptions[0].text).toBe('0');
 });
 
 test('a report without content is an empty state and not an error', async () => {

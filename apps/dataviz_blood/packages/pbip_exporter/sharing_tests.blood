@@ -1,0 +1,84 @@
+namespace dv.pbip_exporter
+
+priv fn modified_json(name: str, op: str, children: Vec<str>) -> str {
+    "{\"kind\":\"modify\",\"name\":\"$name\",\"op\":\"$op\",\"children\":[${std.text.join(children, ",")}]}"
+}
+
+priv fn table_field_json(table: str, name: str) -> str { "{\"kind\":\"field_ref\",\"name\":\"$name\",\"entity\":\"$table\"}" }
+
+priv fn last_json(rows: str) -> str {
+    let null = literal_json("null")
+    let sales = r#"{"kind":"measure_ref","name":"Sales"}"#
+    let year = table_field_json("Years", "Year")
+    let missing = joined_json("eq", sales, null)
+    let last = modified_json("max_values", "", [chosen_json(missing, null, modified_json("row_value", "", [year.clone()])), rows.clone()])
+    let found = modified_json("sum_values", "", [chosen_json(missing, null, literal_json("1")), rows.clone()])
+    let nothing = chosen_json(joined_json("eq", found, null), literal_json("false"), modified_json("unavailable", "", [null.clone()]))
+    let probe = chosen_json(joined_json("eq", last, null), nothing, joined_json("eq", year, last))
+    modified_json("replace_filter", "", [sales.clone(), probe])
+}
+
+priv fn last_dax(function: str) -> str {
+    let rows = "$function('Years'[Year])"
+    let nothing = "IF(ISBLANK(__outer0x0), FALSE, ERROR(\"This value has no exact result for blank or undefined arguments\"))"
+    let last = "MAXX($rows, (VAR __row0x0 = 'Years'[Year] RETURN CALCULATE(IF(ISBLANK([Sales]), BLANK(), __row0x0))))"
+    let found = "SUMX($rows, CALCULATE(IF(ISBLANK([Sales]), BLANK(), 1)))"
+    let filtered = "CALCULATE([Sales], FILTER(ALL('Years'[Year]), IF(ISBLANK(__year_1), $nothing, ('Years'[Year] == __year_1))))"
+    "(VAR __year_1 = $last RETURN (VAR __outer0x0 = $found RETURN $filtered))"
+}
+
+test "filters from other tables and last rows with a value are written" {
+    let sales = r#"{"kind":"measure_ref","name":"Sales"}"#
+    let year = table_field_json("Years", "Year")
+    let among = modified_json("among_values", "", [year.clone(), table_field_json("Shown", "Year")])
+    let error = "ERROR(\"This value has no exact result for blank or undefined arguments\")"
+    let cases: Vec<(str, str)> = [
+        (modified_json("replace_filter", "", [sales.clone(), among]), "CALCULATE([Sales], TREATAS(VALUES('Shown'[Year]), 'Years'[Year]))"),
+        (chosen_json(modified_json("is_filtered", "", [year.clone()]), modified_json("unavailable", "", [literal_json("null")]), sales), "IF(ISFILTERED('Years'[Year]), $error, [Sales])"),
+        (chosen_json(modified_json("is_cross_filtered", "", [year.clone()]), literal_json("1"), sales), "IF(ISCROSSFILTERED('Years'[Year]), 1, [Sales])"),
+        (last_json(modified_json("table_values", "all", [year.clone()])), last_dax("ALL")),
+        (last_json(year), last_dax("VALUES")),
+    ]
+    for (source, expected) in cases { assert expression_to_dax(build_expression(parsed(source)), "")?.dax == expected }
+}
+
+test "repeated parts are named once where they are always needed" {
+    let long = r#"{"kind":"agg","name":"sum","entity":"T","children":[{"kind":"field_ref","name":"A column with quite a long name, longer than most of them","entity":"T"}]}"#
+    let one = literal_json("1")
+    let sum = "SUM('T'[A column with quite a long name, longer than most of them])"
+    let first = joined_json("eq", r#"{"kind":"agg","name":"max","entity":"T","children":[{"kind":"field_ref","name":"n","entity":"T"}]}"#, one)
+    let guarded = chosen_json(joined_json("eq", long, literal_json("null")), literal_json("0"), long)
+    let name = "__sum_a_column_with_quite_1"
+    let cases: Vec<(str, str)> = [
+        (joined_json("div", joined_json("sub", guarded, one), long), "(VAR $name = $sum RETURN DIVIDE(($name - 1), $name))"),
+        (chosen_json(first, long, joined_json("mul", long, one)), "IF((MAX('T'[n]) = 1), $sum, ($sum * 1))"),
+        (joined_json("mul", long, modified_json("replace_filter", "", [long.clone(), joined_json("eq", table_field_json("T", "Year"), one)])), "($sum * CALCULATE($sum, ('T'[Year] = 1)))"),
+    ]
+    for (source, expected) in cases { assert expression_to_dax(build_expression(parsed(source)), "")?.dax == expected }
+}
+
+test "a blank and a distinct list keep their own meaning" {
+    let null = literal_json("null")
+    let zero = literal_json("0")
+    let empty = joined_json("eq", "{\"kind\":\"func\",\"name\":\"coalesce\",\"children\":[$null,$zero]}", zero)
+    assert !expression_to_dax(build_expression(parsed(empty)), "")?.dax.contains("ISBLANK(0)")
+    let all = modified_json("table_values", "", [table_field_json("Years", "Year")])
+    let distinct = all.replace("\"name\":\"table_values\"", "\"name\":\"table_values\",\"distinct\":true")
+    let one = literal_json("1")
+    let probe = joined_json("eq", modified_json("sum_values", "", [one.clone(), all]), null)
+    let counted = chosen_json(probe, zero, modified_json("sum_values", "", [one, distinct]))
+    let dax = expression_to_dax(build_expression(parsed(counted)), "")?.dax
+    assert dax.contains("VALUES(") && dax.contains("DISTINCT(")
+}
+
+test "long formulas take one line per step and short ones stay the same" {
+    let short = "(VAR __a = 1 RETURN IF(__a = 1, \"x, (y\", BLANK()))"
+    assert laid_out(short) == short
+    let long = "(VAR __sales_1 = CALCULATE([Sales], FILTER(ALL('Date (all)'), (('Date (all)'[Year] = 1) && ('Date (all)'[Month Number] = 12) || FALSE))) RETURN IF(ISBLANK(__sales_1), BLANK(), (__sales_1 - 1)))"
+    let lines: Vec<str> = [
+        "VAR __sales_1 =", "    CALCULATE(", "        [Sales],", "        FILTER(", "            ALL('Date (all)'),",
+        "            (('Date (all)'[Year] = 1) && ('Date (all)'[Month Number] = 12) || FALSE)", "        )", "    )", "RETURN",
+        "    IF(ISBLANK(__sales_1), BLANK(), (__sales_1 - 1))",
+    ]
+    assert laid_out(long) == std.text.join(lines, "\n")
+}

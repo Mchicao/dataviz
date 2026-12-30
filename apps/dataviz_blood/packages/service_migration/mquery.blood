@@ -204,6 +204,7 @@ priv struct MParser {
     tokens: Vec<MToken>
     at: u64
     depth: u64
+    deepest: u64 = 0
 }
 
 priv fn parse_m(source: str) -> Expr fails { Unsupported } {
@@ -232,9 +233,16 @@ priv fn need_mark(mut parser: MParser, wanted: str) fails { Unsupported } {
     if !take_mark(mut parser, wanted) { fail unsupported(M_SYNTAX) }
 }
 
+priv fn m_wrap(mut parser: MParser) fails { Unsupported } {
+    parser.deepest += 1
+    if parser.deepest > MAX_M_DEPTH { fail unsupported("its query is nested too deeply") }
+}
+
 priv fn m_expression(mut parser: MParser) -> Expr fails { Unsupported } {
+    let sibling = parser.deepest
+    parser.deepest = parser.depth
+    m_wrap(mut parser)?
     parser.depth += 1
-    if parser.depth > MAX_M_DEPTH { fail unsupported("its query is nested too deeply") }
     let found: Expr = if take_word(mut parser, "let") {
         m_bindings(mut parser)?
     } else if take_word(mut parser, "each") {
@@ -243,6 +251,7 @@ priv fn m_expression(mut parser: MParser) -> Expr fails { Unsupported } {
         m_binary(mut parser, 0)?
     }
     parser.depth -= 1
+    if sibling > parser.deepest { parser.deepest = sibling }
     found
 }
 
@@ -300,7 +309,11 @@ priv fn m_binary(mut parser: MParser, level: u64) -> Expr fails { Unsupported } 
     if level > 3 { return m_postfix(mut parser)? }
     let left = m_binary(mut parser, level + 1)?
     while m_operator(mut parser, level) is .Some(operator) {
+        let left_depth = parser.deepest
+        parser.deepest = parser.depth
         let right = m_binary(mut parser, level + 1)?
+        if left_depth > parser.deepest { parser.deepest = left_depth }
+        m_wrap(mut parser)?
         left = Expr.Binary { operator: operator.clone(), sides: [left, right] }
     }
     left
@@ -321,13 +334,16 @@ priv fn m_postfix(mut parser: MParser) -> Expr fails { Unsupported } {
     let found = m_primary(mut parser)?
     while true {
         if take_mark(mut parser, "(") {
+            m_wrap(mut parser)?
             let arguments = m_list(mut parser, ")")?
             found = Expr.Call { function: [found], arguments }
         } else if take_mark(mut parser, "{") {
+            m_wrap(mut parser)?
             let key = m_expression(mut parser)?
             need_mark(mut parser, "}")?
             found = Expr.Item { owner: [found], key: [key] }
         } else if take_mark(mut parser, "[") {
+            m_wrap(mut parser)?
             let name = m_field_name(mut parser)?
             need_mark(mut parser, "]")?
             found = Expr.Field { owner: [found], name }

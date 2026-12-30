@@ -1,7 +1,9 @@
 import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createAuthoringDocument, getHeadVersion, VisualAuthoringEditor } from '../src/authoring';
+import { createAuthoringDocument } from '../src/authoring/seed';
+import { getHeadVersion } from '../src/authoring/versioning';
+import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
 import { PublicationReviewPanel } from '../src/publication/PublicationReviewPanel';
 import { decodeReview } from '../src/publication/api';
 import type { ReviewFetch } from '../src/publication/api';

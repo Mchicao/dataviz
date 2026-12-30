@@ -1,11 +1,14 @@
 namespace dv.service_migration
 
 priv const MAX_CALCULATION_DEPTH: u64 = 256
+priv const MAX_CALCULATION_VISITS: u64 = 8388608
+priv const MAX_CALCULATION_OUTPUT: u64 = 131072
 priv const MIXED_TABLES: str = "a calculation adds up values that combine fields of two related tables"
 priv const NESTED_TOTAL: str = "a total inside another calculation adds up values of a related table"
 priv const REPEATED_TABLE: str = "a related table has repeated rows that cannot be told apart"
 priv const UNIDENTIFIED_TABLE: str = "the rows of a related table cannot be told apart"
 priv const UNMATCHED_TABLE: str = "a sheet shows only a related table that has rows without a match"
+priv const TOO_LARGE_TOTAL: str = "a calculation that adds up values of a related table is too large to rewrite"
 priv const REFUSED_SHEET: str = "sheets that add up values of a related table that cannot be counted once are not shown"
 
 @derive(Eq)
@@ -35,6 +38,10 @@ priv struct RelatedModel {
     tables: std.BTreeMap<str, Vec<RelatedTable>>
     metrics: std.BTreeMap<str, OwnedExpression>
     fields: std.BTreeMap<str, std.BTreeMap<str, std.json.Value>>
+    origins: std.BTreeMap<str, Origins>
+    related: std.BTreeMap<str, bool>
+    visits: u64
+    output: u64
 }
 
 priv struct RewritePlace {
@@ -113,7 +120,25 @@ priv fn related_model(semantic_model: std.json.Value, tables: std.BTreeMap<str, 
         }
         fields.insert(text_of(entity, "name"), found)
     }
-    RelatedModel { tables: tables.clone(), metrics, fields }
+    RelatedModel {
+        tables: tables.clone(),
+        metrics,
+        fields,
+        origins: std.BTreeMap.new<str, Origins>(),
+        related: std.BTreeMap.new<str, bool>(),
+        visits: MAX_CALCULATION_VISITS,
+        output: MAX_CALCULATION_OUTPUT,
+    }
+}
+
+priv fn visit(mut model: RelatedModel) -> bool {
+    model.visits = std.u64.saturating_sub(model.visits, 1)
+    model.visits > 0
+}
+
+priv fn produce(mut model: RelatedModel) -> bool {
+    model.output = std.u64.saturating_sub(model.output, 1)
+    model.output > 0
 }
 
 priv fn calculated(model: RelatedModel, owner: str, name: str) -> Option<std.json.Value> {
@@ -129,9 +154,41 @@ priv fn row_value(model: RelatedModel, name: str) -> Option<OwnedExpression> {
     .Some(OwnedExpression { owner: metric.owner.clone(), expression: children[0].clone() })
 }
 
-priv fn field_origin(model: RelatedModel, owner: str, name: str, depth: u64, whole: bool, mut found: Origins) {
+priv fn merge_origins(origins: Origins, mut found: Origins) {
+    found.has_main = found.has_main || origins.has_main
+    found.has_total = found.has_total || origins.has_total
+    found.is_unknown = found.is_unknown || origins.is_unknown
+    for origin in origins.related {
+        if !found.related.contains(origin) { found.related.push(origin.clone()) }
+    }
+}
+
+priv fn measured(mut model: RelatedModel, key: str, owned: OwnedExpression, depth: u64, whole: bool, mut found: Origins) {
+    let flag = if whole { "whole" } else { "row" }
+    let cache_key = "${key}\x00${depth}\x00$flag"
+    let cached = model.origins.get_cloned(cache_key)
+    if cached is .Some(origins) {
+        merge_origins(origins, mut found)
+        return
+    }
+    let origins = no_origins()
+    gather_origins(mut model, owned.expression, owned.owner, depth + 1, whole, mut origins)
+    merge_origins(origins.clone(), mut found)
+    model.origins.insert(cache_key, origins)
+}
+
+priv fn adds(mut model: RelatedModel, key: str, owned: OwnedExpression, depth: u64) -> bool {
+    let cache_key = "${key}\x00${depth}"
+    let cached = model.related.get_cloned(cache_key)
+    if cached is .Some(found) { return found }
+    let found = adds_related(mut model, owned.expression, owned.owner, depth + 1)
+    model.related.insert(cache_key, found)
+    found
+}
+
+priv fn field_origin(mut model: RelatedModel, owner: str, name: str, depth: u64, whole: bool, mut found: Origins) {
     if calculated(model, owner, name) is .Some(expression) {
-        gather_origins(model, expression, owner, depth + 1, whole, mut found)
+        measured(mut model, "f\x00${owner}\x00${name}", OwnedExpression { owner: owner.clone(), expression: expression }, depth, whole, mut found)
         return
     }
     if model.tables.get_view(owner) is .Some(tables) {
@@ -151,21 +208,21 @@ priv fn reads_fields(expression: std.json.Value) -> bool {
     false
 }
 
-priv fn gather_origins(model: RelatedModel, expression: std.json.Value, owner: str, depth: u64, whole: bool, mut found: Origins) {
-    if depth > MAX_CALCULATION_DEPTH {
+priv fn gather_origins(mut model: RelatedModel, expression: std.json.Value, owner: str, depth: u64, whole: bool, mut found: Origins) {
+    if depth > MAX_CALCULATION_DEPTH || !visit(mut model) {
         found.is_unknown = true
         return
     }
     let kind = text_of(expression, "kind")
     let name = text_of(expression, "name")
     let entity = entity_or(expression, owner)
-    if kind == "field_ref" { return field_origin(model, entity, name, depth, whole, mut found) }
-    if kind == "lookup_map" { return field_origin(model, owner, name, depth, whole, mut found) }
-    if kind == "set_membership" { return field_origin(model, owner, text_of(expression, "entity"), depth, whole, mut found) }
+    if kind == "field_ref" { return field_origin(mut model, entity, name, depth, whole, mut found) }
+    if kind == "lookup_map" { return field_origin(mut model, owner, name, depth, whole, mut found) }
+    if kind == "set_membership" { return field_origin(mut model, owner, text_of(expression, "entity"), depth, whole, mut found) }
     if kind == "measure_ref" {
         let source: Option<OwnedExpression> = if whole { model.metrics.get_cloned(name) } else { row_value(model, name) }
         if source is .Some(metric) {
-            gather_origins(model, metric.expression, metric.owner, depth + 1, whole, mut found)
+            measured(mut model, "m\x00${name}", metric, depth, whole, mut found)
         } else if !whole {
             found.has_total = true
         }
@@ -175,62 +232,63 @@ priv fn gather_origins(model: RelatedModel, expression: std.json.Value, owner: s
         found.has_total = true
         return
     }
-    for child in items_of(expression, "children") { gather_origins(model, child, entity, depth + 1, whole, mut found) }
+    for child in items_of(expression, "children") { gather_origins(mut model, child, entity, depth + 1, whole, mut found) }
     if kind == "agg" && !reads_fields(expression) { found.has_main = true }
 }
 
-priv fn row_origins(model: RelatedModel, expression: std.json.Value, owner: str) -> Origins {
+priv fn row_origins(mut model: RelatedModel, expression: std.json.Value, owner: str) -> Origins {
     let found = no_origins()
-    gather_origins(model, expression, owner, 0, false, mut found)
+    gather_origins(mut model, expression, owner, 0, false, mut found)
     found
 }
 
 priv fn repeats_values(aggregate: str) -> bool { !among(["min", "max", "count_distinct"], aggregate) }
 
-priv fn adds_related(model: RelatedModel, expression: std.json.Value, owner: str, depth: u64) -> bool {
-    if depth > MAX_CALCULATION_DEPTH { return true }
+priv fn adds_related(mut model: RelatedModel, expression: std.json.Value, owner: str, depth: u64) -> bool {
+    if depth > MAX_CALCULATION_DEPTH || !visit(mut model) { return true }
     let kind = text_of(expression, "kind")
     let name = text_of(expression, "name")
     let entity = entity_or(expression, owner)
     if kind == "measure_ref" {
         let .Some(metric) = model.metrics.get_cloned(name) else { return false }
-        return adds_related(model, metric.expression, metric.owner, depth + 1)
+        return adds(mut model, "m\x00${name}", metric, depth)
     }
     if kind == "field_ref" {
         let .Some(body) = calculated(model, entity, name) else { return false }
-        return adds_related(model, body, entity, depth + 1)
+        return adds(mut model, "f\x00${entity}\x00${name}", OwnedExpression { owner: entity.clone(), expression: body }, depth)
     }
     let children = items_of(expression, "children")
-    if kind == "agg" && repeats_values(name) && !children.is_empty() && has_related(row_origins(model, children[0], entity)) { return true }
-    for child in children { if adds_related(model, child, entity, depth + 1) { return true } }
+    if kind == "agg" && repeats_values(name) && !children.is_empty() && has_related(row_origins(mut model, children[0], entity)) { return true }
+    for child in children { if adds_related(mut model, child, entity, depth + 1) { return true } }
     false
 }
 
-priv fn row_argument(model: RelatedModel, expression: std.json.Value, depth: u64) -> std.json.Value fails { UncountedRows } {
+priv fn row_argument(mut model: RelatedModel, expression: std.json.Value, depth: u64) -> std.json.Value fails { UncountedRows } {
     if depth > MAX_CALCULATION_DEPTH { fail UncountedRows { reason: NESTED_TOTAL } }
+    if !visit(mut model) || !produce(mut model) { fail UncountedRows { reason: TOO_LARGE_TOTAL } }
     if text_of(expression, "kind") == "measure_ref" && row_value(model, text_of(expression, "name")) is .Some(metric) {
-        return row_argument(model, metric.expression, depth + 1)?
+        return row_argument(mut model, metric.expression, depth + 1)?
     }
     let children: Vec<std.json.Value> = []
-    for child in items_of(expression, "children") { children.push(row_argument(model, child, depth + 1)?) }
+    for child in items_of(expression, "children") { children.push(row_argument(mut model, child, depth + 1)?) }
     with_children(expression, move children)
 }
 
-priv fn rewrite_expression(model: RelatedModel, expression: std.json.Value, owner: str, in_row: bool) -> std.json.Value fails { UncountedRows } {
-    if !adds_related(model, expression, owner, 0) { return expression.clone() }
-    rewritten(model, expression, RewritePlace { owner: owner.clone(), in_row, in_total: false, depth: 0 })?
+priv fn rewrite_expression(mut model: RelatedModel, expression: std.json.Value, owner: str, in_row: bool) -> std.json.Value fails { UncountedRows } {
+    if !adds_related(mut model, expression, owner, 0) { return expression.clone() }
+    rewritten(mut model, expression, RewritePlace { owner: owner.clone(), in_row, in_total: false, depth: 0 })?
 }
 
-priv fn rewritten_reference(model: RelatedModel, expression: std.json.Value, place: RewritePlace) -> std.json.Value fails { UncountedRows } {
+priv fn rewritten_reference(mut model: RelatedModel, expression: std.json.Value, place: RewritePlace) -> std.json.Value fails { UncountedRows } {
     if place.in_row && row_value(model, text_of(expression, "name")) is .Some(metric) {
-        if !has_related(row_origins(model, metric.expression, metric.owner)) { return expression.clone() }
-        return row_argument(model, metric.expression, place.depth)?
+        if !has_related(row_origins(mut model, metric.expression, metric.owner)) { return expression.clone() }
+        return row_argument(mut model, metric.expression, place.depth)?
     }
-    if place.in_total && adds_related(model, expression, place.owner, 0) { fail UncountedRows { reason: NESTED_TOTAL } }
+    if place.in_total && adds_related(mut model, expression, place.owner, 0) { fail UncountedRows { reason: NESTED_TOTAL } }
     expression.clone()
 }
 
-priv fn counted_total(model: RelatedModel, expression: std.json.Value, place: RewritePlace, found: Origins) -> std.json.Value fails { UncountedRows } {
+priv fn counted_total(mut model: RelatedModel, expression: std.json.Value, place: RewritePlace, found: Origins) -> std.json.Value fails { UncountedRows } {
     let children = items_of(expression, "children")
     let is_single = !found.has_main && !found.has_total && !found.is_unknown && found.related.len() == 1 && children.len() == 1
     if !is_single { fail UncountedRows { reason: MIXED_TABLES } }
@@ -241,28 +299,29 @@ priv fn counted_total(model: RelatedModel, expression: std.json.Value, place: Re
     let table = tables[origin.table]
     if table.is_repeated { fail UncountedRows { reason: REPEATED_TABLE } }
     let .Some(key) = table.key.clone() else { fail UncountedRows { reason: UNIDENTIFIED_TABLE } }
-    once_per_row(expression, row_argument(model, children[0], 0)?, key)
+    once_per_row(expression, row_argument(mut model, children[0], 0)?, key)
 }
 
-priv fn rewritten(model: RelatedModel, expression: std.json.Value, place: RewritePlace) -> std.json.Value fails { UncountedRows } {
+priv fn rewritten(mut model: RelatedModel, expression: std.json.Value, place: RewritePlace) -> std.json.Value fails { UncountedRows } {
     if place.depth >= MAX_CALCULATION_DEPTH { fail UncountedRows { reason: NESTED_TOTAL } }
+    if !visit(mut model) { fail UncountedRows { reason: TOO_LARGE_TOTAL } }
     let kind = text_of(expression, "kind")
     let name = text_of(expression, "name")
     let children = items_of(expression, "children")
     let inner = RewritePlace { owner: place.owner.clone(), in_row: place.in_row, in_total: place.in_total, depth: place.depth + 1 }
-    if kind == "measure_ref" { return rewritten_reference(model, expression, inner)? }
+    if kind == "measure_ref" { return rewritten_reference(mut model, expression, inner)? }
     if kind == "agg" {
         inner.in_row = true
         if repeats_values(name) && !children.is_empty() {
-            let found = row_origins(model, children[0], entity_or(expression, place.owner))
-            if has_related(found) { return counted_total(model, expression, place, found)? }
+            let found = row_origins(mut model, children[0], entity_or(expression, place.owner))
+            if has_related(found) { return counted_total(mut model, expression, place, found)? }
         }
     }
     let is_blend = kind == "modify" && name == "blend"
     if kind == "lod" || is_blend { inner.in_total = true }
     if is_blend { inner.owner = entity_or(expression, place.owner) }
     let out: Vec<std.json.Value> = []
-    for child in children { out.push(rewritten(model, child, inner)?) }
+    for child in children { out.push(rewritten(mut model, child, inner)?) }
     with_children(expression, move out)
 }
 
@@ -325,7 +384,7 @@ priv struct RewrittenModel {
     refused: RefusedNames
 }
 
-priv fn rewritten_metrics(semantic_model: std.json.Value, model: RelatedModel, mut refused: RefusedNames) -> std.json.Value {
+priv fn rewritten_metrics(semantic_model: std.json.Value, mut model: RelatedModel, mut refused: RefusedNames) -> std.json.Value {
     if !has_member(semantic_model, "metrics") { return semantic_model.clone() }
     let out: Vec<std.json.Value> = []
     for metric in items_of(semantic_model, "metrics") {
@@ -333,7 +392,7 @@ priv fn rewritten_metrics(semantic_model: std.json.Value, model: RelatedModel, m
             out.push(metric.clone())
             continue
         }
-        let expression = rewrite_expression(model, member(metric, "expression"), text_of(metric, "entity"), false) catch {
+        let expression = rewrite_expression(mut model, member(metric, "expression"), text_of(metric, "entity"), false) catch {
             UncountedRows { reason } => {
                 refused.metrics.insert(text_of(metric, "name"), reason)
                 member(metric, "expression")
@@ -344,7 +403,7 @@ priv fn rewritten_metrics(semantic_model: std.json.Value, model: RelatedModel, m
     with_member(semantic_model, "metrics", json_list(move out))
 }
 
-priv fn rewritten_fields(semantic_model: std.json.Value, model: RelatedModel, mut refused: RefusedNames) -> std.json.Value {
+priv fn rewritten_fields(semantic_model: std.json.Value, mut model: RelatedModel, mut refused: RefusedNames) -> std.json.Value {
     if !has_member(semantic_model, "entities") { return semantic_model.clone() }
     let entities: Vec<std.json.Value> = []
     for entity in items_of(semantic_model, "entities") {
@@ -356,7 +415,7 @@ priv fn rewritten_fields(semantic_model: std.json.Value, model: RelatedModel, mu
                 out.push(field.clone())
                 continue
             }
-            let expression = rewrite_expression(model, source, owner, true) catch {
+            let expression = rewrite_expression(mut model, source, owner, true) catch {
                 UncountedRows { reason } => {
                     refuse_field(mut refused, owner, text_of(field, "name"), reason)
                     source.clone()
@@ -382,9 +441,9 @@ priv fn without_refused(semantic_model: std.json.Value, refused: RefusedNames) -
     with_member(with_member(semantic_model, "metrics", json_list(move metrics)), "entities", json_list(move entities))
 }
 
-priv fn rewrite_calculations(semantic_model: std.json.Value, model: RelatedModel) -> RewrittenModel {
+priv fn rewrite_calculations(semantic_model: std.json.Value, mut model: RelatedModel) -> RewrittenModel {
     let refused = no_refusals()
-    let changed = rewritten_fields(rewritten_metrics(semantic_model, model, mut refused), model, mut refused)
+    let changed = rewritten_fields(rewritten_metrics(semantic_model, mut model, mut refused), mut model, mut refused)
     spread_refusals(mut refused, related_model(changed, model.tables))
     RewrittenModel { semantic_model: without_refused(changed, refused), refused }
 }
@@ -437,7 +496,7 @@ priv struct RewrittenQuery {
     unmatched: Vec<str>
 }
 
-priv fn rewritten_query(query: std.json.Value, model: RelatedModel, refused: RefusedNames) -> RewrittenQuery fails { UncountedRows } {
+priv fn rewritten_query(query: std.json.Value, mut model: RelatedModel, refused: RefusedNames) -> RewrittenQuery fails { UncountedRows } {
     let owner = text_of(query, "from_datasource")
     let found = no_origins()
     let out = query.clone()
@@ -451,8 +510,8 @@ priv fn rewritten_query(query: std.json.Value, model: RelatedModel, refused: Ref
                 continue
             }
             let source = if is_plain { entry.clone() } else { member(entry, "expression") }
-            gather_origins(model, source, owner, 0, true, mut found)
-            let expression = rewrite_expression(model, source, owner, false)?
+            gather_origins(mut model, source, owner, 0, true, mut found)
+            let expression = rewrite_expression(mut model, source, owner, false)?
             if refused_reason(refused, expression, owner) is .Some(reason) { fail UncountedRows { reason } }
             entries.push(if is_plain { expression } else { with_member(entry, "expression", expression) })
         }
@@ -508,7 +567,7 @@ priv fn hide_visuals(presentation: std.json.Value, hidden: std.BTreeSet<str>) ->
 priv fn count_related_once(semantic_model: std.json.Value, render_plan: std.json.Value, presentation: std.json.Value, tables: std.BTreeMap<str, Vec<RelatedTable>>, datasets: std.BTreeMap<str, MaterializedDataset>, titles: FieldTitles) -> CountedOnce {
     if tables.is_empty() { return CountedOnce { semantic_model: semantic_model.clone(), render_plan: render_plan.clone(), presentation: presentation.clone(), warnings: [] } }
     let model = related_model(semantic_model, tables)
-    let changed = rewrite_calculations(semantic_model, model)
+    let changed = rewrite_calculations(semantic_model, mut model)
     let names = std.BTreeMap.new<str, std.BTreeSet<str>>()
     for (name, reason) in changed.refused.metrics.entries_cloned() { note_name(mut names, reason, field_title(titles, name)) }
     for (_, fields) in changed.refused.fields.entries_cloned() {
@@ -523,7 +582,7 @@ priv fn count_related_once(semantic_model: std.json.Value, render_plan: std.json
             visuals.push(visual.clone())
             continue
         }
-        match try rewritten_query(query, model, changed.refused) {
+        match try rewritten_query(query, mut model, changed.refused) {
             .Ok(found) => {
                 for name in found.unmatched { let _ = unmatched.insert(name.clone()) }
                 visuals.push(with_member(visual, "query", found.query.clone()))

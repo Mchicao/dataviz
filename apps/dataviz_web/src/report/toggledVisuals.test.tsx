@@ -76,6 +76,90 @@ const focused = () => document.activeElement?.textContent;
 afterEach(() => vi.unstubAllGlobals());
 
 describe('buttons that show and hide visuals', () => {
+  it('uses DOM order for Tab, keeps equal layers and phone rows stable, and places revealed visuals', async () => {
+    const payload = report();
+    const ranks: Record<string, number> = { 'By product': 1, 'By team': 2, chart: -1, Open: -1, product: 3, team: 4 };
+    const visuals = payload.plan.visuals.map((spec) => ({ ...spec, tab_order: ranks[spec.name] }));
+    const { container } = render(<App initialPayload={{ ...payload, plan: { ...payload.plan, visuals } }} />);
+    const articles = () => [...container.querySelectorAll<HTMLElement>('article[data-visual]')];
+    const names = () => articles().map((article) => article.dataset.visual);
+    expect(names().slice(0, 3)).toEqual(['By product', 'By team', 'team']);
+    const [first, second, team] = articles();
+    expect(Number(team.style.order)).toBeLessThan(Number(first.style.order));
+    expect(Number(team.style.zIndex)).toBeLessThan(Number(first.style.zIndex));
+    expect(Number(first.style.zIndex)).toBeLessThan(Number(second.style.zIndex));
+    expect(first.tabIndex).toBe(-1);
+    expect(screen.getByRole('button', { name: 'By product' }).tabIndex).toBe(0);
+    expect(team.tabIndex).toBe(0);
+    const open = screen.getByRole('button', { name: 'Open' });
+    expect(open.tabIndex).toBe(-1);
+    expect(open.closest('[inert], [aria-hidden="true"]')).toBeNull();
+    const mark = screen.getAllByRole('button', { name: 'Seleccionar West' })[0];
+    expect(mark.tabIndex).toBe(-1);
+    mark.tabIndex = 0;
+    await waitFor(() => expect(mark.tabIndex).toBe(-1));
+    press('By product');
+    expect(names().slice(0, 3)).toEqual(['By product', 'By team', 'product']);
+    expect(names()).not.toContain('team');
+    expect([...container.querySelectorAll<HTMLElement>('[tabindex]')].every((node) => node.tabIndex <= 0)).toBe(true);
+  });
+
+  it('keeps overlapping layers and phone rows independent of the compiler plan’s reading order', () => {
+    const payload = report();
+    const visuals = [
+      { ...card('upper', 'main', 0), geometry: { ...box(0), z_index: 1 }, tab_order: 2 },
+      { ...card('lower', 'main', 0), geometry: { ...box(0), y: 50, z_index: 9 }, tab_order: 1 },
+    ];
+    const plan = { ...payload.plan, metadata: { source: { origin: 'power_bi' } }, visuals };
+    const view = render(<App initialPayload={{ ...payload, plan }} />);
+    const [lower, upper] = view.container.querySelectorAll<HTMLElement>('article[data-visual]');
+    expect(lower.dataset.visual).toBe('lower');
+    expect(Number(lower.style.zIndex)).toBeGreaterThan(Number(upper.style.zIndex));
+    expect(Number(lower.style.order)).toBeGreaterThan(Number(upper.style.order));
+  });
+
+  it('leaves room for a visible text box across the top of a slicer', () => {
+    const payload = report();
+    const visuals: VisualSpec[] = [
+      ...[0, 260, 520].map((x) => ({ kind: 'slicer' as const, name: `pick${x}`, page: 'main', geometry: { ...box(x), z_index: 2 } })),
+      ...[0, 260, 520].map((x) => ({ kind: 'text_box' as const, title: 'Adjust by 5%', name: `note${x}`, page: 'main',
+        geometry: { ...box(x, x === 260), height: 48, z_index: x === 520 ? 1 : 3 } })),
+    ];
+    const { container } = render(<App initialPayload={{ ...payload, plan: { ...payload.plan, visuals } }} />);
+    expect([...container.querySelectorAll<HTMLElement>('[data-captioned]')].map((el) => el.dataset.visual)).toEqual(['pick0']);
+  });
+
+  it('silences excluded decoration and keeps meaningful excluded content readable', () => {
+    const payload = report();
+    const visuals = [
+      { geometry: box(0), kind: 'shape', name: 'border', tab_order: -1, title: 'shape' },
+      { geometry: box(50), kind: 'image', name: 'texture', tab_order: -1, title: 'image' },
+      { geometry: box(100), image: { alt: 'Sales by quarter' }, kind: 'image', name: 'summary', tab_order: -1, title: 'image' },
+      { geometry: box(150), kind: 'text_box', name: 'note', tab_order: -1, title: 'Net of returns' },
+    ];
+    render(<App initialPayload={{ ...payload, plan: { ...payload.plan, visuals } }} />);
+    expect(screen.getAllByRole('article').map((node) => node.getAttribute('aria-label'))).toEqual(['Sales by quarter', 'Net of returns']);
+    expect(screen.getAllByRole('article', { hidden: true }).map((node) => node.tabIndex)).toEqual([-1, -1, -1, -1]);
+  });
+
+  it('uses position for missing and repeated tab order only on Power BI pages', () => {
+    const payload = report();
+    const visuals = [
+      { ...card('bottom', 'main', 0), geometry: { ...box(0), y: 100 } },
+      card('right', 'main', 200), card('left', 'main', 0), card('same', 'main', 0),
+    ];
+    for (const origin of ['power_bi', 'tableau', 'studio']) {
+      for (const order of [undefined, 2]) {
+        const plan = { ...payload.plan, metadata: { origin }, visuals: visuals.map((spec) => ({ ...spec, tab_order: order })) };
+        const view = render(<App initialPayload={{ ...payload, plan }} />);
+        const articles = [...view.container.querySelectorAll<HTMLElement>('article[data-visual]')];
+        expect(articles.map((node) => node.dataset.visual)).toEqual(origin === 'power_bi' ? ['left', 'same', 'right', 'bottom'] : ['bottom', 'right', 'left', 'same']);
+        if (origin !== 'power_bi') {expect(articles.every((node) => !node.hasAttribute('tabindex'))).toBe(true);}
+        view.unmount();
+      }
+    }
+  });
+
   it('switches between two visuals without moving the others', () => {
     render(<App initialPayload={report()} />);
     const place = () => document.querySelector('[data-visual="By team"]')?.getAttribute('style');

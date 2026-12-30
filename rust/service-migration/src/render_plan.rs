@@ -66,20 +66,6 @@ const NATIVE_INTENTS: [&str; 44] = [
     "container",
     "image",
 ];
-const VISUAL_PROPERTIES: [&str; 12] = [
-    "shape",
-    "map_style",
-    "image",
-    "query_limit",
-    "data_reduction",
-    "custom_visual_spec",
-    "sort_by_columns",
-    "pbir_visual_type",
-    "analysis_target",
-    "shown_by_action",
-    "keep_blank_rows",
-    "display_style",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderPlanFailure {
@@ -249,6 +235,10 @@ pub fn related_lookups(model: &Value) -> Option<Value> {
     )
 }
 
+pub fn bridged_lookups(model: &Value) -> Option<Value> {
+    dataviz_render_plan::bridged_lookups(active_relationships(model))
+}
+
 pub fn filter_reach(model: &Value) -> BTreeMap<&str, BTreeSet<&str>> {
     dataviz_render_plan::filter_reach(
         items(model, "entities")
@@ -328,13 +318,16 @@ fn semantic_request(model: &Value, presentation: &Value) -> Option<Value> {
     if let Some(related) = related_lookups(model) {
         request["related_lookups"] = related;
     }
+    if let Some(bridged) = bridged_lookups(model) {
+        request["bridged_lookups"] = bridged;
+    }
     Some(request)
 }
 
 fn visual_request(visual: &Value) -> Value {
     let source = &visual["properties"];
     let mut properties = Map::new();
-    for key in VISUAL_PROPERTIES {
+    for key in dataviz_render_plan::VISUAL_PROPERTIES {
         if let Some(value) = source.get(key) {
             properties.insert(key.into(), value.clone());
         }
@@ -342,7 +335,7 @@ fn visual_request(visual: &Value) -> Value {
     if source.get("query_unavailable_reason").is_some() {
         properties.insert("query_unavailable_reason".into(), true.into());
     }
-    json!({
+    let mut request = json!({
         "visual_id": visual["visual_id"],
         "intent": visual["intent"],
         "title": visual["title"],
@@ -355,9 +348,16 @@ fn visual_request(visual: &Value) -> Value {
         "bindings": projected(
             visual,
             "bindings",
-            &["binding_id", "field_name", "role", "aggregation", "sort_order", "format_string"],
+            &["binding_id", "field_name", "role", "aggregation", "sort_order", "format_string", "display_name"],
         ),
-    })
+    });
+    if let Some(order) = visual["accessibility"]["tab_index"]
+        .as_i64()
+        .filter(|n| *n != 0)
+    {
+        request["tab_order"] = order.into();
+    }
+    request
 }
 
 fn presentation_request(presentation: &Value) -> Value {
@@ -574,6 +574,17 @@ mod tests {
     }
 
     #[test]
+    fn tab_order_is_projected_only_for_ranked_or_excluded_visuals() {
+        for order in [1, -1, 0] {
+            let request = visual_request(&json!({"accessibility":{"tab_index":order}}));
+            assert_eq!(
+                request.get("tab_order"),
+                (order != 0).then(|| json!(order)).as_ref()
+            );
+        }
+    }
+
+    #[test]
     fn saved_slicer_selections_are_declared_in_their_rules() {
         let mut body = json!({"interactions": [
             {"source": "s", "target": "a", "kind": "filter", "values": []},
@@ -645,6 +656,15 @@ mod tests {
         let request = |model: &Value| semantic_request(model, &json!({})).unwrap();
         assert_eq!(request(&model)["related_lookups"], json!({"F": ["X"]}));
         assert!(request(&diamond).get("related_lookups").is_none());
+        assert!(request(&model).get("bridged_lookups").is_none());
+        let link = |from: &str, cross_filter: &str| {
+            let mut link = relationship(from, "B", "many_to_one", cross_filter);
+            link["from_fields"] = json!(["k"]);
+            link["to_fields"] = json!(["k"]);
+            link
+        };
+        let shared = json!({"relationships": [link("F", "single"), link("E", "both")]});
+        assert_eq!(request(&shared)["bridged_lookups"], json!({"F": ["E"]}));
     }
 
     #[test]

@@ -576,6 +576,7 @@ No inventes cifras: sólo tienes estructura del dashboard, sin filas ni resultad
         generation_id = %proposal_id,
         model = %request.model,
         thinking = %request.thinking,
+        usage = %usage,
         "assistant_token_usage"
     );
 

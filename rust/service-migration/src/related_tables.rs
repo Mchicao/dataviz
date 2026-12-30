@@ -4,7 +4,9 @@ use dataviz_pycompat::casefold;
 use roxmltree::{Document, Node};
 
 use crate::dataset::{Datasets, MaterializedDataset};
-use crate::file_sources::{datasource_nodes, object_graph, operands, relations};
+use crate::file_sources::{
+    datasource_nodes, many_end, object_graph, operands, relations, unique_ends,
+};
 use crate::source_ast::{SourceAst, SourceNode};
 use crate::tableau_xml::{attr, bare, brackets, child_text, children, datasource_name};
 
@@ -74,6 +76,7 @@ fn objects(graph: Node<'_, '_>) -> Vec<Object> {
 struct Edge<'a> {
     ends: [&'a str; 2],
     keys: Option<[&'a str; 2]>,
+    unique: [bool; 2],
 }
 
 fn edges<'a>(graph: Node<'a, '_>) -> Vec<Edge<'a>> {
@@ -84,6 +87,7 @@ fn edges<'a>(graph: Node<'a, '_>) -> Vec<Edge<'a>> {
             Some(Edge {
                 ends: [end("first-end-point")?, end("second-end-point")?],
                 keys: children(edge, "expression").next().and_then(operands),
+                unique: unique_ends(edge),
             })
         })
         .collect()
@@ -166,9 +170,13 @@ fn of_datasource(
     let edges = edges(graph);
     let ends = edges.first()?.ends;
     let objects = objects(graph);
-    let main = source
-        .and_then(|source| base_object(source, &objects))
+    let many = match edges.as_slice() {
+        [edge] => many_end(edge.unique).map(|end| edge.ends[end]),
+        _ => None,
+    };
+    let main = many
         .into_iter()
+        .chain(source.and_then(|source| base_object(source, &objects)))
         .chain(ends)
         .find(|table| edges.iter().all(|edge| edge.ends.contains(table)))?;
     let owners = owners(datasource, &objects);

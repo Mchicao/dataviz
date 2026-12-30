@@ -14,6 +14,7 @@ priv struct Step {
     parent_unique: bool
     child_unique: bool
     semi: bool
+    expands: bool
     required: bool
     date_part: bool
     single: bool
@@ -38,6 +39,7 @@ priv struct Plan {
     views: Vec<u64>
     parts: Vec<Part>
     counted: Vec<u64>
+    along: Option<Along> = .None
 }
 
 priv const MAX_NODES: u64 = 65536
@@ -66,9 +68,17 @@ priv fn index_of(items: [str], wanted: str) -> Option<u64> {
     .None
 }
 
+priv fn is_looked_up(steps: [Step], owner: u64) -> bool {
+    if owner == 0 { return true }
+    for s in steps {
+        if s.child == owner && s.single && s.child_unique && is_looked_up(steps, s.parent) { return true }
+    }
+    false
+}
+
 priv fn is_calendar(plan: Plan, model: SemanticModel, alias: str) -> bool {
     for s in plan.steps {
-        if s.parent != 0 || !s.single || !s.child_unique || s.child_keys.len() != 1 { continue }
+        if !is_looked_up(plan.steps, s.parent) || !s.single || !s.child_unique || s.child_keys.len() != 1 { continue }
         let owner = plan.owners[s.child]
         if find_field(model, owner, s.child_keys[0]) is .Some(f)
             && plan.aliases.get_view(Slot { entity: owner.clone(), name: physical_name(f) }) is .Some(known) && known == alias {
@@ -94,20 +104,34 @@ priv fn find_metric(model: SemanticModel, name: str) -> Option<view Metric> {
     .None
 }
 
-priv fn mentioned(e: Expression, model: SemanticModel, mut entities: std.BTreeSet<str>, mut measures: std.BTreeSet<str>) {
-    if !e.entity.is_empty() && find_entity(model, e.entity).is_some() { let _ = entities.insert(e.entity.clone()) }
-    if e.kind == "measure_ref" && measures.insert(e.name.clone()) && find_metric(model, e.name) is .Some(metric) {
-        mentioned(metric.expression, model, mut entities, mut measures)
+priv fn mentioned(e: Expression, owner: str, model: SemanticModel, mut entities: std.BTreeSet<str>, mut expanded: std.BTreeSet<str>) {
+    let is_set = e.kind == "set_membership"
+    let entity = if is_set || e.entity.is_empty() { owner.clone() } else { e.entity.clone() }
+    let name = if is_set { e.entity.clone() } else { e.name.clone() }
+    let reads_field = is_set || e.kind == "field_ref" || e.kind == "lookup_map"
+    if (reads_field || !e.entity.is_empty()) && find_entity(model, entity).is_some() { let _ = entities.insert(entity.clone()) }
+    if reads_field && expanded.insert("field:${entity.len()}:$entity:$name") && find_field(model, entity, name) is .Some(found) && found.expression is .Some(inner) {
+        mentioned(inner, entity, model, mut entities, mut expanded)
     }
-    for child in e.children { mentioned(child, model, mut entities, mut measures) }
+    if e.kind == "measure_ref" && find_metric(model, e.name) is .Some(metric) {
+        let home = if metric.entity.is_empty() { owner.clone() } else { metric.entity.clone() }
+        if expanded.insert("measure:${home.len()}:$home:${e.name}") { mentioned(metric.expression, home, model, mut entities, mut expanded) }
+    }
+    for i in 0..e.children.len() {
+        if i == 0 && is_blend(e) {
+            mentioned(e.children[i], entity, model, mut entities, mut expanded)
+        } else {
+            mentioned(e.children[i], owner, model, mut entities, mut expanded)
+        }
+    }
 }
 
 pub fn queried_entities(model: SemanticModel, q: QuerySpec) -> Vec<str> {
     let entities = std.BTreeSet.new<str>()
-    let measures = std.BTreeSet.new<str>()
+    let expanded = std.BTreeSet.new<str>()
     let _ = entities.insert(q.from_datasource.clone())
     for fact in q.facts { let _ = entities.insert(fact.clone()) }
-    for e in roots(q) { mentioned(e, model, mut entities, mut measures) }
+    for e in roots(q) { mentioned(e, q.from_datasource, model, mut entities, mut expanded) }
     let out = std.BTreeSet.new<str>()
     for entity in entities.to_vec_cloned() {
         for name in reachable(model, entity) { let _ = out.insert(name.clone()) }

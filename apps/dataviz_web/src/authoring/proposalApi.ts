@@ -48,10 +48,11 @@ function proposal(value: unknown) {
   const status = member(row.status, ['pending', 'approved', 'rejected']);
   const origin = member(row.origin, ['external_agent', 'native_agent']);
   const decided_at = row.decided_at === null ? null : timestamp(row.decided_at);
+  const draft_version_id = row.draft_version_id === null ? null : identifier(row.draft_version_id);
   const change_count = row.change_count === 0 ? 0 : positive(row.change_count);
   if (typeof row.message !== 'string' || typeof row.current !== 'boolean' || typeof row.destructive !== 'boolean'
     || typeof row.high_cost !== 'boolean' || (status === 'pending') !== (decided_at === null)
-    || row.draft_version_id !== (status === 'approved' ? `agent-${proposal_id}` : null)
+    || (status === 'approved') !== (draft_version_id !== null)
     || !Array.isArray(row.changes) || row.changes.length !== Math.min(change_count, 50)) { throw new ProposalError('invalid'); }
   const changes = row.changes.map(change);
   const removes = changes.some((op) => op.kind === 'remove');
@@ -60,7 +61,7 @@ function proposal(value: unknown) {
     proposal_id, proposal_sha256: sha(row.proposal_sha256), status, origin, author: text(row.author), message: row.message,
     base_version: positive(row.base_version), base_checksum: sha(row.base_checksum), current: row.current,
     destructive: row.destructive, high_cost: row.high_cost, changes, change_count, created_at: timestamp(row.created_at),
-    decided_at, draft_version_id: row.draft_version_id,
+    decided_at, draft_version_id,
   };
 }
 export type ListedProposal = ReturnType<typeof proposal>;

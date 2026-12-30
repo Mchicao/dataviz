@@ -183,7 +183,7 @@ export const GanttVisual: React.FC<VisualProps> = (props) => {
           </g>
         );
       })}
-      {colors.tint ? <MeasureColorLegend color={colors.tint} fontSize={legendFont} left={left} y={height - 3} /> : renderSeriesLegend(colors.legend, height, legendFont)}
+      {colors.tint ? <MeasureColorLegend color={colors.tint} fontSize={legendFont} left={left} y={height - 3} /> : renderSeriesLegend(colors.legend, height, legendFont, colors.paint)}
     </ChartFrame>
   );
 };
