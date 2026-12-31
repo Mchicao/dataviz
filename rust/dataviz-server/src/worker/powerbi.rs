@@ -2019,6 +2019,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_report_filter_on_existing_rows_reaches_the_query() {
+        let source = |name: &str| json!({"SourceRef": {"Source": name}});
+        let from = json!([
+            {"Name": "c", "Entity": "Calendar", "Type": 0}, {"Name": "s", "Entity": "Sales", "Type": 0},
+        ]);
+        let filter = json!([{"type": "Passthrough", "filter": {"Version": 2, "From": from, "Where": [{
+            "Condition": {"Exists": {"Expression": source("s")}}, "Target": [source("c")],
+        }]}}]);
+        let line = json!({"name": "line", "singleVisual": {
+            "visualType": "lineChart",
+            "projections": {"Category": [{"queryRef": "Calendar.Date"}], "Y": [{"queryRef": "Sales.Total"}]},
+            "prototypeQuery": {"From": from, "Select": [
+                {"Name": "Calendar.Date", "Column": {"Expression": source("c"), "Property": "Date"}},
+                {"Name": "Sales.Total", "Measure": {"Expression": source("s"), "Property": "Total"}},
+            ]},
+        }});
+        let mut model = sample_model();
+        for entity in model["entities"].as_array_mut().unwrap() {
+            entity["fields"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": "Date", "data_type": "date", "expression": null}));
+        }
+        let schema = json!({"model": {"tables": [
+            {"name": "Sales", "columns": [{"name": "Date", "dataType": "dateTime"}]}]}});
+        let layout = json!({"sections": [{"name": "s1", "displayName": "Page", "visualContainers": [
+            {"filters": filter.to_string(), "config": line.to_string()},
+        ]}]});
+        let ast =
+            imported_template(&[("DataModelSchema", schema), ("Report/Layout", layout)]).unwrap();
+        let compiled = Native
+            .compile_native(&ast, model, Vec::new())
+            .await
+            .unwrap();
+        let operators: Vec<&str> = compiled.render_plan["visuals"][0]["query"]["filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["op"].as_str().unwrap())
+            .collect();
+        assert_eq!(operators, ["is_not_null", "gt"]);
+    }
+
+    #[tokio::test]
     async fn a_template_applies_its_filters_or_says_why_a_visual_has_no_numbers() {
         let source = json!({"SourceRef": {"Source": "s"}});
         let from = json!([{"Name": "s", "Entity": "Sales", "Type": 0}]);

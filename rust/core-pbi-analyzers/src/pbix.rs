@@ -1121,6 +1121,25 @@ fn names_auto_date_level(field: &Value, aliases: &HashMap<&str, &str>) -> bool {
             .all(|entity| entity.starts_with("LocalDateTable_"))
 }
 
+fn existence_filter(clause: &Value, aliases: &HashMap<&str, &str>) -> Option<Value> {
+    let rows = clause["Condition"]["Exists"]["Expression"]["SourceRef"]["Source"].as_str()?;
+    let kept = clause["Target"][0]["SourceRef"]["Source"].as_str()?;
+    let clean = json!({
+        "Condition":{"Exists":{"Expression":{"SourceRef":{"Source":rows}}}},
+        "Target":[{"SourceRef":{"Source":kept}}]
+    });
+    if rows == kept || *clause != clean {
+        return None;
+    }
+    Some(json!({"type":"Passthrough","filter":{
+        "From":[
+            {"Name":kept,"Entity":aliases.get(kept)?,"Type":0},
+            {"Name":rows,"Entity":aliases.get(rows)?,"Type":0}
+        ],
+        "Where":[clean]
+    }}))
+}
+
 fn projected_filters(query: &Value, owner: Option<&Value>) -> Option<Vec<Value>> {
     let aliases = sources(query)?;
     let mut card = None;
@@ -1173,6 +1192,13 @@ fn projected_filters(query: &Value, owner: Option<&Value>) -> Option<Vec<Value>>
     }
     let mut result = Vec::new();
     for clause in query["Where"].as_array()? {
+        if clause["Condition"].get("Exists").is_some() {
+            if card.is_some() || hierarchy.is_some() || result.len() >= 256 {
+                return None;
+            }
+            result.push(existence_filter(clause, &aliases)?);
+            continue;
+        }
         let mut pending = vec![&clause["Condition"]];
         while let Some(condition) = pending.pop() {
             if condition.as_object()?.len() != 1 || pending.len() > 32 || result.len() >= 256 {
@@ -3378,6 +3404,42 @@ fn range_slicers_show_the_column_behind_their_bounds() {
     let shown = range_slicer(&query("Price"), &binding).unwrap();
     assert_eq!(shown["Primary"]["Groupings"][0]["Projections"], json!([0]));
     assert!(range_slicer(&query("Cost"), &binding).is_none());
+}
+
+#[test]
+fn a_filter_on_existing_rows_survives_projection() {
+    let source = |name: &str| json!({"SourceRef":{"Source":name}});
+    let clause = json!({"Condition":{"Exists":{"Expression":source("i")}},"Target":[source("y")]});
+    let table = |name: &str, entity: &str| json!({"Name":name,"Entity":entity,"Type":0});
+    let query = |clause: &Value| {
+        json!({"Version":2,"Where":[clause],
+            "From":[table("y","Year"),table("i","Indicators"),table("m","Metrics")]})
+    };
+    let kept = projected_filters(&query(&clause), None).unwrap();
+    assert_eq!(
+        kept,
+        [json!({"type":"Passthrough","filter":{
+            "From":[table("y","Year"),table("i","Indicators")],"Where":[clause]}})]
+    );
+    let owner = json!({"field":{"Column":{"Expression":{"SourceRef":{"Entity":"Year"}},"Property":"Year"}}});
+    assert!(projected_filters(&query(&clause), Some(&owner)).is_none());
+    for (path, value) in [
+        ("/Target", json!([source("y"), source("m")])),
+        ("/Target", json!([source("i")])),
+        ("/Target", json!([source("x")])),
+        ("/Condition/Exists/Expression", source("x")),
+        (
+            "/Condition/Exists/Expression",
+            json!({"SourceRef":{"Source":"i","Schema":"s"}}),
+        ),
+    ] {
+        let mut changed = clause.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(
+            projected_filters(&query(&changed), None).is_none(),
+            "{changed}"
+        );
+    }
 }
 
 #[test]

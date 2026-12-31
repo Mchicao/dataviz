@@ -385,6 +385,22 @@ priv fn card_target(owner: std.json.Value, aliases: std.BTreeMap<str, str>) -> O
     .Some((card, level))
 }
 
+priv fn existence_filter(clause: std.json.Value, aliases: std.BTreeMap<str, str>) -> Option<std.json.Value> {
+    let rows = along(clause, ["Condition", "Exists", "Expression", "SourceRef", "Source"]).as_str()?
+    let targets = list(at(clause, "Target"))?
+    if targets.len() != 1 { return .None }
+    let kept = along(targets[0], ["SourceRef", "Source"]).as_str()?
+    let rows_ref = single("SourceRef", single("Source", text(rows)))
+    let kept_ref = single("SourceRef", single("Source", text(kept)))
+    let clean = record([
+        ("Condition", single("Exists", single("Expression", rows_ref))),
+        ("Target", array([kept_ref])),
+    ])
+    if rows == kept || !dv.json.same(clause, clean) { return .None }
+    let from = array([table_source(kept, aliases.get_cloned(kept)?), table_source(rows, aliases.get_cloned(rows)?)])
+    .Some(record([("type", text("Passthrough")), ("filter", record([("From", from), ("Where", array([clean]))]))]))
+}
+
 priv fn projected_filters(query: std.json.Value, owner: Option<std.json.Value>) -> Option<Vec<std.json.Value>> {
     let aliases = sources(query)?
     let card: Option<Target> = .None
@@ -406,6 +422,11 @@ priv fn projected_filters(query: std.json.Value, owner: Option<std.json.Value>) 
     }
     let out: Vec<std.json.Value> = []
     for clause in list(at(query, "Where"))? {
+        if has(at(clause, "Condition"), "Exists") {
+            if card.is_some() || level.is_some() || out.len() >= 256 { return .None }
+            out.push(existence_filter(clause, aliases)?)
+            continue
+        }
         let pending: Vec<std.json.Value> = [at(clause, "Condition")]
         while !pending.is_empty() {
             let last = pending.len() - 1
