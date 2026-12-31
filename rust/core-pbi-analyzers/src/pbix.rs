@@ -80,6 +80,10 @@ fn identifier(value: &Value) -> Option<&str> {
         .filter(|value| !value.trim().is_empty())
 }
 
+pub(crate) fn alias(value: &Value) -> Option<&str> {
+    label(value, "").ok().filter(|value| !value.is_empty())
+}
+
 fn sources(query: &Value) -> Option<HashMap<&str, &str>> {
     let mut result = HashMap::new();
     if let Some(from) = query.get("From") {
@@ -89,7 +93,7 @@ fn sources(query: &Value) -> Option<HashMap<&str, &str>> {
             }
             if entry.get("Type").is_some_and(|kind| kind != 0)
                 || result
-                    .insert(identifier(&entry["Name"])?, identifier(&entry["Entity"])?)
+                    .insert(alias(&entry["Name"])?, identifier(&entry["Entity"])?)
                     .is_some()
             {
                 return None;
@@ -102,7 +106,7 @@ fn sources(query: &Value) -> Option<HashMap<&str, &str>> {
 fn source_entity<'a>(expression: &'a Value, aliases: &HashMap<&str, &'a str>) -> Option<&'a str> {
     let source = &expression["SourceRef"];
     match (source.get("Source"), source.get("Entity")) {
-        (Some(alias), None) => aliases.get(identifier(alias)?).copied(),
+        (Some(name), None) => aliases.get(alias(name)?).copied(),
         (None, Some(entity)) => identifier(entity),
         _ => None,
     }
@@ -1003,7 +1007,7 @@ fn ranking_filter(
     {
         return None;
     }
-    let name = identifier(&body["Table"]["SourceRef"]["Source"])?;
+    let name = alias(&body["Table"]["SourceRef"]["Source"])?;
     let mut subqueries = query["From"]
         .as_array()?
         .iter()
@@ -2864,7 +2868,13 @@ fn a_renamed_projection_keeps_the_name_of_the_visual() {
                   {"Name":"Sales.Profit","Measure":{"Expression":{"SourceRef":{"Source":"s"}},"Property":"Profit"}}]});
     let single = json!({"projections":{"Category":[{"queryRef":"Sales.Month"}],"Y":[{"queryRef":"Sales.Profit"}]},
         "columnProperties":{"Sales.Profit":{"displayName":"Total Profit"},"Sales.Month":{"formatString":"0"}}});
-    let shape = bindings(&single, &query, None).unwrap();
+    let spaced = query.to_string().replace("\"s\"", "\" \"");
+    let spaced = serde_json::from_str(&spaced).unwrap();
+    let shape = bindings(&single, &spaced, None).unwrap();
+    assert_eq!(
+        shape.fields,
+        bindings(&single, &query, None).unwrap().fields
+    );
     let names: Vec<&Value> = shape
         .fields
         .iter()

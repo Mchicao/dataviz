@@ -373,7 +373,7 @@ fn inline_measure<'a>(
     let source = only_item(&query["From"])?;
     let selected = only_item(&query["Select"])?;
     let measure = &selected["Measure"];
-    let alias = filled_text(&source["Name"])?;
+    let alias = crate::pbix::alias(&source["Name"])?;
     let is_direct = has_only_keys(source, &["Name", "Entity", "Type"])
         && source
             .get("Type")
@@ -404,7 +404,7 @@ impl<'a> Sources<'a> {
     fn read(from: &'a Value) -> Option<Self> {
         let mut sources = Self::default();
         for source in from.as_array()? {
-            let alias = filled_text(&source["Name"])?;
+            let alias = crate::pbix::alias(&source["Name"])?;
             let is_repeated = sources.entities.iter().any(|(known, ..)| *known == alias)
                 || sources.subquery.is_some_and(|(known, _)| known == alias);
             if is_repeated {
@@ -445,7 +445,7 @@ impl<'a> Sources<'a> {
         {
             return None;
         }
-        let alias = filled_text(&source["Source"])?;
+        let alias = crate::pbix::alias(&source["Source"])?;
         let (_, entity, is_used) = self
             .entities
             .iter_mut()
