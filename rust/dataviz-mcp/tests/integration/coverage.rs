@@ -354,6 +354,26 @@ const EXCLUDED: &[(&str, &str)] = &[
         "Credential deletion.",
     ),
     (
+        "DELETE /api/projects/{project_id}/uploads",
+        "Removes an unsaved browser staged upload owned by the caller.",
+    ),
+    (
+        "POST /api/workspaces/{workspace_id}/uploads",
+        "Stages a browser file upload before project creation.",
+    ),
+    (
+        "DELETE /api/workspaces/{workspace_id}/uploads",
+        "Removes an unsaved workspace staged upload owned by the caller.",
+    ),
+    (
+        "POST /api/projects/{project_id}/tabular-sources/uploads",
+        "Stages a browser CSV upload while filling in a tabular source form.",
+    ),
+    (
+        "DELETE /api/projects/{project_id}/tabular-sources/uploads",
+        "Removes an unsaved staged CSV upload owned by the caller.",
+    ),
+    (
         "POST /api/projects/{project_id}/tabular-sources/{source_id}/reimport",
         "Agents reimport through the typed preparation endpoint.",
     ),

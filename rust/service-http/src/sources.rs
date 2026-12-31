@@ -3,7 +3,11 @@ use crate::{
     TabularImport, http::*, router::Context,
 };
 use async_trait::async_trait;
-use axum::{body::Body, http::Method, response::Response};
+use axum::{
+    body::{Body, Bytes},
+    http::Method,
+    response::Response,
+};
 use chrono::{DateTime, Utc};
 use dataviz_service_connector_credentials as credentials;
 use dataviz_service_core::{Permission, Principal, Scope, ServiceError, ServiceResult};
@@ -140,8 +144,47 @@ impl Context {
             Credential | Credentials => self.credentials(body).await,
             DatasetSchedules | DatasetCancel | DatasetRuns => self.dataset_refresh(body).await,
             Tabular => self.tabular_sources().await,
+            CsvUpload => self.csv_upload(body).await,
             _ => self.import(body).await,
         }
+    }
+    async fn csv_upload(&self, body: Body) -> ServiceResult<Response> {
+        let guard = self.guard();
+        guard.authorize().await?;
+        let _cancel = CancelOnDrop::new(guard.clone());
+        if self.method == Method::DELETE {
+            self.query_keys(&["key"], TABULAR)?;
+            let key = self.param("key").unwrap_or_default();
+            if !read_bounded_body(&self.headers, body, 0).await?.is_empty() {
+                return Err(invalid(TABULAR));
+            }
+            return self.delete_csv_upload(key).await;
+        }
+        self.query_keys(&[], TABULAR)?;
+        let content = header_value(&self.headers, "content-type")
+            .split(';')
+            .next()
+            .unwrap_or_default();
+        if content != "text/csv" {
+            return Err(error(415, "CSV_CONTENT_TYPE_REQUIRED"));
+        }
+        self.uploads()?;
+        let _slot = self
+            .app
+            .upload_slots
+            .try_acquire(&self.p.tenant_id)
+            .ok_or_else(|| error(429, "DATA_SOURCES_BUSY"))?;
+        let stored = self
+            .store_csv_upload(body, CSV_LIMIT, CSV_TIME, CSV_BUDGET, &guard)
+            .await?;
+        reply(
+            201,
+            json!({
+                "upload_key": stored.key,
+                "size_bytes": stored.size,
+            }),
+        )
+        .await
     }
     async fn refresh(&self, body: Body) -> ServiceResult<Response> {
         let write = self.method == Method::POST;
@@ -546,11 +589,29 @@ impl Context {
                         .ok_or_else(bad)?;
                     Some(make(key, version as i64, sum.into()))
                 };
-                if content != "text/csv" {
-                    return Err(error(415, "CSV_CONTENT_TYPE_REQUIRED"));
-                }
-                if mode == "bind" {
-                    self.query_keys(&["source_id", "base_version", "base_checksum"], TABULAR)?;
+                let upload_key = self.param("upload_key");
+                if let Some(key) = upload_key {
+                    if !crate::uploads::is_own_csv_upload(
+                        &self.p.tenant_id,
+                        self.project(),
+                        &self.p.id,
+                        key,
+                    ) {
+                        return Err(denied());
+                    }
+                    if mode == "bind" {
+                        self.query_keys(
+                            &["source_id", "base_version", "base_checksum", "upload_key"],
+                            TABULAR,
+                        )?;
+                    }
+                } else {
+                    if content != "text/csv" {
+                        return Err(error(415, "CSV_CONTENT_TYPE_REQUIRED"));
+                    }
+                    if mode == "bind" {
+                        self.query_keys(&["source_id", "base_version", "base_checksum"], TABULAR)?;
+                    }
                 }
                 let busy = || error(429, "DATA_SOURCES_BUSY");
                 let _slot = self
@@ -563,15 +624,36 @@ impl Context {
                     .preparation_slots
                     .try_acquire()
                     .map_err(|_| busy())?;
-                let bytes = read_paced_body(&self.headers, body, CSV_LIMIT, MAX_SILENCE, CSV_TIME)
-                    .await
-                    .map_err(|e| {
-                        if e.status == 413 {
-                            explained(413, "TABULAR_INPUT_TOO_LARGE", CSV_BUDGET.into())
+                let bytes = if let Some(key) = upload_key {
+                    if !read_bounded_body(&self.headers, body, 0).await?.is_empty() {
+                        return Err(bad());
+                    }
+                    let uploads = self.uploads()?;
+                    let stored = uploads.objects.get(key).await.map_err(|e| {
+                        if e.status == 404 {
+                            error(404, "UPLOAD_NOT_FOUND")
                         } else {
                             e
                         }
                     })?;
+                    if stored.is_empty() {
+                        return Err(invalid("UPLOAD_EMPTY"));
+                    }
+                    if stored.len() > CSV_LIMIT {
+                        return Err(explained(413, "TABULAR_INPUT_TOO_LARGE", CSV_BUDGET.into()));
+                    }
+                    Bytes::from(stored)
+                } else {
+                    read_paced_body(&self.headers, body, CSV_LIMIT, MAX_SILENCE, CSV_TIME)
+                        .await
+                        .map_err(|e| {
+                            if e.status == 413 {
+                                explained(413, "TABULAR_INPUT_TOO_LARGE", CSV_BUDGET.into())
+                            } else {
+                                e
+                            }
+                        })?
+                };
                 let source = self
                     .path
                     .get("source_id")

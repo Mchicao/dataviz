@@ -335,6 +335,19 @@ impl PostgresStore {
         Ok(referenced)
     }
 
+    pub async fn upload_key_referenced(&self, tenant_id: &str, key: &str) -> ServiceResult<bool> {
+        let transaction = self.transaction(tenant_id).await?;
+        let statement = format!(
+            "SELECT EXISTS (SELECT 1 FROM ({REFERENCED_UPLOAD_KEYS_SQL}) AS refs WHERE source_key=$2)"
+        );
+        let referenced: bool = transaction
+            .query_one(statement.as_str(), &[&tenant_id, &key])
+            .await?
+            .try_get(0)?;
+        transaction.commit().await?;
+        Ok(referenced)
+    }
+
     pub async fn collect_abandoned_uploads(
         &self,
         tenant_id: &str,
@@ -484,6 +497,24 @@ mod tests {
             &empty
         ));
         assert!(expired_upload("tenant-a", key, old, cutoff, &empty));
+        let workspace_key = "tenant-a/uploads/_workspace/tenant-a/owner/file.twbx";
+        let csv_key = "tenant-a/uploads/project-1/csv/owner/file.csv";
+        assert!(expired_upload(
+            "tenant-a",
+            workspace_key,
+            old,
+            cutoff,
+            &empty
+        ));
+        assert!(expired_upload("tenant-a", csv_key, old, cutoff, &empty));
+        let referenced_workspace = BTreeSet::from([workspace_key.to_owned()]);
+        assert!(!expired_upload(
+            "tenant-a",
+            workspace_key,
+            old,
+            cutoff,
+            &referenced_workspace
+        ));
     }
 
     #[tokio::test]

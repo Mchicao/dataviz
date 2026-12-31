@@ -18,7 +18,8 @@ function service(routes: Record<string, (() => Response)[]> = {}, canCreate = tr
     'GET /api/workspaces': () => reply({ items: [workspace(canCreate)] }),
     'GET /api/workspaces/tenant/projects': () => reply({ items: [], next_cursor: null, workspace_id: 'tenant' }),
     'POST /api/workspaces/tenant/projects': () => reply({ project: created('Sales'), replayed: false }, 201),
-    'POST /api/projects/new/uploads': () => reply({ source_key: 'k', source_name: 'Sales.twbx', source_kind: 'tableau' }, 201),
+    'POST /api/workspaces/tenant/uploads': () => reply({ source_key: 'tenant/uploads/_workspace/tenant/actor/k.twbx', source_name: 'Sales.twbx', source_kind: 'tableau' }, 201),
+    'DELETE /api/workspaces/tenant/uploads': () => reply({ deleted: true }),
     'GET /api/projects/new/authoring/versions': () => reply({ anchor: { id: 'v1', version_number: 1 } }),
     'POST /api/projects/new/versions/v1/jobs': () => reply(job('COMPLETED'), 201),
     'GET /api/projects/new/versions/v1/power-bi': () => reply({ file_name: 'Sales.zip', notices: [] }),
@@ -45,11 +46,14 @@ describe('Tableau to Power BI conversion', () => {
   it('goes from a Tableau file to the Power BI download and keeps the project', async () => {
     const sent = service();
     await choose('Sales.twbx');
+    await waitFor(() => expect(sent('POST /api/workspaces/tenant/uploads')).toHaveLength(1));
     fireEvent.click(screen.getByRole('button', { name: 'Convert' }));
     await expect(screen.findByRole('button', { name: 'Download' })).resolves.toBeTruthy();
     expect(screen.getByRole('link', { name: 'Open in DataVIZ' }).getAttribute('href')).toBe('/app/projects/new');
     expect(screen.getByRole('link', { name: 'Edit: Sales' })).toBeTruthy();
     expect(JSON.parse(String(sent('POST /api/workspaces/tenant/projects')[0].body)).name).toBe('Sales');
+    expect(sent('POST /api/workspaces/tenant/uploads')).toHaveLength(1);
+    expect(sent('DELETE /api/workspaces/tenant/uploads')).toHaveLength(0);
   });
 
   it('retries in the same project instead of leaving another empty one', async () => {

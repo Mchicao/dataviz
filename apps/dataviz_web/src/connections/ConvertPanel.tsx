@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { usePanelFocus } from '../usePanelFocus';
 import { useReturnFocus } from '../useReturnFocus';
 import type { CatalogProject, WorkspaceApi } from '../workspaces/api';
@@ -8,20 +8,22 @@ import type { ConnectionsLocale } from './copy';
 import { ImportRun } from './importRun';
 import type { ImportNotice, ImportPhase } from './importRun';
 import PowerBiDownload from './PowerBiDownload';
-import { UploadApi, fileProblem } from './upload';
-import { rejectsFile } from './uploadError';
+import { useStagedUpload } from './stagedUpload';
+import { UploadApi, createWorkspaceUploadApi, fileProblem } from './upload';
+import type { UploadedSource } from './upload';
+import { rejectsFile, uploadError } from './uploadError';
 import { Elapsed, fileSize } from './UploadProgress';
 import './connections.css';
 
 const text = {
   en: {
-    heading: 'Convert Tableau to Power BI', file: 'Tableau file', start: 'Convert',
+    heading: 'Convert Tableau to Power BI', file: 'Tableau file', projectName: 'Project name', start: 'Convert',
     help: 'TWB or TWBX, up to 1 GB. You can also drop the file here.',
     rules: 'You get a Power BI project to download. The dashboard is also saved as a new DataVIZ project, where you can review it.',
     creating: 'Creating the project…', wrongType: 'Choose a Tableau file: TWB or TWBX.',
   },
   es: {
-    heading: 'Convertir de Tableau a Power BI', file: 'Archivo de Tableau', start: 'Convertir',
+    heading: 'Convertir de Tableau a Power BI', file: 'Archivo de Tableau', projectName: 'Nombre del proyecto', start: 'Convertir',
     help: 'TWB o TWBX, hasta 1 GB. También puedes arrastrar el archivo aquí.',
     rules: 'Obtendrás un proyecto de Power BI para descargar. El dashboard también se guarda como un proyecto nuevo de DataVIZ, donde puedes revisarlo.',
     creating: 'Creando el proyecto…', wrongType: 'Elige un archivo de Tableau: TWB o TWBX.',
@@ -48,13 +50,15 @@ export interface ConvertPanelProps {
 
 export default function ConvertPanel({ api, apiBaseUrl, fetchImpl, workspaceId, projectHref, locale, onCreated, onClose }: ConvertPanelProps) {
   const t = text[locale];
-  const copy = connectionCopy(locale).upload;
+  const fullCopy = useMemo(() => connectionCopy(locale), [locale]);
+  const copy = fullCopy.upload;
   const id = useId();
   const panel = usePanelFocus<HTMLElement>(true, 'h2');
   const [form, returnFocus] = useReturnFocus<HTMLFormElement>();
   const input = useRef<HTMLInputElement>(null);
   const attempt = useRef<Attempt | null>(null);
   const [file, setFile] = useState<File | null>(null);
+  const [name, setName] = useState('');
   const [phase, setPhase] = useState<'creating' | ImportPhase | null>(null);
   const [ahead, setAhead] = useState(0);
   const [stopping, setStopping] = useState(false);
@@ -62,10 +66,31 @@ export default function ConvertPanel({ api, apiBaseUrl, fetchImpl, workspaceId, 
   const [problem, setProblem] = useState<Problem | null>(null);
   const [converted, setConverted] = useState<CatalogProject | null>(null);
   const busy = phase !== null;
+  const wsUpload = useMemo(() => createWorkspaceUploadApi(fetchImpl, apiBaseUrl, workspaceId), [fetchImpl, apiBaseUrl, workspaceId]);
+  const { staged, state: uploadState } = useStagedUpload<UploadedSource>(
+    (next, signal) => wsUpload.upload(next, signal),
+    (uploaded) => wsUpload.deleteUpload(uploaded.source_key),
+    wsUpload,
+  );
   useEffect(() => () => {
     attempt.current?.run?.dispose();
     attempt.current = null;
   }, []);
+  const handledError = useRef<unknown>(null);
+  useEffect(() => {
+    if (busy || uploadState.status !== 'failed' || !uploadState.error || handledError.current === uploadState.error) { return; }
+    handledError.current = uploadState.error;
+    const { code, message } = uploadError(uploadState.error);
+    if (code === 'CANCELLED' || (uploadState.error instanceof DOMException && uploadState.error.name === 'AbortError')) { return; }
+    const known = Object.hasOwn(copy.errors, code) ? copy.errors[code] : undefined;
+    setProblem({ message: known ?? copy.unknown, detail: known ? '' : message });
+    if (rejectsFile(code)) {
+      staged.discard();
+      attempt.current = null;
+      setFile(null);
+      if (input.current) { input.current.value = ''; }
+    }
+  }, [busy, uploadState, copy, staged]);
 
   const choose = (files: FileList | null) => {
     if (busy || !files || files.length === 0) { return; }
@@ -74,6 +99,11 @@ export default function ConvertPanel({ api, apiBaseUrl, fetchImpl, workspaceId, 
     const message = code ? copy.errors[code] : TABLEAU.test(next.name) ? '' : t.wrongType;
     attempt.current = message ? null : { file: next, key: crypto.randomUUID() };
     setFile(message ? null : next);
+    if (message) { staged.discard(); }
+    else {
+      setName((current) => current.trim() ? current : projectName(next.name));
+      staged.pick(next);
+    }
     setNotice(null);
     setProblem(message ? { message, detail: '' } : null);
   };
@@ -86,7 +116,7 @@ export default function ConvertPanel({ api, apiBaseUrl, fetchImpl, workspaceId, 
         if (value === 'cancelFailed') { setStopping(false); }
       },
       onPhase: (value, jobs) => { setPhase(value); setAhead(jobs); },
-    });
+    }, staged);
     const outcome = await current.run.start();
     if (!outcome || attempt.current !== current) { return; }
     if (outcome.status === 'completed') { setConverted(project); return; }
@@ -94,6 +124,7 @@ export default function ConvertPanel({ api, apiBaseUrl, fetchImpl, workspaceId, 
     const known = Object.hasOwn(copy.errors, outcome.code) ? copy.errors[outcome.code] : undefined;
     setProblem({ message: known ?? copy.unknown, detail: known ? '' : outcome.message });
     if (rejectsFile(outcome.code)) {
+      staged.discard();
       attempt.current = null;
       setFile(null);
       if (input.current) { input.current.value = ''; }
@@ -108,7 +139,8 @@ export default function ConvertPanel({ api, apiBaseUrl, fetchImpl, workspaceId, 
     setPhase('creating');
     try {
       if (!current.project) {
-        const { project } = await api.createProject(workspaceId, { name: projectName(current.file.name) }, current.key);
+        const chosen = name.trim().slice(0, MAX_NAME) || projectName(current.file.name);
+        const { project } = await api.createProject(workspaceId, { name: chosen }, current.key);
         current.project = project;
         onCreated(project);
       }
@@ -145,9 +177,21 @@ export default function ConvertPanel({ api, apiBaseUrl, fetchImpl, workspaceId, 
       <input ref={input} id={`${id}-file`} type="file" accept=".twb,.twbx" disabled={busy}
         aria-describedby={`${id}-help${problem ? ` ${id}-error` : ''}`} aria-invalid={problem !== null && !file}
         onChange={(event) => choose(event.target.files)} />
+      {file && <>
+        <label htmlFor={`${id}-name`}>{t.projectName}</label>
+        <input id={`${id}-name`} maxLength={MAX_NAME} disabled={busy || Boolean(attempt.current?.project)} value={name}
+          onChange={(event) => {
+            setName(event.target.value);
+            if (attempt.current && !attempt.current.project) { attempt.current.key = crypto.randomUUID(); }
+          }} />
+      </>}
       <p id={`${id}-help`}>{t.help}</p>
       <p>{t.rules}</p>
-      <p role="status">{phase === 'creating' ? t.creating : phase ? copy.phases[phase] : file && copy.selected(file.name, fileSize(file.size, locale))}</p>
+      <p role="status">{phase === 'creating' ? t.creating : phase ? copy.phases[phase] : file && (uploadState.status === 'uploading'
+        ? `${copy.selected(file.name, fileSize(file.size, locale))} · ${fullCopy.uploadingFile}`
+        : uploadState.status === 'ready'
+          ? `${copy.selected(file.name, fileSize(file.size, locale))} · ${fullCopy.fileReady}`
+          : copy.selected(file.name, fileSize(file.size, locale)))}</p>
       <p role="status">{phase === 'waiting' && ahead > 0 && copy.ahead(ahead)}</p>
       <p role="status">{notice && copy.notices[notice]}</p>
       {busy && <>

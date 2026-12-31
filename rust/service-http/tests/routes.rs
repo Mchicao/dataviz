@@ -54,6 +54,7 @@ struct Fake {
     tools: Mutex<Vec<String>>,
     tool_failure: Mutex<Option<ServiceError>>,
     export_gate: Mutex<Option<Arc<Semaphore>>>,
+    referenced_uploads: Mutex<std::collections::BTreeSet<String>>,
 }
 
 #[async_trait]
@@ -63,11 +64,11 @@ impl TokenVerifier for Fake {
             "reader" | "expired" | "foreign" | "no-role" => [Scope::Read],
             "writer" | "neighbor" => [Scope::Write],
             "runner" => [Scope::Run],
-            "admin" => [Scope::Admin],
+            "admin" | "peer" => [Scope::Admin],
             _ => return Err(token_error()),
         };
         Ok(Principal {
-            id: "user-1".into(),
+            id: if token == "peer" { "user-2" } else { "user-1" }.into(),
             tenant_id: match token {
                 "foreign" => "other",
                 "neighbor" => "tenant-beta",
@@ -100,7 +101,7 @@ impl AuthorizationRepository for Fake {
     ) -> ServiceResult<Grants> {
         let count = self.grant_reads.fetch_add(1, SeqCst) + 1;
         if !matches!(tenant, "tenant-alpha" | "tenant-beta")
-            || principal != "user-1"
+            || !matches!(principal, "user-1" | "user-2")
             || org != tenant
             || self.revoke_at.load(SeqCst) == count
         {
@@ -110,6 +111,7 @@ impl AuthorizationRepository for Fake {
             Some("p1") => "editor",
             Some("p2") => "viewer",
             Some("p3") => "owner",
+            None => "editor",
             _ => return Ok(Grants::default()),
         };
         Ok(([role.into()].into(), Default::default()))
@@ -232,6 +234,9 @@ impl RuntimeStore for Fake {
             }
             held
         }))
+    }
+    async fn upload_key_referenced(&self, _: &str, key: &str) -> ServiceResult<bool> {
+        Ok(self.referenced_uploads.lock().unwrap().contains(key))
     }
     async fn get_project(&self, tenant: &str, project: &str) -> ServiceResult<Project> {
         Ok(Project {
@@ -379,7 +384,8 @@ impl RuntimeStore for Fake {
         project: &str,
         version: &str,
     ) -> ServiceResult<bool> {
-        Ok((t, u, project, version) == ("tenant-alpha", "user-1", "p1", "v1"))
+        Ok((t, project, version) == ("tenant-alpha", "p1", "v1")
+            && matches!(u, "user-1" | "user-2"))
     }
     async fn enqueue_job(&self, input: JobInput<'_>) -> ServiceResult<(Job, bool)> {
         assert_eq!(input.job_type, "POWER_BI_IMPORT");
@@ -687,6 +693,193 @@ async fn uploads_need_write_access_and_belong_to_the_uploader() {
         .retain(|key, _| matches!(key.as_str(), "source_key" | "source_name" | "source_kind"));
     let submitted = post(&app, SUBMIT, "runner", submission).await;
     assert_eq!(submitted.status, 201);
+}
+
+struct StubWorkspaces;
+
+#[async_trait]
+impl WorkspaceService for StubWorkspaces {
+    async fn list_workspaces(&self, _: &Principal) -> ServiceResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+    async fn list_projects(
+        &self,
+        _: &Principal,
+        _: &str,
+        _: usize,
+        _: Option<&str>,
+    ) -> ServiceResult<Value> {
+        Ok(json!({}))
+    }
+    async fn create_project(
+        &self,
+        _: &Principal,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+    ) -> ServiceResult<Value> {
+        Ok(json!({}))
+    }
+    async fn list_members(
+        &self,
+        _: &Principal,
+        _: &str,
+        _: Option<&str>,
+        _: usize,
+        _: Option<&str>,
+    ) -> ServiceResult<Value> {
+        Ok(json!({}))
+    }
+    async fn set_member_role(
+        &self,
+        _: &Principal,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+    ) -> ServiceResult<Value> {
+        Ok(json!({}))
+    }
+    async fn remove_member(
+        &self,
+        _: &Principal,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+        _: Option<&str>,
+    ) -> ServiceResult<Value> {
+        Ok(json!({}))
+    }
+    async fn list_invitations(
+        &self,
+        _: &Principal,
+        _: &str,
+        _: Option<&str>,
+        _: usize,
+    ) -> ServiceResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+    async fn create_invitation(
+        &self,
+        _: &Principal,
+        _: &str,
+        _: Option<&str>,
+        _: Value,
+    ) -> ServiceResult<Value> {
+        Ok(json!({}))
+    }
+    async fn revoke_invitation(
+        &self,
+        _: &Principal,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+    ) -> ServiceResult<()> {
+        Ok(())
+    }
+    async fn accept_invitation(&self, _: &Principal, _: &str) -> ServiceResult<Value> {
+        Ok(json!({}))
+    }
+}
+
+#[tokio::test]
+async fn unsaved_project_and_workspace_uploads_stay_private_attach_and_delete() {
+    let (mut state, fake) = setup();
+    let objects = Arc::new(MemoryObjects::default());
+    let staging = tempfile::tempdir().unwrap();
+    state.uploads = Some(Uploads {
+        objects: objects.clone(),
+        staging: staging.path().join("uploads"),
+    });
+    state.workspaces = Some(Arc::new(StubWorkspaces));
+    let app = build_router(state);
+    let workbook = "<?xml version='1.0'?><workbook/>";
+    let stored = send(
+        &app,
+        "POST",
+        "/api/projects/p1/uploads?name=Sales.twb",
+        "admin",
+        workbook,
+        &[],
+    )
+    .await;
+    assert_eq!(stored.status, 201);
+    let key = stored.json()["source_key"].as_str().unwrap().to_owned();
+    let delete_path = format!("/api/projects/p1/uploads?key={key}");
+    send(&app, "DELETE", &delete_path, "peer", "", &[])
+        .await
+        .error(403, "ACCESS_DENIED");
+    assert!(objects.exists(&key).await.unwrap());
+    fake.referenced_uploads.lock().unwrap().insert(key.clone());
+    send(&app, "DELETE", &delete_path, "admin", "", &[])
+        .await
+        .error(409, "UPLOAD_IN_USE");
+    assert!(objects.exists(&key).await.unwrap());
+    fake.referenced_uploads.lock().unwrap().remove(&key);
+    let removed = send(&app, "DELETE", &delete_path, "admin", "", &[]).await;
+    assert_eq!(removed.status, 200);
+    assert_eq!(removed.json()["deleted"], true);
+    assert!(!objects.exists(&key).await.unwrap());
+    let removed_again = send(&app, "DELETE", &delete_path, "admin", "", &[]).await;
+    assert_eq!(removed_again.status, 200);
+    assert_eq!(removed_again.json()["deleted"], false);
+
+    send(
+        &app,
+        "POST",
+        "/api/workspaces/other/uploads?name=Sales.twb",
+        "admin",
+        workbook,
+        &[],
+    )
+    .await
+    .error(403, "ACCESS_DENIED");
+    let ws_stored = send(
+        &app,
+        "POST",
+        "/api/workspaces/tenant-alpha/uploads?name=demo.pbix",
+        "admin",
+        "PK\x03\x04",
+        &[],
+    )
+    .await;
+    assert_eq!(ws_stored.status, 201);
+    let ws_json = ws_stored.json();
+    let ws_key = ws_json["source_key"].as_str().unwrap().to_owned();
+    assert!(ws_key.starts_with("tenant-alpha/uploads/_workspace/tenant-alpha/"));
+    let ws_job = json!({
+        "source_key": ws_key,
+        "source_name": "demo.pbix",
+        "source_kind": "power_bi"
+    });
+    post(&app, SUBMIT, "peer", ws_job.clone())
+        .await
+        .error(400, "INVALID_JOB_REQUEST");
+    let submitted = post(&app, SUBMIT, "admin", ws_job).await;
+    assert_eq!(submitted.status, 201);
+    let ws_unsaved = send(
+        &app,
+        "POST",
+        "/api/workspaces/tenant-alpha/uploads?name=Draft.twb",
+        "admin",
+        workbook,
+        &[],
+    )
+    .await
+    .json()["source_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ws_delete = format!("/api/workspaces/tenant-alpha/uploads?key={ws_unsaved}");
+    send(&app, "DELETE", &ws_delete, "peer", "", &[])
+        .await
+        .error(403, "ACCESS_DENIED");
+    let ws_removed = send(&app, "DELETE", &ws_delete, "admin", "", &[]).await;
+    assert_eq!(ws_removed.status, 200);
+    assert_eq!(ws_removed.json()["deleted"], true);
+    assert!(!objects.exists(&ws_unsaved).await.unwrap());
 }
 
 #[tokio::test]

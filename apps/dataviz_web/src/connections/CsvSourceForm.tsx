@@ -4,6 +4,7 @@ import type { ConnectionsApi, ConnectionState, CsvColumn, CsvPreview } from './a
 import { isTabularConflict } from './api';
 import { connectionCopy } from './copy';
 import type { ConnectionsLocale } from './copy';
+import { useStagedUpload } from './stagedUpload';
 
 export function CsvSourceForm({ api, state, canImport, locale, onImported, onBaseReloaded }: {
   api: ConnectionsApi; state: ConnectionState; canImport: boolean; locale: ConnectionsLocale;
@@ -20,6 +21,11 @@ export function CsvSourceForm({ api, state, canImport, locale, onImported, onBas
   const [error, setError] = useState('');
   const [saved, setSaved] = useState(false);
   const controller = useRef<AbortController | null>(null);
+  const { staged, state: uploadState } = useStagedUpload(
+    (next, signal) => api.uploadCsv(next, signal),
+    (uploadKey) => api.deleteCsvUpload(uploadKey),
+    api,
+  );
   useEffect(() => () => controller.current?.abort(), []);
 
   function changeColumn(index: number, update: Partial<CsvColumn>) {
@@ -32,18 +38,24 @@ export function CsvSourceForm({ api, state, canImport, locale, onImported, onBas
     const pending = new AbortController(); controller.current = pending;
     setBusy(true); setError('');
     try {
+      const uploadKey = await staged.wait(pending.signal);
+      if (pending.signal.aborted) { return; }
       if (!create) {
-        const next = await api.preview(file, pending.signal);
+        const next = await api.preview(uploadKey, pending.signal);
         if (!pending.signal.aborted) { setPreview(next); setKey(crypto.randomUUID()); }
       } else if (preview) {
-        const result = await api.create(name.trim(), file, preview.schema, state, key, pending.signal);
+        const result = await api.create(name.trim(), uploadKey, preview.schema, state, key, pending.signal);
         if (pending.signal.aborted) { return; }
+        staged.release();
         setSaved(true);
         try { await onImported(result.version); }
         catch { if (!pending.signal.aborted) { setError(copy.reloadFailed); } }
       }
     } catch (error_) {
-      if (!pending.signal.aborted && isTabularConflict(error_)) {
+      if (!pending.signal.aborted && error_ instanceof Error && 'code' in error_ && error_.code === 'UPLOAD_NOT_FOUND') {
+        staged.invalidate();
+        setError(error_.message);
+      } else if (!pending.signal.aborted && isTabularConflict(error_)) {
         setKey(crypto.randomUUID());
         try {
           const canonical = await api.discover(pending.signal);
@@ -55,6 +67,8 @@ export function CsvSourceForm({ api, state, canImport, locale, onImported, onBas
   }
 
   const disabled = busy || !canImport || saved;
+  const uploadError = !error && !busy && !saved && uploadState.status === 'failed'
+    ? (uploadState.error instanceof Error ? uploadState.error.message : copy.importFailed) : '';
   return <details>
     <summary>{copy.createHeading}</summary>
     <fieldset disabled={disabled}>
@@ -64,10 +78,14 @@ export function CsvSourceForm({ api, state, canImport, locale, onImported, onBas
       <input id={`${id}-file`} type="file" accept=".csv,text/csv" onChange={(event) => {
         const next = event.target.files?.[0]; setPreview(null); setError(''); setKey(crypto.randomUUID());
         if (!next || next.size === 0 || next.size > state.max_import_bytes) {
+          staged.discard();
           setFile(null); if (next) { setError(copy.budget(state.max_import_bytes)); } return;
         }
         setFile(next);
+        staged.pick(next);
       }} />
+      {!busy && !saved && uploadState.status === 'uploading' && <p role="status">{copy.uploadingFile}</p>}
+      {!busy && !saved && !preview && uploadState.status === 'ready' && <p role="status">{copy.fileReady}</p>}
       <button type="button" className="dv-button-secondary" disabled={!file} onClick={() => submit(false)}>{copy.preview}</button>
       {preview && <>
         <p>{copy.rows(preview.row_count, state.base_version)}</p>
@@ -91,8 +109,8 @@ export function CsvSourceForm({ api, state, canImport, locale, onImported, onBas
         <button type="button" className="dv-button-primary" disabled={!name.trim()} onClick={() => submit(true)}>{copy.create}</button>
       </>}
     </fieldset>
-    {busy && <p role="status">{copy.importing}</p>}
+    {busy && <p role="status">{uploadState.status === 'uploading' ? copy.uploadingFile : copy.importing}</p>}
     {saved && <p role="status">{locale === 'es' ? 'Fuente guardada. No se publicó.' : 'Source saved. Not published.'}</p>}
-    {error && <p role="alert">{error}</p>}
+    {(error || uploadError) && <p role="alert">{error || uploadError}</p>}
   </details>;
 }

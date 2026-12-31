@@ -341,6 +341,9 @@ impl api::RuntimeStore for Runtime {
             .complete_upload_link(c.tenant_id, c.link_id, c.claim_id, source_key, size_bytes)
             .await
     }
+    async fn upload_key_referenced(&self, t: &str, key: &str) -> ServiceResult<bool> {
+        self.store.upload_key_referenced(t, key).await
+    }
     async fn get_version_image(
         &self,
         t: &str,

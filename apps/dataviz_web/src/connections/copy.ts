@@ -3,6 +3,8 @@ export type ConnectionsLocale = 'en' | 'es';
 export function connectionCopy(locale: ConnectionsLocale = 'en') {
   return locale === 'es' ? {
     heading: 'Conexiones de datos', reload: 'Recargar', loading: 'Cargando conexiones…', importing: 'Importando CSV…',
+    uploadingFile: 'Subiendo archivo…', fileReady: 'Archivo subido. Listo para guardar.',
+    uploadNotFound: 'El archivo subido ya no está disponible. Vuelve a elegirlo.',
     createHeading: 'Nueva fuente CSV', sourceName: 'Nombre de la fuente', newFile: 'Archivo CSV',
     postgresHeading: 'Fuente PostgreSQL', postgresProfile: 'Fuente autorizada', postgresImport: 'Importar PostgreSQL',
     postgresRefresh: 'Actualizar ahora', postgresImporting: 'Leyendo y verificando la fuente PostgreSQL…',
@@ -201,6 +203,8 @@ export function connectionCopy(locale: ConnectionsLocale = 'en') {
     } as Record<number, string>)[status] ?? 'El servicio no pudo completar la solicitud. Reintenta en unos minutos o consulta al administrador.',
   } : {
     heading: 'Data connections', reload: 'Reload', loading: 'Loading connections…', importing: 'Importing CSV…',
+    uploadingFile: 'Uploading file…', fileReady: 'File uploaded. Ready to save.',
+    uploadNotFound: 'The uploaded file is no longer available. Choose it again.',
     createHeading: 'New CSV source', sourceName: 'Source name', newFile: 'CSV file',
     postgresHeading: 'PostgreSQL source', postgresProfile: 'Authorized source', postgresImport: 'Import PostgreSQL',
     postgresRefresh: 'Refresh now', postgresImporting: 'Reading and verifying PostgreSQL source…',

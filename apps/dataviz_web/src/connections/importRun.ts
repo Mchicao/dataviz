@@ -1,5 +1,6 @@
 import type { MigrationJob, UploadApi, UploadedSource } from './upload';
 import type { PendingImport } from './pendingImport';
+import type { StagedUpload } from './stagedUpload';
 import { UploadError, uploadError } from './uploadError';
 
 export type ImportPhase = 'uploading' | 'starting' | 'waiting' | 'running';
@@ -21,16 +22,18 @@ export class ImportRun {
   private readonly api: UploadApi;
   private readonly subject: File | PendingImport;
   private readonly listener: ImportListener;
+  private readonly staged?: StagedUpload<UploadedSource>;
   private attempt: { source?: UploadedSource; key?: string; version?: string } = {};
   private controller: AbortController | null = null;
   private phase: ImportPhase = 'uploading';
   private stopping = false;
   private wake: (() => void) | null = null;
 
-  constructor(api: UploadApi, subject: File | PendingImport, listener: ImportListener) {
+  constructor(api: UploadApi, subject: File | PendingImport, listener: ImportListener, staged?: StagedUpload<UploadedSource>) {
     this.api = api;
     this.subject = subject;
     this.listener = listener;
+    this.staged = staged;
   }
 
   async start(): Promise<ImportOutcome | null> {
@@ -50,7 +53,10 @@ export class ImportRun {
 
   cancel(): void {
     this.stopping = true;
-    if (this.phase === 'uploading') { this.controller?.abort(); }
+    if (this.phase === 'uploading') {
+      this.staged?.cancelInFlight();
+      this.controller?.abort();
+    }
     this.wake?.();
   }
 
@@ -66,11 +72,13 @@ export class ImportRun {
 
   private async migrate(signal: AbortSignal): Promise<'completed' | 'cancelled' | 'unknown'> {
     if (!(this.subject instanceof File)) { return this.resume(this.subject.id, signal); }
-    this.enter(this.attempt.source ? 'starting' : 'uploading');
-    const source = this.attempt.source ?? await this.api.upload(this.subject, signal);
+    const ready = Boolean(this.attempt.source || this.staged?.snapshot().status === 'ready');
+    this.enter(ready ? 'starting' : 'uploading');
+    const source = this.attempt.source ?? (this.staged ? await this.staged.wait(signal) : await this.api.upload(this.subject, signal));
     this.attempt.source = source;
     this.enter('starting');
     const started = await this.submit(source, signal);
+    this.staged?.attach();
     this.listener.onJob(started.id);
     const job = await this.follow(started, FIRST_POLL_MS, signal);
     this.attempt = job.status === 'CANCELLED' ? { source } : {};
@@ -102,7 +110,10 @@ export class ImportRun {
       return await this.api.start(source, attempt.version, attempt.key, signal);
     } catch (error) {
       const { status } = uploadError(error);
-      if (status === 400 || status === 404) { this.attempt = {}; }
+      if (status === 400 || status === 404) {
+        this.attempt = {};
+        this.staged?.invalidate();
+      }
       else if (refused(status) || status === 429) { this.attempt = { source }; }
       throw error;
     }

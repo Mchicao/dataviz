@@ -25,10 +25,17 @@ describe('managed CSV connections', () => {
     expect(screen.queryByRole('button', { name: 'Reimport CSV' })).toBeNull();
   });
 
-  it('loads the physical schema and sends raw CSV with authentication, CAS and an idempotency key', async () => {
-    const fetcher = vi.fn().mockResolvedValueOnce(Response.json(state))
-      .mockResolvedValueOnce(Response.json({ version, replayed: false, source_rows: 2, target_rows: 2 }, { status: 201 }))
-      .mockResolvedValueOnce(Response.json({ ...state, base_version: 3 }));
+  it('loads the physical schema and uploads CSV eagerly before attaching with CAS and idempotency key', async () => {
+    const calls: { url: string; method: string; init?: RequestInit }[] = [];
+    const fetcher = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method, init });
+      if (method === 'GET') { return Response.json(calls.some((c) => c.url.includes('/reimport')) ? { ...state, base_version: 3 } : state); }
+      if (method === 'POST' && url.endsWith('/tabular-sources/uploads')) { return Response.json({ upload_key: 'tenant/uploads/project/csv/owner/u1.csv', size_bytes: 17 }, { status: 201 }); }
+      if (method === 'DELETE' && url.includes('/tabular-sources/uploads')) { return Response.json({ deleted: true }); }
+      return Response.json({ version, replayed: false, source_rows: 2, target_rows: 2 }, { status: 201 });
+    });
     vi.stubGlobal('fetch', fetcher);
     const onImported = vi.fn();
     render(<DataConnectionsPanel {...config} canImport onImported={onImported} />);
@@ -36,22 +43,35 @@ describe('managed CSV connections', () => {
     expect(screen.getByText('amount')).toBeTruthy();
     const file = new File(['amount\n2.50\n3.25\n'], 'orders.csv', { type: 'text/csv' });
     fireEvent.change(screen.getByLabelText('CSV de reemplazo'), { target: { files: [file] } });
+    await waitFor(() => expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/tabular-sources/uploads'))).toBe(true));
+    const uploadCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/tabular-sources/uploads'))!;
+    expect(uploadCall.init?.body).toBe(file);
+    expect(new Headers(uploadCall.init?.headers).get('Content-Type')).toBe('text/csv');
     fireEvent.click(screen.getByRole('button', { name: 'Reimportar CSV' }));
     await waitFor(() => expect(onImported).toHaveBeenCalledWith(version));
     expect(screen.getByText('Borrador 3 guardado. No se publicó.')).toBeTruthy();
-    const [url, init] = fetcher.mock.calls[1];
-    expect(url).toContain('/api/projects/project/tabular-sources/orders/reimport?base_version=2&base_checksum=');
-    expect(init.body).toBe(file);
-    expect(init.headers.Authorization).toBe('Bearer test-token');
-    expect(init.headers['Content-Type']).toBe('text/csv');
-    expect(init.headers['Idempotency-Key']).toMatch(/^[a-f0-9-]{36}$/);
+    const reimportCall = calls.find((c) => c.url.includes('/reimport'))!;
+    expect(reimportCall.url).toContain('/api/projects/project/tabular-sources/orders/reimport?base_version=2&base_checksum=');
+    expect(new URL(reimportCall.url).searchParams.get('upload_key')).toBe('tenant/uploads/project/csv/owner/u1.csv');
+    expect(reimportCall.init?.body).toBeUndefined();
+    expect(new Headers(reimportCall.init?.headers).get('Authorization')).toBe('Bearer test-token');
+    expect(new Headers(reimportCall.init?.headers).get('Idempotency-Key')).toMatch(/^[a-f0-9-]{36}$/);
+    await waitFor(() => expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/tabular-sources/uploads'))).toBe(true));
   });
 
   it('keeps the same immutable retry key after a lost response and never reports an unconfirmed save', async () => {
-    const fetcher = vi.fn().mockResolvedValueOnce(Response.json(state))
-      .mockRejectedValueOnce(new TypeError('offline'))
-      .mockResolvedValueOnce(Response.json({ version, replayed: true }))
-      .mockResolvedValueOnce(Response.json({ ...state, base_version: 3 }));
+    const reimports: RequestInit[] = [];
+    let failedOnce = false;
+    const fetcher = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET') { return Response.json(reimports.length >= 2 ? { ...state, base_version: 3 } : state); }
+      if (method === 'POST' && url.endsWith('/tabular-sources/uploads')) { return Response.json({ upload_key: 'tenant/uploads/project/csv/owner/u1.csv', size_bytes: 9 }, { status: 201 }); }
+      if (method === 'DELETE' && url.includes('/tabular-sources/uploads')) { return Response.json({ deleted: true }); }
+      reimports.push(init ?? {});
+      if (!failedOnce) { failedOnce = true; throw new TypeError('offline'); }
+      return Response.json({ version, replayed: true });
+    });
     vi.stubGlobal('fetch', fetcher);
     const onImported = vi.fn();
     render(<DataConnectionsPanel {...config} canImport onImported={onImported} />);
@@ -63,7 +83,7 @@ describe('managed CSV connections', () => {
     expect(screen.queryByText(/Borrador 3 guardado/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Reimportar CSV' }));
     await waitFor(() => expect(onImported).toHaveBeenCalledOnce());
-    expect(fetcher.mock.calls[1][1].headers['Idempotency-Key']).toBe(fetcher.mock.calls[2][1].headers['Idempotency-Key']);
+    expect(new Headers(reimports[0].headers).get('Idempotency-Key')).toBe(new Headers(reimports[1].headers).get('Idempotency-Key'));
   });
 
   it('denies importing without permission and rejects oversized files before a request', async () => {
@@ -96,7 +116,9 @@ describe('managed CSV connections', () => {
     const writes: { url: URL; key: string | null }[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = new URL(String(input));
+      if (init?.method === 'DELETE') { return Response.json({ deleted: true }); }
       if (init?.method !== 'POST') { return Response.json({ ...state, base_version: base }); }
+      if (url.pathname.endsWith('/tabular-sources/uploads')) { return Response.json({ upload_key: 'tenant/uploads/project/csv/owner/u1.csv', size_bytes: 9 }, { status: 201 }); }
       if (url.pathname.endsWith('/preview')) { return Response.json({ row_count: 2, schema: [{ name: 'amount', physical_type: 'string', nullable: true }] }); }
       writes.push({ url, key: new Headers(init.headers).get('Idempotency-Key') });
       if (writes.length === 1) { base = 5; return Response.json({ error: 'TABULAR_CONFLICT' }, { status: 409 }); }
@@ -140,8 +162,12 @@ describe('managed CSV connections', () => {
   });
 
   it('asks to wait when other loads are running', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(state))
-      .mockResolvedValueOnce(Response.json({ error: 'DATA_SOURCES_BUSY' }, { status: 429 })));
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method !== 'POST') { return Response.json(state); }
+      if (url.endsWith('/tabular-sources/uploads')) { return Response.json({ upload_key: 'tenant/uploads/project/csv/owner/u1.csv', size_bytes: 9 }, { status: 201 }); }
+      return Response.json({ error: 'DATA_SOURCES_BUSY' }, { status: 429 });
+    }));
     render(<DataConnectionsPanel {...config} canImport onImported={() => {}} />);
     await screen.findByRole('option', { name: 'Orders' });
     fireEvent.change(screen.getByLabelText('CSV de reemplazo'), { target: { files: [new File(['amount\n2\n'], 'orders.csv')] } });
@@ -150,8 +176,13 @@ describe('managed CSV connections', () => {
   });
 
   it('reports a saved draft separately when the parent project reload fails', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(state))
-      .mockResolvedValueOnce(Response.json({ version, replayed: false, source_rows: 2, target_rows: 2 })));
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'DELETE') { return Response.json({ deleted: true }); }
+      if (init?.method !== 'POST') { return Response.json(state); }
+      if (url.endsWith('/tabular-sources/uploads')) { return Response.json({ upload_key: 'tenant/uploads/project/csv/owner/u1.csv', size_bytes: 9 }, { status: 201 }); }
+      return Response.json({ version, replayed: false, source_rows: 2, target_rows: 2 });
+    }));
     render(<DataConnectionsPanel {...config} canImport onImported={() => { throw new Error('reload failed'); }} />);
     await screen.findByRole('option', { name: 'Orders' });
     fireEvent.change(screen.getByLabelText('CSV de reemplazo'), { target: { files: [new File(['amount\n2\n'], 'orders.csv')] } });
@@ -160,11 +191,18 @@ describe('managed CSV connections', () => {
     expect(screen.getByText('Borrador 3 guardado. No se publicó.')).toBeTruthy();
   });
 
-  it('previews a new CSV and creates a typed source through the project-scoped API', async () => {
-    const fetcher = vi.fn().mockResolvedValueOnce(Response.json(state))
-      .mockResolvedValueOnce(Response.json({ row_count: 2, schema: [{ name: 'amount', physical_type: 'string', nullable: true }] }))
-      .mockResolvedValueOnce(Response.json({ version, replayed: false, source_rows: 2, target_rows: 2 }))
-      .mockResolvedValueOnce(Response.json({ ...state, base_version: 3 }));
+  it('previews a new CSV and creates a typed source through the project-scoped API without uploading twice', async () => {
+    const calls: { url: string; method: string; init?: RequestInit }[] = [];
+    const fetcher = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method, init });
+      if (method === 'GET') { return Response.json(calls.some((c) => c.url.includes('/create')) ? { ...state, base_version: 3 } : state); }
+      if (method === 'DELETE') { return Response.json({ deleted: true }); }
+      if (url.endsWith('/tabular-sources/uploads')) { return Response.json({ upload_key: 'tenant/uploads/project/csv/owner/u2.csv', size_bytes: 17 }, { status: 201 }); }
+      if (url.includes('/preview')) { return Response.json({ row_count: 2, schema: [{ name: 'amount', physical_type: 'string', nullable: true }] }); }
+      return Response.json({ version, replayed: false, source_rows: 2, target_rows: 2 });
+    });
     vi.stubGlobal('fetch', fetcher);
     const onImported = vi.fn();
     render(<DataConnectionsPanel {...config} canImport onImported={onImported} />);
@@ -173,28 +211,38 @@ describe('managed CSV connections', () => {
     fireEvent.change(screen.getByLabelText('Nombre de la fuente'), { target: { value: 'new_orders' } });
     const file = new File(['amount\n2.50\n3.25\n'], 'new.csv');
     fireEvent.change(screen.getByLabelText('Archivo CSV'), { target: { files: [file] } });
+    await waitFor(() => expect(calls.filter((c) => c.method === 'POST' && c.url.endsWith('/tabular-sources/uploads'))).toHaveLength(1));
     fireEvent.click(screen.getByRole('button', { name: 'Revisar columnas' }));
     const type = await screen.findByLabelText('Tipo: amount');
     fireEvent.change(type, { target: { value: 'decimal' } });
     fireEvent.change(screen.getByLabelText('Decimales: amount'), { target: { value: '4' } });
     fireEvent.click(screen.getByRole('button', { name: 'Crear fuente' }));
     await waitFor(() => expect(onImported).toHaveBeenCalledWith(version));
-    const [url, init] = fetcher.mock.calls[2];
-    const query = new URL(url).searchParams;
-    expect(url).toContain('/tabular-sources/create?');
+    expect(calls.filter((c) => c.method === 'POST' && c.url.endsWith('/tabular-sources/uploads'))).toHaveLength(1);
+    const createCall = calls.find((c) => c.url.includes('/tabular-sources/create?'))!;
+    const query = new URL(createCall.url).searchParams;
     expect(query.get('source_id')).toBe('new_orders');
+    expect(query.get('upload_key')).toBe('tenant/uploads/project/csv/owner/u2.csv');
     expect(JSON.parse(query.get('schema')!)).toEqual([{ name: 'amount', physical_type: 'decimal', nullable: true, precision: 38, scale: 4 }]);
     expect(query.get('base_version')).toBe('2');
-    expect(init.body).toBe(file);
-    expect(init.headers.Authorization).toBe('Bearer test-token');
+    expect(createCall.init?.body).toBeUndefined();
+    expect(new Headers(createCall.init?.headers).get('Authorization')).toBe('Bearer test-token');
   });
 
   it('retries source creation with the same key after a lost response without claiming success', async () => {
-    const fetcher = vi.fn().mockResolvedValueOnce(Response.json(state))
-      .mockResolvedValueOnce(Response.json({ row_count: 1, schema: [{ name: 'id', physical_type: 'string', nullable: true }] }))
-      .mockRejectedValueOnce(new TypeError('offline'))
-      .mockResolvedValueOnce(Response.json({ version, replayed: true }))
-      .mockResolvedValueOnce(Response.json({ ...state, base_version: 3 }));
+    const creates: { url: string; init?: RequestInit }[] = [];
+    let failedOnce = false;
+    const fetcher = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET') { return Response.json(creates.length >= 2 ? { ...state, base_version: 3 } : state); }
+      if (method === 'DELETE') { return Response.json({ deleted: true }); }
+      if (url.endsWith('/tabular-sources/uploads')) { return Response.json({ upload_key: 'tenant/uploads/project/csv/owner/u3.csv', size_bytes: 20 }, { status: 201 }); }
+      if (url.includes('/preview')) { return Response.json({ row_count: 1, schema: [{ name: 'id', physical_type: 'string', nullable: true }] }); }
+      creates.push({ url, init });
+      if (!failedOnce) { failedOnce = true; throw new TypeError('offline'); }
+      return Response.json({ version, replayed: true });
+    });
     vi.stubGlobal('fetch', fetcher);
     const onImported = vi.fn();
     render(<DataConnectionsPanel {...config} canImport onImported={onImported} />);
@@ -209,8 +257,8 @@ describe('managed CSV connections', () => {
     expect(onImported).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Crear fuente' }));
     await waitFor(() => expect(onImported).toHaveBeenCalledOnce());
-    expect(fetcher.mock.calls[2][1].headers['Idempotency-Key']).toBe(fetcher.mock.calls[3][1].headers['Idempotency-Key']);
-    expect(fetcher.mock.calls[2][0]).toBe(fetcher.mock.calls[3][0]);
+    expect(new Headers(creates[0].init?.headers).get('Idempotency-Key')).toBe(new Headers(creates[1].init?.headers).get('Idempotency-Key'));
+    expect(creates[0].url).toBe(creates[1].url);
   });
 
   it.each(['en', 'es'] as const)('names the cause of every refused request in %s instead of its status', (locale) => {

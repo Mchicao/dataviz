@@ -65,11 +65,17 @@ describe('CSV for existing model tables', () => {
 
   it('loads one table at a time without migrated connections and advances the base', async () => {
     let n = 1;
+    let uploads = 0;
     const file = new File(['KEY\n42\n'], 'rows.csv');
     const sent: { url: URL; init?: RequestInit }[] = [];
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = new URL(String(input));
       if (url.pathname.endsWith('/tabular-sources')) { return reply(state(n)); }
+      if (init?.method === 'DELETE' && url.pathname.endsWith('/tabular-sources/uploads')) { return reply({ deleted: true }); }
+      if (url.pathname.endsWith('/tabular-sources/uploads')) {
+        uploads += 1;
+        return reply({ upload_key: `tenant/uploads/p/csv/owner/u${uploads}.csv`, size_bytes: file.size }, 201);
+      }
       sent.push({ url, init });
       n += 1;
       return reply({ replayed: false, source_rows: 1, target_rows: 1,
@@ -83,8 +89,11 @@ describe('CSV for existing model tables', () => {
       await waitFor(() => expect(imported).toHaveBeenCalledTimes(index + 1));
       const { url, init } = sent[index];
       expect(url.pathname).toBe('/api/projects/p/tabular-sources/bind');
-      expect(Object.fromEntries(url.searchParams)).toEqual({ source_id: entity, base_version: String(index + 1), base_checksum: String(index + 1).repeat(64) });
-      expect(init?.body).toBe(file);
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        source_id: entity, base_version: String(index + 1), base_checksum: String(index + 1).repeat(64),
+        upload_key: `tenant/uploads/p/csv/owner/u${index + 1}.csv`,
+      });
+      expect(init?.body).toBeUndefined();
       expect(new Headers(init?.headers).get('Idempotency-Key')).toBeTruthy();
     }
     await screen.findByRole('option', { name: 'Products · Loaded' });
@@ -92,8 +101,15 @@ describe('CSV for existing model tables', () => {
   });
 
   it('explains missing columns in Spanish and hides binding when editing is disabled', async () => {
-    const fetchImpl: typeof fetch = async (_, init) => init?.method === 'POST'
-      ? reply({ error: 'INVALID_MODEL_CSV', detail: 'Missing CSV columns: id.' }, 400) : reply(state(1));
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (init?.method === 'DELETE') { return reply({ deleted: true }); }
+      if (init?.method === 'POST' && url.pathname.endsWith('/tabular-sources/uploads')) {
+        return reply({ upload_key: 'tenant/uploads/p/csv/owner/bad.csv', size_bytes: 7 }, 201);
+      }
+      return init?.method === 'POST'
+        ? reply({ error: 'INVALID_MODEL_CSV', detail: 'Missing CSV columns: id.' }, 400) : reply(state(1));
+    };
     const props = { apiBaseUrl: 'https://api.test', projectId: 'p', getAccessToken: () => 'test', fetchImpl, onImported: vi.fn() };
     const view = render(<DataConnectionsPanel {...props} canImport locale="es" />);
     fireEvent.change(await screen.findByLabelText('CSV para Sales & tax'), { target: { files: [new File(['other\n1'], 'bad.csv')] } });

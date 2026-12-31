@@ -17,18 +17,15 @@ fn source_key(tenant: &str, project: &str, principal: &str, key: &str) -> Servic
     {
         return Err(invalid(JOB));
     }
-    let mut parts = key.split('/');
-    if parts.next() != Some(tenant)
-        || parts.next() != Some("uploads")
-        || parts.next() != Some(project)
-    {
+    let parts: Vec<_> = key.split('/').collect();
+    if parts.get(..2) != Some(&[tenant, "uploads"][..]) {
         return Err(invalid(JOB));
     }
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(_), None, None) => Ok(false),
-        (Some(actor), Some(_), None)
-            if actor == hex::encode(Sha256::digest(principal.as_bytes())) =>
-        {
+    let owner = hex::encode(Sha256::digest(principal.as_bytes()));
+    match parts.get(2..) {
+        Some([proj, _]) if *proj == project => Ok(false),
+        Some([proj, actor, _]) if *proj == project && *actor == owner => Ok(true),
+        Some(["_workspace", workspace, actor, _]) if *workspace == tenant && *actor == owner => {
             Ok(true)
         }
         _ => Err(invalid(JOB)),

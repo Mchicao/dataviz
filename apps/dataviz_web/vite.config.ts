@@ -71,6 +71,7 @@ const domTests = [
   'tests/report_consumption.test.tsx',
   'tests/saas_shell.test.tsx',
   'tests/slicer_exclusive_range.test.tsx',
+  'tests/staged_uploads.test.tsx',
   'tests/studio_recovery.test.tsx',
   'tests/undo_labels.test.tsx',
   'tests/upload_link.test.tsx',

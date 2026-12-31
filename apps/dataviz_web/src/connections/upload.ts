@@ -108,6 +108,13 @@ export class UploadApi {
     return sendFile(this.fetchImpl, `${this.base}${this.project}/uploads?${new URLSearchParams({ name: file.name })}`, file, signal);
   }
 
+  async deleteUpload(key: string): Promise<void> {
+    await this.fetchImpl(`${this.base}${this.project}/uploads?${new URLSearchParams({ key })}`, {
+      method: 'DELETE',
+      keepalive: true,
+    }).catch(() => null);
+  }
+
   async hasContent(signal: AbortSignal): Promise<boolean> {
     const body = await this.quick(`${this.project}/authoring/versions?limit=1`, signal);
     return record(body) && record(body.anchor) && Number(body.anchor.version_number) > 1;
@@ -135,4 +142,24 @@ export class UploadApi {
       return this.job(id, signal);
     }
   }
+}
+
+export interface WorkspaceUploadClient {
+  upload: (file: File, signal: AbortSignal) => Promise<UploadedSource>;
+  deleteUpload: (key: string) => Promise<void>;
+}
+
+export function createWorkspaceUploadApi(fetchImpl: typeof fetch, apiBaseUrl: string, workspaceId: string): WorkspaceUploadClient {
+  const base = `${apiBaseUrl.replace(/\/$/, '')}/api/workspaces/${encodeURIComponent(workspaceId)}/uploads`;
+  return {
+    upload(file: File, signal: AbortSignal): Promise<UploadedSource> {
+      return sendFile(fetchImpl, `${base}?${new URLSearchParams({ name: file.name })}`, file, signal);
+    },
+    async deleteUpload(key: string): Promise<void> {
+      await fetchImpl(`${base}?${new URLSearchParams({ key })}`, {
+        method: 'DELETE',
+        keepalive: true,
+      }).catch(() => null);
+    },
+  };
 }

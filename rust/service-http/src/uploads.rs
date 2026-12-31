@@ -5,7 +5,11 @@ use std::{
     time::Duration,
 };
 
-use axum::{body::Body, http::HeaderMap, response::Response};
+use axum::{
+    body::Body,
+    http::{HeaderMap, Method},
+    response::Response,
+};
 use dataviz_service_core::{Permission, Scope, ServiceError, ServiceResult, SharedObjects};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -181,6 +185,81 @@ impl Stored {
     }
 }
 
+pub(crate) fn owner_hash(principal_id: &str) -> String {
+    hex::encode(Sha256::digest(principal_id.as_bytes()))
+}
+
+fn valid_object_name(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "." | "..")
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(|character| character < ' ')
+}
+
+pub(crate) fn is_own_project_upload(
+    tenant: &str,
+    project: &str,
+    principal: &str,
+    key: &str,
+) -> bool {
+    if key.contains('\\') || key.chars().any(|character| character < ' ') {
+        return false;
+    }
+    let parts: Vec<_> = key.split('/').collect();
+    parts.len() == 5
+        && parts[0] == tenant
+        && parts[1] == "uploads"
+        && !project.is_empty()
+        && parts[2] == project
+        && parts[3] == owner_hash(principal)
+        && valid_object_name(parts[4])
+}
+
+pub(crate) fn is_own_workspace_upload(
+    tenant: &str,
+    workspace: &str,
+    principal: &str,
+    key: &str,
+) -> bool {
+    if key.contains('\\') || key.chars().any(|character| character < ' ') {
+        return false;
+    }
+    let parts: Vec<_> = key.split('/').collect();
+    parts.len() == 6
+        && parts[0] == tenant
+        && parts[1] == "uploads"
+        && parts[2] == "_workspace"
+        && !workspace.is_empty()
+        && workspace == tenant
+        && parts[3] == workspace
+        && parts[4] == owner_hash(principal)
+        && valid_object_name(parts[5])
+}
+
+pub(crate) fn is_own_csv_upload(tenant: &str, project: &str, principal: &str, key: &str) -> bool {
+    if key.contains('\\') || key.chars().any(|character| character < ' ') {
+        return false;
+    }
+    let parts: Vec<_> = key.split('/').collect();
+    parts.len() == 6
+        && parts[0] == tenant
+        && parts[1] == "uploads"
+        && !project.is_empty()
+        && parts[2] == project
+        && parts[3] == "csv"
+        && parts[4] == owner_hash(principal)
+        && valid_object_name(parts[5])
+        && parts[5].ends_with(".csv")
+}
+
+async fn delete_object(uploads: &Uploads, key: &str) -> ServiceResult<Response> {
+    match uploads.objects.delete(key).await {
+        Ok(()) => ok(json!({"deleted": true})).await,
+        Err(error) if error.status == 404 => ok(json!({"deleted": false})).await,
+        Err(error) => Err(error),
+    }
+}
+
 impl Context {
     pub(crate) fn uploads(&self) -> ServiceResult<&Uploads> {
         self.app
@@ -200,7 +279,18 @@ impl Context {
         &self,
         format: Format,
         body: Body,
+        claim: Option<&mut Claim>,
+    ) -> ServiceResult<Stored> {
+        self.store_dashboard_upload(format, body, claim, false)
+            .await
+    }
+
+    async fn store_dashboard_upload(
+        &self,
+        format: Format,
+        body: Body,
         mut claim: Option<&mut Claim>,
+        workspace: bool,
     ) -> ServiceResult<Stored> {
         let uploads = self.uploads()?;
         tokio::fs::create_dir_all(&uploads.staging)
@@ -235,17 +325,90 @@ impl Context {
             return Err(invalid("UPLOAD_CONTENT_INVALID"));
         }
         self.unexpired()?;
-        self.authorize(Permission::Write).await?;
+        if workspace {
+            self.authorize_workspace(Permission::Write).await?;
+        } else {
+            self.authorize(Permission::Write).await?;
+        }
         if let Some(claim) = claim {
             claim.hold_for_storage().await?;
         }
+        let owner = owner_hash(&self.p.id);
+        let key = if workspace {
+            format!(
+                "{}/uploads/_workspace/{}/{}/{}.{}",
+                self.p.tenant_id,
+                self.id("workspace_id"),
+                owner,
+                Uuid::new_v4(),
+                format.extension
+            )
+        } else {
+            format!(
+                "{}/uploads/{}/{}/{}.{}",
+                self.p.tenant_id,
+                self.project(),
+                owner,
+                Uuid::new_v4(),
+                format.extension
+            )
+        };
+        if !uploads
+            .objects
+            .put_file_if_absent(&key, staged.path(), size)
+            .await?
+        {
+            return Err(failed("generated upload key already exists"));
+        }
+        Ok(Stored { key, size })
+    }
+
+    pub(crate) async fn store_csv_upload(
+        &self,
+        body: Body,
+        limit: usize,
+        timeout: Duration,
+        budget_message: &'static str,
+        guard: &crate::sources::ImportGuard,
+    ) -> ServiceResult<Stored> {
+        let uploads = self.uploads()?;
+        tokio::fs::create_dir_all(&uploads.staging)
+            .await
+            .map_err(failed)?;
+        let staging = uploads.staging.clone();
+        let staged = blocking(move || {
+            tempfile::Builder::new()
+                .prefix("upload-")
+                .tempfile_in(staging)
+                .map_err(failed)
+        })
+        .await?;
+        let mut file = tokio::fs::File::from_std(staged.reopen().map_err(failed)?);
+        let (size, _) = tokio::time::timeout(
+            timeout,
+            receive(&self.headers, body, limit, &mut file, None),
+        )
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|e| {
+            if e.status == 413 {
+                explained(413, "TABULAR_INPUT_TOO_LARGE", budget_message.into())
+            } else {
+                e
+            }
+        })?;
+        drop(file);
+        if size == 0 {
+            return Err(invalid("UPLOAD_EMPTY"));
+        }
+        self.unexpired()?;
+        crate::ImportAuthorization::authorize(guard).await?;
         let key = format!(
-            "{}/uploads/{}/{}/{}.{}",
+            "{}/uploads/{}/csv/{}/{}.csv",
             self.p.tenant_id,
             self.project(),
-            hex::encode(Sha256::digest(self.p.id.as_bytes())),
-            Uuid::new_v4(),
-            format.extension
+            owner_hash(&self.p.id),
+            Uuid::new_v4()
         );
         if !uploads
             .objects
@@ -257,7 +420,37 @@ impl Context {
         Ok(Stored { key, size })
     }
 
+    pub(crate) async fn delete_csv_upload(&self, key: &str) -> ServiceResult<Response> {
+        if !is_own_csv_upload(&self.p.tenant_id, self.project(), &self.p.id, key) {
+            return Err(denied());
+        }
+        let uploads = self.uploads()?;
+        delete_object(uploads, key).await
+    }
+
     pub(crate) async fn upload(&self, body: Body) -> ServiceResult<Response> {
+        if self.method == Method::DELETE {
+            self.scope(&[Scope::Write])?;
+            self.authorize(Permission::Write).await?;
+            self.query_keys(&["key"], "UPLOAD_KEY_INVALID")?;
+            let key = self.param("key").unwrap_or_default();
+            if !is_own_project_upload(&self.p.tenant_id, self.project(), &self.p.id, key) {
+                return Err(denied());
+            }
+            if !read_bounded_body(&self.headers, body, 0).await?.is_empty() {
+                return Err(invalid("UPLOAD_KEY_INVALID"));
+            }
+            let uploads = self.uploads()?;
+            if self
+                .app
+                .store
+                .upload_key_referenced(&self.p.tenant_id, key)
+                .await?
+            {
+                return Err(error(409, "UPLOAD_IN_USE"));
+            }
+            return delete_object(uploads, key).await;
+        }
         if !self.worker_admission_required() {
             self.scope(&[Scope::Write, Scope::Run])?;
             self.authorize(Permission::Write).await?;
@@ -268,6 +461,45 @@ impl Context {
         self.uploads()?;
         let _slot = self.upload_slot()?;
         self.store_upload(format, body, None)
+            .await?
+            .reply(name, format)
+            .await
+    }
+
+    pub(crate) async fn workspace_upload(&self, body: Body) -> ServiceResult<Response> {
+        if self.method == Method::DELETE {
+            self.scope(&[Scope::Write])?;
+            self.authorize_workspace(Permission::Write).await?;
+            self.query_keys(&["key"], "UPLOAD_KEY_INVALID")?;
+            let key = self.param("key").unwrap_or_default();
+            if !is_own_workspace_upload(&self.p.tenant_id, self.id("workspace_id"), &self.p.id, key)
+            {
+                return Err(denied());
+            }
+            if !read_bounded_body(&self.headers, body, 0).await?.is_empty() {
+                return Err(invalid("UPLOAD_KEY_INVALID"));
+            }
+            let uploads = self.uploads()?;
+            if self
+                .app
+                .store
+                .upload_key_referenced(&self.p.tenant_id, key)
+                .await?
+            {
+                return Err(error(409, "UPLOAD_IN_USE"));
+            }
+            return delete_object(uploads, key).await;
+        }
+        if !self.worker_admission_required() {
+            self.scope(&[Scope::Write, Scope::Run])?;
+            self.authorize_workspace(Permission::Write).await?;
+        }
+        self.query_keys(&["name"], "UPLOAD_NAME_INVALID")?;
+        let name = self.param("name").unwrap_or_default();
+        let format = format(name)?;
+        self.uploads()?;
+        let _slot = self.upload_slot()?;
+        self.store_dashboard_upload(format, body, None, true)
             .await?
             .reply(name, format)
             .await

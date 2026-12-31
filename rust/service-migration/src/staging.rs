@@ -33,16 +33,22 @@ pub fn validate_migration_source<'a>(
 ) -> ServiceResult<&'a str> {
     let key = source_key(tenant_id, value)?;
     let parts: Vec<_> = key.split('/').collect();
-    if project_id.is_empty() || parts.get(..3) != Some(&[tenant_id, "uploads", project_id][..]) {
+    if project_id.is_empty() || parts.get(..2) != Some(&[tenant_id, "uploads"][..]) {
         return Err(invalid_migration_source());
     }
     let actor = actor_id
         .and_then(Value::as_str)
         .filter(|actor| !actor.is_empty());
-    match (parts.get(3..), actor) {
-        (Some([_]), _) => Ok(key),
-        (Some([owner, _]), Some(actor))
-            if **owner == hex::encode(Sha256::digest(actor.as_bytes())) =>
+    match (parts.get(2..), actor) {
+        (Some([proj, _]), _) if *proj == project_id => Ok(key),
+        (Some([proj, owner, _]), Some(actor))
+            if *proj == project_id && **owner == hex::encode(Sha256::digest(actor.as_bytes())) =>
+        {
+            Ok(key)
+        }
+        (Some(["_workspace", workspace, owner, _]), Some(actor))
+            if *workspace == tenant_id
+                && **owner == hex::encode(Sha256::digest(actor.as_bytes())) =>
         {
             Ok(key)
         }
@@ -247,6 +253,22 @@ mod tests {
         ));
         assert!(!check(
             &format!("tenant-a/uploads/project-a/{owner}/source.zip"),
+            None
+        ));
+        assert!(check(
+            &format!("tenant-a/uploads/_workspace/tenant-a/{owner}/source.twbx"),
+            Some("alice")
+        ));
+        assert!(!check(
+            &format!("tenant-a/uploads/_workspace/tenant-a/{owner}/source.twbx"),
+            Some("bob")
+        ));
+        assert!(!check(
+            &format!("tenant-a/uploads/_workspace/tenant-b/{owner}/source.twbx"),
+            Some("alice")
+        ));
+        assert!(!check(
+            &format!("tenant-a/uploads/_workspace/tenant-a/{owner}/source.twbx"),
             None
         ));
     }

@@ -13,8 +13,10 @@ import { ImportRun } from './importRun';
 import type { ImportNotice, ImportPhase } from './importRun';
 import { readPendingImport, savePendingImport } from './pendingImport';
 import type { PendingImport } from './pendingImport';
+import { useStagedUpload } from './stagedUpload';
 import { UPLOAD_EXTENSIONS, UploadApi, fileProblem } from './upload';
-import { rejectsFile } from './uploadError';
+import type { UploadedSource } from './upload';
+import { rejectsFile, uploadError } from './uploadError';
 import { Elapsed, fileSize } from './UploadProgress';
 import './connections.css';
 
@@ -96,6 +98,11 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
   const [imported, setImported] = useState('');
   const work = useRef<ImportRun | null>(null);
   const busy = phase !== null;
+  const { staged, state: uploadState } = useStagedUpload<UploadedSource>(
+    (next, signal) => api.upload(next, signal),
+    (uploaded) => api.deleteUpload(uploaded.source_key),
+    api,
+  );
 
   const follow = (subject: File | PendingImport) => new ImportRun(api, subject, {
     onNotice: (value) => {
@@ -104,7 +111,7 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
     },
     onPhase: (value, jobs) => { setPhase(value); setAhead(jobs); },
     onJob: (job) => { savePendingImport(pendingKey, job ? { id: job, name: subject.name } : null); },
-  });
+  }, subject instanceof File ? staged : undefined);
   useEffect(() => {
     if (pending) {
       work.current = follow(pending);
@@ -120,6 +127,20 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
     return () => controller.abort();
   }, [api, pending, imported]);
   useEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
+  const handledError = useRef<unknown>(null);
+  useEffect(() => {
+    if (busy || uploadState.status !== 'failed' || !uploadState.error || handledError.current === uploadState.error) { return; }
+    handledError.current = uploadState.error;
+    const { code, message } = uploadError(uploadState.error);
+    if (code === 'CANCELLED' || (uploadState.error instanceof DOMException && uploadState.error.name === 'AbortError')) { return; }
+    setProblem({ code, message });
+    if (rejectsFile(code)) {
+      staged.discard();
+      setFile(null);
+      work.current = null;
+      if (input.current) { input.current.value = ''; }
+    }
+  }, [busy, uploadState, staged]);
 
   const choose = (files: FileList | File[] | null | undefined) => {
     if (busy || taken || !files || files.length === 0) { return; }
@@ -128,6 +149,7 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
     const code = files.length > 1 ? 'MULTIPLE_FILES' : fileProblem(next);
     setFile(code ? null : next);
     setPending(null);
+    if (code) { staged.discard(); } else { staged.pick(next); }
     work.current = code ? null : follow(next);
     setProblem(code ? { code, message: '' } : null);
   };
@@ -142,7 +164,7 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
     if (!kept) { setPending(null); }
     const rejected = outcome.status === 'failed' && rejectsFile(outcome.code);
     if (outcome.status === 'failed') { setProblem({ code: outcome.code, message: outcome.message }); }
-    if (rejected) { setFile(null); work.current = null; if (input.current) { input.current.value = ''; } }
+    if (rejected) { staged.discard(); setFile(null); work.current = null; if (input.current) { input.current.value = ''; } }
     if (outcome.status === 'completed') { setImported(subject.name); onImported?.(); }
     setNotice(outcome.status === 'cancelled' || outcome.status === 'unknown' ? outcome.status : null);
     setPhase(null);
@@ -183,7 +205,11 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
       <p id={`${id}-help`}>{copy.help}</p>
       <p>{copy.rules}</p>
       {pending && <p>{pending.name}</p>}
-      <p role="status">{phase ? copy.phases[phase] : file && copy.selected(file.name, fileSize(file.size, locale))}</p>
+      <p role="status">{phase ? copy.phases[phase] : file && (uploadState.status === 'uploading'
+        ? `${copy.selected(file.name, fileSize(file.size, locale))} · ${connectionCopy(locale).uploadingFile}`
+        : uploadState.status === 'ready'
+          ? `${copy.selected(file.name, fileSize(file.size, locale))} · ${connectionCopy(locale).fileReady}`
+          : copy.selected(file.name, fileSize(file.size, locale)))}</p>
       <p role="status">{phase === 'waiting' && ahead > 0 && copy.ahead(ahead)}</p>
       <p role="status">{notice && copy.notices[notice]}</p>
       {busy && <>

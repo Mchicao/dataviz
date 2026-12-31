@@ -10,6 +10,7 @@ import { ModelCsvForm } from './ModelCsvForm';
 import { MigratedSources } from './MigratedSources';
 import { PostgresSourceForm } from './PostgresSourceForm';
 import { RefreshSchedules } from './RefreshSchedules';
+import { useStagedUpload } from './stagedUpload';
 import './connections.css';
 
 export interface DataConnectionsPanelProps extends ConnectionsConfig {
@@ -38,10 +39,16 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
   const active = useRef<AbortController | null>(null);
   const fileInput = useRef<HTMLInputElement | null>(null);
   const id = useId();
+  const { staged, state: uploadState } = useStagedUpload(
+    (next, signal) => api.uploadCsv(next, signal),
+    (uploadKey) => api.deleteCsvUpload(uploadKey),
+    api,
+  );
 
   useEffect(() => {
     const controller = new AbortController();
     active.current = controller;
+    staged.discard();
     setState(null); setSelection(null); setError(''); setNotice(''); setBusy(true);
     api.discover(controller.signal).then((result) => {
       if (controller.signal.aborted) { return; }
@@ -50,7 +57,7 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
       if (!controller.signal.aborted) { setError(error_ instanceof Error ? error_.message : connectionCopy(localeRef.current).loadFailed); }
     });
     return () => { controller.abort(); active.current?.abort(); };
-  }, [api, reload]);
+  }, [api, reload, staged]);
 
   const latestCopy = () => connectionCopy(localeRef.current);
   const source = state?.sources.find((item) => item.id === sourceId);
@@ -67,8 +74,11 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
     active.current = controller;
     setBusy(true); setError(''); setNotice('');
     try {
-      const result = await api.reimport(source.id, selection.file, state, selection.key, controller.signal);
+      const uploadKey = await staged.wait(controller.signal);
       if (controller.signal.aborted) { return; }
+      const result = await api.reimport(source.id, uploadKey, state, selection.key, controller.signal);
+      if (controller.signal.aborted) { return; }
+      staged.release();
       setNotice(latestCopy().saved(result.version.version_number));
       setSelection(null);
       if (fileInput.current) { fileInput.current.value = ''; }
@@ -80,12 +90,16 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
         if (!controller.signal.aborted) { setError(latestCopy().reloadFailed); }
       }
     } catch (error_) {
-      if (!controller.signal.aborted && isTabularConflict(error_)) {
+      if (!controller.signal.aborted && error_ instanceof Error && 'code' in error_ && error_.code === 'UPLOAD_NOT_FOUND') {
+        staged.invalidate();
+        setError(error_.message);
+      } else if (!controller.signal.aborted && isTabularConflict(error_)) {
         try {
           const canonical = await api.discover(controller.signal);
           if (controller.signal.aborted) { return; }
           replaceBase(canonical, error_.message);
           if (canonical.sources.some((item) => item.id === source.id)) { setSelection({ file: selection.file, key: crypto.randomUUID() }); }
+          else { staged.discard(); }
         } catch { if (!controller.signal.aborted) { setError(latestCopy().tabularReloadFailed); } }
       } else if (!controller.signal.aborted) { setError(error_ instanceof Error ? error_.message : latestCopy().importFailed); }
     }
@@ -105,8 +119,9 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
       <h3>{copy.heading}</h3>
       <button type="button" className="dv-button-secondary" disabled={busy} onClick={() => setReload((value) => value + 1)}>{copy.reload}</button>
     </div>
-    {busy && <p role="status">{selection ? copy.importing : copy.loading}</p>}
-    {error && <p role="alert">{error}</p>}
+    {busy && <p role="status">{selection ? (uploadState.status === 'uploading' ? copy.uploadingFile : copy.importing) : copy.loading}</p>}
+    {(error || (!busy && uploadState.status === 'failed' && (uploadState.error instanceof Error ? uploadState.error.message : copy.importFailed)))
+      && <p role="alert">{error || (uploadState.error instanceof Error ? uploadState.error.message : copy.importFailed)}</p>}
     {notice && <p role="status">{notice}</p>}
     {state?.status === 'ready' && !!state.model_tables?.length && canImport &&
       <ModelCsvForm key={`${projectId}-${state.base_version}-${state.base_checksum}`} tables={state.model_tables} api={api} state={state}
@@ -138,6 +153,7 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
     {source && state && <>
       <label htmlFor={`${id}-source`}>{copy.source}</label>
       <select id={`${id}-source`} value={sourceId} disabled={busy} onChange={(event) => {
+        staged.discard();
         setSourceId(event.target.value); setSelection(null); setError(''); setNotice('');
       }}>{state.sources.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
       <p>{copy.rows(source.row_count, state.base_version)}</p>
@@ -152,12 +168,16 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
           onChange={(event) => {
             const file = event.target.files?.[0];
             setError(''); setNotice('');
-            if (!file) { setSelection(null); return; }
+            if (!file) { staged.discard(); setSelection(null); return; }
             if (file.size === 0 || file.size > state.max_import_bytes) {
+              staged.discard();
               setSelection(null); setError(copy.budget(state.max_import_bytes)); return;
             }
             setSelection({ file, key: crypto.randomUUID() });
+            staged.pick(file);
           }} />
+        {!busy && uploadState.status === 'uploading' && <p role="status">{copy.uploadingFile}</p>}
+        {!busy && uploadState.status === 'ready' && <p role="status">{copy.fileReady}</p>}
         <p>{copy.rules}</p>
         <button type="button" className="dv-button-primary" disabled={busy || !canImport || !selection} onClick={reimport}>{copy.action}</button>
         {!canImport && <p>{copy.noPermission}</p>}

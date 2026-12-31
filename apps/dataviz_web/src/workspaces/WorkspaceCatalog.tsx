@@ -1,4 +1,9 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { connectionCopy } from '../connections/copy';
+import { useStagedUpload } from '../connections/stagedUpload';
+import { UPLOAD_EXTENSIONS, UploadApi, createWorkspaceUploadApi, fileProblem } from '../connections/upload';
+import type { UploadedSource } from '../connections/upload';
+import { rejectsFile, uploadError } from '../connections/uploadError';
 import { AccessPanel, accessTargetKey } from './AccessPanel';
 import type { CatalogProject, MemberTarget, Workspace, WorkspaceApi } from './api';
 import { errorMessage, formatDate, roleName, workspaceCopy } from './copy';
@@ -10,6 +15,11 @@ interface ProjectLinks {
   viewerHref: (project: CatalogProject) => string | null;
 }
 
+export interface WorkspaceUploadsConfig {
+  apiBaseUrl: string;
+  fetchImpl: typeof fetch;
+}
+
 const defaultProjectLinks: ProjectLinks = {
   editorHref: (project) => `?mode=author&project=${encodeURIComponent(project.id)}`,
   viewerHref: (project) => project.published ? `?mode=viewer&version=${encodeURIComponent(project.published.version_id)}` : null,
@@ -19,6 +29,7 @@ interface WorkspaceCatalogProps {
   api: WorkspaceApi;
   locale: WorkspaceLocale;
   links?: ProjectLinks;
+  uploads?: WorkspaceUploadsConfig;
   converter?: (panel: { workspaceId: string; onCreated: (project: CatalogProject) => void; onClose: () => void }) => React.ReactNode;
 }
 
@@ -29,32 +40,97 @@ function newKey(): string {
   return typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `k-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-function CreateProjectForm({ api, workspaceId, locale, onCreated, onCancel }: {
+const STEM = /\.[^.]+$/;
+const suggestName = (file: string) => file.replace(STEM, '').trim().slice(0, 100).trim();
+
+function CreateProjectForm({ api, workspaceId, locale, uploads, onCreated, onCancel }: {
   api: WorkspaceApi; workspaceId: string; locale: WorkspaceLocale;
+  uploads?: WorkspaceUploadsConfig;
   onCreated: (project: CatalogProject) => void; onCancel: () => void;
 }) {
   const t = workspaceCopy[locale];
+  const uploadCopy = useMemo(() => connectionCopy(locale).upload, [locale]);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [file, setFile] = useState<File | null>(null);
   const [pending, setPending] = useState(false);
+  const [waitingUpload, setWaitingUpload] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const key = useRef(newKey());
+  const jobKey = useRef(newKey());
+  const createdProject = useRef<CatalogProject | null>(null);
+  const active = useRef<AbortController | null>(null);
   const nameId = useId();
   const descriptionId = useId();
+  const fileId = useId();
   const nameInput = useRef<HTMLInputElement>(null);
-  useEffect(() => { nameInput.current?.focus(); }, []);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const wsUpload = useMemo(
+    () => uploads ? createWorkspaceUploadApi(uploads.fetchImpl, uploads.apiBaseUrl, workspaceId) : null,
+    [uploads, workspaceId],
+  );
+  const { staged, state: uploadState } = useStagedUpload<UploadedSource>(
+    (next, signal) => wsUpload ? wsUpload.upload(next, signal) : Promise.reject(new Error('Uploads unavailable')),
+    (uploaded) => wsUpload?.deleteUpload(uploaded.source_key),
+    wsUpload,
+  );
+  useEffect(() => { nameInput.current?.focus(); return () => active.current?.abort(); }, []);
+  const handledError = useRef<unknown>(null);
+  useEffect(() => {
+    if (pending || uploadState.status !== 'failed' || !uploadState.error || handledError.current === uploadState.error) { return; }
+    handledError.current = uploadState.error;
+    const { code } = uploadError(uploadState.error);
+    if (code === 'CANCELLED' || (uploadState.error instanceof DOMException && uploadState.error.name === 'AbortError')) { return; }
+    setFormError(uploadCopy.errors[code] ?? uploadCopy.unknown);
+    if (rejectsFile(code)) {
+      staged.discard();
+      setFile(null);
+      if (fileInput.current) { fileInput.current.value = ''; }
+    }
+  }, [pending, uploadState, uploadCopy, staged]);
+
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!name.trim() || pending) { return; }
+    const controller = new AbortController();
+    active.current = controller;
     setPending(true);
     setFormError(null);
     try {
-      const { project } = await api.createProject(workspaceId, { description, name: name.trim() }, key.current);
+      let source: UploadedSource | null = null;
+      if (file && uploads) {
+        if (staged.snapshot().status !== 'ready') { setWaitingUpload(true); }
+        source = await staged.wait(controller.signal);
+        setWaitingUpload(false);
+        if (controller.signal.aborted) { return; }
+      }
+      let project = createdProject.current;
+      if (!project) {
+        const result = await api.createProject(workspaceId, { description, name: name.trim() }, key.current);
+        project = result.project;
+        createdProject.current = project;
+      }
+      if (source && uploads) {
+        const projectUpload = new UploadApi(uploads.fetchImpl, uploads.apiBaseUrl, project.id);
+        const versionId = project.draft?.version_id ?? await projectUpload.currentVersion(controller.signal);
+        await projectUpload.start(source, versionId, jobKey.current, controller.signal);
+        staged.attach();
+      }
       key.current = newKey();
+      jobKey.current = newKey();
+      createdProject.current = null;
       setPending(false);
       onCreated(project);
     } catch (error) {
-      setFormError(errorMessage(t, error));
+      if (controller.signal.aborted) { return; }
+      setWaitingUpload(false);
+      const { code } = uploadError(error);
+      if (file && rejectsFile(code)) {
+        staged.discard();
+        setFile(null);
+        if (fileInput.current) { fileInput.current.value = ''; }
+      }
+      setFormError(Object.hasOwn(uploadCopy.errors, code) ? uploadCopy.errors[code] : errorMessage(t, error));
       setPending(false);
     }
   };
@@ -65,19 +141,40 @@ function CreateProjectForm({ api, workspaceId, locale, onCreated, onCancel }: {
   return <form className="dv-ws-form" onSubmit={submit} aria-label={t.newProject}>
     <div className="dv-ws-fields">
       <div><label htmlFor={nameId}>{t.name}</label>
-        <input id={nameId} ref={nameInput} required maxLength={100} value={name} onChange={edit(setName)} /></div>
+        <input id={nameId} ref={nameInput} required maxLength={100} disabled={pending || Boolean(createdProject.current)} value={name} onChange={edit(setName)} /></div>
       <div><label htmlFor={descriptionId}>{t.description}</label>
-        <input id={descriptionId} maxLength={500} value={description} onChange={edit(setDescription)} /></div>
+        <input id={descriptionId} maxLength={500} disabled={pending || Boolean(createdProject.current)} value={description} onChange={edit(setDescription)} /></div>
+      {uploads && <div><label htmlFor={fileId}>{t.file}</label>
+        <input id={fileId} ref={fileInput} type="file" accept={UPLOAD_EXTENSIONS.join(',')} disabled={pending} onChange={(event) => {
+          const next = event.target.files?.[0];
+          setFormError(null);
+          jobKey.current = newKey();
+          if (!next) { staged.discard(); setFile(null); return; }
+          const code = fileProblem(next);
+          if (code) {
+            staged.discard();
+            setFile(null);
+            if (fileInput.current) { fileInput.current.value = ''; }
+            setFormError(uploadCopy.errors[code] ?? uploadCopy.unknown);
+            return;
+          }
+          setFile(next);
+          setName((current) => current.trim() ? current : suggestName(next.name));
+          staged.pick(next);
+        }} />
+        {!pending && file && uploadState.status === 'uploading' && <p role="status">{t.uploadingFile}</p>}
+        {!pending && file && uploadState.status === 'ready' && <p role="status">{t.fileReady}</p>}
+      </div>}
     </div>
     {formError && <p role="alert" className="dv-ws-error">{formError}</p>}
     <div className="dv-ws-row">
-      <button type="submit" className="dv-ws-primary" disabled={pending || !name.trim()}>{pending ? t.creating : t.create}</button>
-      <button type="button" onClick={onCancel} disabled={pending}>{t.cancel}</button>
+      <button type="submit" className="dv-ws-primary" disabled={pending || !name.trim()}>{pending ? (waitingUpload ? t.waitingUpload : t.creating) : t.create}</button>
+      <button type="button" onClick={() => { staged.discard(); onCancel(); }} disabled={pending}>{t.cancel}</button>
     </div>
   </form>;
 }
 
-export function WorkspaceCatalog({ api, locale, links = defaultProjectLinks, converter }: WorkspaceCatalogProps) {
+export function WorkspaceCatalog({ api, locale, links = defaultProjectLinks, uploads, converter }: WorkspaceCatalogProps) {
   const t = workspaceCopy[locale];
   const [load, setLoad] = useState<Load>({ status: 'loading' });
   const [projects, setProjects] = useState<CatalogProject[]>([]);
@@ -164,7 +261,7 @@ export function WorkspaceCatalog({ api, locale, links = defaultProjectLinks, con
         {workspace.capabilities.manage && <button type="button" aria-haspopup="dialog" aria-expanded={!!panel && !panel.target.projectId} onClick={(event) => { event.currentTarget.focus(); setPanel({ target: { workspaceId: workspace.id }, title: t.workspaceAccess }); }}>{t.members}</button>}
       </div>
     </header>
-    {creating && <CreateProjectForm api={api} workspaceId={workspace.id} locale={locale} onCancel={() => setCreating(false)}
+    {creating && <CreateProjectForm api={api} workspaceId={workspace.id} locale={locale} uploads={uploads} onCancel={() => setCreating(false)}
       onCreated={(project) => {
         setCreating(false);
         addProject(project);

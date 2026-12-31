@@ -232,6 +232,9 @@ pub trait RuntimeStore: AuthorizationRepository {
     ) -> ServiceResult<bool> {
         Ok(false)
     }
+    async fn upload_key_referenced(&self, _tenant_id: &str, _key: &str) -> ServiceResult<bool> {
+        Ok(false)
+    }
     async fn get_authoring_state(
         &self,
         _tenant_id: &str,

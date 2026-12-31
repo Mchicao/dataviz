@@ -25,19 +25,32 @@ impl TabularStore for Fake {
     async fn create_tabular_csv(
         &self,
         _: TabularImport<'_>,
-        _: &str,
-        _: Bytes,
+        datasource: &str,
+        body: Bytes,
         _: Value,
     ) -> ServiceResult<Value> {
-        Err(ServiceError::access_denied())
+        assert_eq!(body, CSV);
+        Ok(json!({
+            "version": {"id": "v2", "project_id": "p1", "version_number": 2, "checksum": "a".repeat(64), "is_active": true, "created_at": "2026-12-01T00:00:00Z"},
+            "replayed": false,
+            "source_rows": 1,
+            "target_rows": 1,
+            "datasource": datasource
+        }))
     }
     async fn reimport_tabular_csv(
         &self,
         _: TabularImport<'_>,
         _: &str,
-        _: Bytes,
+        body: Bytes,
     ) -> ServiceResult<Value> {
-        Err(ServiceError::access_denied())
+        assert_eq!(body, CSV);
+        Ok(json!({
+            "version": {"id": "v2", "project_id": "p1", "version_number": 2, "checksum": "a".repeat(64), "is_active": true, "created_at": "2026-12-01T00:00:00Z"},
+            "replayed": false,
+            "source_rows": 1,
+            "target_rows": 1
+        }))
     }
     async fn preview_csv(&self, body: Bytes) -> ServiceResult<Value> {
         assert_eq!(body, CSV);
@@ -152,4 +165,84 @@ async fn an_abandoned_csv_frees_its_slot() {
         begun = started => begun.unwrap(),
     }
     assert_eq!(preview(&app, "writer", CSV).await.status, 200);
+}
+
+#[tokio::test]
+async fn staged_csv_upload_stays_private_attaches_and_deletes() {
+    let (mut state, fake) = setup();
+    let objects = Arc::new(MemoryObjects::default());
+    let staging = tempfile::tempdir().unwrap();
+    state.uploads = Some(Uploads {
+        objects: objects.clone(),
+        staging: staging.path().join("uploads"),
+    });
+    state.tabular_store = Some(fake);
+    let app = build_router(state);
+    let staged = send(
+        &app,
+        "POST",
+        "/api/projects/p1/tabular-sources/uploads",
+        "admin",
+        CSV,
+        &[("content-type", "text/csv")],
+    )
+    .await;
+    assert_eq!(staged.status, 201);
+    let key = staged.json()["upload_key"].as_str().unwrap().to_owned();
+    assert!(key.starts_with("tenant-alpha/uploads/p1/csv/") && key.ends_with(".csv"));
+    let preview_path = format!("{PREVIEW}?upload_key={key}");
+    send(&app, "POST", &preview_path, "peer", "", &[])
+        .await
+        .error(403, "ACCESS_DENIED");
+    let previewed = send(&app, "POST", &preview_path, "admin", "", &[]).await;
+    assert_eq!(previewed.status, 200);
+    let checksum = "a".repeat(64);
+    let create_path = format!(
+        "/api/projects/p1/tabular-sources/create?source_id=orders&schema=%5B%5D&base_version=1&base_checksum={checksum}&upload_key={key}"
+    );
+    send(
+        &app,
+        "POST",
+        &create_path,
+        "peer",
+        "",
+        &[("idempotency-key", "k1")],
+    )
+    .await
+    .error(403, "ACCESS_DENIED");
+    let created = send(
+        &app,
+        "POST",
+        &create_path,
+        "admin",
+        "",
+        &[("idempotency-key", "k1")],
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let reimport_path = format!(
+        "/api/projects/p1/tabular-sources/orders/reimport?base_version=1&base_checksum={checksum}&upload_key={key}"
+    );
+    let reimported = send(
+        &app,
+        "POST",
+        &reimport_path,
+        "admin",
+        "",
+        &[("idempotency-key", "k2")],
+    )
+    .await;
+    assert_eq!(reimported.status, 201);
+    let delete_path = format!("/api/projects/p1/tabular-sources/uploads?key={key}");
+    send(&app, "DELETE", &delete_path, "peer", "", &[])
+        .await
+        .error(403, "ACCESS_DENIED");
+    assert!(objects.exists(&key).await.unwrap());
+    let deleted = send(&app, "DELETE", &delete_path, "admin", "", &[]).await;
+    assert_eq!(deleted.status, 200);
+    assert_eq!(deleted.json()["deleted"], true);
+    assert!(!objects.exists(&key).await.unwrap());
+    send(&app, "POST", &preview_path, "admin", "", &[])
+        .await
+        .error(404, "UPLOAD_NOT_FOUND");
 }

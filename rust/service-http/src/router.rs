@@ -47,6 +47,7 @@ pub enum Endpoint {
     Approve,
     Activate,
     Upload,
+    WorkspaceUpload,
     UploadLinks,
     UploadLinkStatus,
     UploadLinkFile,
@@ -77,6 +78,7 @@ pub enum Endpoint {
     Tabular,
     Postgres,
     Prepare,
+    CsvUpload,
     Csv,
     DatasetSchedules,
     DatasetCancel,
@@ -195,7 +197,12 @@ pub const ROUTES: &[(&str, &str, Endpoint)] = &[
         "POST",
         Activate,
     ),
-    ("/api/projects/{project_id}/uploads", "POST", Upload),
+    ("/api/projects/{project_id}/uploads", "POST, DELETE", Upload),
+    (
+        "/api/workspaces/{workspace_id}/uploads",
+        "POST, DELETE",
+        WorkspaceUpload,
+    ),
     (
         "/api/projects/{project_id}/upload-links",
         "POST",
@@ -291,6 +298,11 @@ pub const ROUTES: &[(&str, &str, Endpoint)] = &[
         "/api/projects/{project_id}/tabular-sources/prepare",
         "POST",
         Prepare,
+    ),
+    (
+        "/api/projects/{project_id}/tabular-sources/uploads",
+        "POST, DELETE",
+        CsvUpload,
     ),
     (
         "/api/projects/{project_id}/tabular-sources/{operation}",
@@ -537,9 +549,8 @@ impl AppState {
     }
     fn registered(&self, endpoint: Endpoint) -> bool {
         match endpoint {
-            Workspaces | Projects | Members | Role | Remove | Invitations | Revoke | Accept => {
-                self.workspaces.is_some()
-            }
+            Workspaces | Projects | WorkspaceUpload | Members | Role | Remove | Invitations
+            | Revoke | Accept => self.workspaces.is_some(),
             Bookmarks | Bookmark | Share => self.bookmarks.is_some(),
             DatasetSchedules | DatasetCancel | DatasetRuns => self.tabular_refresh.is_some(),
             Assets | Asset | Metric => self.knowledge.is_some(),
@@ -605,6 +616,15 @@ impl Context {
         self.app
             .authorization
             .authorize(&self.p, permission, &self.resource())
+            .await
+    }
+    pub async fn authorize_workspace(&self, permission: Permission) -> ServiceResult<()> {
+        if self.id("workspace_id") != self.p.tenant_id {
+            return Err(denied());
+        }
+        self.app
+            .authorization
+            .authorize(&self.p, permission, &ResourceRef::workspace(&self.p))
             .await
     }
     pub async fn consume(&self, units: usize) -> ServiceResult<()> {
@@ -675,7 +695,13 @@ impl Context {
             && self.app.worker_tenants.is_some()
             && matches!(
                 self.endpoint,
-                SubmitJob | Upload | UploadLinks | UploadLinkFile | Schedules | DatasetSchedules
+                SubmitJob
+                    | Upload
+                    | WorkspaceUpload
+                    | UploadLinks
+                    | UploadLinkFile
+                    | Schedules
+                    | DatasetSchedules
             )
     }
 
@@ -697,6 +723,10 @@ impl Context {
                     self.scope(&[Scope::Write, Scope::Run])?;
                 }
                 self.authorize(Permission::Write).await?;
+            }
+            WorkspaceUpload => {
+                self.scope(&[Scope::Write, Scope::Run])?;
+                self.authorize_workspace(Permission::Write).await?;
             }
             Schedules => {
                 self.scope(&[Scope::Write])?;
@@ -739,6 +769,7 @@ impl Context {
             | Approve | Activate | Validate | Preview | Propose | DashboardProposal
             | ProposalDetail | Decision => self.authoring(body).await,
             Upload => self.upload(body).await,
+            WorkspaceUpload => self.workspace_upload(body).await,
             UploadLinks => self.create_link(body).await,
             UploadLinkStatus => self.link_status().await,
             SubmitJob | Job | CancelJob => self.jobs(body).await,
@@ -755,7 +786,9 @@ impl Context {
             }
             MotionDraft | Motion | MotionJob | MotionAction => self.motion(body).await,
             Schedules | Schedule | Credentials | Credential | Tabular | Postgres | Prepare
-            | Csv | DatasetSchedules | DatasetCancel | DatasetRuns => self.sources(body).await,
+            | CsvUpload | Csv | DatasetSchedules | DatasetCancel | DatasetRuns => {
+                self.sources(body).await
+            }
             _ => Err(denied()),
         }
     }

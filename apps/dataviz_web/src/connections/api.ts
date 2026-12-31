@@ -165,6 +165,7 @@ export class ConnectionsApi {
         if (reason) { fail(`${table}${reason}`, body.error); }
       }
       if (record(body) && body.error === 'DATA_SOURCES_BUSY') { fail(texts.migrated.errors.DATA_SOURCES_BUSY); }
+      if (record(body) && body.error === 'UPLOAD_NOT_FOUND') { fail(texts.uploadNotFound, 'UPLOAD_NOT_FOUND'); }
       if (path.startsWith('/bind?') && record(body) && body.error === 'INVALID_MODEL_CSV' && typeof body.detail === 'string') {
         const detail = body.detail;
         if (this.config.locale === 'es') {
@@ -285,8 +286,27 @@ export class ConnectionsApi {
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey } }), this.config.projectId, this.config.locale);
   }
 
-  async preview(file: Blob, signal: AbortSignal): Promise<CsvPreview> {
-    const body = await this.request('/preview', signal, { method: 'POST', body: file, headers: { 'Content-Type': 'text/csv' } });
+  async uploadCsv(file: Blob, signal: AbortSignal): Promise<string> {
+    const body = await this.request('/uploads', signal, { method: 'POST', body: file, headers: { 'Content-Type': 'text/csv' } });
+    if (!record(body) || typeof body.upload_key !== 'string' || !body.upload_key) {
+      throw new Error(connectionCopy(this.config.locale).invalidSchema);
+    }
+    return body.upload_key;
+  }
+
+  async deleteCsvUpload(key: string): Promise<void> {
+    const token = await this.config.getAccessToken();
+    if (!token.trim()) { return; }
+    await (this.config.fetchImpl ?? fetch)(
+      `${this.config.apiBaseUrl.replace(/\/$/, '')}/api/projects/${encodeURIComponent(this.config.projectId)}/tabular-sources/uploads?${new URLSearchParams({ key })}`,
+      { method: 'DELETE', keepalive: true, cache: 'no-store', credentials: 'omit', redirect: 'error', headers: { Authorization: `Bearer ${token}` } },
+    ).catch(() => null);
+  }
+
+  async preview(fileOrKey: Blob | string, signal: AbortSignal): Promise<CsvPreview> {
+    const body = typeof fileOrKey === 'string'
+      ? await this.request(`/preview?${new URLSearchParams({ upload_key: fileOrKey })}`, signal, { method: 'POST' })
+      : await this.request('/preview', signal, { method: 'POST', body: fileOrKey, headers: { 'Content-Type': 'text/csv' } });
     if (!record(body) || !Number.isSafeInteger(body.row_count) || Number(body.row_count) < 0
       || !Array.isArray(body.schema) || body.schema.length === 0 || body.schema.length > 128) {
       throw new Error(connectionCopy(this.config.locale).invalidSchema);
@@ -300,27 +320,37 @@ export class ConnectionsApi {
     return { schema, row_count: Number(body.row_count) };
   }
 
-  async create(sourceId: string, file: Blob, schema: CsvColumn[], base: Pick<ConnectionState, 'base_version' | 'base_checksum'>,
+  async create(sourceId: string, fileOrKey: Blob | string, schema: CsvColumn[], base: Pick<ConnectionState, 'base_version' | 'base_checksum'>,
     idempotencyKey: string, signal: AbortSignal): Promise<ImportResult> {
-    const query = new URLSearchParams({ source_id: sourceId, schema: JSON.stringify(schema), base_version: String(base.base_version), base_checksum: base.base_checksum });
-    return importResult(await this.request(`/create?${query}`, signal, { method: 'POST', body: file,
-      headers: { 'Content-Type': 'text/csv', 'Idempotency-Key': idempotencyKey } }), this.config.projectId, this.config.locale);
+    const params: Record<string, string> = { source_id: sourceId, schema: JSON.stringify(schema), base_version: String(base.base_version), base_checksum: base.base_checksum };
+    if (typeof fileOrKey === 'string') { params.upload_key = fileOrKey; }
+    const query = new URLSearchParams(params);
+    const init: RequestInit = typeof fileOrKey === 'string'
+      ? { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey } }
+      : { method: 'POST', body: fileOrKey, headers: { 'Content-Type': 'text/csv', 'Idempotency-Key': idempotencyKey } };
+    return importResult(await this.request(`/create?${query}`, signal, init), this.config.projectId, this.config.locale);
   }
 
-  async bind(entity: string, file: Blob, base: ConnectionState, key: string, signal: AbortSignal): Promise<ImportResult> {
-    const query = new URLSearchParams({ source_id: entity, base_version: String(base.base_version), base_checksum: base.base_checksum });
-    const body = await this.request(`/bind?${query}`, signal, {
-      method: 'POST', body: file, headers: { 'Content-Type': 'text/csv', 'Idempotency-Key': key },
-    });
+  async bind(entity: string, fileOrKey: Blob | string, base: ConnectionState, key: string, signal: AbortSignal): Promise<ImportResult> {
+    const params: Record<string, string> = { source_id: entity, base_version: String(base.base_version), base_checksum: base.base_checksum };
+    if (typeof fileOrKey === 'string') { params.upload_key = fileOrKey; }
+    const query = new URLSearchParams(params);
+    const init: RequestInit = typeof fileOrKey === 'string'
+      ? { method: 'POST', headers: { 'Idempotency-Key': key } }
+      : { method: 'POST', body: fileOrKey, headers: { 'Content-Type': 'text/csv', 'Idempotency-Key': key } };
+    const body = await this.request(`/bind?${query}`, signal, init);
     return importResult(body, this.config.projectId, this.config.locale);
   }
 
-  async reimport(sourceId: string, file: Blob, base: Pick<ConnectionState, 'base_version' | 'base_checksum'>,
+  async reimport(sourceId: string, fileOrKey: Blob | string, base: Pick<ConnectionState, 'base_version' | 'base_checksum'>,
     idempotencyKey: string, signal: AbortSignal): Promise<ImportResult> {
-    const query = new URLSearchParams({ base_version: String(base.base_version), base_checksum: base.base_checksum });
-    const body = await this.request(`/${encodeURIComponent(sourceId)}/reimport?${query}`, signal, {
-      method: 'POST', body: file, headers: { 'Content-Type': 'text/csv', 'Idempotency-Key': idempotencyKey },
-    });
+    const params: Record<string, string> = { base_version: String(base.base_version), base_checksum: base.base_checksum };
+    if (typeof fileOrKey === 'string') { params.upload_key = fileOrKey; }
+    const query = new URLSearchParams(params);
+    const init: RequestInit = typeof fileOrKey === 'string'
+      ? { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey } }
+      : { method: 'POST', body: fileOrKey, headers: { 'Content-Type': 'text/csv', 'Idempotency-Key': idempotencyKey } };
+    const body = await this.request(`/${encodeURIComponent(sourceId)}/reimport?${query}`, signal, init);
     return importResult(body, this.config.projectId, this.config.locale);
   }
 }

@@ -29,6 +29,14 @@ impl ResourceRef {
             version_id: None,
         }
     }
+    pub fn workspace(p: &Principal) -> Self {
+        Self {
+            tenant_id: p.tenant_id.clone(),
+            organization_id: p.tenant_id.clone(),
+            project_id: None,
+            version_id: None,
+        }
+    }
     fn target(&self) -> ServiceResult<ResourceTarget<'_>> {
         if [self.project_id.as_deref(), self.version_id.as_deref()]
             .into_iter()
