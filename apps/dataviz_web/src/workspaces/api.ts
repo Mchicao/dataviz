@@ -33,6 +33,7 @@ export interface CatalogProject {
 export interface ProjectPage { workspace_id: string; items: CatalogProject[]; next_cursor: string | null }
 export interface Member {
   principal_id: string;
+  email: string | null;
   role: WorkspaceRole | null;
   permissions: string[];
   granted_at: string | null;
@@ -116,7 +117,7 @@ function project(value: unknown): CatalogProject {
 }
 function member(value: unknown): Member {
   const r = row(value);
-  return { granted_at: optStr(r.granted_at), is_self: bool(r.is_self), permissions: list(r.permissions).map(str), principal_id: str(r.principal_id), role: role(r.role) };
+  return { email: optStr(r.email), granted_at: optStr(r.granted_at), is_self: bool(r.is_self), permissions: list(r.permissions).map(str), principal_id: str(r.principal_id), role: role(r.role) };
 }
 function dataRole(value: unknown): DataRole {
   const r = row(value);

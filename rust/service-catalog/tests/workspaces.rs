@@ -7,7 +7,8 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use dataviz_service_catalog::{
     CreateInvitationRequest, DeliveryOutcome, InMemoryWorkspaceAuthorizer,
     InMemoryWorkspaceRepository, InvitationDelivery, InvitationView, MembershipScope, Role,
-    WorkspaceService, blank_project_triple, check_owner_transition, workspace_lock_key,
+    WorkspaceRepository, WorkspaceService, blank_project_triple, check_owner_transition,
+    workspace_lock_key,
 };
 use dataviz_service_core::{Permission, Principal, Scope, ServiceError, ServiceResult};
 
@@ -163,6 +164,49 @@ async fn create_project_idempotency_conflict_and_draft_visibility() {
         (err.status, err.code.as_str()),
         (404, "WORKSPACE_NOT_FOUND")
     );
+}
+
+#[tokio::test]
+async fn members_show_the_verified_email_until_they_lose_every_grant() {
+    let (repo, service) = setup();
+    let owner = principal("owner", "tenant_a", &[Scope::Read, Scope::Write]);
+    let mut vera = principal("vera", "tenant_a", &[Scope::Read]);
+    let shown = async || {
+        let page = service
+            .list_members(&owner, "tenant_a", None, 10, None)
+            .await
+            .unwrap();
+        page.items
+            .into_iter()
+            .find(|member| member.principal_id == "vera")
+            .unwrap()
+            .email
+    };
+    service.list_workspaces(&vera).await.unwrap();
+    assert_eq!(shown().await, None);
+    for email in ["vera@old.example", "vera@new.example"] {
+        vera.email = Some(email.to_owned());
+        service.list_workspaces(&vera).await.unwrap();
+        assert_eq!(shown().await.as_deref(), Some(email));
+    }
+    for unusable in [String::new(), "a\nb".to_owned(), "x".repeat(255)] {
+        vera.email = Some(unusable);
+        assert_eq!(service.list_workspaces(&vera).await.unwrap().len(), 1);
+        assert_eq!(shown().await.as_deref(), Some("vera@new.example"));
+    }
+    let mut stranger = principal("stranger", "tenant_a", &[Scope::Read]);
+    stranger.email = Some("stranger@x.example".to_owned());
+    assert!(service.list_workspaces(&stranger).await.unwrap().is_empty());
+    for (id, email) in [("stranger", None), ("vera", Some("vera@new.example"))] {
+        let overview = repo.workspace_overview("tenant_a", id).await.unwrap();
+        assert_eq!(overview.unwrap().email.as_deref(), email);
+    }
+    service
+        .remove_member(&owner, "tenant_a", None, "vera", Some("viewer"))
+        .await
+        .unwrap();
+    let left = repo.workspace_overview("tenant_a", "vera").await.unwrap();
+    assert_eq!(left.unwrap().email, None);
 }
 
 #[tokio::test]

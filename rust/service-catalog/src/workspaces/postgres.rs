@@ -187,7 +187,9 @@ impl WorkspaceRepository for PostgresWorkspaceRepository {
                  (EXISTS (SELECT 1 FROM role_assignments \
                           WHERE tenant_id = t.id AND principal_id = $2::text) \
                   OR EXISTS (SELECT 1 FROM permission_assignments \
-                             WHERE tenant_id = t.id AND principal_id = $2::text)) AS has_grant \
+                             WHERE tenant_id = t.id AND principal_id = $2::text)) AS has_grant, \
+                 (SELECT email FROM principal_emails \
+                  WHERE tenant_id = t.id AND principal_id = $2::text) AS email \
                  FROM tenants t WHERE t.id = $1::text",
                 &[&tenant_id, &principal_id],
             )
@@ -201,7 +203,26 @@ impl WorkspaceRepository for PostgresWorkspaceRepository {
             roles: row.try_get("roles")?,
             permissions: row.try_get("permissions")?,
             has_grant: row.try_get("has_grant")?,
+            email: row.try_get("email")?,
         }))
+    }
+
+    async fn workspace_record_email(
+        &self,
+        tenant_id: &str,
+        principal_id: &str,
+        email: &str,
+    ) -> ServiceResult<()> {
+        let tx = self.db.transaction(tenant_id).await?;
+        tx.execute(
+            "INSERT INTO principal_emails(tenant_id, principal_id, email) \
+             VALUES ($1::text, $2::text, $3::text) \
+             ON CONFLICT (tenant_id, principal_id) \
+             DO UPDATE SET email = EXCLUDED.email, updated_at = now()",
+            &[&tenant_id, &principal_id, &email],
+        )
+        .await?;
+        tx.commit().await
     }
 
     async fn workspace_list_projects(
@@ -407,7 +428,7 @@ impl WorkspaceRepository for PostgresWorkspaceRepository {
         Self::require_resource(&tx, tenant_id, scope, resource_id).await?;
         let rows = tx
             .query(
-                "SELECT principal_id, r.role, COALESCE(r.created_at, pa.granted_at) AS granted_at, \
+                "SELECT principal_id, e.email, r.role, COALESCE(r.created_at, pa.granted_at) AS granted_at, \
                  COALESCE(pa.permissions, ARRAY[]::text[]) AS permissions \
                  FROM (SELECT principal_id, role, created_at FROM role_assignments \
                        WHERE tenant_id = $1::text AND scope = $2::text AND resource_id = $3::text) r \
@@ -416,6 +437,8 @@ impl WorkspaceRepository for PostgresWorkspaceRepository {
                             FROM permission_assignments \
                             WHERE tenant_id = $1::text AND scope = $2::text AND resource_id = $3::text \
                             GROUP BY principal_id) pa USING (principal_id) \
+                 LEFT JOIN (SELECT principal_id, email FROM principal_emails \
+                            WHERE tenant_id = $1::text) e USING (principal_id) \
                  WHERE ($4::text IS NULL OR principal_id > $4::text) \
                  ORDER BY principal_id LIMIT $5::bigint",
                 &[&tenant_id, &scope, &resource_id, &after, &limit],
@@ -426,6 +449,7 @@ impl WorkspaceRepository for PostgresWorkspaceRepository {
         for row in rows {
             out.push(MemberRow {
                 principal_id: row.try_get("principal_id")?,
+                email: row.try_get("email")?,
                 role: row.try_get("role")?,
                 permissions: row.try_get("permissions")?,
                 granted_at: row.try_get("granted_at")?,
@@ -600,6 +624,15 @@ impl WorkspaceRepository for PostgresWorkspaceRepository {
             )
             .await?;
         }
+        tx.execute(
+            "DELETE FROM principal_emails WHERE tenant_id = $1::text AND principal_id = $2::text \
+             AND NOT EXISTS (SELECT 1 FROM role_assignments \
+                             WHERE tenant_id = $1::text AND principal_id = $2::text) \
+             AND NOT EXISTS (SELECT 1 FROM permission_assignments \
+                             WHERE tenant_id = $1::text AND principal_id = $2::text)",
+            &[&tenant_id, &params.principal_id],
+        )
+        .await?;
         let retains_row = tx
             .query_one(
                 "SELECT (EXISTS (SELECT 1 FROM role_assignments \

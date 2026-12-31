@@ -223,6 +223,7 @@ async fn workspace_adapter_matches_python_json_field_orders() {
         key_order(&members["items"][0]),
         vec![
             "principal_id",
+            "email",
             "role",
             "permissions",
             "granted_at",

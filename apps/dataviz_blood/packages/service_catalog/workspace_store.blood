@@ -7,6 +7,7 @@ priv struct OverviewRow {
     roles: TextList
     permissions: TextList
     has_grant: bool
+    email: Option<str>
 }
 
 @derive(sql.Row)
@@ -36,7 +37,7 @@ priv struct ExistingProject {
 priv fn overview_row(tenant_id: str, principal_id: str) -> Option<OverviewRow> needs { sql.Db } fails { dv.service_core.ServiceError } {
     dv.store.read_first<OverviewRow>(
         tenant_id,
-        "SELECT t.id, t.name, ARRAY(SELECT role FROM role_assignments WHERE tenant_id = t.id AND principal_id = $$2::text AND scope = 'organization' AND resource_id = t.id) AS roles, ARRAY(SELECT permission FROM permission_assignments WHERE tenant_id = t.id AND principal_id = $$2::text AND scope = 'organization' AND resource_id = t.id ORDER BY permission) AS permissions, (EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = t.id AND principal_id = $$2::text) OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = t.id AND principal_id = $$2::text)) AS has_grant FROM tenants t WHERE t.id = $$1::text",
+        "SELECT t.id, t.name, ARRAY(SELECT role FROM role_assignments WHERE tenant_id = t.id AND principal_id = $$2::text AND scope = 'organization' AND resource_id = t.id) AS roles, ARRAY(SELECT permission FROM permission_assignments WHERE tenant_id = t.id AND principal_id = $$2::text AND scope = 'organization' AND resource_id = t.id ORDER BY permission) AS permissions, (EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = t.id AND principal_id = $$2::text) OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = t.id AND principal_id = $$2::text)) AS has_grant, (SELECT email FROM principal_emails WHERE tenant_id = t.id AND principal_id = $$2::text) AS email FROM tenants t WHERE t.id = $$1::text",
         [sql.text(tenant_id), sql.text(principal_id)],
     )?
 }
@@ -99,7 +100,7 @@ priv fn create_project_in(tx: dv.store.Tenant, tenant_id: str, principal_id: str
 priv fn members_in(tx: dv.store.Tenant, tenant_id: str, scope: str, resource_id: str, limit: i64, after: Option<str>) -> Vec<MemberRow> needs { sql.Db } fails { dv.service_core.ServiceError } {
     require_resource(tx, tenant_id, scope, resource_id)?
     tx.all<MemberRow>(
-        "SELECT principal_id, r.role, COALESCE(r.created_at, pa.granted_at) AS granted_at, COALESCE(pa.permissions, ARRAY[]::text[]) AS permissions FROM (SELECT principal_id, role, created_at FROM role_assignments WHERE tenant_id = $$1::text AND scope = $$2::text AND resource_id = $$3::text) r FULL JOIN (SELECT principal_id, array_agg(permission ORDER BY permission) AS permissions, min(created_at) AS granted_at FROM permission_assignments WHERE tenant_id = $$1::text AND scope = $$2::text AND resource_id = $$3::text GROUP BY principal_id) pa USING (principal_id) WHERE ($$4::text IS NULL OR principal_id > $$4::text) ORDER BY principal_id LIMIT $$5::bigint",
+        "SELECT principal_id, e.email, r.role, COALESCE(r.created_at, pa.granted_at) AS granted_at, COALESCE(pa.permissions, ARRAY[]::text[]) AS permissions FROM (SELECT principal_id, role, created_at FROM role_assignments WHERE tenant_id = $$1::text AND scope = $$2::text AND resource_id = $$3::text) r FULL JOIN (SELECT principal_id, array_agg(permission ORDER BY permission) AS permissions, min(created_at) AS granted_at FROM permission_assignments WHERE tenant_id = $$1::text AND scope = $$2::text AND resource_id = $$3::text GROUP BY principal_id) pa USING (principal_id) LEFT JOIN (SELECT principal_id, email FROM principal_emails WHERE tenant_id = $$1::text) e USING (principal_id) WHERE ($$4::text IS NULL OR principal_id > $$4::text) ORDER BY principal_id LIMIT $$5::bigint",
         [sql.text(tenant_id), sql.text(scope), sql.text(resource_id), dv.store_platform.optional_text(after), sql.int(limit)],
     )?
 }
@@ -177,6 +178,10 @@ priv fn remove_member_in(tx: dv.store.Tenant, tenant_id: str, params: RemoveMemb
     } else {
         remove_from_project(tx, tenant_id, params)?
     }
+    let _ = tx.exec(
+        "DELETE FROM principal_emails WHERE tenant_id = $$1::text AND principal_id = $$2::text AND NOT EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text) AND NOT EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text)",
+        [sql.text(tenant_id), sql.text(params.principal_id)],
+    )?
     let retains = answer(
         tx,
         "SELECT (EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text AND scope = 'organization' AND resource_id = $$1::text) OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text AND permission = 'read' AND scope = 'organization' AND resource_id = $$1::text)) AS retains",
@@ -191,8 +196,16 @@ pub layer WorkspaceRepository.Postgres: WorkspaceRepository needs { sql.Db } {
         let .Some(found) = row else { return .None }
         .Some(WorkspaceOverview {
             id: found.id.clone(), name: found.name.clone(), roles: found.roles.items.clone(), permissions: found.permissions.items.clone(),
-            has_grant: found.has_grant,
+            has_grant: found.has_grant, email: found.email.clone(),
         })
+    }
+    fn record_email(tenant_id: str, principal_id: str, email: str) fails { dv.service_core.ServiceError } {
+        let _ = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 {
+            tx.exec(
+                "INSERT INTO principal_emails(tenant_id, principal_id, email) VALUES ($$1::text, $$2::text, $$3::text) ON CONFLICT (tenant_id, principal_id) DO UPDATE SET email = EXCLUDED.email, updated_at = now()",
+                [sql.text(tenant_id), sql.text(principal_id), sql.text(email)],
+            )?
+        })?
     }
     fn list_projects(tenant_id: str, principal_id: str, limit: i64, after: Option<(str, str)>, project_id: Option<str>) -> Vec<ProjectRow> fails { dv.service_core.ServiceError } {
         let rows = project_records(tenant_id, principal_id, limit, after, project_id)?

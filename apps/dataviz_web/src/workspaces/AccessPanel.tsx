@@ -5,6 +5,7 @@ import { DataRoles } from './DataRoles';
 import type { InvitableRole, Invitation, IssuedInvitation, Member, MemberTarget, WorkspaceApi, WorkspaceRole } from './api';
 import { errorMessage, formatDate, roleName, workspaceCopy } from './copy';
 import type { WorkspaceCopy, WorkspaceLocale } from './copy';
+import { personName } from './people';
 
 interface AccessPanelProps {
   api: WorkspaceApi;
@@ -18,8 +19,8 @@ type Load = { status: 'loading' } | { status: 'error'; error: unknown } | { stat
 const ROLES: WorkspaceRole[] = ['viewer', 'editor', 'owner'];
 const EXPIRY_DAYS = [1, 3, 7];
 
-function MemberRow({ member, t, busy, onSave, onRemove }: {
-  member: Member; t: WorkspaceCopy; busy: boolean;
+function MemberRow({ member, name, t, busy, onSave, onRemove }: {
+  member: Member; name: string; t: WorkspaceCopy; busy: boolean;
   onSave: (member: Member, role: WorkspaceRole) => void; onRemove: (member: Member) => void;
 }) {
   const [role, setRole] = useState<WorkspaceRole | ''>(member.role ?? '');
@@ -28,10 +29,10 @@ function MemberRow({ member, t, busy, onSave, onRemove }: {
   const selectId = useId();
   const confirm = (next: boolean) => { setConfirming(next); returnFocus(`[data-focus="${next ? 'cancel' : 'remove'}"]`); };
   return <tr ref={row}>
-    <th scope="row"><span className="dv-ws-id">{member.principal_id}</span> {member.is_self && <span>{t.you}</span>}
+    <th scope="row"><span className="dv-ws-id" title={member.principal_id}>{name}</span> {member.is_self && <span>{t.you}</span>}
       {member.permissions.length > 0 && <div className="dv-ws-muted">{t.directPermissions(member.permissions.join(', '))}</div>}</th>
     <td data-label={t.inviteRole}>
-      <label className="dv-ws-visually-hidden" htmlFor={selectId}>{t.roleLabel(member.principal_id)}</label>
+      <label className="dv-ws-visually-hidden" htmlFor={selectId}>{t.roleLabel(name)}</label>
       <select id={selectId} value={role} disabled={busy} onChange={(event) => setRole(event.target.value as WorkspaceRole)}>
         {member.role === null && <option value="" disabled>{t.role.none}</option>}
         {ROLES.map((item) => <option key={item} value={item}>{t.role[item]}</option>)}
@@ -40,10 +41,10 @@ function MemberRow({ member, t, busy, onSave, onRemove }: {
     <td className="dv-ws-actions">
       {role !== '' && role !== member.role && <button type="button" disabled={busy} onClick={() => onSave(member, role)}>{busy ? t.saving : t.save}</button>}
       {confirming
-        ? <><button type="button" className="dv-ws-danger" disabled={busy} onClick={() => onRemove(member)} aria-label={t.confirmRemove(member.principal_id)}>{t.remove}</button>
+        ? <><button type="button" className="dv-ws-danger" disabled={busy} onClick={() => onRemove(member)} aria-label={t.confirmRemove(name)}>{t.remove}</button>
           <button type="button" data-focus="cancel" aria-describedby={`${selectId}-confirm`} disabled={busy} onClick={() => confirm(false)}>{t.cancel}</button></>
         : <button type="button" data-focus="remove" disabled={busy} onClick={() => confirm(true)}>{t.remove}</button>}
-      {confirming && <p className="dv-ws-muted" role="note" id={`${selectId}-confirm`}>{t.confirmRemove(member.principal_id)}</p>}
+      {confirming && <p className="dv-ws-muted" role="note" id={`${selectId}-confirm`}>{t.confirmRemove(name)}</p>}
     </td>
   </tr>;
 }
@@ -144,14 +145,15 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
     await api.setRole(target, { expectedRole: member.role, principalId: member.principal_id, role }, signal);
     signal.throwIfAborted();
     setMembers((items) => items.map((item) => item.principal_id === member.principal_id ? { ...item, role } : item));
-    return t.roleSaved(member.principal_id);
+    return t.roleSaved(personName(members, member.principal_id));
   });
 
   const remove = (member: Member) => run(async (signal) => {
+    const name = personName(members, member.principal_id);
     const change = await api.removeMember(target, { expectedRole: member.role, principalId: member.principal_id }, signal);
     signal.throwIfAborted();
     setMembers((items) => items.filter((item) => item.principal_id !== member.principal_id));
-    return change.retains_workspace_access ? t.removedKeepsWorkspace(member.principal_id) : t.removed(member.principal_id);
+    return change.retains_workspace_access ? t.removedKeepsWorkspace(name) : t.removed(name);
   });
 
   const loadMore = () => run(async (signal) => {
@@ -201,12 +203,12 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
         <table>
           <caption>{t.members}</caption>
           <thead><tr><th scope="col">{t.member}</th><th scope="col">{t.inviteRole}</th><th scope="col">{t.actions}</th></tr></thead>
-          <tbody>{members.map((member) => <MemberRow key={`${member.role}:${member.principal_id}`} member={member} t={t} busy={busy} onSave={saveRole} onRemove={remove} />)}</tbody>
+          <tbody>{members.map((member) => <MemberRow key={`${member.role}:${member.principal_id}`} member={member} name={personName(members, member.principal_id)} t={t} busy={busy} onSave={saveRole} onRemove={remove} />)}</tbody>
         </table>
       </div>
       {cursor && <button type="button" disabled={busy} onClick={loadMore}>{t.loadMore}</button>}
 
-      {projectId !== undefined && <DataRoles api={api} projectId={projectId} t={t} people={members.map((member) => member.principal_id)} />}
+      {projectId !== undefined && <DataRoles api={api} projectId={projectId} workspaceId={workspaceId} t={t} members={members} />}
 
       <h3>{t.pending}</h3>
       {invitations.length === 0 ? <p className="dv-ws-muted">{t.noPending}</p> : <div className="dv-ws-table"><table>

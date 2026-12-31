@@ -1,27 +1,34 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useReturnFocus } from '../useReturnFocus';
 import type { DataRole, WorkspaceApi } from './api';
 import { errorMessage } from './copy';
 import type { WorkspaceCopy } from './copy';
+import { personId, personName } from './people';
+import type { Person } from './people';
 
 interface DataRolesProps {
   api: WorkspaceApi;
   projectId: string;
-  people: string[];
+  workspaceId: string;
+  members: Person[];
   t: WorkspaceCopy;
 }
 
-function RoleMembers({ item, t, busy, suggestions, onChange }: {
-  item: DataRole; t: WorkspaceCopy; busy: boolean; suggestions: string;
+function RoleMembers({ item, people, t, busy, suggestions, onChange }: {
+  item: DataRole; people: Person[]; t: WorkspaceCopy; busy: boolean; suggestions: string;
   onChange: (change: { role: string; add?: string[]; remove?: string[] }) => Promise<boolean>;
 }) {
   const [person, setPerson] = useState('');
+  const [unknown, setUnknown] = useState('');
   const inputId = useId();
   const [row, returnFocus] = useReturnFocus<HTMLTableRowElement>();
   const add = async (event: React.FormEvent) => {
     event.preventDefault();
-    const id = person.trim();
-    if (!id) { return; }
+    const typed = person.trim();
+    if (!typed) { return; }
+    const id = personId(people, typed);
+    setUnknown(id === null ? typed : '');
+    if (id === null) { returnFocus('input'); return; }
     if (await onChange({ add: [id], role: item.role })) { setPerson(''); }
     returnFocus('input');
   };
@@ -34,22 +41,26 @@ function RoleMembers({ item, t, busy, suggestions, onChange }: {
     <td data-label={t.members}>
       {item.members.length === 0 && <span className="dv-ws-muted">{t.noRoleMembers}</span>}
       {item.members.map((id) => <div className="dv-ws-row dv-ws-between" key={id}>
-        <span className="dv-ws-id">{id}</span>
-        <button type="button" data-member={id} disabled={busy} aria-label={t.removeFromRole(id, item.role)} onClick={() => { void remove(id); }}>{t.remove}</button>
+        <span className="dv-ws-id" title={id}>{personName(people, id)}</span>
+        <button type="button" data-member={id} disabled={busy} aria-label={t.removeFromRole(personName(people, id), item.role)} onClick={() => { void remove(id); }}>{t.remove}</button>
       </div>)}
     </td>
     <td className="dv-ws-actions">
       <form className="dv-ws-row" onSubmit={add}>
         <label className="dv-ws-visually-hidden" htmlFor={inputId}>{t.roleUser(item.role)}</label>
-        <input id={inputId} list={suggestions} value={person} maxLength={200} spellCheck={false} autoComplete="off" onChange={(event) => setPerson(event.target.value)} />
+        <input id={inputId} aria-invalid={unknown !== ''} aria-describedby={unknown ? `${inputId}-unknown` : undefined} list={suggestions} value={person} maxLength={200} spellCheck={false} autoComplete="off" onChange={(event) => setPerson(event.target.value)} />
         <button type="submit" disabled={busy || !person.trim()}>{t.addToRole}</button>
       </form>
+      {unknown && <p role="alert" id={`${inputId}-unknown`} className="dv-ws-error">{t.unknownEmail(unknown)}</p>}
     </td>
   </tr>;
 }
 
-export function DataRoles({ api, projectId, people, t }: DataRolesProps) {
+export function DataRoles({ api, projectId, workspaceId, members, t }: DataRolesProps) {
   const [roles, setRoles] = useState<DataRole[]>([]);
+  const [colleagues, setColleagues] = useState<Person[]>([]);
+  const people = useMemo(() => [...new Map([...colleagues, ...members].map((person) => [person.principal_id, person])).values()], [colleagues, members]);
+  const declared = roles.length > 0;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState('');
@@ -65,6 +76,14 @@ export function DataRoles({ api, projectId, people, t }: DataRolesProps) {
     });
     return () => { current.abort(); operation.current?.abort(); };
   }, [api, projectId]);
+
+  useEffect(() => {
+    const current = new AbortController();
+    if (declared) { api.listMembers({ workspaceId }, null, current.signal).then((page) => {
+      if (!current.signal.aborted) { setColleagues(page.items); }
+    }).catch(() => null); }
+    return () => current.abort();
+  }, [api, declared, workspaceId]);
 
   const change = async (input: { role: string; add?: string[]; remove?: string[] }) => {
     if (operation.current) { return false; }
@@ -98,10 +117,10 @@ export function DataRoles({ api, projectId, people, t }: DataRolesProps) {
     {notice && <p role="status">{notice}</p>}
     {roles.length > 0 && <>
       <p className="dv-ws-muted">{t.dataRolesHelp}</p>
-      <datalist id={suggestions}>{people.map((id) => <option key={id} value={id} />)}</datalist>
+      <datalist id={suggestions}>{people.map((person) => <option key={person.principal_id} value={personName(people, person.principal_id)} />)}</datalist>
       <div className="dv-ws-table"><table>
         <thead><tr><th scope="col">{t.inviteRole}</th><th scope="col">{t.members}</th><th scope="col">{t.actions}</th></tr></thead>
-        <tbody>{roles.map((item) => <RoleMembers key={item.role} item={item} t={t} busy={busy} suggestions={suggestions} onChange={change} />)}</tbody>
+        <tbody>{roles.map((item) => <RoleMembers key={item.role} item={item} people={people} t={t} busy={busy} suggestions={suggestions} onChange={change} />)}</tbody>
       </table></div>
     </>}
   </>;

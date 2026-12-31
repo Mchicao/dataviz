@@ -76,8 +76,9 @@ const en = {
   dataRoles: 'Data roles',
   dataRolesHelp: 'Each role limits which rows its members see. People in no role see no protected rows.',
   noRoleMembers: 'No members',
-  roleUser: (role: string) => `User ID for ${role}`,
+  roleUser: (role: string) => `Email or user ID for ${role}`,
   addToRole: 'Add',
+  unknownEmail: (email: string) => `No single member is known by ${email}. Ask them to sign in once, or use their user ID.`,
   dataRoleSaved: (role: string) => `Members of ${role} updated.`,
   removeFromRole: (id: string, role: string) => `Remove ${id} from ${role}`,
   errors: {
@@ -178,8 +179,9 @@ const es: typeof en = {
   dataRoles: 'Roles de datos',
   dataRolesHelp: 'Cada rol limita las filas que ven sus miembros. Quien no tiene un rol no ve filas protegidas.',
   noRoleMembers: 'Sin miembros',
-  roleUser: (role: string) => `ID de usuario para ${role}`,
+  roleUser: (role: string) => `Correo o ID de usuario para ${role}`,
   addToRole: 'Agregar',
+  unknownEmail: (email: string) => `Ningún miembro único tiene el correo ${email}. Pídele que inicie sesión una vez o usa su ID de usuario.`,
   dataRoleSaved: (role: string) => `Miembros de ${role} actualizados.`,
   removeFromRole: (id: string, role: string) => `Quitar a ${id} de ${role}`,
   errors: {

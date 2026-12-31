@@ -230,6 +230,36 @@ describe('invitation acceptance', () => {
     vi.unstubAllGlobals();
   });
 
+  it('names people by email and sends their id', async () => {
+    const person = (principal_id: string, email: string | null) => ({ email, granted_at: null, is_self: false, permissions: [], principal_id, role: 'viewer' });
+    const everyone = [person('idp#1', 'ana@x.example'), person('idp#2', 'luis@x.example'), person('idp#3', 'Luis@x.example'), person('idp#4', null)];
+    const members = everyone.slice(1);
+    const changeDataRole = vi.fn(async (_project: string, change: { add?: string[] }) => [{ members: change.add ?? [], role: 'North' }]);
+    const api = {
+      changeDataRole, listDataRoles: async () => [{ members: ['idp#1', 'idp#4'], role: 'North' }], listInvitations: async () => [],
+      listMembers: async (target: { projectId?: string }) => ({ items: target.projectId === undefined ? everyone : members, next_cursor: null }),
+      setRole: async () => ({}),
+    } as unknown as WorkspaceApi;
+    render(<AccessPanel api={api} locale="en" onClose={() => {}} target={{ projectId: 'p1', workspaceId: 'w' }} title="Access" />);
+    await expect(screen.findByRole('button', { name: 'Remove ana@x.example from North' })).resolves.toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Remove idp#4 from North' })).toBeTruthy();
+    expect(screen.getByLabelText('Role for luis@x.example (idp#2)')).toBeTruthy();
+    expect(screen.getByLabelText('Role for idp#4')).toBeTruthy();
+    const input = screen.getByLabelText('Email or user ID for North');
+    const add = (value: string) => { fireEvent.change(input, { target: { value } }); fireEvent.submit(input.closest('form') as HTMLFormElement); };
+    for (const refused of ['luis@x.example', 'nobody@x.example']) {
+      add(refused);
+      expect(screen.getByRole('alert').textContent).toContain(refused);
+    }
+    expect(changeDataRole).not.toHaveBeenCalled();
+    for (const [typed, id] of [[' ANA@x.example ', 'idp#1'], ['Luis@x.example (idp#3)', 'idp#3'], ['idp#9', 'idp#9']] as const) {
+      add(typed);
+      expect(screen.queryByRole('alert')).toBeNull();
+      await waitFor(() => expect(changeDataRole).toHaveBeenLastCalledWith('p1', { add: [id], role: 'North' }, expect.anything()));
+      await waitFor(() => expect((input as HTMLInputElement).value).toBe(''));
+    }
+  });
+
   it('ignores a second data-role change while the first request is still pending', async () => {
     let finishFirst: ((value: { role: string; members: string[] }[]) => void) | undefined;
     const changeDataRole = vi.fn(
@@ -239,11 +269,11 @@ describe('invitation acceptance', () => {
       { members: [], role: 'North' },
       { members: [], role: 'South' },
     ]);
-    const api = { changeDataRole, listDataRoles } as unknown as WorkspaceApi;
+    const api = { changeDataRole, listDataRoles, listMembers: async () => ({ items: [], next_cursor: null }) } as unknown as WorkspaceApi;
 
-    render(<DataRoles api={api} projectId="p1" people={['ana', 'luis']} t={workspaceCopy.en} />);
-    const northInput = await screen.findByLabelText('User ID for North');
-    const southInput = screen.getByLabelText('User ID for South');
+    render(<DataRoles api={api} projectId="p1" workspaceId="w" members={[]} t={workspaceCopy.en} />);
+    const northInput = await screen.findByLabelText('Email or user ID for North');
+    const southInput = screen.getByLabelText('Email or user ID for South');
     fireEvent.change(northInput, { target: { value: 'ana' } });
     fireEvent.change(southInput, { target: { value: 'luis' } });
 

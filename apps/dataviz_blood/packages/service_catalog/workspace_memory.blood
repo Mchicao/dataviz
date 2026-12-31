@@ -44,6 +44,7 @@ priv struct WorkspaceMemory {
     invitations: std.BTreeMap<(str, str), StoredInvitation>
     roles: std.BTreeMap<(str, str, str, str), str>
     permissions: std.BTreeSet<((str, str, str, str), str)>
+    emails: std.BTreeMap<(str, str), str>
 }
 
 priv struct HeldGrants {
@@ -56,6 +57,7 @@ priv fn empty_workspaces() -> WorkspaceMemory {
         tenants: std.BTreeMap.new<str, str>(), projects: std.BTreeMap.new<(str, str), StoredProject>(),
         versions: std.BTreeMap.new<(str, str), StoredVersion>(), invitations: std.BTreeMap.new<(str, str), StoredInvitation>(),
         roles: std.BTreeMap.new<(str, str, str, str), str>(), permissions: std.BTreeSet.new<((str, str, str, str), str)>(),
+        emails: std.BTreeMap.new<(str, str), str>(),
     }
 }
 
@@ -126,7 +128,7 @@ priv fn memory_overview(held: WorkspaceMemory, tenant_id: str, principal_id: str
     let grants = grants_at(held, tenant_id, principal_id, ORGANIZATION, tenant_id)
     .Some(WorkspaceOverview {
         id: tenant_id.clone(), name, roles: grants.roles.clone(), permissions: grants.permissions.clone(),
-        has_grant: has_any_grant(held, tenant_id, principal_id),
+        has_grant: has_any_grant(held, tenant_id, principal_id), email: held.emails.get_cloned((tenant_id.clone(), principal_id.clone())),
     })
 }
 
@@ -212,7 +214,7 @@ priv fn memory_members(held: WorkspaceMemory, tenant_id: str, scope: str, resour
         if after is .Some(last) && principal_id <= last { continue }
         let grants = grants_at(held, tenant_id, principal_id, scope, resource_id)
         out.push(MemberRow {
-            principal_id: principal_id.clone(), role: held.roles.get_cloned(grant_key(tenant_id, principal_id, scope, resource_id)), granted_at: .None, permissions: TextList { items: grants.permissions.clone() },
+            principal_id: principal_id.clone(), email: held.emails.get_cloned((tenant_id.clone(), principal_id.clone())), role: held.roles.get_cloned(grant_key(tenant_id, principal_id, scope, resource_id)), granted_at: .None, permissions: TextList { items: grants.permissions.clone() },
         })
         if out.len().to_i64() == limit { break }
     }
@@ -258,6 +260,9 @@ priv fn memory_remove_member(mut held: WorkspaceMemory, tenant_id: str, params: 
             item.revoked = true
             held.invitations.insert(entry.0.clone(), item)
         }
+    }
+    if !has_any_grant(held, tenant_id, params.principal_id) {
+        let _ = held.emails.remove((tenant_id.clone(), params.principal_id.clone()))
     }
     let left = grants_at(held, tenant_id, params.principal_id, ORGANIZATION, tenant_id)
     RemovedMember { previous_role: current, retains_workspace_access: !left.roles.is_empty() || left.permissions.contains("read") }
@@ -345,6 +350,9 @@ pub layer MemoryWorkspaces: WorkspaceRepository, WorkspaceAuthorizer, WorkspaceF
 
     fn overview(tenant_id: str, principal_id: str) -> Option<WorkspaceOverview> fails { dv.service_core.ServiceError } {
         state.with(|mut held: WorkspaceMemory| -> Option<WorkspaceOverview> { memory_overview(held, tenant_id, principal_id) })
+    }
+    fn record_email(tenant_id: str, principal_id: str, email: str) fails { dv.service_core.ServiceError } {
+        state.with(|mut held: WorkspaceMemory| -> () { held.emails.insert((tenant_id.clone(), principal_id.clone()), email.clone()) })
     }
     fn list_projects(tenant_id: str, principal_id: str, limit: i64, after: Option<(str, str)>, project_id: Option<str>) -> Vec<ProjectRow> fails { dv.service_core.ServiceError } {
         state.with(|mut held: WorkspaceMemory| -> Vec<ProjectRow> { memory_projects(held, tenant_id, principal_id, limit, after, project_id) })

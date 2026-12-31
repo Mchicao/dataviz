@@ -29,6 +29,13 @@ pub trait WorkspaceRepository: Send + Sync {
         principal_id: &str,
     ) -> ServiceResult<Option<WorkspaceOverview>>;
 
+    async fn workspace_record_email(
+        &self,
+        tenant_id: &str,
+        principal_id: &str,
+        email: &str,
+    ) -> ServiceResult<()>;
+
     async fn workspace_list_projects(
         &self,
         tenant_id: &str,
@@ -191,6 +198,7 @@ struct InMemoryState {
     invitations: BTreeMap<(String, String), StoredInvitation>,
     roles: BTreeMap<RoleKey, String>,
     permissions: BTreeSet<PermissionKey>,
+    emails: BTreeMap<(String, String), String>,
 }
 
 impl InMemoryState {
@@ -549,7 +557,24 @@ impl WorkspaceRepository for InMemoryWorkspaceRepository {
             roles,
             permissions,
             has_grant,
+            email: guard
+                .emails
+                .get(&(tenant_id.to_owned(), principal_id.to_owned()))
+                .cloned(),
         }))
+    }
+
+    async fn workspace_record_email(
+        &self,
+        tenant_id: &str,
+        principal_id: &str,
+        email: &str,
+    ) -> ServiceResult<()> {
+        self.lock_state()?.emails.insert(
+            (tenant_id.to_owned(), principal_id.to_owned()),
+            email.to_owned(),
+        );
+        Ok(())
     }
 
     async fn workspace_list_projects(
@@ -713,6 +738,10 @@ impl WorkspaceRepository for InMemoryWorkspaceRepository {
             let (roles, permissions) =
                 guard.grants_at(tenant_id, &principal_id, scope, resource_id);
             rows.push(MemberRow {
+                email: guard
+                    .emails
+                    .get(&(tenant_id.to_owned(), principal_id.clone()))
+                    .cloned(),
                 principal_id,
                 role: roles.into_iter().next(),
                 permissions,
@@ -829,6 +858,11 @@ impl WorkspaceRepository for InMemoryWorkspaceRepository {
         let (org_roles, org_permissions) =
             guard.grants_at(tenant_id, &params.principal_id, ORG, tenant_id);
         let retains = !org_roles.is_empty() || org_permissions.iter().any(|p| p == "read");
+        if !guard.has_any_grant(tenant_id, &params.principal_id) {
+            guard
+                .emails
+                .remove(&(tenant_id.to_owned(), params.principal_id.clone()));
+        }
         Ok(MemberRemoveResult {
             previous_role: current,
             retains_workspace_access: retains,

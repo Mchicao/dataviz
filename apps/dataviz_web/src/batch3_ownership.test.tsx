@@ -207,13 +207,13 @@ describe('workspace access ownership', () => {
     vi.spyOn(api, 'listDataRoles').mockResolvedValue([{ members: [], role: 'West' }]);
     const change = vi.spyOn(api, 'changeDataRole').mockResolvedValueOnce([{ members: ['ana'], role: 'West' }]).mockResolvedValueOnce([{ members: [], role: 'West' }]);
     render(<AccessPanel api={api} locale="en" target={{ workspaceId: 'workspace', projectId: 'project' }} onClose={() => {}} title="Access" />);
-    fireEvent.change(await screen.findByLabelText('User ID for West'), { target: { value: ' ana ' } });
+    fireEvent.change(await screen.findByLabelText('Email or user ID for West'), { target: { value: ' ana ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     const remove = await screen.findByRole('button', { name: 'Remove ana from West' });
     remove.focus();
     fireEvent.click(remove);
     await screen.findByText('No members');
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText('User ID for West')));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText('Email or user ID for West')));
     expect(change.mock.calls.map((call) => call[1])).toEqual([{ add: ['ana'], role: 'West' }, { remove: ['ana'], role: 'West' }]);
   });
 

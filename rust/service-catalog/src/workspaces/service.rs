@@ -320,6 +320,10 @@ pub struct WorkspaceService {
     max_pending: i64,
 }
 
+fn storable_email(email: &str) -> bool {
+    (1..=254).contains(&email.chars().count()) && !email.chars().any(char::is_control)
+}
+
 impl WorkspaceService {
     pub fn new(
         repository: Arc<dyn WorkspaceRepository>,
@@ -474,6 +478,14 @@ impl WorkspaceService {
         };
         if !overview.has_grant {
             return Ok(Vec::new());
+        }
+        if let Some(email) = principal.email.as_deref()
+            && overview.email.as_deref() != Some(email)
+            && storable_email(email)
+        {
+            self.repository
+                .workspace_record_email(&principal.tenant_id, &principal.id, email)
+                .await?;
         }
         let granted = effective_permissions(&overview.roles, &overview.permissions);
         let can_create_project = granted.contains(&Permission::Write);
@@ -661,6 +673,7 @@ impl WorkspaceService {
             .map(|r| Member {
                 is_self: r.principal_id == principal.id,
                 principal_id: r.principal_id,
+                email: r.email,
                 role: r.role,
                 permissions: r.permissions,
                 granted_at: r.granted_at,

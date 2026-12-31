@@ -87,10 +87,32 @@ async fn removing_a_member_takes_their_data_roles_with_them() {
             .await
             .unwrap()
     };
+    let email = async || {
+        let listed = repository
+            .workspace_list_members(&tenant, "organization", &tenant, 10, None)
+            .await
+            .unwrap();
+        let overview = repository.workspace_overview(&tenant, "ana").await.unwrap();
+        (
+            listed.into_iter().find_map(|row| row.email),
+            overview.unwrap().email,
+        )
+    };
+    assert_eq!(email().await, (None, None));
+    for address in ["ana@old.example", "ana@new.example"] {
+        repository
+            .workspace_record_email(&tenant, "ana", address)
+            .await
+            .unwrap();
+        let known = Some(address.to_owned());
+        assert_eq!(email().await, (known.clone(), known));
+    }
     remove("project", "east").await;
     assert_eq!(members().await, ["west:ana", "west:bo"]);
+    assert_eq!(email().await.1.as_deref(), Some("ana@new.example"));
     remove("organization", &tenant).await;
     assert_eq!(members().await, ["west:bo"]);
+    assert_eq!(email().await, (None, None));
     db.close();
 }
 

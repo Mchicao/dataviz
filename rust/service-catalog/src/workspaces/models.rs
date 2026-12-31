@@ -146,6 +146,7 @@ pub struct CreatedProject {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub principal_id: String,
+    pub email: Option<String>,
     pub role: Option<String>,
     pub permissions: Vec<String>,
     #[serde(serialize_with = "dataviz_service_core::time::iso_option")]
@@ -214,6 +215,7 @@ pub struct WorkspaceOverview {
     pub roles: Vec<String>,
     pub permissions: Vec<String>,
     pub has_grant: bool,
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,6 +259,7 @@ pub struct CreateProjectRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberRow {
     pub principal_id: String,
+    pub email: Option<String>,
     pub role: Option<String>,
     pub permissions: Vec<String>,
     pub granted_at: Option<DateTime<Utc>>,

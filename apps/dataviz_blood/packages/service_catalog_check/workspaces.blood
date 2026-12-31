@@ -66,6 +66,13 @@ priv fn data_members(tenant: str) -> str needs { sql.Db } fails { dv.service_cor
     read_text(tenant, "SELECT COALESCE(string_agg(project_id || ':' || principal_id, ',' ORDER BY project_id, principal_id), '') FROM data_role_members", [])?
 }
 
+priv fn email_of(tenant: str, principal_id: str) -> str needs { sql.Db, dv.service_catalog.WorkspaceRepository } fails { dv.service_core.ServiceError } {
+    for row in dv.service_catalog.WorkspaceRepository.list_members(tenant, "organization", tenant, 10, .None)? {
+        if row.principal_id == principal_id { return row.email.clone() ?? "" }
+    }
+    ""
+}
+
 priv fn removing_a_member_takes_data_roles() needs { sql.Db, dv.service_catalog.WorkspaceRepository, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
     let tenant = new_tenant()?
     project(tenant, "east")?
@@ -77,16 +84,22 @@ priv fn removing_a_member_takes_data_roles() needs { sql.Db, dv.service_catalog.
         "INSERT INTO data_role_members(tenant_id, project_id, role_name, principal_id, created_by) VALUES ($$1::text, 'east', 'Sales', 'ana', 'owner'), ($$1::text, 'west', 'Sales', 'ana', 'owner'), ($$1::text, 'west', 'Sales', 'bo', 'owner')",
         [sql.text(tenant)],
     )?
+    for email in ["ana@old.example", "ana@new.example"] {
+        dv.service_catalog.WorkspaceRepository.record_email(tenant, "ana", email)?
+        expect(email_of(tenant, "ana")? == email, "the last verified email is listed")?
+    }
     let removal = dv.service_catalog.RemoveMember {
         scope: "project", resource_id: "east", principal_id: "ana", expected_role: .Some("viewer"), actor_id: "owner", now: dv.service_core.Moment.now(),
     }
     let left = dv.service_catalog.WorkspaceRepository.remove_member(tenant, removal)?
     expect(left.retains_workspace_access, "a project removal keeps workspace access")?
+    expect(email_of(tenant, "ana")? == "ana@new.example", "a project removal keeps the email")?
     expect(data_members(tenant)? == "west:ana,west:bo", "a project removal takes that project's data roles")?
     removal.scope = "organization"
     removal.resource_id = tenant.clone()
     let _ = dv.service_catalog.WorkspaceRepository.remove_member(tenant, removal)?
     expect(data_members(tenant)? == "west:bo", "a workspace removal takes every data role")?
+    expect(read_text(tenant, "SELECT count(*)::text FROM principal_emails", [])? == "0", "a workspace removal forgets the email")?
 }
 
 priv fn invitations_are_fenced() needs { sql.Db, dv.service_catalog.WorkspaceRepository, dv.service_catalog.WorkspaceAuthorizer, dv.service_catalog.InvitationDelivery, std.Log, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
