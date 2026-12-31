@@ -4,6 +4,8 @@ import { findProjectName, readProjectAccess } from './projectAccess';
 import type { ProjectAccess } from './projectAccess';
 import { pendingImportKey, readPendingImport } from '../connections/pendingImport';
 import { hasUnsavedEdits } from '../unsavedEdits';
+import { PaneSkeleton } from '../skeleton/RouteSkeletons';
+import { ProjectPageSkeleton, PublicationSkeleton, StudioSkeleton } from '../skeleton/StudioSkeleton';
 import type { WorkspaceApi } from '../workspaces/api';
 
 const AuthoringEntry = lazy(() => import('../authoring/AuthoringEntry'));
@@ -67,7 +69,9 @@ export default function ProjectPage({ api, controller, apiBase, projectId, revie
     return <div role="alert"><p>{message}</p>
       {retry && <button type="button" onClick={() => setAttempt((value) => value + 1)}>{locale === 'es' ? 'Reintentar' : 'Retry'}</button>}</div>;
   }
-  if (!access) { return <p role="status">{locale === 'es' ? 'Cargando permisos del proyecto…' : 'Loading project access…'}</p>; }
+  if (!access) {
+    return <ProjectPageSkeleton label={locale === 'es' ? 'Cargando permisos del proyecto…' : 'Loading project access…'} review={review} />;
+  }
   const reviewer = access.permissions.includes('request_publish') || access.permissions.includes('publish') || access.permissions.includes('revert');
   const canAuthor = access.permissions.includes('author');
   const projectHref = `/app/projects/${encodeURIComponent(projectId)}`;
@@ -88,15 +92,17 @@ export default function ProjectPage({ api, controller, apiBase, projectId, revie
         if (!importing) { setImporting(true); } else if (!importBusy) { closeImport(); }
       }}>{locale === 'es' ? 'Importar dashboard' : 'Import dashboard'}</button>}
     </nav>
-    {exporting && <Suspense fallback={<p role="status">{locale === 'es' ? 'Cargando…' : 'Loading…'}</p>}>
+    {exporting && <Suspense fallback={<PaneSkeleton className="dv-ws" label={locale === 'es' ? 'Cargando…' : 'Loading…'} rows={3} />}>
       <PowerBiDownload apiBaseUrl={apiBase} projectId={projectId} fetchImpl={controller.fetch} locale={locale} onClose={() => setExporting(false)} />
     </Suspense>}
-    {importing && <Suspense fallback={<p role="status">{locale === 'es' ? 'Cargando…' : 'Loading…'}</p>}>
+    {importing && <Suspense fallback={<PaneSkeleton className="dv-ws" label={locale === 'es' ? 'Cargando…' : 'Loading…'} rows={4} />}>
       <ImportPanel apiBaseUrl={apiBase} projectId={projectId} pendingKey={pendingImportKey(access.principal, projectId)} projectHref={projectHref} projectsHref="/app" fetchImpl={controller.fetch} getAccessToken={getAccessToken}
         canManageConnections={access.permissions.includes('manage_connections')} locale={locale} onBusyChange={setImportBusy}
         onImported={() => { outdated.current = true; }} onClose={() => closeImport()} onOpenDraft={closeImport} />
     </Suspense>}
-    <Suspense fallback={<p role="status">{locale === 'es' ? 'Cargando proyecto…' : 'Loading project…'}</p>}>
+    <Suspense fallback={review
+      ? <PublicationSkeleton label={locale === 'es' ? 'Cargando proyecto…' : 'Loading project…'} />
+      : <StudioSkeleton embeddedNav label={locale === 'es' ? 'Cargando proyecto…' : 'Loading project…'} projectName={name} />}>
       {review ? <PublicationPage controller={controller} apiBase={apiBase} projectId={projectId} access={access} epoch={epoch} locale={locale} />
         : canAuthor ? <div ref={editor} role="region" aria-label="Editor" tabIndex={-1} inert={importBusy}><AuthoringEntry key={draft.revision} headerNavigation={<></>} openConnections={draft.connections} projectName={name} onImportDashboard={() => setImporting(true)} remote={{ endpoint: apiBase, projectId, fetchImpl: controller.fetch, getAccessToken, principal: access.principal, sessionEpoch: epoch,
           viewerHref: (versionId) => `/app/view?version=${encodeURIComponent(versionId)}&project=${encodeURIComponent(projectId)}` }} permissions={access.permissions} /></div>

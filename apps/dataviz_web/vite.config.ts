@@ -70,6 +70,7 @@ const domTests = [
   'tests/refresh_schedules.test.tsx',
   'tests/report_consumption.test.tsx',
   'tests/saas_shell.test.tsx',
+  'tests/skeleton_progressive_loading.test.tsx',
   'tests/slicer_exclusive_range.test.tsx',
   'tests/staged_uploads.test.tsx',
   'tests/studio_recovery.test.tsx',

@@ -1,5 +1,6 @@
 import React from 'react';
 import { getDemoLang, LOADING_TEXT } from '../language';
+import { StudioSkeleton } from '../skeleton/StudioSkeleton';
 import { tr } from '../uiText';
 import { fetchProject, useRemoteContext } from './remoteSession';
 import { remoteHeadDocument } from './remoteHead';
@@ -81,11 +82,12 @@ export default function AuthoringEntry(props: AuthoringEntryProps = {}): React.J
     return parseAuthoringPermissions(new URLSearchParams(window.location.search).get('permissions'));
   }, [props.permissions]);
 
+  const collapsedPanes = props.defaultCollapsedPanes ?? ENTRY_DEFAULT_COLLAPSED_PANES;
   const common = {
     agentModels: props.agentModels,
     agentThinkingLevels: props.agentThinkingLevels,
     assistantTitle: props.assistantTitle,
-    defaultCollapsedPanes: props.defaultCollapsedPanes ?? ENTRY_DEFAULT_COLLAPSED_PANES,
+    defaultCollapsedPanes: collapsedPanes,
     headerNavigation: props.headerNavigation,
     labels: props.labels,
     onImportDashboard: props.onImportDashboard,
@@ -93,7 +95,16 @@ export default function AuthoringEntry(props: AuthoringEntryProps = {}): React.J
     projectName: props.projectName,
   };
   return (
-    <React.Suspense fallback={<p className="dv-runtime-loading" role="status">{LOADING_TEXT[getDemoLang()]}</p>}>
+    <React.Suspense
+      fallback={
+        <StudioSkeleton
+          collapsedPanes={collapsedPanes}
+          embeddedNav={props.headerNavigation !== undefined}
+          label={LOADING_TEXT[getDemoLang()]}
+          projectName={props.projectName}
+        />
+      }
+    >
       {remoteConfig
         ? <RemoteProject {...common} openConnections={props.openConnections} remote={remoteConfig} />
         : <LocalProject {...common} storageKey={props.storageKey} initialDocument={props.initialDocument} initialDataset={props.initialDataset} />}
@@ -130,7 +141,15 @@ function RemoteProject({ remote, ...props }: Omit<VisualAuthoringEditorProps, 'i
   }, [context, attempt]);
 
   if (project?.context !== context) {
-    return <p className="dv-runtime-loading" data-testid="remote-save-state" role="status">{tr('Cargando proyecto remoto…', 'Loading project…')}</p>;
+    return (
+      <StudioSkeleton
+        collapsedPanes={props.defaultCollapsedPanes}
+        embeddedNav={props.headerNavigation !== undefined}
+        label={tr('Cargando proyecto remoto…', 'Loading project…')}
+        projectName={props.projectName}
+        remoteTestId="remote-save-state"
+      />
+    );
   }
   if ('error' in project) {
     return <main className="dv-runtime-error" data-testid="remote-error-banner" role="alert">

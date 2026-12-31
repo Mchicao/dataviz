@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import type { AuthController, AuthErrorCode, AuthSnapshot } from './controller';
 import { authCopy } from './copy';
 import type { AuthLocale } from './copy';
+import '../skeleton/base.css';
 import './auth.css';
 
 const AuthContext = createContext<AuthController | null>(null);
@@ -263,7 +264,16 @@ export function AuthCallbackPage({ locale = 'en', onComplete, callbackUrl, repla
   }, [activeError]);
 
   if (!activeError) {
-    return <section className="dv-auth" aria-busy="true"><p role="status" className="dv-auth-status">{copy.completing}</p></section>;
+    return (
+      <section className="dv-auth" aria-busy="true" data-skeleton="auth-card">
+        <p role="status" className="dv-auth-status">{copy.completing}</p>
+        <div aria-hidden="true" className="dv-skel-stack" style={{ marginTop: 12 }}>
+          <span className="dv-skel dv-skel-heading dv-skel-w-md" />
+          <span className="dv-skel dv-skel--soft dv-skel-text dv-skel-w-xl" />
+          <span className="dv-skel" style={{ height: 44 }} />
+        </div>
+      </section>
+    );
   }
   const busy = snapshot.status === 'working' || (snapshot.status === 'signed-out' && snapshot.pending === true);
   return (

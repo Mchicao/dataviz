@@ -43,6 +43,7 @@ import { presentationFromIR, updatePresentationIRFromSnapshot, visualFromIR } fr
 import { isAnalysisKind, normalizeAnalysisRoles, rolesForKindChange } from './analysisRoles';
 import type { RemoteHistory } from './remoteHistory';
 import { fetchProject, useRemoteContext } from './remoteSession';
+import { PaneSkeleton } from '../skeleton/RouteSkeletons';
 import './authoring.css';
 import type {
   AgentMessage,
@@ -1875,7 +1876,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
               /> : connectionsLoadFailed ? <div role="alert">
                 <p>{lang === 'es' ? 'No se pudo cargar el panel de conexiones.' : 'Could not load the connections panel.'}</p>
                 <button onClick={() => setConnectionsLoadAttempt((value) => value + 1)} type="button">{lang === 'es' ? 'Reintentar' : 'Retry'}</button>
-              </div> : <p role="status" aria-busy="true">{lang === 'es' ? 'Cargando conexiones…' : 'Loading connections…'}</p>}
+              </div> : <PaneSkeleton className="dv-ws" label={lang === 'es' ? 'Cargando conexiones…' : 'Loading connections…'} rows={4} />}
               <button onClick={() => setConnectionsFor(null)} type="button">{lang === 'es' ? 'Cerrar conexiones' : 'Close connections'}</button>
             </div>
           )}
@@ -1883,7 +1884,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
             PublicationPanel ? <PublicationPanel key={`${remote.projectId}-${publicationFor.candidateId}`} contextKey={remoteContext} fetchReview={fetchPublicationReview} projectId={remote.projectId} initialCandidateId={publicationFor.candidateId} locale={lang} principal={remote.principal} permissions={{ canRequest: canRequestPublish, canApprove: hasAuthoringPermission(permissions, 'publish'), canActivate: hasAuthoringPermission(permissions, 'publish'), canRollback: canRevert }} onActivated={reloadActivatedPublication} onClose={() => setPublicationFor(null)} />
               : <section><p role={publicationLoadFailed ? 'alert' : 'status'}>{lang === 'es' ? publicationLoadFailed ? 'No se pudo cargar la revisión.' : 'Cargando revisión…' : publicationLoadFailed ? 'Could not load review.' : 'Loading review…'}</p>{publicationLoadFailed && <button onClick={() => setPublicationLoadAttempt((value) => value + 1)} type="button">{lang === 'es' ? 'Reintentar' : 'Retry'}</button>}<button onClick={() => setPublicationFor(null)} type="button">{lang === 'es' ? 'Cerrar revisión' : 'Close review'}</button></section>
           )}
-          <Suspense fallback={<p role="status">{tr('Cargando historial…', 'Loading history…')}</p>}>
+          <Suspense fallback={<PaneSkeleton className="dv-ws" label={tr('Cargando historial…', 'Loading history…')} rows={5} />}>
           {historyState.error && <div className="dv-validation-error" role="alert">{historyState.error}<button disabled={historyState.loading || historyState.pending.size > 0} onClick={() => historyState.retry?.()} type="button">{tr('Reintentar historial', 'Retry history')}</button><button disabled={remoteState !== 'ready'} onClick={() => { void reloadRemoteProject(); }} type="button">{tr('Recargar desde el servicio', 'Reload from the service')}</button></div>}
           {(view === 'canvas' || (view === 'history' && historical && historicalPresentation)) && (
             <>
@@ -1915,7 +1916,9 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
             </>
           )}
           {view === 'changes' && (remoteMode && comparisonSelector && !comparison
-            ? <p role="status">{historyState.error ? tr('Comparación no disponible.', 'Comparison not available.') : tr('Cargando comparación…', 'Loading comparison…')}</p>
+            ? historyState.error
+              ? <p role="status">{tr('Comparación no disponible.', 'Comparison not available.')}</p>
+              : <PaneSkeleton className="dv-ws" label={tr('Cargando comparación…', 'Loading comparison…')} rows={5} />
             : <ChangesView currentDiff={currentDiff} canonicalChanges={canonicalChanges} />)}
           {view === 'history' && (!remoteMode || !historical) && <HistoryView canRevert={canRevert} document={doc} headNumber={head.number} onRollback={handleRollback}
             remote={remoteMode ? { state: historyState, published: remotePublished, ready: remoteState === 'ready', onMore: () => { void history?.more(); }, onRefresh: () => { void reloadRemoteProject(); }, onSelect: (row) => { setHistoricalPageId(null); setHistorySelection(row); void history?.inspect(row); } } : undefined} />}
@@ -2003,7 +2006,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
                   <button onClick={() => setFiltersLoadAttempt((value) => value + 1)} type="button">{lang === 'es' ? 'Reintentar' : 'Retry'}</button>
                 </div>
               ) : (
-                <p aria-busy="true" className="dv-right-pane-body" role="status">{lang === 'es' ? 'Cargando filtros…' : 'Loading filters…'}</p>
+                <PaneSkeleton label={lang === 'es' ? 'Cargando filtros…' : 'Loading filters…'} rows={4} />
               )}
             </section>
           )}
@@ -2148,7 +2151,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
                 <p>{lang === 'es' ? 'No se pudo cargar el asistente.' : 'Could not load the assistant.'}</p>
                 <button onClick={() => setAssistantLoadAttempt((value) => value + 1)} type="button">{lang === 'es' ? 'Reintentar' : 'Retry'}</button>
               </div> : (
-                <p aria-busy="true" className="dv-right-pane-body" role="status">{lang === 'es' ? 'Cargando asistente…' : 'Loading assistant…'}</p>
+                <PaneSkeleton label={lang === 'es' ? 'Cargando asistente…' : 'Loading assistant…'} rows={4} />
               )}
             </section>}
           </div>

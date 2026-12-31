@@ -8,6 +8,7 @@ import { AccessPanel, accessTargetKey } from './AccessPanel';
 import type { CatalogProject, MemberTarget, Workspace, WorkspaceApi } from './api';
 import { errorMessage, formatDate, roleName, workspaceCopy } from './copy';
 import type { WorkspaceLocale } from './copy';
+import { WorkspaceCatalogSkeletonContent, WorkspaceTableSkeleton } from '../skeleton/WorkspaceSkeletons';
 import './workspaces.css';
 
 interface ProjectLinks {
@@ -216,7 +217,13 @@ export function WorkspaceCatalog({ api, locale, links = defaultProjectLinks, upl
 
   useEffect(() => { start(); return () => controller.current?.abort(); }, [start]);
 
-  if (load.status === 'loading') { return <section className="dv-ws" aria-busy="true"><p role="status">{t.loading}</p></section>; }
+  if (load.status === 'loading') {
+    return (
+      <section aria-busy="true" className="dv-ws" data-skeleton="workspace-catalog">
+        <WorkspaceCatalogSkeletonContent label={t.loading} locale={locale} />
+      </section>
+    );
+  }
   if (load.status === 'error') {
     return <section className="dv-ws"><div role="alert" className="dv-ws-error"><p>{errorMessage(t, load.error)}</p><button type="button" onClick={start}>{t.retry}</button></div></section>;
   }
@@ -272,7 +279,15 @@ export function WorkspaceCatalog({ api, locale, links = defaultProjectLinks, upl
     {panel && <AccessPanel api={api} key={accessTargetKey(panel.target)} locale={locale} target={panel.target} title={panel.title} onClose={() => setPanel(null)} />}
 
     <h2 className="dv-ws-visually-hidden">{t.projects}</h2>
-    {projectsState.status === 'loading' && <p role="status">{t.loadingProjects}</p>}
+    {projectsState.status === 'loading' && (
+      <WorkspaceTableSkeleton
+        columns={workspace.capabilities.edit
+          ? [t.project, t.published, t.draft, t.access, t.actions]
+          : [t.project, t.published, t.access, t.actions]}
+        label={t.loadingProjects}
+        rows={4}
+      />
+    )}
     {projectsState.status === 'error' && <div role="alert" className="dv-ws-error"><p>{errorMessage(t, projectsState.error)}</p><button type="button" onClick={start}>{t.retry}</button></div>}
     {projectsState.status === 'ready' && projects.length === 0 && !cursor && <p>{workspace.can_create_project ? t.noProjects : t.noProjectsViewer}</p>}
     {projectsState.status === 'ready' && projects.length > 0 && <div className="dv-ws-table">

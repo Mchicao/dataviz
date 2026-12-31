@@ -24,6 +24,7 @@ export default defineConfig({
           groups: [
             { name: 'guards', test: /src[\\/]visuals[\\/]base[\\/]guards\.ts$/, priority: 4 },
             { name: 'shared', test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]|uiText\.ts$|vite\/preload-helper/, priority: 3 },
+            { name: 'skeleton', test: /src[\\/]skeleton[\\/](?:ViewerSkeleton\.tsx|base\.css)$/, priority: 2 },
             { name: 'model', test: /src[\\/](?:runtime|interactions)[\\/]types/, priority: 2 },
             { name: 'viewer', test: /src[\\/]app\.tsx$/, priority: 1 },
             { name: 'renderer', test: /src[\\/]report[\\/]renderer\.ts$/, priority: 0 },

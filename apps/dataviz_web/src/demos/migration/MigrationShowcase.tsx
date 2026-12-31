@@ -6,6 +6,7 @@ import { useDemoLang } from '../demoLang';
 import { parseMigrationShowcase } from './artifact';
 import type { MigrationExample, MigrationShowcaseArtifact } from './artifact';
 import { syntheticMigrationFixture } from './fixture';
+import { MigrationBodySkeleton } from './MigrationSkeleton';
 import './migration.css';
 
 const COPY = {
@@ -15,6 +16,7 @@ const COPY = {
     source: 'Source', destination: 'DataVIZ destination', mock: 'Illustrative source view, not a vendor screenshot',
     page: 'Report page', reset: 'Reset filters', compare: 'Source & destination', focus: 'Destination only', view: 'Comparison view',
     fixture: 'Synthetic interaction demo · not a verified migration', artifact: 'Migration artifact · supplied evidence, not independently certified',
+    fetching: 'Loading the synthetic migration…',
     loading: 'Validating the showcase artifact…', invalid: 'The showcase artifact could not be validated. No migration result is shown.',
     recovery: 'Use synthetic demo', evidence: 'Evidence & review', evidenceNote: 'Each dimension stands on its own. Rendering a dashboard does not prove numerical or visual fidelity, or hosted SaaS readiness.',
     mappings: 'Metrics, fields & filters', mappingNote: 'Fixture bindings illustrate the intended contract; they are not migration coverage claims.',
@@ -32,6 +34,7 @@ const COPY = {
     source: 'Origen', destination: 'Destino DataVIZ', mock: 'Vista de origen ilustrativa, no es una captura del proveedor',
     page: 'Página del informe', reset: 'Restablecer filtros', compare: 'Origen y destino', focus: 'Solo destino', view: 'Vista de comparación',
     fixture: 'Demo de interacción sintética · no es una migración verificada', artifact: 'Artefacto de migración · evidencia aportada, sin certificación independiente',
+    fetching: 'Cargando la migración sintética…',
     loading: 'Validando el artefacto de demostración…', invalid: 'No se pudo validar el artefacto. No se muestra ningún resultado de migración.',
     recovery: 'Usar demo sintética', evidence: 'Evidencia y revisión', evidenceNote: 'Cada dimensión se evalúa por separado. Mostrar un dashboard no prueba fidelidad numérica, visual ni preparación para un SaaS alojado.',
     mappings: 'Métricas, campos y filtros', mappingNote: 'Los enlaces de esta demo ilustran el contrato previsto; no acreditan cobertura de migración.',
@@ -47,6 +50,7 @@ const COPY = {
 
 export interface MigrationShowcaseProps {
   artifact?: unknown;
+  loading?: boolean;
 }
 
 function Destination({ variant, width = 1200, height = 760, locale }: {
@@ -69,7 +73,7 @@ function Destination({ variant, width = 1200, height = 760, locale }: {
   </ZoomableViewport>;
 }
 
-export default function MigrationShowcase({ artifact = syntheticMigrationFixture }: MigrationShowcaseProps) {
+export default function MigrationShowcase({ artifact = syntheticMigrationFixture, loading = false }: MigrationShowcaseProps) {
   const [lang, setLang] = useDemoLang();
   const t = COPY[lang];
   const [fallback, setFallback] = useState(false);
@@ -81,6 +85,7 @@ export default function MigrationShowcase({ artifact = syntheticMigrationFixture
   const [focus, setFocus] = useState(false);
 
   useEffect(() => {
+    if (loading && !fallback) { return; }
     let active = true;
     void parseMigrationShowcase(input).then((data) => {
       if (active) { setLoaded({ input, data, error: false }); }
@@ -88,10 +93,11 @@ export default function MigrationShowcase({ artifact = syntheticMigrationFixture
       if (active) { setLoaded({ input, data: null, error: true }); }
     });
     return () => { active = false; };
-  }, [input]);
+  }, [fallback, input, loading]);
 
-  const data = loaded && loaded.input === input ? loaded.data : null;
-  const failed = loaded && loaded.input === input && loaded.error;
+  const awaiting = loading && !fallback;
+  const data = !awaiting && loaded && loaded.input === input ? loaded.data : null;
+  const failed = !awaiting && loaded && loaded.input === input && loaded.error;
   const example = data?.examples.find((entry) => entry.id === source);
   const page = example?.pages.find((entry) => entry.id === pageId) ?? example?.pages[0];
   const selectedFilter = example?.filter.options.find((option) => option.value === filter)?.value ?? example?.filter.options[0].value;
@@ -112,10 +118,10 @@ export default function MigrationShowcase({ artifact = syntheticMigrationFixture
       </div>
     </nav>
     <header className="migration-heading"><h1>{t.title}</h1><p>{t.intro}</p></header>
-    {data === null ? <section className="migration-message" role={failed ? 'alert' : 'status'}>
-      <p>{failed ? t.invalid : t.loading}</p>
-      {failed && <button type="button" onClick={() => setFallback(true)}>{t.recovery}</button>}
-    </section> : example && page && variant && <>
+    {data === null ? (failed ? <section className="migration-message" role="alert">
+      <p>{t.invalid}</p>
+      <button type="button" onClick={() => setFallback(true)}>{t.recovery}</button>
+    </section> : <MigrationBodySkeleton label={awaiting ? t.fetching : t.loading} />) : example && page && variant && <>
       <p className="migration-disclosure">{data.kind === 'synthetic_fixture' ? t.fixture : t.artifact}</p>
       <div className="migration-toolbar">
         <div className="migration-source-switch" role="group" aria-label={t.source}>

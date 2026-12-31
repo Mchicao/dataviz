@@ -5,6 +5,7 @@ import { RouteErrorBoundary } from './RouteErrorBoundary';
 import { demoRoute } from './demos/routes';
 import { getDemoLang, LOADING_TEXT } from './language';
 import { isSaaSPath } from './saas/routes';
+import { ViewerSkeleton } from './skeleton/ViewerSkeleton';
 import { reloadStaleBuild } from './staleBuild';
 import './route.css';
 
@@ -62,10 +63,11 @@ reloadStaleBuild(() => window.location.reload());
   const saas = isSaaSPath(window.location.pathname, sessionConfig.__DATAVIZ_CONFIG__?.auth?.callbackPath);
   const uploading = /^\/upload\/?$/.test(window.location.pathname);
   document.documentElement.dataset.dvMode = uploading ? 'upload' : mode;
+  const fallback = <ViewerSkeleton label={LOADING_TEXT[lang]} shell={!uploading && !saas} />;
   ReactDOM.createRoot(rootElement).render(
     <React.StrictMode>
       <RouteErrorBoundary>
-        <React.Suspense fallback={<p className="dv-runtime-loading">{LOADING_TEXT[lang]}</p>}>
+        <React.Suspense fallback={fallback}>
           {uploading ? <UploadPage locale={lang} /> : saas ? <SaaSEntry /> : Demo ? <Demo />
             : mode === 'analysis'
               ? <AnalysisEntry authToken={analysisConfig?.authToken ?? (analysisConfig?.baseUrl ? undefined : sharedAuthToken)} baseUrl={analysisConfig?.baseUrl} projectId={projectId ?? analysisConfig?.projectId ?? ''} versionId={versionId ?? analysisConfig?.versionId} />

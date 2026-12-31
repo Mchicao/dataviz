@@ -1,9 +1,7 @@
 import { useEffect, useState } from 'react';
 import MigrationShowcase from './MigrationShowcase';
-import { useDemoLang } from '../demoLang';
 
 export default function MigrationEntry() {
-  const [lang] = useDemoLang();
   const [loaded, setLoaded] = useState<{ artifact: unknown }>();
   useEffect(() => {
     const controller = new AbortController();
@@ -20,6 +18,5 @@ export default function MigrationEntry() {
     }).finally(() => clearTimeout(timeout));
     return () => { active = false; clearTimeout(timeout); controller.abort(); };
   }, []);
-  return loaded ? <MigrationShowcase artifact={loaded.artifact} />
-    : <p role="status">{lang === 'es' ? 'Cargando la migración sintética…' : 'Loading the synthetic migration…'}</p>;
+  return <MigrationShowcase artifact={loaded?.artifact} loading={!loaded} />;
 }

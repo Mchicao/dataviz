@@ -9,6 +9,7 @@ import { isSaaSPath, saaSRoute } from './routes';
 import { hasUnsavedEdits } from '../unsavedEdits';
 import { readProjectAccess } from './projectAccess';
 import { CanConnectData } from '../connections/missingData';
+import { ViewerSkeleton } from '../skeleton/ViewerSkeleton';
 import './saas.css';
 
 const InvitationPage = lazy(async () => ({ default: (await import('./InvitationPage')).InvitationPage }));
@@ -103,6 +104,22 @@ function Shell() {
     : route.kind === 'viewer' ? <ProjectViewer key={route.versionId} controller={controller} apiBase={apiBase} projectId={route.projectId} versionId={route.versionId} locale={locale} />
     : <p role="alert">{locale === 'es' ? 'Página no encontrada.' : 'Page not found.'}</p>;
   const viewing = route.kind === 'viewer';
+  const fallback = viewing
+    ? <ViewerSkeleton label={LOADING_TEXT[locale]} shell />
+    : <section aria-busy="true" className="dv-skel-card" data-skeleton={`saas-${route.kind}`} style={{ margin: '0 auto', maxWidth: '72rem', padding: 24 }}>
+      <p className="dv-skel-sr" role="status">{LOADING_TEXT[locale]}</p>
+      <div aria-hidden="true" className="dv-skel-row" style={{ justifyContent: 'space-between' }}>
+        <span className="dv-skel dv-skel-heading dv-skel-page-title" style={{ marginBottom: 0 }} />
+        <span className="dv-skel dv-skel--soft dv-skel-btn" />
+      </div>
+      <div aria-hidden="true" className="dv-skel-stack">
+        {[0, 1, 2, 3].map((row) => <div className="dv-skel-table-row" key={row}>
+          <span className="dv-skel dv-skel-text dv-skel-w-lg" />
+          <span className="dv-skel dv-skel--soft dv-skel-text dv-skel-w-md" />
+          <span className="dv-skel dv-skel--soft dv-skel-text dv-skel-w-sm" />
+        </div>)}
+      </div>
+    </section>;
   return <div className={viewing ? 'dv-saas dv-saas--viewer' : 'dv-saas'} lang={locale} onClick={click}>
     <header className="dv-saas-header"><a href="/app">DataVIZ</a><a href="/app">{locale === 'es' ? 'Proyectos' : 'Projects'}</a>
       {route.kind === 'viewer' ? route.projectId && <a href={`/app/projects/${encodeURIComponent(route.projectId)}`}>{locale === 'es' ? 'Volver al editor' : 'Back to editor'}</a>
@@ -110,7 +127,7 @@ function Shell() {
       <label><span>{locale === 'es' ? 'Idioma' : 'Language'}</span><select value={locale} onChange={(event) => setLocale(event.target.value === 'es' ? 'es' : 'en')}><option value="en">EN</option><option value="es">ES</option></select></label>
       <OrganizationSwitcher locale={locale} />
       <SignOutButton locale={locale} /></header>
-    <main ref={main} tabIndex={-1}><Suspense fallback={<p role="status">{LOADING_TEXT[locale]}</p>}>
+    <main ref={main} tabIndex={-1}><Suspense fallback={fallback}>
       {url.pathname === callbackPath ? <AuthCallbackPage locale={locale} callbackUrl={href} homePath="/app" onComplete={(path) => navigate(path, true)} />
         : route.kind === 'invitation' ? <InvitationPage key={snapshot.epoch} controller={controller} apiBase={apiBase} locale={locale} />
         : localDemo ? <section><h1>{locale === 'es' ? 'Demos de DataVIZ' : 'DataVIZ demos'}</h1><p>{locale === 'es' ? 'El modo demo no concede acceso a espacios de trabajo.' : 'Demo mode grants no workspace access.'}</p><a href="/studio">Studio</a> · <a href="/migration">BI migration</a></section>

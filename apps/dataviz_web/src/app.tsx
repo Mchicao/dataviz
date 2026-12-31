@@ -32,6 +32,7 @@ import type { NavigatorChoice } from './report/ReportNavigator';
 import type { ToggledVisuals } from './report/toggledFocus';
 import { missingPage, missingVisual, visualCaption } from './report/bookmarkLabels';
 import { keepFocusInside } from './keepFocus';
+import { ViewerSkeleton, VisualKindSkeleton } from './skeleton/ViewerSkeleton';
 import { usePanelFocus } from './usePanelFocus';
 import { isVersionRuntimeEndpoint, runtimeEndpointFor } from './runtime/endpoints';
 import { completeTotals, fetchRuntime, loadQueryClient, loadRuntimeClient, requestAnalysis, RuntimeLoadError } from './runtime/deferred';
@@ -1138,19 +1139,34 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
     setError('');
     setCanRetryLoad(false);
     setDataState('loading');
-    const runtime = fetchRuntime({
+    const onLoadError = (error: unknown) => {
+      if (controller.signal.aborted || (error instanceof RuntimeLoadError && error.code === 'aborted')) {return;}
+      retryPending.current = false;
+      if (error instanceof RuntimeLoadError && error.code === 'not_materialized') {
+        setCanRetryLoad(false);
+        setDataState('empty');
+        return;
+      }
+      const code = error instanceof RuntimeLoadError ? error.code : undefined;
+      setCanRetryLoad(code !== 'auth' && code !== 'not_found' && code !== 'config');
+      setError(error instanceof Error && error.message || tr('El servicio de datos no está disponible. Inténtalo de nuevo más tarde.', 'The data service is unavailable. Try again later.'));
+      setDataState('error');
+    };
+    if (!renderer) {
+      void loadReportRenderer()
+        .then((loaded) => {
+          if (!controller.signal.aborted) {setRenderer(loaded);}
+        })
+        .catch(onLoadError);
+    }
+    void fetchRuntime({
       authToken,
       baseUrl,
       fetchImpl,
       endpoint: runtimeEndpoint,
       page: isVersionRuntimeEndpoint(runtimeEndpoint) ? 'first' : undefined,
       signal: controller.signal,
-    });
-    const ready = renderer ? runtime : Promise.all([runtime, loadReportRenderer()]).then(([data, loaded]) => {
-      if (!controller.signal.aborted) {setRenderer(loaded);}
-      return data;
-    });
-    void ready
+    })
       .then((data) => {
         if (controller.signal.aborted) {return;}
         retryPending.current = false;
@@ -1159,19 +1175,7 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
         setCanRetryLoad(false);
         setDataState('ready');
       })
-      .catch((error: unknown) => {
-        if (controller.signal.aborted || (error instanceof RuntimeLoadError && error.code === 'aborted')) {return;}
-        retryPending.current = false;
-        if (error instanceof RuntimeLoadError && error.code === 'not_materialized') {
-          setCanRetryLoad(false);
-          setDataState('empty');
-          return;
-        }
-        const code = error instanceof RuntimeLoadError ? error.code : undefined;
-        setCanRetryLoad(code !== 'auth' && code !== 'not_found' && code !== 'config');
-        setError(error instanceof Error && error.message || tr('El servicio de datos no está disponible. Inténtalo de nuevo más tarde.', 'The data service is unavailable. Try again later.'));
-        setDataState('error');
-      });
+      .catch(onLoadError);
 
     return dispose;
   }, [baseUrl, runtimeEndpoint, initialPayload, versionId, authToken, fetchImpl, runtimeReload]);
@@ -1247,7 +1251,8 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
     return sourcePage ? [sourcePage] : [];
   })]), [pageByVisual, selectedNavigators, selectedPage]);
   const initialPage = payload?.page_id;
-  const canvasReady = !initialPage || [...canvasPages].every((page) => page === initialPage || pageLoads.get(page) === null);
+  const visualDataReady = !initialPage || [...canvasPages].every((page) => page === initialPage || pageLoads.get(page) === null);
+  const canvasReady = Boolean(renderer) && visualDataReady;
   const tooltipReady = !initialPage || tooltipPage === initialPage || (tooltipPage !== undefined && pageLoads.get(tooltipPage) === null);
   const requiredPages = useMemo(() => tooltipPage ? [...canvasPages, tooltipPage] : [...canvasPages], [canvasPages, tooltipPage]);
   useEffect(() => {
@@ -1352,8 +1357,15 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
       </main>
     );
   }
-  if (dataState === 'loading' || !payload || !renderer) {
-    return <main aria-busy="true" className="dv-runtime-loading" ref={loadingRef} role="status" tabIndex={-1}>{locale === 'en' ? 'Loading DataVIZ…' : 'Cargando DataVIZ…'}</main>;
+  if (dataState === 'loading' || !payload) {
+    return (
+      <ViewerSkeleton
+        containerRef={loadingRef}
+        label={locale === 'en' ? 'Loading DataVIZ…' : 'Cargando DataVIZ…'}
+        reportName={reportName}
+        shell={shell}
+      />
+    );
   }
 
   if (!payload.plan.visuals || (payload.plan.visuals.length === 0 && pageNames.length < 2)) {
@@ -1364,7 +1376,6 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
     );
   }
 
-  const { AnalysisVisual, hasUnavailableVisualData, isBookmarkNavigator, PagePictureLayer, ReportActionButton, reportActionLabel } = renderer;
   const pages = new Map<string, PageVisual<React.ReactElement>[]>();
   const concealedPages: typeof pages = new Map();
   const embeddedAppData: React.ReactElement[] = [];
@@ -1875,7 +1886,7 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
   const origin = payload.plan.metadata?.origin ?? (source && typeof source === 'object' && Reflect.get(source, 'origin'));
   const powerBi = origin === 'power_bi' || importedBackgrounds;
   const placement = new Map<VisualSpec, React.CSSProperties>();
-  if (powerBi && canvasReady) {
+  if (powerBi) {
     for (const { spec } of [...selectedVisuals, ...navigatorVisuals]) {placement.set(spec, geometryStyle(spec, layoutVisuals));}
     const styles = [...placement.values()];
     styles.sort((a, b) => Number(a.order ?? 0) - Number(b.order ?? 0)).forEach((style, index) => {style.order = index;});
@@ -1887,7 +1898,36 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
   const page = (
     <section aria-busy={canvasState === 'loading'} aria-label={pageTitle(selectedPage)} className="dv-page" data-page={selectedPage} ref={pageRef} tabIndex={-1}>
       {!shell && <h1>{pageTitle(selectedPage)}</h1>}
-      {canvasReady && <MapViewStateContext.Provider value={mapViewContextValue}>
+      {!canvasReady && (
+        <div className="dv-canvas-viewport">
+          <div
+            aria-busy="true"
+            className={`dv-canvas ${usesGeometryLayout ? 'dv-canvas--geometry' : 'dv-canvas--grid'}`}
+            data-pbi-backgrounds={importedBackgrounds || undefined}
+            data-skeleton="page-visuals"
+            style={{ ...canvasSize(layoutVisuals), ...(selectedPageBackground && { background: selectedPageBackground }) }}
+          >
+            {selectedVisuals.map(({ spec }) => (
+              <div
+                className={`dv-skeleton-visual dv-visual--${layoutRole(spec)}`}
+                data-visual={spec.name}
+                data-visual-kind={spec.kind}
+                key={`skel:${spec.name}`}
+                style={{ ...placement.get(spec) ?? geometryStyle(spec, layoutVisuals) }}
+              >
+                <VisualKindSkeleton
+                  kind={spec.kind}
+                  showTitle={spec.properties?.show_title !== false}
+                  title={displayTitle(spec.title ?? '', spec.name)}
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {canvasReady && renderer && (() => {
+        const { AnalysisVisual, hasUnavailableVisualData, isBookmarkNavigator, PagePictureLayer, ReportActionButton, reportActionLabel } = renderer;
+        return (<MapViewStateContext.Provider value={mapViewContextValue}>
         <ImageClientContext.Provider value={imageClient}>
         <div className="dv-canvas-viewport">
         <div
@@ -2009,7 +2049,8 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
             </article>
           ))}
         </div>
-      </div></ImageClientContext.Provider></MapViewStateContext.Provider>}
+      </div></ImageClientContext.Provider></MapViewStateContext.Provider>);
+      })()}
       {canvasReady && embeddedAppData.map((element) => (
         <details className="dv-embedded-data" key={element.key}>
           <summary>{tr('Ver datos de Power Apps', 'Show Power Apps data')}</summary>

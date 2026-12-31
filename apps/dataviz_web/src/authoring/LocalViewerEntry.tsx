@@ -7,6 +7,7 @@ import type { sampleResultsFor } from './samplePreview';
 import { loadLocalDataset } from './datasetStorage';
 import { AUTHORING_STORAGE_KEY, readDraft } from './draftReader';
 import { LOADING_TEXT } from '../language';
+import { ViewerSkeleton } from '../skeleton/ViewerSkeleton';
 import { tr, uiLang } from '../uiText';
 
 interface Evaluators { compile: typeof import('./localRuntime').compileLocalRuntimePayload; resultsFor?: LocalPreviewSource['resultsFor']; samplesFor: typeof sampleResultsFor }
@@ -72,7 +73,7 @@ export default function LocalViewerEntry({ localVersion, storageKey = AUTHORING_
     }
   }, [dataset, draft, evaluatorError, evaluators, localVersion]);
 
-  if (!resolved) {return <p className="dv-runtime-loading">{LOADING_TEXT[uiLang()]}</p>;}
+  if (!resolved) {return <ViewerSkeleton label={LOADING_TEXT[uiLang()]} shell />;}
   if (resolved.error) {return <main className="dv-runtime-error" role="alert">{resolved.error}</main>;}
   return <App initialPayload={resolved.payload} renderer={renderer} shell />;
 }

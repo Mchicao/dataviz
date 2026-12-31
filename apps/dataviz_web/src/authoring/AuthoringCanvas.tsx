@@ -11,6 +11,7 @@ import { pagePicture, pictureSurface } from '../visuals/base/pagePicture';
 import type { PictureState } from '../visuals/base/pagePicture';
 import type { Backdrop } from '../visuals/base/surfaceContrast';
 import { coversSlicerTop } from '../visuals/base/slicerCaption';
+import { VisualKindSkeleton } from '../skeleton/ViewerSkeleton';
 import { tr, uiLang } from '../uiText';
 
 export type { CanvasRuntime } from './CanvasVisuals';
@@ -311,7 +312,11 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
                 captioned={Boolean(presentation.pbi_backgrounds) && visual.kind === 'slicer' && drawn.some((item) => coversSlicerTop(visual, item.visual))}
                 canEdit={canEdit}
                 canvasRef={canvasRef}
-                element={element ?? <span aria-busy={!failed}>{visual.format_settings.show_title && visual.title}</span>}
+                element={element ?? (
+                  failed
+                    ? <span>{visual.format_settings.show_title && visual.title}</span>
+                    : <VisualKindSkeleton kind={visual.kind} showTitle={visual.format_settings.show_title} title={visual.title} />
+                )}
                 key={visual.id}
                 onMove={onMove}
                 onResize={onResize}

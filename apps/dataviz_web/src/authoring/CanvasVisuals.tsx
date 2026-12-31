@@ -20,6 +20,7 @@ import type { PresentationSnapshot, SemanticModel, VisualLayoutSpec } from './ty
 import { isAnalysisKind } from './analysisRoles';
 import type { RequestAnalysis } from '../visuals/advanced/analysisClient';
 import type { AnalysisState } from '../visuals/advanced/analysisState';
+import { VisualKindSkeleton } from '../skeleton/ViewerSkeleton';
 import { tr } from '../uiText';
 
 const AnalysisVisual = React.lazy(() => import('../visuals/advanced/AnalysisVisual'));
@@ -141,12 +142,26 @@ export function renderCanvasVisuals({ presentation, model, dataset, pageId, runt
   analyze?: RequestAnalysis;
   images?: React.ContextType<typeof ImageClientContext>;
 }): React.ReactElement[] {
-  const status = (visual: VisualLayoutSpec, state: string, label: string, title = visual.title) => (
-    <div className="dv-visual-data-state" data-data-state={state} key={`data-state-${visual.id}`}>
-      {visual.format_settings.show_title && title && !(state === 'decorative' && DECORATION_TYPES.has(title)) && <strong>{title}</strong>}
-      {label && <span>{label}</span>}
-    </div>
-  );
+  const status = (visual: VisualLayoutSpec, state: string, label: string, title = visual.title) => {
+    if (state === 'loading') {
+      return (
+        <div className="dv-visual-data-state" data-data-state={state} key={`data-state-${visual.id}`}>
+          <VisualKindSkeleton
+            kind={visual.kind}
+            showTitle={visual.format_settings.show_title}
+            statusText={label}
+            title={title}
+          />
+        </div>
+      );
+    }
+    return (
+      <div className="dv-visual-data-state" data-data-state={state} key={`data-state-${visual.id}`}>
+        {visual.format_settings.show_title && title && !(state === 'decorative' && DECORATION_TYPES.has(title)) && <strong>{title}</strong>}
+        {label && <span>{label}</span>}
+      </div>
+    );
+  };
   if (!runtime) {
     const renderable = { ...presentation, visuals: presentation.visuals.filter((visual) => !isAnalysisKind(visual.kind)) };
     const queue = renderPlan(

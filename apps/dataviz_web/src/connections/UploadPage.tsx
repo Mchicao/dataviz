@@ -7,6 +7,7 @@ import { createUploadLinkApi, fileProblem, uploadExtension } from './upload';
 import type { UploadLink, UploadLinkClient } from './upload';
 import { rejectsFile, uploadError } from './uploadError';
 import { Elapsed, fileSize } from './UploadProgress';
+import { UploadFormSkeleton } from '../skeleton/RouteSkeletons';
 import './connections.css';
 
 const TOKEN = /^[\w-]{1,980}\.[\w-]{43}$/;
@@ -122,7 +123,7 @@ export default function UploadPage({ locale }: { locale: ConnectionsLocale }) {
       choose(files);
     }}>
     <h1 id={`${id}-title`}>{copy.heading}</h1>
-    {stage === 'opening' && !problem && <p role="status">{copy.opening}</p>}
+    {stage === 'opening' && !problem && <UploadFormSkeleton label={copy.opening} />}
     {stage === 'opening' && problem && <>
       <p role="alert">{errorText}</p>
       <button ref={retryOpen} type="button" className="dv-button-primary" onClick={() => { setProblem(''); setAttempt((value) => value + 1); }}>{shared.retry}</button>

@@ -3,6 +3,7 @@ import type { AuthController } from '../auth/controller';
 import type { ConvertPanelProps } from '../connections/ConvertPanel';
 import type { CatalogProject } from '../workspaces/api';
 import type { SaaSRoute } from './routes';
+import { PaneSkeleton } from '../skeleton/RouteSkeletons';
 import { workspaceApi } from './workspaceApi';
 
 const ConvertPanel = lazy(() => import('../connections/ConvertPanel'));
@@ -16,7 +17,7 @@ export default function WorkspacePages({ controller, apiBase, route, locale, epo
 }) {
   const api = useMemo(() => workspaceApi(controller, apiBase), [controller, apiBase]);
   const uploads = useMemo(() => ({ apiBaseUrl: apiBase, fetchImpl: controller.fetch }), [apiBase, controller.fetch]);
-  const converter = (panel: Pick<ConvertPanelProps, 'workspaceId' | 'onCreated' | 'onClose'>) => <Suspense fallback={<p role="status">{locale === 'es' ? 'Cargando…' : 'Loading…'}</p>}>
+  const converter = (panel: Pick<ConvertPanelProps, 'workspaceId' | 'onCreated' | 'onClose'>) => <Suspense fallback={<PaneSkeleton className="dv-ws" label={locale === 'es' ? 'Cargando…' : 'Loading…'} rows={4} />}>
     <ConvertPanel api={api} apiBaseUrl={apiBase} fetchImpl={controller.fetch} locale={locale} projectHref={editorHref} {...panel} />
   </Suspense>;
   return route.kind === 'catalog' ? <WorkspaceCatalog api={api} locale={locale} uploads={uploads} links={{

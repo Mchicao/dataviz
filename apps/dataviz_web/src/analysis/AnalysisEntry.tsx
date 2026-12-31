@@ -4,6 +4,7 @@ import { askAnalysis, buildAnalysisQuery, describeAnalysisError, openAnalysis, r
 import type { AgentAnswer, Aggregation, AnalysisConnection, AnalysisSnapshot, KnowledgeSearch } from './client';
 import { DashboardProposalPanel } from './DashboardProposal';
 import { MotionEditor } from '../motion/MotionEditor';
+import { AnalysisResultSkeleton } from '../skeleton/RouteSkeletons';
 import './analysis.css';
 
 const freshnessLabels = { fresh: 'Actualizado', stale: 'Desactualizado', unknown: 'Actualización sin verificar' };
@@ -117,6 +118,7 @@ export default function AnalysisEntry(connection: AnalysisConnection) {
       </aside>
       <main className="dv-analysis-content" aria-busy={busy}>
         {busy && <div className="dv-analysis-pending" role="status"><p>{active === 'knowledge' ? 'Buscando fuentes autorizadas…' : 'Consultando datos autorizados…'}</p><button type="button" onClick={() => {const request = pending.current; pending.current = null; request?.abort(); setError('Consulta cancelada.'); setActive(null);}}>Cancelar</button></div>}
+        {busy && active && <AnalysisResultSkeleton kind={active} />}
         {error && <p className="dv-analysis-error" role="alert">{error}</p>}
         {!busy && !error && !snapshot && !answer && !knowledge && <div className="dv-analysis-empty"><h2>Explora los datos de tu proyecto</h2><p>Haz una pregunta, ejecuta una consulta o busca conocimiento. Cada resultado muestra su versión, fecha y evidencias disponibles.</p></div>}
         {answer && <section className="dv-analysis-answer"><h2>Respuesta</h2><p className="dv-analysis-answer-text">{answer.answer}</p>{answer.citations.length > 0 && <p>Referencias: {answer.citations.join(', ')}</p>}{answer.snapshots.map((item) => <Snapshot key={item.snapshot_id} snapshot={item} connection={connection} />)}{answer.dashboard_proposals?.map((item) => <DashboardProposalPanel key={item.proposal.proposal_id} connection={connection} item={item} />)}{answer.knowledge.length > 0 && <details><summary>Conocimiento utilizado</summary><ul>{answer.knowledge.map((item) => <li key={item.reference}><strong>{item.reference}</strong><pre>{JSON.stringify(item.payload, null, 2)}</pre></li>)}</ul></details>}</section>}

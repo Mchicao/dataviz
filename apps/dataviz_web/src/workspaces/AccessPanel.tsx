@@ -6,6 +6,7 @@ import type { InvitableRole, Invitation, IssuedInvitation, Member, MemberTarget,
 import { errorMessage, formatDate, roleName, workspaceCopy } from './copy';
 import type { WorkspaceCopy, WorkspaceLocale } from './copy';
 import { personName } from './people';
+import { WorkspaceTableSkeleton } from '../skeleton/WorkspaceSkeletons';
 
 interface AccessPanelProps {
   api: WorkspaceApi;
@@ -81,7 +82,8 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
   const { workspaceId, projectId } = requested;
   const target = useMemo<MemberTarget>(() => (projectId === undefined ? { workspaceId } : { projectId, workspaceId }), [workspaceId, projectId]);
   const panel = usePanelFocus<HTMLElement>(true, 'h2');
-  const [load, setLoad] = useState<Load>({ status: 'loading' });
+  const [membersLoad, setMembersLoad] = useState<Load>({ status: 'loading' });
+  const [invitationsLoad, setInvitationsLoad] = useState<Load>({ status: 'loading' });
   const [members, setMembers] = useState<Member[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [invitations, setInvitations] = useState<Invitation[]>([]);
@@ -92,33 +94,56 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
   const [expiryDays, setExpiryDays] = useState(3);
   const [label, setLabel] = useState('');
   const [pin, setPin] = useState('');
-  const controller = useRef<AbortController | null>(null);
+  const membersController = useRef<AbortController | null>(null);
+  const invitationsController = useRef<AbortController | null>(null);
   const operation = useRef<AbortController | null>(null);
   const ids = { role: useId(), expiry: useId(), label: useId(), pin: useId() };
 
-  const reload = useCallback(async () => {
-    controller.current?.abort();
+  const reloadMembers = useCallback(async () => {
+    membersController.current?.abort();
     const current = new AbortController();
-    controller.current = current;
-    setLoad({ status: 'loading' });
+    membersController.current = current;
+    setMembersLoad({ status: 'loading' });
     try {
-      const [page, pending] = await Promise.all([api.listMembers(target, null, current.signal), api.listInvitations(target, current.signal)]);
+      const page = await api.listMembers(target, null, current.signal);
       if (current.signal.aborted) { return; }
       setMembers(page.items);
       setCursor(page.next_cursor);
-      setInvitations(pending);
-      setLoad({ status: 'ready' });
+      setMembersLoad({ status: 'ready' });
     } catch (error) {
-      if (!current.signal.aborted) { setLoad({ error, status: 'error' }); }
+      if (!current.signal.aborted) { setMembersLoad({ error, status: 'error' }); }
     }
   }, [api, target]);
+
+  const reloadInvitations = useCallback(async () => {
+    invitationsController.current?.abort();
+    const current = new AbortController();
+    invitationsController.current = current;
+    setInvitationsLoad({ status: 'loading' });
+    try {
+      const pending = await api.listInvitations(target, current.signal);
+      if (current.signal.aborted) { return; }
+      setInvitations(pending);
+      setInvitationsLoad({ status: 'ready' });
+    } catch (error) {
+      if (!current.signal.aborted) { setInvitationsLoad({ error, status: 'error' }); }
+    }
+  }, [api, target]);
+
+  const reload = useCallback(async () => {
+    await Promise.all([reloadMembers(), reloadInvitations()]);
+  }, [reloadMembers, reloadInvitations]);
 
   useLayoutEffect(() => () => operation.current?.abort(), []);
 
   useEffect(() => {
-    reload();
-    return () => controller.current?.abort();
-  }, [reload]);
+    void reloadMembers();
+    void reloadInvitations();
+    return () => {
+      membersController.current?.abort();
+      invitationsController.current?.abort();
+    };
+  }, [reloadMembers, reloadInvitations]);
 
   const run = async (action: (signal: AbortSignal) => Promise<string>, reloadOnConflict = true) => {
     if (operation.current) {return;}
@@ -196,9 +221,13 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
       <button type="button" onClick={onClose}>{t.close}</button>
     </header>
     {notice?.text && <p role={notice.error ? 'alert' : 'status'} className={notice.error ? 'dv-ws-error' : undefined}>{notice.text}</p>}
-    {load.status === 'loading' && <p role="status">{t.loading}</p>}
-    {load.status === 'error' && <div role="alert" className="dv-ws-error"><p>{errorMessage(t, load.error)}</p><button type="button" onClick={reload}>{t.retry}</button></div>}
-    {load.status === 'ready' && <>
+    {membersLoad.status === 'loading' && (
+      <WorkspaceTableSkeleton columns={[t.member, t.inviteRole, t.actions]} label={t.loading} rows={3} />
+    )}
+    {membersLoad.status === 'error' && (
+      <div role="alert" className="dv-ws-error"><p>{errorMessage(t, membersLoad.error)}</p><button type="button" onClick={() => { void reloadMembers(); }}>{t.retry}</button></div>
+    )}
+    {membersLoad.status === 'ready' && <>
       <div className="dv-ws-table">
         <table>
           <caption>{t.members}</caption>
@@ -207,11 +236,18 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
         </table>
       </div>
       {cursor && <button type="button" disabled={busy} onClick={loadMore}>{t.loadMore}</button>}
-
       {projectId !== undefined && <DataRoles api={api} projectId={projectId} workspaceId={workspaceId} t={t} members={members} />}
+    </>}
 
-      <h3>{t.pending}</h3>
-      {invitations.length === 0 ? <p className="dv-ws-muted">{t.noPending}</p> : <div className="dv-ws-table"><table>
+    <h3>{t.pending}</h3>
+    {invitationsLoad.status === 'loading' && (
+      <WorkspaceTableSkeleton columns={[t.invitedFor, t.inviteRole, t.expires, t.actions]} rows={2} />
+    )}
+    {invitationsLoad.status === 'error' && (
+      <div role="alert" className="dv-ws-error"><p>{errorMessage(t, invitationsLoad.error)}</p><button type="button" onClick={() => { void reloadInvitations(); }}>{t.retry}</button></div>
+    )}
+    {invitationsLoad.status === 'ready' && (
+      invitations.length === 0 ? <p className="dv-ws-muted">{t.noPending}</p> : <div className="dv-ws-table"><table>
         <thead><tr><th scope="col">{t.invitedFor}</th><th scope="col">{t.inviteRole}</th><th scope="col">{t.expires}</th><th scope="col">{t.actions}</th></tr></thead>
         <tbody>{invitations.map((item) => <tr key={item.id}>
           <th scope="row">{item.label ?? item.invitee_principal_id ?? t.anyone}{item.label && item.invitee_principal_id && <div className="dv-ws-muted dv-ws-id">{item.invitee_principal_id}</div>}</th>
@@ -219,27 +255,27 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
           <td data-label={t.expires}><time dateTime={item.expires_at}>{formatDate(locale, item.expires_at)}</time></td>
           <td className="dv-ws-actions"><button type="button" disabled={busy} onClick={() => revoke(item)}>{t.revoke}</button></td>
         </tr>)}</tbody>
-      </table></div>}
+      </table></div>
+    )}
 
-      <form className="dv-ws-form" onSubmit={createInvite}>
-        <h3>{t.invite}</h3>
-        <div className="dv-ws-fields">
-          <div><label htmlFor={ids.role}>{t.inviteRole}</label>
-            <select id={ids.role} value={inviteRole} onChange={(event) => setInviteRole(event.target.value as InvitableRole)}>
-              <option value="viewer">{t.role.viewer}</option><option value="editor">{t.role.editor}</option>
-            </select></div>
-          <div><label htmlFor={ids.expiry}>{t.inviteExpiry}</label>
-            <select id={ids.expiry} value={expiryDays} onChange={(event) => setExpiryDays(Number(event.target.value))}>
-              {EXPIRY_DAYS.map((days) => <option key={days} value={days}>{t.days(days)}</option>)}
-            </select></div>
-          <div><label htmlFor={ids.label}>{t.inviteLabel}</label>
-            <input id={ids.label} value={label} maxLength={120} onChange={(event) => setLabel(event.target.value)} /></div>
-          <div><label htmlFor={ids.pin}>{t.invitePin}</label>
-            <input id={ids.pin} value={pin} maxLength={200} spellCheck={false} autoComplete="off" onChange={(event) => setPin(event.target.value)} /></div>
-        </div>
-        <button type="submit" disabled={busy}>{t.createLink}</button>
-      </form>
-      {issued && <IssuedLink key={issued.invitation.id} issued={issued} t={t} />}
-    </>}
+    <form className="dv-ws-form" onSubmit={createInvite}>
+      <h3>{t.invite}</h3>
+      <div className="dv-ws-fields">
+        <div><label htmlFor={ids.role}>{t.inviteRole}</label>
+          <select id={ids.role} value={inviteRole} onChange={(event) => setInviteRole(event.target.value as InvitableRole)}>
+            <option value="viewer">{t.role.viewer}</option><option value="editor">{t.role.editor}</option>
+          </select></div>
+        <div><label htmlFor={ids.expiry}>{t.inviteExpiry}</label>
+          <select id={ids.expiry} value={expiryDays} onChange={(event) => setExpiryDays(Number(event.target.value))}>
+            {EXPIRY_DAYS.map((days) => <option key={days} value={days}>{t.days(days)}</option>)}
+          </select></div>
+        <div><label htmlFor={ids.label}>{t.inviteLabel}</label>
+          <input id={ids.label} value={label} maxLength={120} onChange={(event) => setLabel(event.target.value)} /></div>
+        <div><label htmlFor={ids.pin}>{t.invitePin}</label>
+          <input id={ids.pin} value={pin} maxLength={200} spellCheck={false} autoComplete="off" onChange={(event) => setPin(event.target.value)} /></div>
+      </div>
+      <button type="submit" disabled={busy}>{t.createLink}</button>
+    </form>
+    {issued && <IssuedLink key={issued.invitation.id} issued={issued} t={t} />}
   </section>;
 }
