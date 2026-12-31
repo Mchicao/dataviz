@@ -1,12 +1,9 @@
 import type { RuntimePayload } from '../runtime/client';
-import { RENDER_PLAN_SCHEMA_VERSION, RUNTIME_RESULTS_SCHEMA_VERSION } from '../runtime/types';
-import type { QueryResults, Row, VisualLook, VisualSpec } from '../runtime/types';
+import type { Row } from '../runtime/types';
 import { clinicLabels, createClinicDataset } from './clinicData';
 import type { ClinicLang } from './clinicData';
+import { createSheet, field, measure, palette } from './showcaseSheet';
 
-export const SHOWCASE_CANVAS = { width: 1440, height: 676 };
-
-const PAPER = '#fffaf5';
 const SPECIALTY_COLORS = ['#e88b4d', '#3a1a12', '#a8431c', '#f6c9a3'];
 const BRANCH_COLORS = ['#64748b', '#1e293b', '#b3bfce'];
 
@@ -48,21 +45,7 @@ export function createClinicShowcase(lang: ClinicLang, { branch = '', compact = 
     among, label: dateFormat.format(new Date(date)).replace('.', ''), weekday: (new Date(date).getUTCDay() + 6) % 7,
   }));
 
-  const visuals: VisualSpec[] = [];
-  const results: Record<string, QueryResults> = {};
-  const add = (name: string, kind: string, title: string, box: readonly [number, number, number, number], roles: Record<string, string>, data: QueryResults, format: string, look?: VisualLook) => {
-    const [x, y, width, height] = box;
-    visuals.push({
-      data_roles: roles, geometry: { height, width, x, y }, kind, look, name, page: 'Clinic', title,
-      properties: { background_color: PAPER, show_category_labels: true, show_data_labels: kind === 'column' || kind === 'donut', show_title: true },
-      role_formats: Object.fromEntries(Object.values(roles).filter((ref) => ref.startsWith('measure:')).map((ref) => [ref, format])),
-    });
-    results[name] = data;
-  };
-  const measure = (name: string) => `measure:${name}`;
-  const field = (name: string) => `field:${name}`;
-  const palette = (names: readonly string[], colors: readonly string[]) => Object.fromEntries(names.map((name, index) => [name, colors[index]]));
-
+  const { add, card, payload } = createSheet();
   const kpis = [
     [copy.revenue, sum(fields.revenue), '$#,##0', [0, 0, 560, 110]],
     [copy.attended, sum(fields.attended), '#,##0', [744, 0, 232, 110]],
@@ -70,7 +53,7 @@ export function createClinicShowcase(lang: ClinicLang, { branch = '', compact = 
     [copy.cancelled, sum(fields.cancelled) / sum(fields.scheduled), '0.0%', [1208, 0, 232, 110]],
   ] as const;
   for (const [index, [title, value, format, box]] of kpis.entries()) {
-    add(`kpi-${index}`, 'card', title, box, { value: measure(title) }, { [measure(title)]: value }, format);
+    card(index, title, value, format, box);
   }
 
   const series = compact ? copy.shortNames : specialties;
@@ -107,8 +90,5 @@ export function createClinicShowcase(lang: ClinicLang, { branch = '', compact = 
     [measure(copy.revenue)]: cells.map(([name, , key]) => sum(fields.revenue, rows.filter((row) => row[fields.branch] === name && String(row[fields.date]).startsWith(key)))),
   }, '$#,##0', { series_colors: palette(labels.branches, BRANCH_COLORS) });
 
-  return {
-    plan: { schema_version: RENDER_PLAN_SCHEMA_VERSION, visuals },
-    results: { schema_version: RUNTIME_RESULTS_SCHEMA_VERSION, visuals: results },
-  };
+  return payload();
 }

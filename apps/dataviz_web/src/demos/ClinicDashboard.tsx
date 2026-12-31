@@ -2,10 +2,15 @@ import { useMemo, useState, useSyncExternalStore } from 'react';
 import App from '../app';
 import renderer from '../report/renderer';
 import { ZoomableViewport } from '../runtime/ZoomableViewport';
-import { createClinicShowcase, SHOWCASE_CANVAS } from './clinicShowcase';
+import { createClinicShowcase } from './clinicShowcase';
 import { clinicLabels, MONTHS } from './clinicData';
+import type { ClinicLang } from './clinicData';
 import { DemoNav } from './DemoNav';
 import { useDemoLang, DEMO_TEXTS } from './demoLang';
+import { createFinanceShowcase, financeFilters } from './financeShowcase';
+import { createLogisticsShowcase, logisticsFilters } from './logisticsShowcase';
+import { createProcurementShowcase, procurementFilters } from './procurementShowcase';
+import { SHOWCASE_CANVAS } from './showcaseSheet';
 import './demos.css';
 import './clinicDashboard.css';
 
@@ -15,46 +20,72 @@ function subscribeToWidth(change: () => void) {
   return () => narrow.removeEventListener('change', change);
 }
 
+const monthLabels = (lang: ClinicLang) => DEMO_TEXTS[lang].months.map((name) => `${name} 2026`);
+const executiveFilters = (lang: ClinicLang) => [
+  { all: DEMO_TEXTS[lang].all_branches, icon: 'pin', label: DEMO_TEXTS[lang].branch_label, options: clinicLabels(lang).branches },
+  { all: DEMO_TEXTS[lang].all_period, icon: 'calendar', label: DEMO_TEXTS[lang].period_label, options: monthLabels(lang) },
+] as const;
+
+const VIEWS = {
+  executive: {
+    create: (lang: ClinicLang, [branch, month]: readonly string[], compact: boolean) => createClinicShowcase(lang, {
+      branch: branch && clinicLabels(lang).branches[Number(branch)], compact, month: month && MONTHS[Number(month)],
+    }),
+    filters: executiveFilters,
+    period: (lang: ClinicLang, [, month]: readonly string[]) => month ? monthLabels(lang)[Number(month)] : DEMO_TEXTS[lang].full_period,
+  },
+  finance: { create: createFinanceShowcase, filters: financeFilters, period: (lang: ClinicLang) => DEMO_TEXTS[lang].finance_period },
+  logistics: { create: createLogisticsShowcase, filters: logisticsFilters, period: (lang: ClinicLang) => DEMO_TEXTS[lang].logistics_period },
+  procurement: { create: createProcurementShowcase, filters: procurementFilters, period: (lang: ClinicLang) => DEMO_TEXTS[lang].procurement_period },
+};
+type ViewName = keyof typeof VIEWS;
+const VIEW_NAMES = Object.keys(VIEWS) as ViewName[];
+
+const ICONS = {
+  calendar: <><rect x="3" y="5" width="18" height="16" rx="3" /><path d="M3 10h18M8 3v4m8-4v4" /></>,
+  layers: <path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9.5 9 5 9-5M3 17l9 5 9-5" />,
+  people: <><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.8" /></>,
+  pin: <><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.75" /></>,
+  tag: <><path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9-9-9Z" /><circle cx="8" cy="8" r="1.5" /></>,
+};
+
+const requestedView = () => {
+  const name = new URL(window.location.href).searchParams.get('view');
+  return VIEW_NAMES.find((view) => view === name) ?? 'executive';
+};
+
 export default function ClinicDashboard() {
   const [lang] = useDemoLang();
   const t = DEMO_TEXTS[lang];
-  const [branch, setBranch] = useState('');
-  const [month, setMonth] = useState('');
+  const [name] = useState(requestedView);
+  const view = VIEWS[name];
+  const [selected, setSelected] = useState<readonly string[]>(['', '']);
   const compact = useSyncExternalStore(subscribeToWidth, () => narrow.matches);
-  const labels = clinicLabels(lang);
-  const payload = useMemo(() => createClinicShowcase(lang, { branch: branch && labels.branches[Number(branch)], compact, month }), [lang, labels, branch, compact, month]);
-  const months = MONTHS.map((key, index) => ({ key, label: `${t.months[index]} 2026` }));
-  const period = months.find(({ key }) => key === month)?.label ?? t.full_period;
+  const payload = useMemo(() => view.create(lang, selected, compact), [lang, view, selected, compact]);
 
   return (
-    <div className="demo-dashboard clinic-report">
+    <div className="demo-dashboard clinic-report" data-view={name}>
       <DemoNav current="dashboard" />
       <header className="demo-dashboard-heading">
         <div>
-          <h1>{t.clinic_title}</h1>
-          <p>{t.dashboard_subtitle}<span>{period}</span></p>
+          <div className="report-title">
+            <h1>{t.clinic_title}</h1>
+            <nav aria-label={t.views_label}>
+              {VIEW_NAMES.map((item) => <a aria-current={item === name ? 'page' : undefined} href={`/dashboard?view=${item}`} key={item}>{t.views[item]}</a>)}
+            </nav>
+          </div>
+          <p>{t.view_subtitles[name]}<span>{view.period(lang, selected)}</span></p>
         </div>
         <div className="demo-filters">
-          <label>
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" />
-              <circle cx="12" cy="10" r="2.75" />
-            </svg>
-            <select aria-label={t.branch_label} value={branch} onChange={(event) => setBranch(event.target.value)}>
-              <option value="">{t.all_branches}</option>
-              {labels.branches.map((name, index) => <option key={name} value={index}>{name}</option>)}
-            </select>
-          </label>
-          <label>
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="3" y="5" width="18" height="16" rx="3" />
-              <path d="M3 10h18M8 3v4m8-4v4" />
-            </svg>
-            <select aria-label={t.period_label} value={month} onChange={(event) => setMonth(event.target.value)}>
-              <option value="">{t.all_period}</option>
-              {months.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
-            </select>
-          </label>
+          {view.filters(lang).map(({ all, icon, label, options }, index) => (
+            <label key={label}>
+              <svg viewBox="0 0 24 24" aria-hidden="true">{ICONS[icon]}</svg>
+              <select aria-label={label} value={selected[index]} onChange={(event) => setSelected(selected.map((value, position) => (position === index ? event.target.value : value)))}>
+                <option value="">{all}</option>
+                {options.map((option, value) => <option key={option} value={value}>{option}</option>)}
+              </select>
+            </label>
+          ))}
         </div>
       </header>
       <main className="demo-dashboard-body">

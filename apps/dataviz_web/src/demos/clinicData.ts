@@ -18,7 +18,7 @@ const CLINIC_LABELS = {
 } as const;
 export const clinicLabels = (lang: ClinicLang) => CLINIC_LABELS[lang];
 
-function createSeededRandom(seed: number) {
+export function createSeededRandom(seed: number) {
   let s = seed;
   return () => {
     s += 0x6D2B79F5;
