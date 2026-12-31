@@ -24,6 +24,14 @@ export default function ProjectPage({ api, controller, apiBase, projectId, revie
   const [importBusy, setImportBusy] = useState(false);
   const [draft, setDraft] = useState({ revision: 0, connections: false });
   const editor = useRef<HTMLDivElement>(null);
+  const outdated = useRef(false);
+  const closeImport = (connections = false) => {
+    setImporting(false);
+    if (outdated.current && !hasUnsavedEdits()) {
+      outdated.current = false;
+      setDraft(({ revision }) => ({ revision: revision + 1, connections }));
+    }
+  };
   const getAccessToken = useCallback(async () => await controller.getAccessToken() ?? '', [controller]);
   const fetchReview = useCallback((path: string, init?: RequestInit) => controller.fetch(`${apiBase}${path}`, init), [controller, apiBase]);
   useEffect(() => {
@@ -77,7 +85,7 @@ export default function ProjectPage({ api, controller, apiBase, projectId, revie
       }}>{locale === 'es' ? 'Descargar para Power BI' : 'Download for Power BI'}</button>}
       {canAuthor && <button type="button" aria-haspopup="dialog" aria-expanded={importing} onClick={(event) => {
         event.currentTarget.focus();
-        setImporting((open) => importBusy || !open);
+        if (!importing) { setImporting(true); } else if (!importBusy) { closeImport(); }
       }}>{locale === 'es' ? 'Importar dashboard' : 'Import dashboard'}</button>}
     </nav>
     {exporting && <Suspense fallback={<p role="status">{locale === 'es' ? 'Cargando…' : 'Loading…'}</p>}>
@@ -85,11 +93,8 @@ export default function ProjectPage({ api, controller, apiBase, projectId, revie
     </Suspense>}
     {importing && <Suspense fallback={<p role="status">{locale === 'es' ? 'Cargando…' : 'Loading…'}</p>}>
       <ImportPanel apiBaseUrl={apiBase} projectId={projectId} pendingKey={pendingImportKey(access.principal, projectId)} projectHref={projectHref} projectsHref="/app" fetchImpl={controller.fetch} getAccessToken={getAccessToken}
-        canManageConnections={access.permissions.includes('manage_connections')} locale={locale} onBusyChange={setImportBusy} onClose={() => setImporting(false)}
-        onOpenDraft={(connections) => {
-          setImporting(false);
-          if (!hasUnsavedEdits()) { setDraft(({ revision }) => ({ revision: revision + 1, connections })); }
-        }} />
+        canManageConnections={access.permissions.includes('manage_connections')} locale={locale} onBusyChange={setImportBusy}
+        onImported={() => { outdated.current = true; }} onClose={() => closeImport()} onOpenDraft={closeImport} />
     </Suspense>}
     <Suspense fallback={<p role="status">{locale === 'es' ? 'Cargando proyecto…' : 'Loading project…'}</p>}>
       {review ? <PublicationPage controller={controller} apiBase={apiBase} projectId={projectId} access={access} epoch={epoch} locale={locale} />

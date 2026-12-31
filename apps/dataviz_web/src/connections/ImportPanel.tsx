@@ -29,13 +29,14 @@ export interface ImportPanelProps {
   canManageConnections: boolean;
   locale: ConnectionsLocale;
   onBusyChange: (busy: boolean) => void;
+  onImported?: () => void;
   onOpenDraft: (connections: boolean) => void;
   onClose: () => void;
 }
 
 const NO_REPORT: MigratedReport = { sources: [], warnings: [], advice: [] };
 
-function ImportResult({ name, ...props }: Omit<ImportPanelProps, 'onBusyChange' | 'onClose' | 'pendingKey'> & { name: string }) {
+function ImportResult({ name, ...props }: Omit<ImportPanelProps, 'onBusyChange' | 'onClose' | 'onImported' | 'pendingKey'> & { name: string }) {
   const { apiBaseUrl, projectId, fetchImpl, getAccessToken, canManageConnections, locale, onOpenDraft } = props;
   const copy = connectionCopy(locale).upload;
   const heading = useRef<HTMLHeadingElement>(null);
@@ -76,7 +77,7 @@ function ImportResult({ name, ...props }: Omit<ImportPanelProps, 'onBusyChange' 
   </>;
 }
 
-export default function ImportPanel({ onBusyChange, onClose, pendingKey, ...props }: ImportPanelProps) {
+export default function ImportPanel({ onBusyChange, onClose, onImported, pendingKey, ...props }: ImportPanelProps) {
   const { apiBaseUrl, projectId, fetchImpl, locale } = props;
   const copy = connectionCopy(locale).upload;
   const id = useId();
@@ -142,7 +143,7 @@ export default function ImportPanel({ onBusyChange, onClose, pendingKey, ...prop
     const rejected = outcome.status === 'failed' && rejectsFile(outcome.code);
     if (outcome.status === 'failed') { setProblem({ code: outcome.code, message: outcome.message }); }
     if (rejected) { setFile(null); work.current = null; if (input.current) { input.current.value = ''; } }
-    if (outcome.status === 'completed') { setImported(subject.name); }
+    if (outcome.status === 'completed') { setImported(subject.name); onImported?.(); }
     setNotice(outcome.status === 'cancelled' || outcome.status === 'unknown' ? outcome.status : null);
     setPhase(null);
     setStopping(false);

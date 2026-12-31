@@ -10,6 +10,9 @@ import { createAuthoringDocument } from './seed';
 import { getHeadVersion } from './versioning';
 
 vi.mock(import('./AuthoringEntry'), () => ({ default: () => <div data-testid="editor" /> }));
+vi.mock(import('../connections/ImportPanel'), () => ({ default: ({ onImported, onClose }) => <>
+  <button type="button" onClick={onImported}>Finish import</button><button type="button" onClick={onClose}>Close import</button>
+</> }));
 
 const seed = getHeadVersion(createAuthoringDocument());
 const base = { semantic: seed.model, presentation: seed.presentation_ir, interaction: seed.interaction_ir };
@@ -91,6 +94,20 @@ test('reviews the canonical before/after, requires both confirmations and reload
   expect(posts[0]).toMatchObject([`${location.origin}${endpoint}/change%201/approve`, { cache: 'no-store', redirect: 'error' }]);
   expect(JSON.parse(String(posts[0][1]?.body))).toEqual({ proposal_sha256: item.proposal_sha256, base_checksum: item.base_checksum,
     confirm_destructive: true, confirm_high_cost: true });
+});
+
+test.each(['Close import', 'Import dashboard'])('%s reloads the editor only after a finished import', async (close) => {
+  project(['author']);
+  const editor = await screen.findByTestId('editor');
+  fireEvent.click(await button('Import dashboard'));
+  await button('Finish import');
+  fireEvent.click(await button(close));
+  expect(screen.queryByText('Finish import')).toBeNull();
+  expect(screen.getByTestId('editor')).toBe(editor);
+  fireEvent.click(await button('Import dashboard'));
+  fireEvent.click(await button('Finish import'));
+  fireEvent.click(await button(close));
+  await waitFor(() => expect(screen.getByTestId('editor')).not.toBe(editor));
 });
 
 function mount(fetchReview: ReviewFetch, locale: 'en' | 'es' = 'en', principalId = 'reviewer') {
