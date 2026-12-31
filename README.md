@@ -56,7 +56,7 @@ Some migration tests use Tableau sample workbooks that this repository does not 
 | Frontend | React 19 · Effect 4 · TypeScript 7 · Vite 8 |
 | Backend | Rust (2024 workspace) · PostgreSQL · DuckDB · Parquet · MCP |
 
-- `apps/dataviz_web`: authoring editor, viewer, Clinic X demo and `/migration` showcase.
+- `apps/dataviz_web`: authoring editor, viewer, Demo Clinic and `/migration` showcase.
 - `apps/dataviz_landings`: static landing site (`https://dataviz.matiaschicao.cl/`).
 - `apps/dataviz_blood`: port of the backend to the Blood language, checked against the same recorded cases.
 - `rust/`: the whole backend: API and worker (`dataviz-server`), MCP server (`dataviz-mcp`), Tableau and Power BI importers, compilers, PBIP exporter and validation tools.
@@ -64,9 +64,9 @@ Some migration tests use Tableau sample workbooks that this repository does not 
 - `Demos/`: synthetic and openly licensed sample dashboards.
 - `scripts/` and `tests/`: demo data generators, deployment scripts and their tests, in Python.
 
-## Clinic X public demo
+## Demo Clinic, the public demo
 
-Three views share the same independently generated Clinic X snapshot:
+Three views share the same independently generated Demo Clinic snapshot:
 
 - [Studio](https://demo.matiaschicao.cl/studio): editable browser-local drafts.
 - [Dashboard](https://demo.matiaschicao.cl/dashboard): the finished read-only

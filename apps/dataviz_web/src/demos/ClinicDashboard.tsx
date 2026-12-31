@@ -1,67 +1,67 @@
-import { useMemo, useState } from 'react';
-import { RENDER_PLAN_SCHEMA_VERSION } from '../runtime/types';
-import type { RuntimePayload } from '../runtime/client';
+import { useMemo, useState, useSyncExternalStore } from 'react';
 import App from '../app';
 import renderer from '../report/renderer';
 import { ZoomableViewport } from '../runtime/ZoomableViewport';
-import { createClinicDemo } from '../authoring/clinicDemo';
-import { previewResultsFor } from '../authoring/preview';
-import { renderPlanForPresentation } from '../authoring/presentationPlan';
-import { clinicLabels, MONTHS, DEMO_VERSION } from './clinicData';
+import { createClinicShowcase, SHOWCASE_CANVAS } from './clinicShowcase';
+import { clinicLabels, MONTHS } from './clinicData';
 import { DemoNav } from './DemoNav';
 import { useDemoLang, DEMO_TEXTS } from './demoLang';
 import './demos.css';
+import './clinicDashboard.css';
+
+const narrow = window.matchMedia('(max-width: 700px)');
+function subscribeToWidth(change: () => void) {
+  narrow.addEventListener('change', change);
+  return () => narrow.removeEventListener('change', change);
+}
 
 export default function ClinicDashboard() {
   const [lang] = useDemoLang();
   const t = DEMO_TEXTS[lang];
   const [branch, setBranch] = useState('');
   const [month, setMonth] = useState('');
+  const compact = useSyncExternalStore(subscribeToWidth, () => narrow.matches);
   const labels = clinicLabels(lang);
-  const demo = useMemo(() => createClinicDemo(lang), [lang]);
-  const payload = useMemo<RuntimePayload>(() => {
-    const dataset = { ...demo.dataset, rows: demo.dataset.rows.filter((row) => (branch === '' || row[labels.fields.branch] === labels.branches[Number(branch)])
-      && (!month || String(row[labels.fields.date]).startsWith(month))) };
-    const version = demo.document.versions[0];
-    return { plan: { ...renderPlanForPresentation(version.presentation, version.model), schema_version: RENDER_PLAN_SCHEMA_VERSION },
-      results: previewResultsFor(version.presentation.visuals, dataset, version.model, version.presentation_ir.pages[0]?.page_id) };
-  }, [demo, labels, branch, month]);
+  const payload = useMemo(() => createClinicShowcase(lang, { branch: branch && labels.branches[Number(branch)], compact, month }), [lang, labels, branch, compact, month]);
+  const months = MONTHS.map((key, index) => ({ key, label: `${t.months[index]} 2026` }));
+  const period = months.find(({ key }) => key === month)?.label ?? t.full_period;
 
   return (
-    <div className="demo-dashboard">
+    <div className="demo-dashboard clinic-report">
       <DemoNav current="dashboard" />
       <header className="demo-dashboard-heading">
         <div>
           <h1>{t.clinic_title}</h1>
-          <p>{t.dashboard_subtitle}</p>
+          <p>{t.dashboard_subtitle}<span>{period}</span></p>
         </div>
         <div className="demo-filters">
           <label>
-            {t.branch_label}
-            <select value={branch} onChange={(event) => setBranch(event.target.value)}>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" />
+              <circle cx="12" cy="10" r="2.75" />
+            </svg>
+            <select aria-label={t.branch_label} value={branch} onChange={(event) => setBranch(event.target.value)}>
               <option value="">{t.all_branches}</option>
               {labels.branches.map((name, index) => <option key={name} value={index}>{name}</option>)}
             </select>
           </label>
           <label>
-            {t.period_label}
-            <select value={month} onChange={(event) => setMonth(event.target.value)}>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="16" rx="3" />
+              <path d="M3 10h18M8 3v4m8-4v4" />
+            </svg>
+            <select aria-label={t.period_label} value={month} onChange={(event) => setMonth(event.target.value)}>
               <option value="">{t.all_period}</option>
-              {MONTHS.map((name, index) => (
-                <option key={name} value={name}>{t.months[index]}</option>
-              ))}
+              {months.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
             </select>
           </label>
         </div>
       </header>
       <main className="demo-dashboard-body">
-        <ZoomableViewport {...demo.document.versions[0].presentation.canvas} locale={lang}>
+        <ZoomableViewport {...SHOWCASE_CANVAS} locale={lang}>
           <App initialPayload={payload} locale={lang} renderer={renderer} />
         </ZoomableViewport>
       </main>
-      <footer className="demo-dashboard-footer">
-        <p>{t.snapshot_tag} v{DEMO_VERSION} · {t.snapshot_note}</p>
-      </footer>
     </div>
   );
 }

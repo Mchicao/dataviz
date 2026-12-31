@@ -157,7 +157,7 @@ export function allowedSpecialists(profile: DemoProfile) {
   return SPECIALISTS.filter((agent) => profile === 'direction' || agent.id !== 'finance');
 }
 
-export interface EvidenceMetric { id: string; label: string; value: number; unit: 'CLP' | '%' | 'min' | 'count'; formula: string }
+export interface EvidenceMetric { id: string; label: string; value: number; unit: 'USD' | '%' | 'min' | 'count'; formula: string }
 export interface SpecialistAnswer {
   agent_id: SpecialistId;
   profile: DemoProfile;

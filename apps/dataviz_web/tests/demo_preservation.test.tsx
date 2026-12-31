@@ -27,8 +27,8 @@ test('localized clinic demos retain identical source counts and numerical result
     expect(en.dataset.rows.map((row) => row[english[field]]))
       .toEqual(es.dataset.rows.map((row) => row[spanish[field]]));
   }
-  expect(en.document.versions[0].presentation_ir.title).toBe('Clinic X');
-  expect(es.document.versions[0].presentation_ir.title).toBe('Clínica X');
+  expect(en.document.versions[0].presentation_ir.title).toBe('Demo Clinic');
+  expect(es.document.versions[0].presentation_ir.title).toBe('Clínica Demo');
   const enRuntime = compileLocalRuntimePayload(en.document, undefined, { dataset: en.dataset, resultsFor: previewResultsFor });
   const esRuntime = compileLocalRuntimePayload(es.document, undefined, { dataset: es.dataset, resultsFor: previewResultsFor });
   expect(enRuntime.results.visuals.Visits['measure:Sum_Attended'])

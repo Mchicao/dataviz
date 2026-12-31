@@ -6,18 +6,18 @@ import { createVisual } from './seed';
 import { initDocument } from './versioning';
 
 export const CLINIC_STORAGE_KEY = 'dataviz.clinic-x.v3';
-export const clinicStorageKey = (lang: ClinicLang) => `dataviz.clinic-x.v4.${lang}`;
+export const clinicStorageKey = (lang: ClinicLang) => `dataviz.clinic-x.v5.${lang}`;
 
 const COPY = {
   en: {
-    title: 'Clinic X', description: 'Clinic X: fictional operations generated from scratch, with no personal or client data.', message: 'Fictional Clinic X demo',
+    title: 'Demo Clinic', description: 'Demo Clinic: fictional operations generated from scratch, with no personal or client data.', message: 'Fictional Demo Clinic demo',
     names: ['Visits', 'Cancellations', 'Revenue', 'Specialties', 'Branches', 'Trend', 'Distribution'],
-    attended: 'Attended', cancelled: 'Cancelled', revenue: 'Simulated revenue (CLP)', bySpecialty: 'Visits by specialty', byBranch: 'Visits by branch', daily: 'Daily visits',
+    attended: 'Attended', cancelled: 'Cancelled', revenue: 'Simulated revenue (USD)', bySpecialty: 'Visits by specialty', byBranch: 'Visits by branch', daily: 'Daily visits',
   },
   es: {
-    title: 'Clínica X', description: 'Clínica X: operaciones ficticias generadas desde cero, sin datos personales ni de clientes.', message: 'Demo ficticia de Clínica X',
+    title: 'Clínica Demo', description: 'Clínica Demo: operaciones ficticias generadas desde cero, sin datos personales ni de clientes.', message: 'Demo ficticia de Clínica Demo',
     names: ['Atenciones', 'Cancelaciones', 'Ingresos', 'Especialidades', 'Sedes', 'Evolucion', 'Distribucion'],
-    attended: 'Atenciones', cancelled: 'Cancelaciones', revenue: 'Ingresos ficticios (CLP)', bySpecialty: 'Atenciones por especialidad', byBranch: 'Atenciones por sede', daily: 'Atenciones diarias',
+    attended: 'Atenciones', cancelled: 'Cancelaciones', revenue: 'Ingresos ficticios (USD)', bySpecialty: 'Atenciones por especialidad', byBranch: 'Atenciones por sede', daily: 'Atenciones diarias',
   },
 } as const;
 

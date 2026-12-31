@@ -19,7 +19,7 @@ function Icon({ name }: { name: "evidence" | "filters" | "send" | "chevron" | "c
 
 interface Message { id: string; role: "user" | "assistant"; text: string; answer?: SpecialistAnswer }
 const formatValue = (value: number, unit: string, lang: DemoLang) => `${new Intl.NumberFormat(lang === 'en' ? 'en-US' : 'es-CL', {
-  maximumFractionDigits: unit === "CLP" || unit === "count" ? 0 : 1,
+  maximumFractionDigits: unit === "USD" || unit === "count" ? 0 : 1,
 }).format(value)}${unit === "count" ? "" : ` ${unit}`}`;
 
 function validAnswer(value: unknown): value is SpecialistAnswer {
@@ -32,7 +32,7 @@ function validAnswer(value: unknown): value is SpecialistAnswer {
     && ["local", "glm", "local_fallback"].includes(String(answer.mode))
     && Array.isArray(answer.evidence) && answer.evidence.every((metric) => metric && typeof metric.id === "string"
       && typeof metric.label === "string" && typeof metric.formula === "string" && typeof metric.value === "number"
-      && Number.isFinite(metric.value) && ["count", "CLP", "%", "min"].includes(metric.unit))
+      && Number.isFinite(metric.value) && ["count", "USD", "%", "min"].includes(metric.unit))
     && Array.isArray(answer.series) && answer.series.every((point) => point && typeof point.label === "string" && Number.isFinite(point.value))
     && typeof answer.series_label === "string" && !!answer.source && typeof answer.source.name === "string"
     && typeof answer.source.period === "string" && typeof answer.source.version === "string"
@@ -255,7 +255,7 @@ export default function Specialists() {
           );
         })}</div>
         {!visibleAgents.length && <p className="specialist-empty-search">{t.empty_search}</p>}
-        <details className="specialist-account"><summary><span className="specialist-avatar">CX</span><span>{t.clinic_title}<small>{t.simulated_account}</small></span><Icon name="chevron" /></summary>
+        <details className="specialist-account"><summary><span className="specialist-avatar">DC</span><span>{t.clinic_title}<small>{t.simulated_account}</small></span><Icon name="chevron" /></summary>
           <div><label className="specialist-profile">{t.demo_profile}<select value={profile} onChange={(event) => setProfile(event.target.value as DemoProfile)}>
             <option value="direction">{t.profile_direction}</option><option value="operations">{t.profile_operations}</option>
           </select></label><p>{t.profile_note}</p></div>

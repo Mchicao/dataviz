@@ -70,7 +70,7 @@ function scopedRows(agent: SpecialistId): ScopedRow[] {
   }
   outpatient ??= createClinicDataset().rows;
   return outpatient.map<ScopedRow>((row, index) => ({ date: String(row.Fecha), branch: String(row.Sede), values: agent === 'finance'
-    ? { collected: Number(row.Ingresos), billed: Number(row.Ingresos) + (index % 5) * 1000, pending: (index % 5) * 1000 }
+    ? { collected: Number(row.Ingresos), billed: Number(row.Ingresos) + (index % 5) * 4, pending: (index % 5) * 4 }
     : { capacity: Number(row.Capacidad), scheduled: Number(row.Agendadas), attended: Number(row.Atendidas), cancelled: Number(row.Canceladas) } }));
 }
 
@@ -86,9 +86,9 @@ export function answerSpecialist(query: Query): SpecialistAnswer {
   const branchName = (name: string) => english ? clinicLabels('en').branches[branches.indexOf(name)] ?? name : name;
   const metric = (id: string, label: string, value: number, unit: EvidenceMetric['unit'], formula: string): EvidenceMetric => ({ id, label: english ? englishMetrics[id] : label, value, unit, formula });
   const evidence = query.agent_id === 'finance' ? [
-    metric('collected', 'Cobrado', sum('collected'), 'CLP', 'SUM(Cobrado)'),
-    metric('billed', 'Facturado', sum('billed'), 'CLP', 'SUM(Facturado)'),
-    metric('pending', 'Pendiente de cobro', sum('pending'), 'CLP', 'SUM(Facturado) − SUM(Cobrado)'),
+    metric('collected', 'Cobrado', sum('collected'), 'USD', 'SUM(Cobrado)'),
+    metric('billed', 'Facturado', sum('billed'), 'USD', 'SUM(Facturado)'),
+    metric('pending', 'Pendiente de cobro', sum('pending'), 'USD', 'SUM(Facturado) − SUM(Cobrado)'),
   ] : query.agent_id === 'revenue' ? [
     metric('attended', 'Atenciones', sum('attended'), 'count', 'SUM(Atendidas)'),
     metric('scheduled', 'Citas agendadas', sum('scheduled'), 'count', 'SUM(Agendadas)'),
@@ -118,7 +118,7 @@ export function answerSpecialist(query: Query): SpecialistAnswer {
   }
   const primary = query.agent_id === 'finance' ? 'collected' : query.agent_id === 'revenue' ? 'attended' : 'visits';
   const series = [...groups].map(([label, group]) => ({ label, value: sum(primary, group) }));
-  const fmt = (item: EvidenceMetric) => `${item.label}: ${new Intl.NumberFormat(english ? 'en-US' : 'es-CL', { maximumFractionDigits: item.unit === 'count' || item.unit === 'CLP' ? 0 : 1 }).format(item.value)}${item.unit === 'count' ? '' : ` ${item.unit}`}`;
+  const fmt = (item: EvidenceMetric) => `${item.label}: ${new Intl.NumberFormat(english ? 'en-US' : 'es-CL', { maximumFractionDigits: item.unit === 'count' || item.unit === 'USD' ? 0 : 1 }).format(item.value)}${item.unit === 'count' ? '' : ` ${item.unit}`}`;
   return { agent_id: query.agent_id, profile: query.profile, status: denied ? 'out_of_scope' : 'answered',
     message: denied ? (english ? `That information is outside my scope. ${agent.descriptions.en}` : `Esa información no está disponible dentro de mi alcance. Puedo consultar: ${agent.description.toLowerCase()}`)
       : `${evidence.map(fmt).join('. ')}.`,
