@@ -5,6 +5,8 @@ on:
     paths:
       - 'rust/**'
       - 'Demos/**'
+      - 'scripts/dev/test_rust.py'
+      - 'scripts/dev/memory.py'
       - '.github/workflows/rust.yml'
   schedule:
     - cron: '17 6 * * 0'
@@ -80,6 +82,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
 
       - name: Free disk space on Ubuntu
         if: runner.os == 'Linux'
@@ -123,6 +127,9 @@ jobs:
           fi
           echo "PROTOC=$dest/bin/$bin" >> "$GITHUB_ENV"
 
+      - name: Start cache timer
+        run: echo "CACHE_START=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Restore Rust build cache
         id: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -132,7 +139,12 @@ jobs:
 
       - name: Fetch locked dependencies
         working-directory: rust
-        run: cargo fetch --locked
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          echo "Rust cache restore took $(($(date +%s) - CACHE_START)) s (exact hit: ${CACHE_HIT:-false})." >> "$GITHUB_STEP_SUMMARY"
+          touch "$RUNNER_TEMP/before-rust-build"
+          cargo fetch --locked
 
       - name: Rust workspace lints
         id: lints
@@ -158,15 +170,47 @@ jobs:
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/test-artifacts.json"
           test -x target/debug/dataviz-server
 
+      - name: Report bundled DuckDB build
+        if: ${{ !cancelled() }}
+        working-directory: rust
+        run: |
+          if [[ -f "$RUNNER_TEMP/before-rust-build" && -d target/debug/build ]]; then
+            shopt -s nullglob globstar
+            archives=(target/debug/build/libduckdb-sys*/**/out/{libduckdb.a,duckdb.lib})
+            rebuilt=0
+            for archive in "${archives[@]}"; do
+              if [[ $archive -nt "$RUNNER_TEMP/before-rust-build" ]]; then
+                rebuilt=$((rebuilt + 1))
+              fi
+            done
+            echo "DuckDB archives after compilation: ${#archives[@]}. Written since restore: $rebuilt." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Keep the build cache if a later step fails
         if: github.ref == 'refs/heads/main'
         run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
 
       - name: Rust workspace contracts
+        id: contracts
         working-directory: rust
         run: |
           set -euo pipefail
-          cargo test --workspace --features bundled-duckdb --locked --offline
+          cargo test --workspace --features bundled-duckdb --locked --offline 2>&1 | tee "$RUNNER_TEMP/contracts.log"
+
+      - name: Compare predicted packages with workspace tests
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        run: |
+          args=()
+          if [[ "${{ steps.contracts.outcome }}" == failure && -f "$RUNNER_TEMP/contracts.log" ]]; then
+            args+=(--failure-log "$RUNNER_TEMP/contracts.log")
+          fi
+          python3 scripts/dev/test_rust.py --ci-report "${args[@]}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Native migration and embedded Hyper contracts
+        working-directory: rust
+        run: |
+          set -euo pipefail
           PATH="$PWD/target/debug:$PATH" cargo test -p dataviz-tools --lib --test native_migration --locked --offline -- --ignored
           cargo test -p hyper-boundary --features embedded --locked --offline
 

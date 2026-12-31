@@ -16,6 +16,7 @@ RUST = ROOT / "rust"
 MEMORY_PER_JOB = 1.5 * GIB
 MEMORY_TO_START = 3
 SHARED_FILES = ("Cargo.toml", "Cargo.lock", ".cargo/", "clippy.toml", "rust-toolchain")
+SHARED_CRATES = {"service-core", "service-domain-core", "semantic-authoring", "service-store"}
 RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", re.M)
 FAILURE_LINES = 60
 
@@ -73,6 +74,48 @@ def with_dependents(names: Iterable[str], packages: list[Package]) -> list[str]:
     return sorted(found)
 
 
+def ci_selection(files: Iterable[str], packages: list[Package]) -> list[str]:
+    folders = {package.folder: package.name for package in packages}
+    names = set()
+    for file in files:
+        root, _, relative = file.partition("/")
+        folder, _, path = relative.partition("/")
+        if (
+            root != "rust"
+            or folder not in folders
+            or not path
+            or folder in SHARED_CRATES
+            or path in {"Cargo.toml", "build.rs"}
+            or "ir" in Path(path).stem.split("_")
+        ):
+            return sorted(folders.values())
+        names.add(folders[folder])
+    return with_dependents(names, packages) if names else sorted(folders.values())
+
+
+def failure_summary(log: str, omitted: list[str]) -> str:
+    failed = set(re.findall(r"^error: .*to rerun pass `-p ([\w-]+)", log, re.M))
+    missed = sorted(failed.intersection(omitted))
+    if missed:
+        return "Prediction missed failures in " + ", ".join(missed)
+    if not failed:
+        return "Cargo did not identify the failing package. Review the failure manually."
+    return "All package failures identified by Cargo were in the prediction."
+
+
+def report_selection(packages: list[Package], failure_log: Path | None) -> None:
+    diff = subprocess.check_output(
+        ["git", "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD"], cwd=ROOT
+    )
+    selected = ci_selection(filter(None, os.fsdecode(diff).split("\0")), packages)
+    omitted = sorted({package.name for package in packages} - set(selected))
+    print(f"### Rust PR prediction ({len(selected)}/{len(packages)} packages, full suite runs)")
+    print("Selected packages: " + ", ".join(selected))
+    print("\nPackages that would be skipped: " + (", ".join(omitted) or "none"))
+    if failure_log:
+        print("\n" + failure_summary(failure_log.read_text(errors="replace"), omitted))
+
+
 def run(action: str, selection: list[str], jobs: int | None) -> bool:
     count = jobs or safe_jobs(free_memory(), os.cpu_count() or 1)
     command = ["cargo", action, "--locked", "--offline", "-j", str(count), *selection]
@@ -112,8 +155,13 @@ def main() -> int:
     parser.add_argument("--clippy", action="store_true", help="also lint them")
     parser.add_argument("--jobs", type=int, help="replace the number chosen from free memory")
     parser.add_argument("--list", action="store_true", help="only print the packages")
+    parser.add_argument("--ci-report", action="store_true", help="predict packages for a PR merge")
+    parser.add_argument("--failure-log", type=Path, help="compare the prediction with Cargo errors")
     options = parser.parse_args()
     packages = workspace()
+    if options.ci_report:
+        report_selection(packages, options.failure_log)
+        return 0
     unknown = set(options.packages) - {package.name for package in packages}
     if unknown:
         parser.error("unknown packages: " + ", ".join(sorted(unknown)))

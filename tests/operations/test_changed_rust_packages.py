@@ -34,6 +34,36 @@ def test_dependents_are_followed_to_the_end():
     assert script.with_dependents(["core"], PACKAGES) == ["core", "query", "server"]
 
 
+def test_ci_includes_transitive_dependents_and_multiple_owners():
+    files = ["rust/service-query/src/lib.rs", "rust/tableau-formula/tests/test.rs"]
+    assert script.ci_selection(files, PACKAGES) == ["formula", "query", "server"]
+
+
+def test_ci_falls_back_to_all_packages_for_shared_or_uncertain_changes():
+    all_packages = ["core", "formula", "query", "server"]
+    assert script.ci_selection([], PACKAGES) == all_packages
+    for path in (
+        "rust/Cargo.lock",
+        "rust/.cargo/config.toml",
+        "rust/service-core/src/lib.rs",
+        "rust/service-query/src/ir.rs",
+        "rust/service-query/Cargo.toml",
+        "rust/removed/src/lib.rs",
+        "Demos/sample.twbx",
+        ".github/workflows/rust.yml",
+    ):
+        assert (
+            script.ci_selection(["rust/service-query/src/lib.rs", path], PACKAGES) == all_packages
+        )
+
+
+def test_ci_reports_missed_failures_and_marks_inconclusive_logs():
+    log = "error: test failed, to rerun pass `-p service-query --lib`"
+    assert "missed failures in service-query" in script.failure_summary(log, ["service-query"])
+    assert "were in the prediction" in script.failure_summary(log, ["server"])
+    assert "manually" in script.failure_summary("process terminated", ["server"])
+
+
 def test_low_memory_refuses_with_the_figures(monkeypatch):
     monkeypatch.delenv("DATAVIZ_MIN_FREE_GIB", raising=False)
     assert script.shortage(4 * script.GIB, 4) is None
