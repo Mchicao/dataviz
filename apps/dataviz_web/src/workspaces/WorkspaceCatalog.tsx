@@ -19,6 +19,7 @@ interface WorkspaceCatalogProps {
   api: WorkspaceApi;
   locale: WorkspaceLocale;
   links?: ProjectLinks;
+  converter?: (panel: { workspaceId: string; onCreated: (project: CatalogProject) => void; onClose: () => void }) => React.ReactNode;
 }
 
 type Load = { status: 'loading' } | { status: 'error'; error: unknown } | { status: 'empty' } | { status: 'ready'; workspace: Workspace };
@@ -76,7 +77,7 @@ function CreateProjectForm({ api, workspaceId, locale, onCreated, onCancel }: {
   </form>;
 }
 
-export function WorkspaceCatalog({ api, locale, links = defaultProjectLinks }: WorkspaceCatalogProps) {
+export function WorkspaceCatalog({ api, locale, links = defaultProjectLinks, converter }: WorkspaceCatalogProps) {
   const t = workspaceCopy[locale];
   const [load, setLoad] = useState<Load>({ status: 'loading' });
   const [projects, setProjects] = useState<CatalogProject[]>([]);
@@ -85,6 +86,7 @@ export function WorkspaceCatalog({ api, locale, links = defaultProjectLinks }: W
   const [moreError, setMoreError] = useState<{ error: unknown } | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [converting, setConverting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel>(null);
   const controller = useRef<AbortController | null>(null);
@@ -151,20 +153,24 @@ export function WorkspaceCatalog({ api, locale, links = defaultProjectLinks }: W
     setLoadingMore(false);
   };
 
+  const addProject = (project: CatalogProject) => setProjects((items) => [project, ...items.filter((item) => item.id !== project.id)]);
+
   return <section className="dv-ws" aria-labelledby="dv-ws-title">
     <header className="dv-ws-row dv-ws-between">
       <h1 id="dv-ws-title">{workspace.name}</h1>
       <div className="dv-ws-row">
         {workspace.can_create_project && !creating && <button type="button" className="dv-ws-primary" onClick={() => { setCreating(true); setNotice(null); }}>{t.newProject}</button>}
+        {workspace.can_create_project && converter && <button type="button" aria-haspopup="dialog" aria-expanded={converting} onClick={(event) => { event.currentTarget.focus(); setConverting(true); }}>{t.convertTableau}</button>}
         {workspace.capabilities.manage && <button type="button" aria-haspopup="dialog" aria-expanded={!!panel && !panel.target.projectId} onClick={(event) => { event.currentTarget.focus(); setPanel({ target: { workspaceId: workspace.id }, title: t.workspaceAccess }); }}>{t.members}</button>}
       </div>
     </header>
     {creating && <CreateProjectForm api={api} workspaceId={workspace.id} locale={locale} onCancel={() => setCreating(false)}
       onCreated={(project) => {
         setCreating(false);
-        setProjects((items) => [project, ...items.filter((item) => item.id !== project.id)]);
+        addProject(project);
         setNotice(t.created(project.name));
       }} />}
+    {converting && converter?.({ onClose: () => setConverting(false), onCreated: addProject, workspaceId: workspace.id })}
     {notice && <p role="status">{notice}</p>}
     {panel && <AccessPanel api={api} key={accessTargetKey(panel.target)} locale={locale} target={panel.target} title={panel.title} onClose={() => setPanel(null)} />}
 

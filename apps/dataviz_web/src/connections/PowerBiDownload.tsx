@@ -12,7 +12,7 @@ const text = {
   en: {
     heading: 'Download for Power BI', close: 'Close', preparing: 'Preparing the file. It can take a minute…',
     saved: 'The file has the last saved draft.', refresh: 'In Power BI Desktop, press Refresh to load the data.',
-    notes: 'Different in Power BI', download: 'Download', downloading: 'Downloading…', retry: 'Retry',
+    open: 'Open in DataVIZ', notes: 'Different in Power BI', download: 'Download', downloading: 'Downloading…', retry: 'Retry',
     unknown: 'The file could not be prepared.',
     errors: {
       POWER_BI_EXPORT_EMPTY: 'This project has no dashboard yet.',
@@ -29,7 +29,7 @@ const text = {
   es: {
     heading: 'Descargar para Power BI', close: 'Cerrar', preparing: 'Preparando el archivo. Puede tardar un minuto…',
     saved: 'El archivo contiene el último borrador guardado.', refresh: 'En Power BI Desktop, pulsa Actualizar para cargar los datos.',
-    notes: 'Diferencias en Power BI', download: 'Descargar', downloading: 'Descargando…', retry: 'Reintentar',
+    open: 'Abrir en DataVIZ', notes: 'Diferencias en Power BI', download: 'Descargar', downloading: 'Descargando…', retry: 'Reintentar',
     unknown: 'No se pudo preparar el archivo.',
     errors: {
       POWER_BI_EXPORT_EMPTY: 'Este proyecto aún no tiene un dashboard.',
@@ -109,8 +109,8 @@ async function request(fetchImpl: typeof fetch, url: string, signal: AbortSignal
   throw new UploadError(body?.error ?? '', response.status, errorDetailOf(body));
 }
 
-export default function PowerBiDownload({ apiBaseUrl, projectId, fetchImpl, locale, onClose }: {
-  apiBaseUrl: string; projectId: string; fetchImpl: typeof fetch; locale: ConnectionsLocale; onClose: () => void;
+export default function PowerBiDownload({ apiBaseUrl, projectId, projectHref, fetchImpl, locale, onClose }: {
+  apiBaseUrl: string; projectId: string; projectHref?: string; fetchImpl: typeof fetch; locale: ConnectionsLocale; onClose: () => void;
 }) {
   const copy = text[locale];
   const id = useId();
@@ -170,5 +170,6 @@ export default function PowerBiDownload({ apiBaseUrl, projectId, fetchImpl, loca
     {prepared
       ? <button type="button" className="dv-button-primary" aria-disabled={saving !== null} onClick={() => { if (!saving) { void download(prepared); } }}>{copy.download}</button>
       : problem && !FINAL.has(problem.code) && <button type="button" className="dv-button-primary" onClick={() => { setProblem(null); setAttempt((value) => value + 1); }}>{copy.retry}</button>}
+    {projectHref && <p><a href={projectHref}>{copy.open}</a></p>}
   </section>;
 }

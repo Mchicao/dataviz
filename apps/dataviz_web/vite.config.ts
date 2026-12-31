@@ -63,6 +63,7 @@ const domTests = [
   'tests/performance.viewer.test.tsx',
   'tests/postgres_connections.test.tsx',
   'tests/power_bi_download.test.tsx',
+  'tests/convert_tableau.test.tsx',
   'tests/publication_actions.test.tsx',
   'tests/publication_review.test.tsx',
   'tests/refresh_schedules.test.tsx',
