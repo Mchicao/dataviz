@@ -24,7 +24,9 @@ use dataviz_service_migration::{
         TemplateReport,
     },
     pyjson::repr_character,
-    render_plan::{bridged_lookups, direct_lookups, filter_reach, related_lookups, unique_keys},
+    render_plan::{
+        bridged_lookups, direct_lookups, filter_reach, related_lookups, row_links, unique_keys,
+    },
     source_ast::{POWER_BI, SCHEMA_VERSION as SOURCE_AST_SCHEMA_VERSION, SourceAst, SourceNode},
 };
 use dataviz_service_pbix as pbix;
@@ -1150,6 +1152,7 @@ fn build_model_request(model: &Value, tables: &mut TextTables) -> ServiceResult<
         "lookups": lookups,
         "filter_reach": reach,
         "unique_keys": unique_keys(model),
+        "row_links": row_links(model),
         "entities": entities,
         "metrics": metrics,
         "parameters": parameters,
@@ -1752,6 +1755,10 @@ mod tests {
         assert_eq!(
             request["model"]["filter_reach"],
             json!({"Calendar": [], "Sales": ["Calendar"]})
+        );
+        assert_eq!(
+            request["model"]["row_links"],
+            json!([["Sales", "Date", "Calendar", "Date"]])
         );
         assert_eq!(request["model"]["parameters"], json!(["TopN"]));
         assert_eq!(request["model"]["nodes"].as_array().unwrap().len(), 3);

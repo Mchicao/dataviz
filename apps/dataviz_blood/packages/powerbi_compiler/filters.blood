@@ -216,6 +216,61 @@ priv fn compared_semantics(condition: Condition, tables: Tables) -> Option<Seman
     one(name, [right.clone()], condition.target)
 }
 
+priv fn source_name(value: std.json.Value) -> Option<str> {
+    if !object_of_size(value, 1) || !object_of_size(at(value, ["SourceRef"]), 1) { return .None }
+    text_at(value, ["SourceRef", "Source"])
+}
+
+priv struct ExistingRows {
+    row_entity: str
+    row_key: str
+    entity: str
+    key: str
+}
+
+priv fn existing_rows(raw: std.json.Value, row_links: std.json.Value) -> Option<ExistingRows> {
+    let payload = at(raw, ["filter"])
+    if !payload.is_object() { return .None }
+    let .Some(bindings) = filter_bindings(raw, payload) else { return .None }
+    let clauses = items_of(at(payload, ["Where"]))
+    if bindings.card.is_some() || clauses.len() != 1 || !object_of_size(clauses[0], 2) { return .None }
+    let condition = at(clauses[0], ["Condition"])
+    let targets = items_of(at(clauses[0], ["Target"]))
+    if !object_of_size(condition, 1) || !object_of_size(at(condition, ["Exists"]), 1) || targets.len() != 1 { return .None }
+    let .Some(rows) = source_name(at(condition, ["Exists", "Expression"])) else { return .None }
+    let .Some(kept) = source_name(targets[0]) else { return .None }
+    let .Some(row_entity) = bindings.aliases.get_cloned(rows) else { return .None }
+    let .Some(entity) = bindings.aliases.get_cloned(kept) else { return .None }
+    for link in items_of(row_links) {
+        let parts = items_of(link)
+        if parts.len() != 4 || !is_text(parts[0], row_entity) || !is_text(parts[2], entity) { continue }
+        let .Some(row_key) = parts[1].as_str() else { return .None }
+        let .Some(key) = parts[3].as_str() else { return .None }
+        return .Some(ExistingRows { row_entity: row_entity.clone(), row_key, entity: entity.clone(), key })
+    }
+    .None
+}
+
+priv fn groups_only_by(roles: Vec<RoleRef>, tokens: Tokens, entity: str, key: str) -> bool {
+    let .Some(token) = field_token(tokens, entity, key, true) else { return false }
+    let is_grouped = false
+    for role in roles {
+        if role.reference.starts_with("measure:") { continue }
+        if role.aggregate.is_some() || role.reference != "field:$token" { return false }
+        is_grouped = true
+    }
+    is_grouped
+}
+
+priv fn existence_semantics(raw: std.json.Value, row_links: std.json.Value, roles: Vec<RoleRef>, tokens: Tokens) -> Option<Vec<Semantics>> {
+    let .Some(found) = existing_rows(raw, row_links) else { return .None }
+    if !groups_only_by(roles, tokens, found.entity, found.key) { return .None }
+    .Some([
+        Semantics { operator: "is_not_null", values: [], clause_target: "${found.entity}.${found.key}" },
+        Semantics { operator: "greater_than", values: [count_json(0)], clause_target: "aggregate:count:${found.row_entity}.${found.row_key}" },
+    ])
+}
+
 priv fn native_filter_semantics(raw: std.json.Value, tables: Tables, mut work: Work) -> Option<Vec<Semantics>> fails { Fail } {
     if is_text(at(raw, ["type"]), "TopN") {
         let .Some(ranking) = top_n_semantics(raw) else { return .None }

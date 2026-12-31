@@ -254,6 +254,39 @@ pub fn unique_keys(model: &Value) -> BTreeMap<&str, BTreeSet<&str>> {
     keys
 }
 
+pub fn row_links(model: &Value) -> Vec<[&str; 4]> {
+    let ends = |link: &'_ Value| {
+        let mut pair = ["from_entity", "to_entity"].map(|key| text(link, key).to_owned());
+        pair.sort();
+        pair
+    };
+    let mut links: BTreeMap<[String; 2], usize> = BTreeMap::new();
+    for link in active_relationships(model) {
+        *links.entry(ends(link)).or_default() += 1;
+    }
+    active_relationships(model)
+        .filter(|link| {
+            matches!(text(link, "cardinality"), "many_to_one" | "one_to_one")
+                && text(link, "join_key_mode") != "date_part"
+                && links.get(&ends(link)) == Some(&1)
+        })
+        .filter_map(|link| {
+            let (Some([from]), Some([to])) = (
+                link["from_fields"].as_array().map(Vec::as_slice),
+                link["to_fields"].as_array().map(Vec::as_slice),
+            ) else {
+                return None;
+            };
+            Some([
+                text(link, "from_entity"),
+                from.as_str()?,
+                text(link, "to_entity"),
+                to.as_str()?,
+            ])
+        })
+        .collect()
+}
+
 pub fn filter_reach(model: &Value) -> BTreeMap<&str, BTreeSet<&str>> {
     dataviz_render_plan::filter_reach(
         items(model, "entities")
@@ -586,6 +619,29 @@ mod tests {
             "from_entity": from, "to_entity": to, "cardinality": cardinality,
             "cross_filter": cross_filter, "active": true
         })
+    }
+
+    #[test]
+    fn row_links_name_the_only_single_column_join_between_two_tables() {
+        let link = |from: &str, to: &str, change: Value| {
+            let mut link = relationship(from, to, "many_to_one", "single");
+            link["from_fields"] = json!(["Key"]);
+            link["to_fields"] = json!(["Id"]);
+            for (key, value) in change.as_object().unwrap() {
+                link[key] = value.clone();
+            }
+            link
+        };
+        let model = json!({"relationships": [
+            link("Sales", "Region", json!({})),
+            link("Sales", "Date", json!({})),
+            link("Date", "Sales", json!({"from_fields": ["Other"]})),
+            link("Sales", "Day", json!({"join_key_mode": "date_part"})),
+            link("Sales", "Pair", json!({"to_fields": ["Id", "Code"]})),
+            link("Sales", "Many", json!({"cardinality": "many_to_many"})),
+            link("Sales", "Off", json!({"active": false})),
+        ]});
+        assert_eq!(row_links(&model), [["Sales", "Key", "Region", "Id"]]);
     }
 
     #[test]

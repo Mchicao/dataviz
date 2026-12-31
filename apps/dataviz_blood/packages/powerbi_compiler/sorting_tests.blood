@@ -588,6 +588,44 @@ priv fn computed_line(function: str) -> str {
     "{\"properties\":{\"value\":$value,$look}}"
 }
 
+priv fn existing_rows_filters(bindings: str, links: str, clause: str) -> str fails { Fail } {
+    let fields: Vec<str> = []
+    for pair in bindings.split(" ") {
+        let parts = split_once(pair, "=") ?? ("", "")
+        let counted = split_once(parts.1, ":")
+        let property = if counted is .Some(found) { found.1.clone() } else { parts.1.clone() }
+        let aggregation = if counted is .Some(found) { "\"${found.0}\"" } else { "null" }
+        let owner = if property == "Total" { "\"kind\":\"Measure\",\"entity\":\"Sales\"" } else { "\"kind\":\"Column\",\"entity\":\"Region\"" }
+        fields.push("{$owner,\"property\":\"$property\",\"aggregation\":$aggregation,\"role\":\"${parts.0}\"}")
+    }
+    let from = r#"[{"Name":"r","Entity":"Region","Type":0},{"Name":"s","Entity":"Sales","Type":0}]"#
+    let filter = "{\"k\":\"filter\",\"t\":\"filter\",\"n\":\"f\",\"i\":\"f\",\"a\":{},\"c\":[],\"r\":{\"name\":\"f\",\"type\":\"Passthrough\",\"filter\":{\"Version\":2,\"From\":$from,\"Where\":[$clause]}}}"
+    let source = SORTED_REQUEST.replace("NATIVE", "lineChart").replace("BINDINGS", std.text.join(fields, ","))
+        .replace("ORDER},\"c\":[]}]", "},\"c\":[12]},$filter]")
+        .replace("\"relationships\":1", "\"relationships\":1,\"row_links\":$links")
+    let output = read(run(source).to_str() catch { std.Malformed { .. } => "null" })?
+    let query = at(items_of(at(output, ["body", "visuals"]))[0], ["query"])
+    if query.is_null() { return "unavailable" }
+    let out: Vec<str> = []
+    for item in items_of(at(query, ["filters"])) { out.push("${text_at(item, ["op"]) ?? ""} ${sort_name(at(item, ["expression"]))} ${at(item, ["values"]).encode()}") }
+    std.text.join(out, ";")
+}
+
+test "a filter on existing rows needs a visual grouped by the joined key" {
+    let exists = r#"{"Exists":{"Expression":{"SourceRef":{"Source":"s"}}}}"#
+    let target = r#"{"SourceRef":{"Source":"r"}}"#
+    let clause = "{\"Condition\":$exists,\"Target\":[$target]}"
+    let links = r#"[["Sales","Day","Region","Kind"]]"#
+    assert existing_rows_filters("Category=Kind Y=Total", links, clause)? == "is_not_null Kind [];gt count(Day) [0]"
+    for bindings in ["Category=Name Y=Total", "Category=Kind Series=Name Y=Total", "Y=count:Kind", "Y=Total"] {
+        assert existing_rows_filters(bindings, links, clause)? == "unavailable"
+    }
+    let grouped = "Category=Kind Y=Total"
+    assert existing_rows_filters(grouped, "[]", clause)? == "unavailable"
+    assert existing_rows_filters(grouped, links, "{\"Condition\":{\"Not\":{\"Expression\":$exists}},\"Target\":[$target]}")? == "unavailable"
+    assert existing_rows_filters(grouped, links, "{\"Condition\":$exists,\"Target\":[$target,{\"SourceRef\":{\"Source\":\"s\"}}]}")? == "unavailable"
+}
+
 test "analytics lines are drawn or told" {
     let one = "Category=Name Y=Total"
     let column = "clusteredColumnChart"

@@ -750,6 +750,53 @@ fn top_n_semantics(raw: &Map<String, Value>) -> Option<Vec<Semantics>> {
     }])
 }
 
+pub fn existence_semantics(
+    raw: &Map<String, Value>,
+    row_links: &Value,
+    groups_only_by: impl Fn(&str, &str) -> bool,
+) -> Option<Vec<Semantics>> {
+    let payload = raw.get("filter")?.as_object()?;
+    let (aliases, None) = filter_bindings(raw, payload)? else {
+        return None;
+    };
+    let [clause] = payload.get("Where")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let rows = clause["Condition"]["Exists"]["Expression"]["SourceRef"]["Source"].as_str()?;
+    let kept = clause["Target"][0]["SourceRef"]["Source"].as_str()?;
+    if *clause
+        != json!({
+            "Condition":{"Exists":{"Expression":{"SourceRef":{"Source":rows}}}},
+            "Target":[{"SourceRef":{"Source":kept}}]
+        })
+    {
+        return None;
+    }
+    let (rows, kept) = (*aliases.get(rows)?, *aliases.get(kept)?);
+    let link = row_links
+        .as_array()?
+        .iter()
+        .find(|link| link[0] == rows && link[2] == kept)?;
+    let (row_key, key) = (link[1].as_str()?, link[3].as_str()?);
+    groups_only_by(kept, key).then(|| {
+        vec![
+            Semantics {
+                operator: "is_not_null",
+                values: vec![],
+                clause_target: format!("{kept}.{key}"),
+            },
+            Semantics {
+                operator: "greater_than",
+                values: vec![json!(0)],
+                clause_target: format!(
+                    "{}count:{rows}.{row_key}",
+                    dataviz_render_plan::AGGREGATE_FILTER
+                ),
+            },
+        ]
+    })
+}
+
 pub fn native_filter_semantics(
     raw: &Map<String, Value>,
     tables: &Tables,

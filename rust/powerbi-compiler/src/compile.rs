@@ -1,6 +1,6 @@
 use crate::filters::{
-    aggregate_wrapper, native_filter_semantics, normalize_queryref, queryref_column,
-    unapplied_filter_card,
+    aggregate_wrapper, existence_semantics, native_filter_semantics, normalize_queryref,
+    queryref_column, unapplied_filter_card,
 };
 use crate::py::{
     Fail, NULL, Res, Tables, Work, as_float, ci_get, float_value, int_value, py_eq, py_str, reject,
@@ -2359,6 +2359,18 @@ impl<'a> Compiler<'a> {
         Ok(rules)
     }
 
+    fn groups_only_by(&self, bindings: &[PresBinding], entity: &str, key: &str) -> bool {
+        let Ok(token) = self.tokens.resolve(entity, key, true) else {
+            return false;
+        };
+        let mut groups = bindings
+            .iter()
+            .filter(|binding| !self.metric_names.contains(binding.field_name.as_str()))
+            .peekable();
+        groups.peek().is_some()
+            && groups.all(|binding| binding.aggregation.is_none() && binding.field_name == token)
+    }
+
     fn filter_conditions(
         &mut self,
         node: &Node,
@@ -2366,6 +2378,7 @@ impl<'a> Compiler<'a> {
         target_visual_ids: Vec<String>,
         interactive: bool,
         filter_id: Option<&str>,
+        bindings: &[PresBinding],
     ) -> Res<Option<Vec<Cond>>> {
         let empty = Map::new();
         let raw = node
@@ -2397,7 +2410,11 @@ impl<'a> Compiler<'a> {
             return Ok(Some(Vec::new()));
         }
         let semantics_list = if matches_filter_level(raw, &self.tokens.levels) {
-            native_filter_semantics(raw, self.tables, self.work)?
+            native_filter_semantics(raw, self.tables, self.work)?.or_else(|| {
+                existence_semantics(raw, &self.request.model.row_links, |entity, key| {
+                    self.groups_only_by(bindings, entity, key)
+                })
+            })
         } else {
             None
         };
@@ -3329,7 +3346,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
         for filter_index in compiler.children_of(*page_index, "filter") {
             subtree_filters.insert(filter_index);
             let filter_node = compiler.node(filter_index);
-            match compiler.filter_conditions(filter_node, "page", Vec::new(), false, None)? {
+            match compiler.filter_conditions(filter_node, "page", Vec::new(), false, None, &[])? {
                 Some(lowered) => conditions.extend(lowered),
                 None => {
                     for name in &page_visual_names {
@@ -3358,6 +3375,10 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                             .iter()
                             .any(|rule| rule.source == *visual_name && rule.targets.contains(name))
                 });
+            let bindings = page_visuals
+                .iter()
+                .find(|visual| visual.visual_id == *visual_name)
+                .map_or(&[][..], |visual| &visual.bindings);
             for filter_index in filter_nodes {
                 subtree_filters.insert(filter_index);
                 let filter_node = compiler.node(filter_index);
@@ -3372,6 +3393,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                         filter_targets.clone(),
                         true,
                         Some(visual_name),
+                        &[],
                     )?
                 } else {
                     compiler.filter_conditions(
@@ -3380,6 +3402,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                         vec![visual_name.clone()],
                         false,
                         None,
+                        bindings,
                     )?
                 };
                 match lowered {
@@ -3449,7 +3472,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             continue;
         }
         let filter_node = compiler.node(filter_index);
-        match compiler.filter_conditions(filter_node, "workbook", Vec::new(), false, None)? {
+        match compiler.filter_conditions(filter_node, "workbook", Vec::new(), false, None, &[])? {
             Some(lowered) => global_filters.extend(lowered),
             None => {
                 let names: Vec<String> = specs.iter().map(|spec| spec.name.clone()).collect();

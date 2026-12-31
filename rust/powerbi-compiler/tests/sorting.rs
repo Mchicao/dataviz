@@ -1724,3 +1724,81 @@ fn bookmark_of_a_secured_report_keeps_its_sort() {
         json!("desc")
     );
 }
+
+fn existing_rows(bindings: &str, links: Value, clause: Value) -> Value {
+    let fields: Vec<Value> = bindings
+        .split(' ')
+        .map(|pair| {
+            let (role, name) = pair.split_once('=').unwrap();
+            let (aggregation, name) = name
+                .split_once(':')
+                .map_or((None, name), |(operation, name)| (Some(operation), name));
+            let (kind, entity) = if name == "Total" {
+                ("Measure", "Sales")
+            } else {
+                ("Column", "Region")
+            };
+            json!({"kind":kind,"entity":entity,"property":name,"aggregation":aggregation,"role":role})
+        })
+        .collect();
+    let mut request = template_request("lineChart", json!(null));
+    request["model"]["row_links"] = links;
+    request["nodes"][11]["r"] = json!({"pbix_bindings":fields});
+    request["nodes"][11]["c"] = json!([12]);
+    request["nodes"].as_array_mut().unwrap().push(json!({
+        "k":"filter","t":"filter","n":"f","i":"f","a":{},"c":[],
+        "r":{"name":"f","type":"Passthrough","filter":{"Version":2,
+            "From":[{"Name":"r","Entity":"Region","Type":0},{"Name":"s","Entity":"Sales","Type":0}],
+            "Where":[clause]}}
+    }));
+    compiled(&request)["body"]["visuals"][0]["query"].clone()
+}
+
+#[test]
+fn a_filter_on_existing_rows_needs_a_visual_grouped_by_the_joined_key() {
+    let source = |name: &str| json!({"SourceRef":{"Source":name}});
+    let clause = json!({"Condition":{"Exists":{"Expression":source("s")}},"Target":[source("r")]});
+    let links = json!([["Sales", "Day", "Region", "Kind"]]);
+    let query = existing_rows("Category=Kind Y=Total", links.clone(), clause.clone());
+    let filters: Vec<(&str, String, &Value)> = query["filters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["op"].as_str().unwrap(),
+                named(&item["expression"]),
+                &item["values"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        filters,
+        [
+            ("is_not_null", "Kind".to_owned(), &json!([])),
+            ("gt", "count(Day)".to_owned(), &json!([0])),
+        ]
+    );
+    let mut negated = clause.clone();
+    negated["Condition"] = json!({"Not":{"Expression":clause["Condition"]}});
+    let mut untargeted = clause.clone();
+    untargeted["Target"] = json!([source("r"), source("s")]);
+    for (bindings, links, clause) in [
+        ("Category=Name Y=Total", links.clone(), clause.clone()),
+        (
+            "Category=Kind Series=Name Y=Total",
+            links.clone(),
+            clause.clone(),
+        ),
+        ("Y=count:Kind", links.clone(), clause.clone()),
+        ("Y=Total", links.clone(), clause.clone()),
+        ("Category=Kind Y=Total", json!([]), clause),
+        ("Category=Kind Y=Total", links.clone(), negated),
+        ("Category=Kind Y=Total", links, untargeted),
+    ] {
+        assert!(
+            existing_rows(bindings, links.clone(), clause.clone()).is_null(),
+            "{bindings} {links} {clause}"
+        );
+    }
+}
