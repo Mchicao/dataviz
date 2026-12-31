@@ -57,6 +57,7 @@ class Logto:
             "/sso-connectors": [],
             "/sign-in-exp": {
                 "socialSignInConnectorTargets": ["github"],
+                "socialSignIn": {"automaticAccountLinking": False},
                 "singleSignOnEnabled": False,
             },
             JIT + "roles": [],
@@ -370,6 +371,7 @@ def test_dry_run_then_apply_then_no_writes(capsys: pytest.CaptureFixture[str]) -
     assert db["/connectors"][1]["config"]["disableEmailSync"] is True
     assert db["/sign-in-exp"] == {
         "socialSignInConnectorTargets": ["github", "google", "azuread"],
+        "socialSignIn": {"automaticAccountLinking": False, "skipRequiredIdentifiers": True},
         "singleSignOnEnabled": True,
     }
     sso = db["/sso-connectors"][0]
@@ -386,6 +388,8 @@ def test_dry_run_then_apply_then_no_writes(capsys: pytest.CaptureFixture[str]) -
     api.writes.clear()
     assert not run(api, capsys)["changes"]
     assert not api.writes
+    db["/sign-in-exp"]["socialSignIn"]["skipRequiredIdentifiers"] = False
+    assert not run(api, capsys)["changes"]
 
 
 def test_reconcile_drift_and_preserve_unrelated_metadata(

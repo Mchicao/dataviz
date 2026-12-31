@@ -397,6 +397,9 @@ def configure_connectors(
             raise ProvisionError("Invalid Logto sign-in targets")
         if missing := [t for t in social if t not in targets]:
             patch["socialSignInConnectorTargets"] = targets + missing
+        policy = experience.get("socialSignIn") or {}
+        if "skipRequiredIdentifiers" not in policy:
+            patch["socialSignIn"] = {**policy, "skipRequiredIdentifiers": True}
     if sso_id and experience.get("singleSignOnEnabled") is not True:
         patch["singleSignOnEnabled"] = True
     if patch:
