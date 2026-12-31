@@ -71,6 +71,7 @@ struct Rows {
     sql: String,
     keys: Vec<String>,
     given: bool,
+    table: Option<String>,
 }
 struct Sorted {
     key: String,
@@ -454,6 +455,10 @@ impl Compiler<'_, '_, '_> {
         ctx: &Context,
         build: impl FnOnce(&mut Self, &Context) -> ServiceResult<T>,
     ) -> ServiceResult<(usize, T)> {
+        let ctx = &match &rows.table {
+            Some(entity) => ctx.without(&table_fields(self.plan, self.model, entity)?)?,
+            None => ctx.clone(),
+        };
         let mut next = match ctx.without(&rows.keys.iter().cloned().collect()) {
             Err(_) if rows.given => ctx.clone(),
             cleared => cleared?,
@@ -511,6 +516,18 @@ impl Compiler<'_, '_, '_> {
                     _ => return Err(unsupported()),
                 };
                 self.domain(fields, shape, false, ctx)
+            }
+            ("table_rows", [key]) => {
+                let shape = match table.op.as_str() {
+                    "" => "distinct",
+                    shape @ ("all" | "selected") => shape,
+                    _ => return Err(unsupported()),
+                };
+                let rows = self.domain(std::slice::from_ref(key), shape, false, ctx)?;
+                Ok(Rows {
+                    table: Some(table.entity.clone()),
+                    ..rows
+                })
             }
             ("filter_values", [inner, test]) => {
                 let rows = self.rows(inner, ctx)?;
@@ -633,6 +650,7 @@ impl Compiler<'_, '_, '_> {
         Ok(Rows {
             sql,
             keys,
+            table: None,
             given: !matches!(shape, "all" | "all_distinct" | "selected"),
         })
     }
@@ -819,9 +837,13 @@ impl Compiler<'_, '_, '_> {
                     .ok_or_else(unsupported)?;
                 owners.insert(owner);
             }
+            let is_joined =
+                owners.contains(&0) && owners.iter().all(|owner| !plan.detached.contains(owner));
             let domain = owners
                 .iter()
-                .find(|owner| plan.detached.contains(owner) || plan.standalone(**owner))
+                .find(|owner| {
+                    !is_joined && (plan.detached.contains(owner) || plan.standalone(**owner))
+                })
                 .copied();
             let repeats = |owner: &usize| {
                 let name = &plan.owners[*owner];
@@ -909,6 +931,19 @@ impl Compiler<'_, '_, '_> {
                     self.selected(ctx, &table_fields(plan, self.model, &e.entity)?)?
                 };
                 next.terms.push((fields, test));
+                self.render(body, &next)?
+            }
+            ("remove_filter", [body, kept @ ..])
+                if e.op == "except"
+                    && !e.entity.is_empty()
+                    && !kept.is_empty()
+                    && kept.iter().all(|field| field.kind == "field_ref") =>
+            {
+                let mut target = table_fields(plan, self.model, &e.entity)?;
+                for field in kept {
+                    target.remove(&field.name);
+                }
+                let next = ctx.without(&target)?;
                 self.render(body, &next)?
             }
             ("remove_filter", [body, fields @ ..])
@@ -1085,7 +1120,14 @@ impl Compiler<'_, '_, '_> {
                     return Err(unsupported());
                 }
                 let test = self.row(predicate, ctx)?;
-                let mut next = ctx.without(&target)?;
+                let mut cleared = target.clone();
+                for key in &target {
+                    if plan.calendar(self.model, key) {
+                        let owner = plan.owner(key).ok_or_else(unsupported)?;
+                        cleared.extend(table_fields(plan, self.model, &plan.owners[owner])?);
+                    }
+                }
+                let mut next = ctx.without(&cleared)?;
                 next.terms.push((target, test));
                 self.render(body, &next)?
             }

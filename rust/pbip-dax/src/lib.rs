@@ -9,6 +9,11 @@ pub fn agg_to_dax_name(name: &str) -> Option<&'static str> {
         "min" => Some("MIN"),
         "max" => Some("MAX"),
         "median" => Some("MEDIAN"),
+        "stddev_samp" => Some("STDEV.S"),
+        "stddev_pop" => Some("STDEV.P"),
+        "var_samp" => Some("VAR.S"),
+        "var_pop" => Some("VAR.P"),
+        "percentile" => Some("PERCENTILE.INC"),
         _ => None,
     }
 }
@@ -32,6 +37,12 @@ pub fn scalar_func_to_dax(name: &str) -> Option<&'static str> {
         "quarter" => Some("QUARTER"),
         "today" => Some("TODAY"),
         "now" => Some("NOW"),
+        "power" => Some("POWER"),
+        "sqrt" => Some("SQRT"),
+        "exp" => Some("EXP"),
+        "ln" => Some("LN"),
+        "log10" => Some("LOG10"),
+        "repeat" => Some("REPT"),
         _ => None,
     }
 }

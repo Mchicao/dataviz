@@ -171,6 +171,8 @@ pub struct Field {
     pub source_column: Option<String>,
     #[serde(default)]
     pub data_type: String,
+    #[serde(default)]
+    pub is_key: bool,
     pub expression: Option<Expression>,
 }
 impl Field {

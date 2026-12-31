@@ -595,6 +595,16 @@ fn func_to_dax(expr: &Expression, notes: &mut Notes, depth: usize) -> Result<Str
             return Ok(substring_to_dax(expr, text, start, length));
         }
         ("contains", [text, pattern]) => return Ok(contains_to_dax(expr, text, pattern)),
+        ("steady", [value]) => return Ok(value.clone()),
+        ("date_span", [start, end]) => return Ok(format!("CONVERT({end} - {start}, DOUBLE)")),
+        ("position", [text, sought]) => {
+            let function = if expr.op == "folded" {
+                "SEARCH"
+            } else {
+                "FIND"
+            };
+            return Ok(format!("{function}({sought}, {text}, 1, 0)"));
+        }
         ("round", [value, ..]) => {
             if let Some(rounded) = round_to_even(expr, value, depth) {
                 return Ok(rounded);
@@ -937,6 +947,8 @@ fn agg_to_dax(expr: &Expression, notes: &mut Notes, depth: usize) -> Result<Stri
             );
             format!("COUNTROWS({})", quote_table(&expr.entity))
         }
+    } else if operand.kind == "field_ref" && expr.name == "percentile" {
+        format!("{dax_name}({inner}, {})", expr.op)
     } else if operand.kind == "field_ref" {
         format!("{dax_name}({inner})")
     } else if matches!(
@@ -1278,6 +1290,15 @@ fn groups_to_dax<'a>(
         let column = translate(table, notes, depth + 1)?;
         return Ok(Some((vec![table], format!("VALUES({column})"))));
     }
+    if table.kind == "modify" && table.name == "table_rows" {
+        let rows = quote_table(&table.entity);
+        let rows = match table.op.as_str() {
+            "all" => format!("ALL({rows})"),
+            "selected" => format!("ALLSELECTED({rows})"),
+            _ => rows,
+        };
+        return Ok(Some((Vec::new(), rows)));
+    }
     let columns: Vec<&Expression> = table.children.iter().collect();
     if table.kind != "modify"
         || table.name != "table_values"
@@ -1330,6 +1351,34 @@ fn over_groups_to_dax(
     )))
 }
 
+fn changed_scope_to_dax(
+    expr: &Expression,
+    notes: &mut Notes,
+    depth: usize,
+) -> Result<Option<String>, ExportError> {
+    let Some((body, columns)) = expr.children.split_first() else {
+        return Ok(None);
+    };
+    let table = (!expr.entity.is_empty()).then(|| quote_table(&expr.entity));
+    let function = match (expr.name.as_str(), expr.op.as_str(), &table, columns) {
+        ("use_relationship", "", None, [_, _]) => "USERELATIONSHIP",
+        ("remove_filter", "except", Some(_), [_, ..]) => "ALLEXCEPT",
+        ("remove_filter", "", None, _) => "REMOVEFILTERS",
+        ("all_selected", "", None, []) => "ALLSELECTED",
+        _ => return Ok(None),
+    };
+    if columns.iter().any(|column| column.kind != "field_ref") {
+        return Ok(None);
+    }
+    let mut parts: Vec<String> = table.into_iter().collect();
+    for column in columns {
+        parts.push(translate(column, notes, depth + 1)?);
+    }
+    let body = translate(body, notes, depth + 1)?;
+    let given = parts.join(", ");
+    Ok(Some(format!("CALCULATE({body}, {function}({given}))")))
+}
+
 fn modify_to_dax(
     expr: &Expression,
     notes: &mut Notes,
@@ -1342,6 +1391,9 @@ fn modify_to_dax(
         return filter_to_dax(expr, notes, depth);
     }
     if let Some(dax) = over_groups_to_dax(expr, notes, depth)? {
+        return Ok(dax);
+    }
+    if let Some(dax) = changed_scope_to_dax(expr, notes, depth)? {
         return Ok(dax);
     }
     if !expr.name.is_empty() {

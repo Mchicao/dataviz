@@ -201,7 +201,8 @@ impl Sql<'_> {
             "parameter_ref" => of(self.query.parameters.get(&e.name)?),
             "agg" => match e.name.as_str() {
                 "count" | "count_distinct" => Some(T::Int64),
-                "avg" | "median" => Some(T::Float64),
+                "avg" | "median" | "stddev_samp" | "stddev_pop" | "var_samp" | "var_pop"
+                | "percentile" => Some(T::Float64),
                 _ => self.kind(e.children.first()?),
             },
             "modify" => match e.name.as_str() {
@@ -227,14 +228,21 @@ impl Sql<'_> {
             "func" => match e.name.as_str() {
                 "coalesce" => self.common(&e.children),
                 "relabel" | "cast" | "abs" | "round" => self.kind(e.children.first()?),
-                "date_add" => self.kind(e.children.first()?),
+                "date_add" => self.kind(e.children.first()?).map(|kind| match kind {
+                    T::String => T::Timestamp,
+                    kind => kind,
+                }),
                 "hour" | "minute" | "second" => Some(T::Int64),
                 "is_blank" | "contains" | "is_listed" => Some(T::Boolean),
                 "day" | "month" | "quarter" | "year" | "length" | "to_integer" | "date_diff"
                 | "floor" | "ceil" => Some(T::Int64),
                 "parse_date" | "date_trunc" => Some(T::Date),
                 "parse_datetime" => Some(T::Timestamp),
-                "lower" | "upper" | "trim" | "substring" | "split" | "to_string"
+                "power" | "sqrt" | "exp" | "ln" | "log10" | "steady" | "date_span" => {
+                    Some(T::Float64)
+                }
+                "position" => Some(T::Int64),
+                "lower" | "upper" | "trim" | "substring" | "split" | "to_string" | "repeat"
                 | "regexp_replace" | "regexp_extract" => Some(T::String),
                 _ => None,
             },
@@ -269,7 +277,23 @@ impl Sql<'_> {
             "binary" if compared => 0..args.len(),
             "conditional" => 1..args.len(),
             "func" if name == "coalesce" => 0..args.len(),
-            "func" if matches!(name, "day" | "month" | "quarter" | "year" | "date_trunc") => 0..1,
+            "func"
+                if matches!(
+                    name,
+                    "day"
+                        | "month"
+                        | "quarter"
+                        | "year"
+                        | "date_trunc"
+                        | "date_add"
+                        | "hour"
+                        | "minute"
+                        | "second"
+                ) =>
+            {
+                0..1
+            }
+            "func" if name == "date_span" => 0..args.len(),
             _ => return None,
         };
         let kinds: Vec<_> = e.children.iter().map(|child| self.kind(child)).collect();
@@ -502,7 +526,7 @@ impl Sql<'_> {
                 };
                 if date {
                     format!("CAST({x} + {span} AS DATE)")
-                } else if self.kind(&given[0]) == Some(T::Timestamp) {
+                } else if matches!(self.kind(&given[0]), Some(T::Timestamp | T::String)) {
                     format!("({x} + {span})")
                 } else {
                     return Err(unsupported());
@@ -516,6 +540,34 @@ impl Sql<'_> {
             {
                 format!("substr({x},greatest({start},0)+1,greatest({n}+least({start},0),0))")
             }
+            _ => return self.computed(e, args),
+        })
+    }
+    fn computed(&self, e: &Expression, args: &[String]) -> ServiceResult<String> {
+        let given = &e.children;
+        Ok(match (e.name.as_str(), args) {
+            ("steady", [x]) if self.is_number(&given[0]) => crate::context::steady(x),
+            ("date_span", [a, b]) => format!(
+                "((epoch_us(CAST({b} AS TIMESTAMP))-epoch_us(CAST({a} AS TIMESTAMP)))/86400000000.0)"
+            ),
+            ("repeat", [x, n])
+                if self.is_text(&given[0]) && self.kind(&given[1]) == Some(T::Int64) =>
+            {
+                format!("repeat({x},{n})")
+            }
+            ("position", [x, y]) if given.iter().all(|value| self.is_text(value)) => {
+                if e.op == "folded" {
+                    format!("strpos(lower({x}),lower({y}))")
+                } else {
+                    format!("strpos({x},{y})")
+                }
+            }
+            ("sqrt" | "exp" | "ln" | "log10", [x]) if self.is_number(&given[0]) => {
+                format!("{}(CAST(({x}) AS DOUBLE))", e.name)
+            }
+            ("power", [x, y]) if given.iter().all(|value| self.is_number(value)) => format!(
+                "list_extract(list_transform([struct_pack(x:=CAST(({x}) AS DOUBLE),y:=CAST(({y}) AS DOUBLE))],lambda v: CASE WHEN v.x IS NULL OR v.y IS NULL THEN NULL WHEN (v.x=0 AND v.y<=0) OR (v.x<0 AND v.y<>trunc(v.y)) THEN error('The power is undefined for these values') ELSE power(v.x,v.y) END),1)"
+            ),
             _ => return Err(unsupported()),
         })
     }
@@ -607,6 +659,17 @@ impl Sql<'_> {
                     "sum" | "min" | "max" | "count" | "avg" | "median" => {
                         format!("{name}({inner})")
                     }
+                    "stddev_samp" | "stddev_pop" | "var_samp" | "var_pop"
+                        if self.is_number(&e.children[0]) =>
+                    {
+                        format!("{name}({inner})")
+                    }
+                    "percentile" if self.is_number(&e.children[0]) => {
+                        let place = e.op.parse::<f64>().ok();
+                        let place = place.filter(|place| (0.0..=1.0).contains(place));
+                        let place = place.ok_or_else(unsupported)?;
+                        format!("quantile_cont(CAST(({inner}) AS DOUBLE),{place:?})")
+                    }
                     _ => return Err(unsupported()),
                 };
                 if let Some(test) = args.get(1) {
@@ -648,7 +711,9 @@ impl Sql<'_> {
             }
             ("func", [x]) => match name {
                 "day" | "month" | "quarter" | "year" => format!("{name}({x})"),
-                "hour" | "minute" | "second" if self.kind(&e.children[0]) == Some(T::Timestamp) => {
+                "hour" | "minute" | "second"
+                    if matches!(self.kind(&e.children[0]), Some(T::Timestamp | T::String)) =>
+                {
                     format!("{name}({x})")
                 }
                 "hour" | "minute" | "second" if self.kind(&e.children[0]) == Some(T::Date) => {

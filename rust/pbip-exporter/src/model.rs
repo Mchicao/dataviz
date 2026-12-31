@@ -1258,6 +1258,9 @@ fn validate_expr_node(
                         | "split"
                         | "to_string"
                         | "to_integer"
+                        | "steady"
+                        | "date_span"
+                        | "position"
                 )
             {
                 return Err(ExportError::value_error(format!(
@@ -1280,7 +1283,7 @@ fn validate_expr_node(
             }
         }
         "modify" => {
-            if expr.children.is_empty() {
+            if expr.children.is_empty() && expr.name != "table_rows" {
                 return Err(ExportError::value_error(
                     "modify requires a body expression",
                 ));

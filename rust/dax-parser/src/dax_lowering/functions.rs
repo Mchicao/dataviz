@@ -1,6 +1,7 @@
 use super::context::{
-    ScalarType, aggregate, balanced, children, is_field, is_literal, is_predicate, is_true,
-    modified, named, negative, numeric, one, scalar_type,
+    ScalarType, aggregate, balanced, children, distinct_values, is_field, is_literal, is_predicate,
+    is_true, modified, named, negative, numeric, one, scalar_type, shaped, supported_scope,
+    unwrap_outer,
 };
 use super::filters::child;
 use super::*;
@@ -15,6 +16,15 @@ const GROUPS: usize = 6;
 const MAX_DIGITS: i64 = 14;
 const ABBREVIATED: i64 = 3;
 const LONGEST: i64 = i32::MAX as i64;
+const DAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
 const MONTHS: [&str; 12] = [
     "January",
     "February",
@@ -105,55 +115,16 @@ pub(super) fn solid(value: &Value) -> bool {
     }
 }
 
-pub(super) fn unsettled(value: &Value) -> bool {
-    let args = children(value);
-    match kind(value) {
-        "func" => {
-            matches!(value["name"].as_str(), Some("substring" | "regexp_replace"))
-                && args.first().is_some_and(|text| !solid(text))
-        }
-        "conditional" => args.iter().skip(1).any(unsettled),
-        "modify" => args.first().is_some_and(unsettled),
-        _ => false,
-    }
-}
-
-pub(super) fn settle(value: Node) -> Lowered<Node> {
-    if !unsettled(&value.value) {
-        return Ok(value);
-    }
-    match (kind(&value.value), children(&value.value).len()) {
-        ("func", _) => known(vec![child(&value.value, 0)?], value),
-        ("conditional", 3) => when(
-            child(&value.value, 0)?,
-            settle(child(&value.value, 1)?)?,
-            settle(child(&value.value, 2)?)?,
-        ),
-        _ => Err(Fail::Unsupported),
-    }
-}
-
 pub(super) fn unavailable() -> Lowered<Node> {
     modified("unavailable", "", vec![blank()?])
 }
 
-fn known(tested: Vec<Node>, value: Node) -> Lowered<Node> {
-    let mut missing: Option<Node> = None;
-    for operand in tested {
-        let empty = binary("eq", operand, blank()?)?;
-        missing = Some(match missing {
-            Some(others) => binary("or", others, empty)?,
-            None => empty,
-        });
+pub(super) fn piece(part: Node, context: &Context) -> Lowered<Node> {
+    if let Some(shown) = chosen_or_text(&part)? {
+        return Ok(shown);
     }
-    match missing {
-        Some(missing) => when(missing, unavailable()?, value),
-        None => Ok(value),
-    }
-}
-
-pub(super) fn piece(part: Node) -> Lowered<Node> {
     let part = match scalar_type(&part.value) {
+        Some(ScalarType::Date) if context.american => general_date(&part)?,
         Some(ScalarType::Blank | ScalarType::Text) => part,
         Some(ScalarType::Integer) => match whole_literal(&part) {
             Some(value) => word(&value.to_string())?,
@@ -193,7 +164,7 @@ pub(super) fn separated(
     when(balanced("or", tests)?, shown, blank()?)
 }
 
-pub(super) fn joined(parts: Vec<Node>) -> Lowered<Node> {
+pub(super) fn joined(parts: Vec<Node>, context: &Context) -> Lowered<Node> {
     let certain = parts.iter().any(|part| solid(&part.value));
     let mut given = Vec::new();
     let mut shown = Vec::new();
@@ -201,7 +172,7 @@ pub(super) fn joined(parts: Vec<Node>) -> Lowered<Node> {
         if is_blank(&part.value) {
             continue;
         }
-        shown.push(piece(part.clone())?);
+        shown.push(piece(part.clone(), context)?);
         if !certain {
             let present = binary("ne", part, blank()?)?;
             given.push(when(present, one()?, blank()?)?);
@@ -211,7 +182,8 @@ pub(super) fn joined(parts: Vec<Node>) -> Lowered<Node> {
     if certain {
         return Ok(whole);
     }
-    known(vec![func("coalesce", given)?], whole)
+    let nothing = binary("eq", func("coalesce", given)?, blank()?)?;
+    when(nothing, blank()?, whole)
 }
 
 pub(super) fn extreme(name: &str, op: &str, mut values: Vec<Node>) -> Lowered<Node> {
@@ -247,6 +219,13 @@ fn nearest(operand: Node) -> Lowered<Node> {
     )
 }
 
+fn steady(operand: Node) -> Lowered<Node> {
+    if is_whole(&operand) || is_literal(&operand) {
+        return Ok(operand);
+    }
+    func("steady", vec![operand])
+}
+
 fn away_from_zero(operand: Node) -> Lowered<Node> {
     let whole = func("to_integer", vec![operand.clone()])?;
     let below = binary("lt", operand.clone(), whole.clone())?;
@@ -260,10 +239,11 @@ fn directed(operand: Node, digits: i64, up: bool) -> Lowered<Node> {
     if digits >= 0 && is_whole(&operand) {
         return Ok(operand);
     }
-    if !(-9..=0).contains(&digits) {
+    if !(-9..=9).contains(&digits) {
         return Err(Fail::Unsupported);
     }
     let round = |operand: Node| {
+        let operand = steady(operand)?;
         if up {
             away_from_zero(operand)
         } else {
@@ -274,6 +254,9 @@ fn directed(operand: Node, digits: i64, up: bool) -> Lowered<Node> {
         return round(operand);
     }
     let unit = number(10_i64.pow(digits.unsigned_abs() as u32))?;
+    if digits > 0 {
+        return binary("div", round(binary("mul", operand, unit.clone())?)?, unit);
+    }
     binary("mul", round(binary("div", operand, unit.clone())?)?, unit)
 }
 
@@ -281,6 +264,7 @@ fn floor(operand: Node) -> Lowered<Node> {
     if is_whole(&operand) {
         return Ok(operand);
     }
+    let operand = steady(operand)?;
     let whole = func("to_integer", vec![operand.clone()])?;
     when(
         binary("lt", operand, whole.clone())?,
@@ -301,6 +285,39 @@ fn text(operand: Node) -> Lowered<Node> {
 fn length_of(operand: &Node) -> Lowered<Node> {
     let length = func("length", vec![text(operand.clone())?])?;
     coalesced(length, number(0)?)
+}
+
+fn place_of(operand: &Node, sought: &Node, folded: bool) -> Lowered<Node> {
+    let wanted = sought.value["value"].as_str().unwrap_or_default();
+    if !is_literal(sought) || wanted.is_empty() || folded && wanted.contains(['?', '*', '~']) {
+        return Err(Fail::Unsupported);
+    }
+    let shape = if folded { "folded" } else { "" };
+    let args = vec![text(operand.clone())?, sought.clone()];
+    let place = node("func", Value::Null, "unknown", "position", "", shape, args)?;
+    coalesced(place, number(0)?)
+}
+
+fn fallible(ratio: &Value) -> bool {
+    fn risky(value: &Value) -> bool {
+        match kind(value) {
+            "measure_ref" => true,
+            "binary" if value["op"] == "div" => true,
+            "func" => value["name"] != "coalesce" || children(value).iter().any(risky),
+            _ => children(value).iter().any(risky),
+        }
+    }
+    children(ratio).iter().any(risky)
+}
+
+pub(super) fn elapsed(start: Node, end: Node) -> Lowered<Node> {
+    let certain = solid(&start.value) || solid(&end.value);
+    let either = func("coalesce", vec![end.clone(), start.clone()])?;
+    let days = func("date_span", vec![dated(start)?, dated(end)?])?;
+    if certain {
+        return Ok(days);
+    }
+    when(binary("eq", either, blank()?)?, blank()?, days)
 }
 
 fn cut(operand: Node, start: Node, count: Node) -> Lowered<Node> {
@@ -494,7 +511,7 @@ fn date_difference(start: Node, end: Node, unit: &str) -> Lowered<Node> {
     if ![&start, &end].into_iter().all(is_date) {
         return Err(Fail::Unsupported);
     }
-    let open = [&start, &end]
+    let open: Vec<Node> = [&start, &end]
         .into_iter()
         .filter(|date| !solid(&date.value))
         .cloned()
@@ -527,7 +544,9 @@ fn date_difference(start: Node, end: Node, unit: &str) -> Lowered<Node> {
         "month" | "quarter" | "year" => binary("sub", position(&end)?, position(&start)?)?,
         _ => return Err(Fail::Unsupported),
     };
-    known(open, passed)
+    open.into_iter().try_fold(passed, |passed, date| {
+        when(binary("eq", date, blank()?)?, blank()?, passed)
+    })
 }
 
 fn padded(part: Node) -> Lowered<Node> {
@@ -539,13 +558,18 @@ fn padded(part: Node) -> Lowered<Node> {
     )
 }
 
-fn month_name(month: Node, width: usize) -> Lowered<Node> {
-    let names: String = MONTHS
+fn named_part(names: &[&str], place: Node, first: i64, width: usize) -> Lowered<Node> {
+    let names: String = names
         .iter()
         .map(|name| format!("{:<width$}", &name[..name.len().min(width)]))
         .collect();
     let width = i64::try_from(width).map_err(|_| Fail::Unsupported)?;
-    let start = binary("mul", binary("sub", month, number(1)?)?, number(width)?)?;
+    let place = if first == 0 {
+        place
+    } else {
+        binary("sub", place, number(first)?)?
+    };
+    let start = binary("mul", place, number(width)?)?;
     let shown = func("substring", vec![word(&names)?, start, number(width)?])?;
     if width == ABBREVIATED {
         return Ok(shown);
@@ -556,6 +580,7 @@ fn month_name(month: Node, width: usize) -> Lowered<Node> {
 enum Mark {
     Field(char, usize),
     Fixed(char),
+    Half,
 }
 
 fn date_marks(pattern: &str) -> Lowered<Vec<Mark>> {
@@ -571,6 +596,14 @@ fn date_marks(pattern: &str) -> Lowered<Vec<Mark>> {
                     quoted => marks.push(Mark::Fixed(quoted)),
                 }
             },
+            'A' | 'a' => {
+                for expected in "M/PM".chars() {
+                    characters
+                        .next_if(|next| next.eq_ignore_ascii_case(&expected))
+                        .ok_or(Fail::Unsupported)?;
+                }
+                marks.push(Mark::Half);
+            }
             _ => {
                 let mut count = 1;
                 while characters.next_if_eq(&character).is_some() {
@@ -583,16 +616,22 @@ fn date_marks(pattern: &str) -> Lowered<Vec<Mark>> {
     Ok(marks)
 }
 
+fn weekday(date: Node, week: &str) -> Lowered<Node> {
+    let args = vec![start_of(date.clone(), week)?, start_of(date, "day")?];
+    func("date_diff", args)
+}
+
 fn date_text(date: &Node, pattern: &str, english: bool) -> Lowered<Node> {
     let marks = date_marks(pattern)?;
+    let halved = marks.iter().any(|mark| matches!(mark, Mark::Half));
     let fields: Vec<char> = marks
         .iter()
         .filter_map(|mark| match mark {
             Mark::Field(name, _) => Some(*name),
-            Mark::Fixed(_) => None,
+            Mark::Fixed(_) | Mark::Half => None,
         })
         .collect();
-    if fields.is_empty() {
+    if fields.is_empty() || (halved && !english) {
         return Err(Fail::Unsupported);
     }
     let mut parts = Vec::new();
@@ -604,9 +643,18 @@ fn date_text(date: &Node, pattern: &str, english: bool) -> Lowered<Node> {
                 fixed.push(character);
                 continue;
             }
+            Mark::Half => {
+                if !fixed.is_empty() {
+                    parts.push(word(&std::mem::take(&mut fixed))?);
+                }
+                let hour = func("hour", vec![date.clone()])?;
+                parts.push(when(below(&hour, 12)?, word("AM")?, word("PM")?)?);
+                continue;
+            }
             Mark::Field(name, count) => (name, count),
         };
-        let timed = place > 0 && fields[place - 1] == 'H' || fields.get(place + 1) == Some(&'s');
+        let timed = place > 0 && matches!(fields[place - 1], 'H' | 'h')
+            || fields.get(place + 1) == Some(&'s');
         place += 1;
         let part = match name {
             'y' | 'Y' => "year",
@@ -614,11 +662,18 @@ fn date_text(date: &Node, pattern: &str, english: bool) -> Lowered<Node> {
             'd' | 'D' => "day",
             'm' if timed => "minute",
             'm' | 'M' if !timed => "month",
-            'H' => "hour",
+            'H' | 'h' => "hour",
             's' => "second",
             _ => return Err(Fail::Unsupported),
         };
-        let value = func(part, vec![date.clone()])?;
+        let value = if part == "hour" && halved {
+            let hour = func(part, vec![date.clone()])?;
+            let late = binary("sub", hour.clone(), number(12)?)?;
+            let hour = when(below(&hour, 13)?, hour, late)?;
+            when(below(&hour, 1)?, number(12)?, hour)?
+        } else {
+            func(part, vec![date.clone()])?
+        };
         let shown = match (part, count) {
             ("year", 4) | ("quarter", 1) => func("to_string", vec![value])?,
             ("year", 2) => {
@@ -626,8 +681,12 @@ fn date_text(date: &Node, pattern: &str, english: bool) -> Lowered<Node> {
                 func("substring", vec![year, number(2)?, number(2)?])?
             }
             ("year" | "quarter", _) => return Err(Fail::Unsupported),
-            ("month", 3) if english => month_name(value, 3)?,
-            ("month", 4) if english => month_name(value, 9)?,
+            ("month", 3) if english => named_part(&MONTHS, value, 1, 3)?,
+            ("month", 4) if english => named_part(&MONTHS, value, 1, 9)?,
+            ("day", 3 | 4) if english => {
+                let place = weekday(date.clone(), "week_sunday")?;
+                named_part(&DAYS, place, 0, if count == 3 { 3 } else { 9 })?
+            }
             (_, 1) => func("to_string", vec![value])?,
             (_, 2) => padded(value)?,
             _ => return Err(Fail::Unsupported),
@@ -645,27 +704,51 @@ fn date_text(date: &Node, pattern: &str, english: bool) -> Lowered<Node> {
     parts.try_fold(first, |text, part| binary("concat", text, part))
 }
 
+fn general_date(date: &Node) -> Lowered<Node> {
+    let day = date_text(date, "m/d/yyyy", true)?;
+    let time = date_text(date, " h:mm:ss AM/PM", true)?;
+    let whole = binary("eq", date.clone(), start_of(date.clone(), "day")?)?;
+    when(whole, day.clone(), binary("concat", day, time)?)
+}
+
+fn chosen_or_text(part: &Node) -> Lowered<Option<Node>> {
+    let [field, other] = children(&part.value) else {
+        return Ok(None);
+    };
+    if part.value["name"] != "selected_value"
+        || scalar_type(field) != Some(ScalarType::Integer)
+        || scalar_type(other) != Some(ScalarType::Text)
+    {
+        return Ok(None);
+    }
+    let field = child(&part.value, 0)?;
+    let single = binary("eq", distinct_values(field.clone())?, one()?)?;
+    let found = modified("selected_value", "", vec![field, blank()?])?;
+    let shown = coalesced(text(found)?, word("")?)?;
+    when(single, shown, child(&part.value, 1)?).map(Some)
+}
+
 fn number_text(
     amount: Node,
-    scale: usize,
-    grouped: bool,
-    percent: bool,
+    layout: &Layout,
+    tail: &str,
     (decimal, group): (char, char),
 ) -> Lowered<Node> {
     let whole = is_whole(&amount);
+    let scale = layout.scale + layout.optional;
     let digits = i64::try_from(scale).map_err(|_| Fail::Unsupported)?;
-    if digits > MAX_DIGITS {
+    if digits > MAX_DIGITS || layout.whole > GROUPS {
         return Err(Fail::Unsupported);
     }
     let mut shown = if whole {
-        let amount = if percent {
+        let amount = if layout.percent {
             binary("mul", amount, number(100)?)?
         } else {
             amount
         };
         func("to_string", vec![func("to_integer", vec![amount])?])?
     } else {
-        let factor = if percent { 100 } else { 1 };
+        let factor = if layout.percent { 100 } else { 1 };
         let args = vec![amount, number(digits)?, number(factor)?];
         let shown = modified("fixed_text", "", args)?;
         if scale > 0 && decimal != '.' {
@@ -674,7 +757,19 @@ fn number_text(
             shown
         }
     };
-    if grouped {
+    let point = regex::escape(&decimal.to_string());
+    if layout.whole == 0 {
+        shown = replaced(shown, &format!("^(-?)0({point}|$)"), r"\1\2")?;
+    }
+    for given in 1..layout.whole {
+        let zeros = "0".repeat(layout.whole - given);
+        let found = format!(r"^(-?)(\d{{{given}}})({point}|$)");
+        shown = replaced(shown, &found, &format!(r"\1{zeros}\2\3"))?;
+    }
+    if !whole && layout.optional > 0 {
+        shown = replaced(shown, &format!("0{{1,{}}}$", layout.optional), "")?;
+    }
+    if layout.grouped {
         let split = format!(r"\1{group}\2");
         for _ in 0..GROUPS {
             shown = replaced(shown, r"^(-?\d+)(\d{3})", &split)?;
@@ -683,18 +778,240 @@ fn number_text(
     let mut suffix = String::new();
     if whole && scale > 0 {
         suffix.push(decimal);
-        suffix.push_str(&"0".repeat(scale));
+        suffix.push_str(&"0".repeat(layout.scale));
     }
-    if percent {
-        suffix.push('%');
-    }
+    suffix.push_str(tail);
     if suffix.is_empty() {
         return Ok(shown);
     }
     binary("concat", shown, word(&suffix)?)
 }
 
+#[derive(Default)]
+struct Layout {
+    before: String,
+    after: String,
+    whole: usize,
+    scale: usize,
+    optional: usize,
+    thousands: u32,
+    grouped: bool,
+    percent: bool,
+    literal: bool,
+}
+
+impl Layout {
+    fn parse(text: &str) -> Lowered<Self> {
+        let mut layout = Self {
+            literal: true,
+            ..Self::default()
+        };
+        let mut places = String::new();
+        let mut ended = false;
+        let mut characters = text.chars();
+        while let Some(character) = characters.next() {
+            if matches!(character, '#' | '0' | '.' | ',') {
+                if ended || (places.is_empty() && character == ',') {
+                    return Err(Fail::Unsupported);
+                }
+                places.push(character);
+                continue;
+            }
+            ended = !places.is_empty();
+            let shown = if ended {
+                &mut layout.after
+            } else {
+                &mut layout.before
+            };
+            match character {
+                '\\' => shown.push(characters.next().ok_or(Fail::Unsupported)?),
+                '"' => loop {
+                    match characters.next().ok_or(Fail::Unsupported)? {
+                        '"' => break,
+                        quoted => shown.push(quoted),
+                    }
+                },
+                '%' if layout.percent => return Err(Fail::Unsupported),
+                '%' => {
+                    layout.percent = true;
+                    shown.push('%');
+                }
+                'E' | 'e' | '@' | '*' | '_' | '?' | '[' => return Err(Fail::Unsupported),
+                _ => shown.push(character),
+            }
+        }
+        if places.is_empty() {
+            return Ok(layout);
+        }
+        layout.literal = false;
+        let (integer, fraction) = places.split_once('.').unwrap_or((&places, ""));
+        let digits = integer.trim_end_matches(',');
+        let scaled = integer.len() - digits.len();
+        layout.thousands = u32::try_from(scaled).map_err(|_| Fail::Unsupported)?;
+        layout.grouped = digits.contains(',');
+        let digits = digits.replace(',', "");
+        let zeros = digits.trim_start_matches('#');
+        let fraction = fraction.trim_end_matches(',');
+        let fixed = fraction.trim_end_matches('#');
+        if digits.is_empty()
+            || layout.thousands > 4
+            || (places.contains('.') && fraction.is_empty())
+            || [zeros, fixed]
+                .iter()
+                .any(|part| part.bytes().any(|byte| byte != b'0'))
+        {
+            return Err(Fail::Unsupported);
+        }
+        layout.whole = zeros.len();
+        layout.scale = fixed.len();
+        layout.optional = fraction.len() - fixed.len();
+        Ok(layout)
+    }
+
+    fn digits_of_zero(&self, (decimal, group): (char, char)) -> String {
+        let mut shown = String::new();
+        for place in (0..self.whole).rev() {
+            shown.push('0');
+            if self.grouped && place > 0 && place.is_multiple_of(3) {
+                shown.push(group);
+            }
+        }
+        if self.scale + self.optional > 0 {
+            shown.push(decimal);
+            shown.push_str(&"0".repeat(self.scale));
+        }
+        shown
+    }
+
+    fn zero(&self, separators: (char, char)) -> String {
+        let digits = if self.literal {
+            String::new()
+        } else {
+            self.digits_of_zero(separators)
+        };
+        format!("{}{digits}{}", self.before, self.after)
+    }
+
+    fn scaled(&self, amount: Node) -> Lowered<Node> {
+        if self.thousands == 0 {
+            return Ok(amount);
+        }
+        binary("div", amount, number(1000_i64.pow(self.thousands))?)
+    }
+
+    fn shown(&self, amount: Node, separators: (char, char)) -> Lowered<Node> {
+        if self.literal {
+            return word(&self.before);
+        }
+        let amount = self.scaled(amount)?;
+        if self.before.is_empty() {
+            return number_text(amount, self, &self.after, separators);
+        }
+        let shown = number_text(amount, self, "", separators)?;
+        let [before, after] = [&self.before, &self.after].map(|fixed| fixed.replace('\\', r"\\"));
+        replaced(shown, "^(-?)(.*)$", &format!(r"\1{before}\2{after}"))
+    }
+
+    fn vanishes(&self, amount: &Node, separators: (char, char)) -> Lowered<Node> {
+        if self.literal {
+            return binary("eq", amount.clone(), number(0)?);
+        }
+        let plain = Self {
+            whole: 1,
+            scale: self.scale,
+            percent: self.percent,
+            optional: 0,
+            ..Self::default()
+        };
+        let digits = Self {
+            scale: self.scale + self.optional,
+            ..plain
+        };
+        let shown = number_text(self.scaled(amount.clone())?, &digits, "", separators)?;
+        binary("eq", shown, word(&digits.digits_of_zero(separators))?)
+    }
+}
+
+fn sections(pattern: &str) -> Lowered<Vec<Layout>> {
+    let mut texts = vec![String::new()];
+    let mut quoted = false;
+    let mut characters = pattern.chars();
+    while let Some(character) = characters.next() {
+        if character == ';' && !quoted {
+            texts.push(String::new());
+            continue;
+        }
+        let text = texts.last_mut().ok_or(Fail::Unsupported)?;
+        text.push(character);
+        match character {
+            '"' => quoted = !quoted,
+            '\\' if !quoted => text.push(characters.next().ok_or(Fail::Unsupported)?),
+            _ => {}
+        }
+    }
+    if texts.len() > 3 {
+        return Err(Fail::Unsupported);
+    }
+    if texts.len() == 3 && texts[2].is_empty() {
+        texts.pop();
+    }
+    if texts.iter().any(String::is_empty) {
+        return Err(Fail::Unsupported);
+    }
+    texts.iter().map(|text| Layout::parse(text)).collect()
+}
+
+fn sectioned(amount: &Node, pattern: &str, separators: (char, char)) -> Lowered<Node> {
+    let sections = sections(pattern)?;
+    let positive = &sections[0];
+    let Some(negative_part) = sections.get(1) else {
+        if positive.literal {
+            return Err(Fail::Unsupported);
+        }
+        return positive.shown(amount.clone(), separators);
+    };
+    let zero = word(&sections.get(2).unwrap_or(positive).zero(separators))?;
+    let below_zero = negative(amount.clone())?;
+    let present = binary("ne", amount.clone(), blank()?)?;
+    let shown = when(
+        below(amount, 0)?,
+        when(
+            negative_part.vanishes(&below_zero, separators)?,
+            zero.clone(),
+            negative_part.shown(below_zero, separators)?,
+        )?,
+        when(
+            positive.vanishes(amount, separators)?,
+            zero,
+            positive.shown(amount.clone(), separators)?,
+        )?,
+    )?;
+    when(present, shown, blank()?)
+}
+
+fn named_format(pattern: &str, american: bool) -> Option<&'static str> {
+    let given = pattern.to_ascii_lowercase();
+    Some(match given.as_str() {
+        "percent" => "0.00%",
+        "fixed" => "0.00",
+        "standard" => "#,0.00",
+        "currency" if american => "$#,0.00;($#,0.00)",
+        "short date" if american => "m/d/yyyy",
+        "long date" if american => "dddd, mmmm d, yyyy",
+        "short time" if american => "hh:mm",
+        "long time" if american => "h:mm:ss AM/PM",
+        _ => return None,
+    })
+}
+
 fn formatted(operand: Node, pattern: &str, context: &Context) -> Lowered<Node> {
+    if pattern.eq_ignore_ascii_case("general date")
+        && context.american
+        && scalar_type(&operand.value) == Some(ScalarType::Date)
+    {
+        return func("coalesce", vec![general_date(&operand)?, word("")?]);
+    }
+    let pattern = named_format(pattern, context.american).unwrap_or(pattern);
     let shown = match Pattern::parse(pattern) {
         Ok(Pattern::Number {
             whole: 1,
@@ -702,7 +1019,18 @@ fn formatted(operand: Node, pattern: &str, context: &Context) -> Lowered<Node> {
             grouped,
             percent,
         }) if numeric(&operand) => {
-            number_text(operand, scale, grouped, percent, context.separators)?
+            let layout = Layout {
+                whole: 1,
+                scale,
+                grouped,
+                percent,
+                ..Layout::default()
+            };
+            let tail = if percent { "%" } else { "" };
+            number_text(operand, &layout, tail, context.separators)?
+        }
+        _ if pattern.contains(['0', '#']) && numeric(&operand) => {
+            sectioned(&operand, pattern, context.separators)?
         }
         _ if pattern.chars().count() > 1 && is_date(&operand) => {
             date_text(&operand, pattern, context.english)?
@@ -712,11 +1040,206 @@ fn formatted(operand: Node, pattern: &str, context: &Context) -> Lowered<Node> {
     func("coalesce", vec![shown, word("")?])
 }
 
-pub(super) fn period(name: &str, args: &[Node]) -> Lowered<Node> {
-    let field = args
-        .first()
-        .filter(|field| is_field(field) && is_date(field))
+pub(super) fn power(base: Node, exponent: Node) -> Lowered<Node> {
+    if !numeric(&base) || !numeric(&exponent) {
+        return Err(Fail::Unsupported);
+    }
+    if is_blank(&base.value) {
+        return if whole_literal(&exponent).is_some_and(|exponent| exponent > 0) {
+            blank()
+        } else {
+            Err(Fail::Unsupported)
+        };
+    }
+    func("power", vec![base, coalesced(exponent, number(0)?)?])
+}
+
+fn remainder(amount: Node, divisor: Node) -> Lowered<Node> {
+    let rest = binary("mod", amount, divisor.clone())?;
+    let rest = binary(
+        "mod",
+        binary("add", rest, divisor.clone())?,
+        divisor.clone(),
+    )?;
+    match whole_literal(&divisor) {
+        Some(0) => Err(Fail::Unsupported),
+        Some(_) => Ok(rest),
+        None => {
+            let empty = binary("eq", coalesced(divisor, number(0)?)?, number(0)?)?;
+            when(empty, unavailable()?, rest)
+        }
+    }
+}
+
+pub(super) fn statistic(name: &str, field: Node, place: &str) -> Lowered<Node> {
+    let name = match name {
+        "MEDIAN" => "median",
+        "STDEV.S" => "stddev_samp",
+        "STDEV.P" => "stddev_pop",
+        "VAR.S" => "var_samp",
+        "VAR.P" => "var_pop",
+        _ => "percentile",
+    };
+    let entity = field.value["entity"].as_str().ok_or(Fail::Unsupported)?;
+    let mut found = aggregate(name, entity, vec![field.clone()])?;
+    found.value["op"] = json!(place);
+    Ok(found)
+}
+
+fn unit_size(unit: &str) -> Lowered<(&'static str, i64)> {
+    Ok(match unit {
+        "DAY" => ("days", 1),
+        "MONTH" => ("months", 1),
+        "QUARTER" => ("months", 3),
+        "YEAR" => ("months", 12),
+        _ => return Err(Fail::Unsupported),
+    })
+}
+
+pub(super) fn opening(unit: &str, field: &Node) -> Lowered<Node> {
+    let start = boundary(&format!("STARTOF{unit}"), field)?;
+    let before = moved(start, "days", -1)?;
+    dates(field, binary("eq", field.clone(), before)?)
+}
+
+fn year_end(text: &str) -> Lowered<i64> {
+    let mut parts = text.split(['/', '-']).map(|part| part.parse::<u32>().ok());
+    let (Some(Some(month)), Some(Some(day)), None) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Fail::Unsupported);
+    };
+    let last = match month {
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return Err(Fail::Unsupported),
+    };
+    if day != last {
+        return Err(Fail::Unsupported);
+    }
+    Ok(12 - i64::from(month))
+}
+
+fn fiscal_year(field: &Node, end: &Node) -> Lowered<Node> {
+    let end = end.value["value"].as_str().ok_or(Fail::Unsupported)?;
+    let ahead = year_end(end)?;
+    let entity = field.value["entity"].as_str().ok_or(Fail::Unsupported)?;
+    let last = aggregate("max", entity, vec![field.clone()])?;
+    let start = if ahead == 0 {
+        start_of(last.clone(), "year")?
+    } else {
+        let start = start_of(moved(last.clone(), "months", ahead)?, "year")?;
+        moved(start, "months", -ahead)?
+    };
+    let range = binary(
+        "and",
+        binary("ge", field.clone(), start)?,
+        binary("le", field.clone(), last)?,
+    )?;
+    dates(field, range)
+}
+
+pub(super) fn boundary(name: &str, field: &Node) -> Lowered<Node> {
+    if !is_field(field) || scalar_type(&field.value) != Some(ScalarType::Date) {
+        return Err(Fail::Unsupported);
+    }
+    let entity = field.value["entity"].as_str().ok_or(Fail::Unsupported)?;
+    let edge = |name: &str| aggregate(name, entity, vec![field.clone()]);
+    let (found, unit) = match name {
+        "FIRSTDATE" => return edge("min"),
+        "LASTDATE" => return edge("max"),
+        _ => match name.strip_prefix("STARTOF") {
+            Some(unit) => (edge("min")?, unit),
+            None => (
+                edge("max")?,
+                name.strip_prefix("ENDOF").ok_or(Fail::Unsupported)?,
+            ),
+        },
+    };
+    let (span, size) = unit_size(unit)?;
+    let start = start_of(found.clone(), &unit.to_ascii_lowercase())?;
+    let range = binary(
+        "and",
+        binary("ge", field.clone(), start.clone())?,
+        binary("lt", field.clone(), moved(start, span, size)?)?,
+    )?;
+    shaped("reset_filter", entity, "calendar", vec![found, range])
+}
+
+fn dates(field: &Node, test: Node) -> Lowered<Node> {
+    let entity = field.value["entity"].as_str().ok_or(Fail::Unsupported)?;
+    node(
+        "reset_rows",
+        Value::Null,
+        "unknown",
+        entity,
+        "",
+        "calendar",
+        vec![test],
+    )
+}
+
+fn fixed_date(value: &Node) -> bool {
+    let shown = unwrap_outer(&value.value);
+    scalar_type(&shown) == Some(ScalarType::Date) && supported_scope(&shown, None)
+}
+
+fn between(field: &Node, start: &Node, end: &Node) -> Lowered<Node> {
+    let mut tests = Vec::new();
+    for (op, limit) in [("ge", start), ("le", end)] {
+        if is_blank(&limit.value) {
+            continue;
+        }
+        if !fixed_date(limit) {
+            return Err(Fail::Unsupported);
+        }
+        let test = binary(op, field.clone(), limit.clone())?;
+        tests.push(if solid(&limit.value) {
+            test
+        } else {
+            binary("or", binary("eq", limit.clone(), blank()?)?, test)?
+        });
+    }
+    if tests.is_empty() {
+        return Err(Fail::Unsupported);
+    }
+    dates(field, balanced("and", tests)?)
+}
+
+fn ending_at(field: &Node, start: &Node, count: &Node, unit: &Node) -> Lowered<Node> {
+    let count = whole_literal(count)
+        .filter(|count| *count != 0 && (-1000..=1000).contains(count))
         .ok_or(Fail::Unsupported)?;
+    let (span, size) = unit_size(unit.value["name"].as_str().unwrap_or_default())?;
+    if !fixed_date(start) {
+        return Err(Fail::Unsupported);
+    }
+    let day = start_of(start.clone(), "day")?;
+    let far = moved(day.clone(), span, count * size)?;
+    let far = if span == "months" {
+        let closing = binary("eq", day.clone(), month_end(day.clone(), 0)?)?;
+        when(closing, month_end(far.clone(), 0)?, far)?
+    } else {
+        far
+    };
+    let next = |day: Node| moved(day, "days", 1);
+    let (low, high) = if count < 0 {
+        (next(far)?, next(day)?)
+    } else {
+        (day, far)
+    };
+    let range = binary(
+        "and",
+        binary("ge", field.clone(), low)?,
+        binary("lt", field.clone(), high)?,
+    )?;
+    dates(field, range)
+}
+
+pub(super) fn period(name: &str, args: &[Node]) -> Lowered<Node> {
+    let field = args.first().ok_or(Fail::Unsupported)?;
+    if !is_field(field) || !is_date(field) {
+        return Err(Fail::Unsupported);
+    }
     let entity = field.value["entity"].as_str().ok_or(Fail::Unsupported)?;
     let named_unit = |text: &str| match text {
         "DAY" => Ok("day"),
@@ -733,6 +1256,11 @@ pub(super) fn period(name: &str, args: &[Node]) -> Lowered<Node> {
                 .find_map(|family| Some((family, name.strip_prefix(family)?)))
                 .ok_or(Fail::Unsupported)?;
             (family, 0, named_unit(unit)?)
+        }
+        [_, end] if name == "DATESYTD" => return fiscal_year(field, end),
+        [_, start, end] if name == "DATESBETWEEN" => return between(field, start, end),
+        [_, start, count, unit] if name == "DATESINPERIOD" => {
+            return ending_at(field, start, count, unit);
         }
         [_, count, unit] if kind(&unit.value) == "unit" => (
             name,
@@ -819,6 +1347,39 @@ pub(super) fn scalar(name: &str, args: Vec<Node>, context: &Context) -> Lowered<
     match (name, args) {
         ("TODAY", [None, ..]) => func("today", Vec::new()),
         ("NOW", [None, ..]) => func("now", Vec::new()),
+        ("POWER", [Some(x), Some(y), None, _]) => power(x, y),
+        ("SQRT", [Some(x), None, ..]) if numeric(&x) => func("sqrt", vec![x]),
+        ("EXP", [Some(x), None, ..]) if numeric(&x) => func("exp", vec![coalesced(x, number(0)?)?]),
+        ("LN", [Some(x), None, ..]) if numeric(&x) => func("ln", vec![coalesced(x, number(0)?)?]),
+        ("LOG10", [Some(x), None, ..]) if numeric(&x) => {
+            func("log10", vec![coalesced(x, number(0)?)?])
+        }
+        ("LOG", [Some(x), base, None, _])
+            if numeric(&x)
+                && base
+                    .as_ref()
+                    .is_none_or(|base| whole_literal(base) == Some(10)) =>
+        {
+            func("log10", vec![coalesced(x, number(0)?)?])
+        }
+        ("MOD", [Some(x), Some(y), None, _]) if numeric(&x) && numeric(&y) => remainder(x, y),
+        ("WEEKDAY", [Some(x), kind, None, _]) => {
+            let kind = kind.as_ref().map_or(Some(1), whole_literal);
+            let (week, first) = match kind {
+                Some(1) => ("week_sunday", 1),
+                Some(2) => ("week_monday", 1),
+                Some(3) => ("week_monday", 0),
+                _ => return Err(Fail::Unsupported),
+            };
+            if !is_date(&x) {
+                return Err(Fail::Unsupported);
+            }
+            let place = weekday(x, week)?;
+            if first == 0 {
+                return Ok(place);
+            }
+            binary("add", place, one()?)
+        }
         ("ABS", [Some(x), None, ..]) if numeric(&x) => when(below(&x, 0)?, negative(x.clone())?, x),
         ("INT", [Some(x), None, ..]) if numeric(&x) => floor(x),
         ("INT", [Some(x), None, ..]) if is_predicate(&x) => when(x, one()?, number(0)?),
@@ -832,7 +1393,83 @@ pub(super) fn scalar(name: &str, args: Vec<Node>, context: &Context) -> Lowered<
         ("TRUNC", [Some(x), digits, None, _])
             if numeric(&x) && digits.as_ref().is_none_or(|digits| is_zero(&digits.value)) =>
         {
-            func("to_integer", vec![x])
+            func("to_integer", vec![steady(x)?])
+        }
+        ("PI", [None, ..]) => literal(json!(std::f64::consts::PI), "decimal"),
+        ("SIGN", [Some(x), None, ..]) if numeric(&x) => {
+            let above = binary("gt", x.clone(), number(0)?)?;
+            when(below(&x, 0)?, number(-1)?, when(above, one()?, x)?)
+        }
+        ("QUOTIENT", [Some(x), Some(y), None, _])
+            if numeric(&x) && whole_literal(&y).is_some_and(|y| y != 0) =>
+        {
+            func("to_integer", vec![steady(binary("div", x, y)?)?])
+        }
+        ("CEILING" | "FLOOR", [Some(x), Some(step), None, _])
+            if numeric(&x)
+                && is_literal(&step)
+                && step.value["value"].as_f64().is_some_and(|step| step > 0.0) =>
+        {
+            let ratio = binary("div", x, step.clone())?;
+            let whole = if name == "FLOOR" {
+                floor(ratio)?
+            } else {
+                negative(floor(negative(ratio)?)?)?
+            };
+            binary("mul", whole, step)
+        }
+        ("CURRENCY", [Some(x), None, ..]) => scalar("ROUND", vec![x, number(4)?], context),
+        ("CONVERT", [Some(x), Some(unit), None, _]) if numeric(&x) => {
+            match unit.value["name"].as_str() {
+                Some("INTEGER") => func("to_integer", vec![nearest(x)?]),
+                Some("DOUBLE") => Ok(x),
+                _ => Err(Fail::Unsupported),
+            }
+        }
+        ("UPPER" | "LOWER", [Some(x), None, ..]) => {
+            func(&name.to_ascii_lowercase(), vec![text(x)?])
+        }
+        ("REPT", [Some(x), Some(count), None, _]) => {
+            let count = coalesced(count, number(0)?)?;
+            let shown = func("repeat", vec![text(x)?, count.clone()])?;
+            at_least(&[(&count, 0)], shown)
+        }
+        ("SEARCH" | "FIND", [Some(sought), Some(x), start, other])
+            if start
+                .as_ref()
+                .is_none_or(|start| whole_literal(start) == Some(1)) =>
+        {
+            let found = place_of(&x, &sought, name == "SEARCH")?;
+            let missing = binary("eq", found.clone(), number(0)?)?;
+            let other = match other {
+                Some(other) if numeric(&other) => other,
+                Some(_) => return Err(Fail::Unsupported),
+                None => unavailable()?,
+            };
+            when(missing, other, found)
+        }
+        ("CONTAINSSTRING" | "CONTAINSSTRINGEXACT", [Some(x), Some(sought), None, _]) => {
+            let found = place_of(&x, &sought, name == "CONTAINSSTRING")?;
+            binary("gt", found, number(0)?)
+        }
+        ("WEEKNUM", [Some(x), kind, None, _]) if is_date(&x) => {
+            let week = match kind.as_ref().map_or(Some(1), whole_literal) {
+                Some(1) => "week_sunday",
+                Some(2) => "week_monday",
+                _ => return Err(Fail::Unsupported),
+            };
+            let first = start_of(start_of(x.clone(), "year")?, week)?;
+            let days = func("date_diff", vec![first, start_of(x, week)?])?;
+            let weeks = func("to_integer", vec![binary("div", days, number(7)?)?])?;
+            binary("add", weeks, one()?)
+        }
+        ("IFERROR", [Some(x), Some(other), None, _])
+            if x.value["op"] == "div" && numeric(&other) && !fallible(&x.value) =>
+        {
+            let [above, under] = [child(&x.value, 0)?, child(&x.value, 1)?];
+            let present = binary("ne", above, blank()?)?;
+            let nothing = binary("eq", coalesced(under, number(0)?)?, number(0)?)?;
+            when(binary("and", present, nothing)?, other, x)
         }
         ("ROUND", [Some(x), Some(digits), None, _]) if numeric(&x) => {
             match whole_literal(&digits).ok_or(Fail::Unsupported)? {
@@ -860,10 +1497,13 @@ pub(super) fn scalar(name: &str, args: Vec<Node>, context: &Context) -> Lowered<
             formatted(x, pattern, context)
         }
         ("LEFT", [Some(x), count, None, _]) => {
-            let count = count.map_or_else(|| number(1), Ok)?;
+            let count = coalesced(count.map_or_else(|| number(1), Ok)?, number(0)?)?;
             at_least(&[(&count, 0)], cut(x, number(0)?, count.clone())?)
         }
-        ("RIGHT", [Some(x), count, None, _]) => ending(x, &count.map_or_else(|| number(1), Ok)?),
+        ("RIGHT", [Some(x), count, None, _]) => {
+            let count = coalesced(count.map_or_else(|| number(1), Ok)?, number(0)?)?;
+            ending(x, &count)
+        }
         ("MID", [Some(x), Some(start), Some(count), None]) => {
             let skipped = match whole_literal(&start) {
                 Some(start) => number(start.checked_sub(1).ok_or(Fail::Unsupported)?)?,

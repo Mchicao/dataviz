@@ -92,6 +92,17 @@ async fn answered(
     list: &[(&str, &str)],
     correlated: bool,
 ) -> Vec<Value> {
+    answered_with("date", groups, filters, policies, list, correlated).await
+}
+
+async fn answered_with(
+    stored: &str,
+    groups: Value,
+    filters: Value,
+    policies: Value,
+    list: &[(&str, &str)],
+    correlated: bool,
+) -> Vec<Value> {
     let total = json!({"kind":"agg","name":"sum","children":[{"kind":"field_ref","entity":"Sales","name":"Amount"}]});
     let model = json!({
         "entities":[
@@ -103,6 +114,7 @@ async fn answered(
         "rls_intents":policies});
     let typed = |rows: Vec<Value>, columns: Value| {
         let types: serde_json::Map<String, Value> = (0..rows.len())
+            .filter(|_| stored == "date")
             .map(|row| (row.to_string(), json!({"Day":"date"})))
             .collect();
         json!({"columns":columns,"rows":rows,"scalar_encoding_version":1,"scalar_types":types})
@@ -461,4 +473,149 @@ async fn period_measures_report_the_memory_they_need() {
             assert!(fresh.0 <= within, "{shape} needed {} MiB", fresh.0);
         }
     }
+}
+
+const POPULAR: [(&str, &str); 9] = [
+    (
+        "Running",
+        "CALCULATE([Total], 'Date'[Day] <= MAX('Date'[Day]))",
+    ),
+    (
+        "Best",
+        "CALCULATE([Total], TOPN(1, ALL('Date'[Year]), [Total]))",
+    ),
+    ("Good", "COUNTROWS(FILTER('Date', [Total] > 10))"),
+    ("Span", "MAX('Date'[Day]) - MIN('Date'[Day])"),
+    ("Fiscal", "TOTALYTD([Total], 'Date'[Day], \"6/30\")"),
+    ("Middle", "PERCENTILE.INC(Sales[Amount], 0.5)"),
+    ("Spread", "VAR.P(Sales[Amount])"),
+    ("Square", "POWER([Total], 2)"),
+    ("Next", "YEAR(EDATE(MAX('Date'[Day]), 1))"),
+];
+
+#[tokio::test]
+async fn popular_formulas_answer_the_same_for_dates_kept_as_text() {
+    for stored in ["date", "text"] {
+        let years = json!([date("Year")]);
+        assert_eq!(
+            answered_with(stored, years.clone(), json!([]), json!([]), &POPULAR, false).await,
+            [
+                json!([
+                    2022.0, 35.0, 61.0, 2.0, 334.0, 35.0, 10.0, 38.888889, 1225.0, 2023.0
+                ]),
+                json!([
+                    2023.0, 96.0, 61.0, 2.0, 334.0, 16.0, 12.0, 84.6875, 3721.0, 2024.0
+                ]),
+            ],
+            "{stored}"
+        );
+        assert_eq!(
+            answered_with(stored, years, json!([]), only(1), &POPULAR, false).await,
+            [
+                json!([
+                    2022.0, 30.0, 54.0, 1.0, 334.0, 30.0, 15.0, 25.0, 900.0, 2023.0
+                ]),
+                json!([
+                    2023.0, 84.0, 54.0, 2.0, 334.0, 16.0, 16.0, 82.666667, 2916.0, 2024.0
+                ]),
+            ],
+            "{stored}"
+        );
+    }
+}
+
+async fn shipped(policies: Value, list: &[(&str, &str)]) -> Result<Vec<Value>, String> {
+    let fields = json!([
+        ["Sales", "Ordered", "integer"],
+        ["Sales", "Shipped", "integer"],
+        ["Sales", "Amount", "integer"],
+        ["Date", "Key", "integer"],
+        ["Date", "Year", "integer"],
+        ["Date", "Name", "string"]
+    ]);
+    let texts: Vec<_> = list
+        .iter()
+        .map(|(name, text)| json!({"entity":"Sales","name":name,"text":text}))
+        .collect();
+    let asked = json!({"protocol":"dataviz.dax_context.v1","expressions":texts,"measures":["Total"],"fields":fields});
+    let answer: Value =
+        serde_json::from_slice(&respond(&serde_json::to_vec(&asked).unwrap())).unwrap();
+    let link = |field: &str, active: bool| json!({"from_entity":"Sales","to_entity":"Date","from_fields":[field],"to_fields":["Key"],"active":active});
+    let total = json!({"kind":"agg","name":"sum","children":[{"kind":"field_ref","entity":"Sales","name":"Amount"}]});
+    let model = json!({
+        "entities":[
+            {"name":"Sales","fields":[{"name":"Ordered"},{"name":"Shipped"},{"name":"Amount"}]},
+            {"name":"Date","fields":[{"name":"Key"},{"name":"Year"},{"name":"Name"}]}],
+        "metrics":[{"name":"Total","entity":"Sales","expression":total}],
+        "relationships":[link("Ordered", true), link("Shipped", false)],
+        "rls_intents":policies});
+    let root = tempfile::tempdir().unwrap();
+    let store = storage(&root);
+    let mut snapshots = Vec::new();
+    for (name, data) in [
+        (
+            "Sales",
+            json!({"columns":["Ordered","Shipped","Amount"],"rows":[
+                {"Ordered":1,"Shipped":2,"Amount":10},{"Ordered":1,"Shipped":3,"Amount":5},
+                {"Ordered":2,"Shipped":3,"Amount":20}]}),
+        ),
+        (
+            "Date",
+            json!({"columns":["Key","Year","Name"],"rows":[
+                {"Key":1,"Year":2022,"Name":"a"},{"Key":2,"Year":2022,"Name":"b"},
+                {"Key":3,"Year":2023,"Name":"a"}]}),
+        ),
+    ] {
+        let data = decode_dataset(&data, name).unwrap();
+        snapshots.push(store.prepare("tenant", name, data, None).await.unwrap());
+    }
+    let reads = Arc::new(Reads::new(snapshots, model, false));
+    let service = QueryService::new(reads, Some(store), engine(&root, 200), 200).unwrap();
+    let mut select = vec![json!({"alias":"Year","expression":date("Year")})];
+    for ((name, _), found) in list.iter().zip(answer["results"].as_array().unwrap()) {
+        assert!(found.is_object(), "{name}");
+        select.push(json!({"alias":name,"expression":found}));
+    }
+    let spec = query(
+        json!({"from_datasource":"Sales","group_by":[date("Year")],"filters":[],"select":select,
+        "omit_blank_rows":true}),
+    );
+    let found = service
+        .execute_query("tenant", "v1", spec, Some(&principal("u")), None)
+        .await;
+    found
+        .map(|found| rounded_rows(&found))
+        .map_err(|error| error.message)
+}
+
+#[tokio::test]
+async fn formulas_follow_the_relationship_they_name() {
+    let list = [
+        ("Ordered", "[Total]"),
+        (
+            "Shipped",
+            "CALCULATE([Total], USERELATIONSHIP(Sales[Shipped], 'Date'[Key]))",
+        ),
+        (
+            "Kept",
+            "CALCULATE([Total], ALLEXCEPT('Date', 'Date'[Year]))",
+        ),
+        ("Mean", "AVERAGEX(Sales, RELATED('Date'[Key]))"),
+        (
+            "Named",
+            "COUNTROWS(FILTER(Sales, RELATED('Date'[Name]) = \"a\"))",
+        ),
+    ];
+    let found = shipped(json!([]), &list).await;
+    assert_eq!(
+        found.unwrap(),
+        [
+            json!([2022.0, 35.0, 10.0, 35.0, 1.333333, 2.0]),
+            json!([2023.0, null, 25.0, null, null, null]),
+        ]
+    );
+    let hidden = json!([{"entity":"Sales","roles":["owners"],"expression":{"kind":"binary","op":"eq","children":[
+        {"kind":"field_ref","entity":"Sales","name":"Ordered"},{"kind":"literal","value":1,"data_type":"integer"}]}}]);
+    let refused = shipped(hidden, &list).await.unwrap_err();
+    assert!(refused.contains("row-level security"), "{refused}");
 }

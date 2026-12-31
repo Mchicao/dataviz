@@ -146,16 +146,22 @@ impl Plan {
     }
     pub fn calendar(&self, m: &SemanticModel, a: &str) -> bool {
         self.steps.iter().any(|s| {
+            let table = &self.owners[s.child];
+            let is_read = |f: &Field| {
+                self.aliases
+                    .get(&(table.clone(), f.physical().into()))
+                    .is_some_and(|v| v == a)
+            };
+            let is_marked = |f: &Field| {
+                f.is_key && matches!(f.data_type.as_str(), "date" | "datetime") && is_read(f)
+            };
             self.looked_up(s.parent)
                 && s.single
                 && s.child_unique
-                && s.child_keys.len() == 1
-                && m.field(&self.owners[s.child], &s.child_keys[0])
-                    .is_some_and(|f| {
-                        self.aliases
-                            .get(&(self.owners[s.child].clone(), f.physical().into()))
-                            .is_some_and(|v| v == a)
-                    })
+                && (s.child_keys.len() == 1
+                    && m.field(table, &s.child_keys[0]).is_some_and(is_read)
+                    || m.entity(table)
+                        .is_some_and(|table| table.fields.iter().any(is_marked)))
         })
     }
 }
@@ -374,6 +380,12 @@ fn resolve(
             .ok_or_else(|| input("Expression AST exceeds query budget."))?;
         return Ok(expression);
     }
+    if e.kind == "modify"
+        && matches!(e.name.as_str(), "table_rows" | "average_rows")
+        && let Some(key) = row_key(model, &e.entity)
+    {
+        return keyed_rows(e, key, owner, model, parameters, budget, (depth, in_row));
+    }
     let in_row = in_row || e.kind == "agg";
     let mut out = e.clone();
     out.children = e
@@ -389,7 +401,78 @@ fn resolve(
             resolve(c, owner, model, parameters, budget, (depth + 1, in_row))
         })
         .collect::<ServiceResult<_>>()?;
+    if out.kind == "modify" && out.name == "among_values" && out.children.len() == 1 {
+        insert_key(&mut out)?;
+    }
     Ok(out)
+}
+#[inline(never)]
+fn insert_key(among: &mut Expression) -> ServiceResult<()> {
+    let mut rows = among.children.first().ok_or_else(unsupported)?;
+    while rows.name != "table_rows" {
+        rows = rows.children.first().ok_or_else(unsupported)?;
+    }
+    let key = rows.children.first().ok_or_else(unsupported)?.clone();
+    among.children.insert(0, key);
+    Ok(())
+}
+#[inline(never)]
+fn keyed_rows(
+    e: &Expression,
+    key: &str,
+    owner: &str,
+    model: &SemanticModel,
+    parameters: &BTreeMap<String, Value>,
+    budget: &mut usize,
+    (depth, in_row): (usize, bool),
+) -> ServiceResult<Expression> {
+    let mut key = Expression::field(key);
+    key.entity = e.entity.clone();
+    let place = (depth + 1, true);
+    let rows = Expression {
+        kind: "modify".into(),
+        name: "table_rows".into(),
+        entity: e.entity.clone(),
+        op: e.op.clone(),
+        children: vec![resolve(&key, owner, model, parameters, budget, place)?],
+        ..Default::default()
+    };
+    if e.name == "table_rows" {
+        return Ok(rows);
+    }
+    let body = e.children.first().ok_or_else(unsupported)?;
+    let place = (depth + 1, in_row);
+    let body = resolve(body, owner, model, parameters, budget, place)?;
+    let mut out = e.clone();
+    out.name = "avg_values".into();
+    out.entity.clear();
+    out.children = vec![body, rows];
+    Ok(out)
+}
+pub fn row_key<'a>(model: &'a SemanticModel, entity: &str) -> Option<&'a str> {
+    let active = model.relationships.iter().filter(|link| link.active);
+    let mut keys = active.filter_map(|link| {
+        let one = link.cardinality == "one_to_one";
+        match (link.from_fields.as_slice(), link.to_fields.as_slice()) {
+            (_, [key])
+                if link.to_entity == entity && (one || link.cardinality == "many_to_one") =>
+            {
+                Some(key)
+            }
+            ([key], _)
+                if link.from_entity == entity && (one || link.cardinality == "one_to_many") =>
+            {
+                Some(key)
+            }
+            _ => None,
+        }
+    });
+    let key = keys.next()?;
+    model
+        .field(entity, key)?
+        .expression
+        .is_none()
+        .then_some(key)
 }
 fn lower(e: &mut Expression, aliases: &mut BTreeMap<(String, String), String>) {
     if e.kind == "field_ref" && !blend::is_column(e) {
@@ -502,7 +585,7 @@ fn plan_across(
     separable: bool,
 ) -> ServiceResult<Plan> {
     q.validate()?;
-    if !q.facts.is_empty() {
+    if !q.facts.is_empty() || merge::switches_links(model, &q) {
         return merge::plan(model, q);
     }
     let given = q.clone();
@@ -792,6 +875,7 @@ fn plan_across(
             .position(|name| name == owner)
             .is_some_and(|owner| standalone(&steps, owner))
     };
+    let looked_up = merge::reached(model, &base, true, false);
     let mut bad = false;
     let mut apart = BTreeSet::new();
     let measured = q.select.iter().map(|item| &item.expression);
@@ -822,6 +906,11 @@ fn plan_across(
                     Some(owner) if sources.len() == 1 && standalone(owner) => context = true,
                     Some(owner) if sources.len() == 1 => {
                         apart.insert((*owner).clone());
+                    }
+                    _ if sources.contains(&base)
+                        && sources.iter().all(|owner| looked_up.contains(*owner)) =>
+                    {
+                        context = true;
                     }
                     _ => bad = true,
                 }

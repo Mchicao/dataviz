@@ -257,6 +257,7 @@ struct Context {
     digits: HashMap<char, char>,
     types: RefCell<HashMap<String, &'static str>>,
     english: bool,
+    american: bool,
     separators: (char, char),
     calendars: HashMap<(String, String), String>,
     started: Instant,
@@ -369,7 +370,7 @@ impl Parser<'_> {
             return Ok(left);
         }
         parts.insert(0, left);
-        functions::joined(parts)
+        functions::joined(parts, self.context)
     }
 
     fn additive(&mut self) -> Lowered<Node> {
@@ -448,12 +449,31 @@ impl Parser<'_> {
         Ok(built)
     }
 
+    fn power(&mut self) -> Lowered<Node> {
+        let start = self.pos;
+        let mut base = self.primary()?;
+        if self.contextual.is_some() && self.scalar_place(start) {
+            base = context::scalared(base)?;
+        }
+        if self.contextual.is_none() || !self.peek("^") {
+            return Ok(base);
+        }
+        self.pos += 1;
+        self.depth += 1;
+        if self.depth > PARSE_DEPTH {
+            return Err(Fail::Unsupported);
+        }
+        let exponent = self.power();
+        self.depth -= 1;
+        functions::power(base, exponent?)
+    }
+
     fn multiplicative(&mut self) -> Lowered<Node> {
-        let mut left = self.primary()?;
+        let mut left = self.power()?;
         while self.peek("*") || self.peek("/") {
             let op = if self.peek("*") { "mul" } else { "div" };
             self.pos += 1;
-            let right = self.primary()?;
+            let right = self.power()?;
             left = self.binary(op, left, right)?;
         }
         Ok(left)
@@ -480,7 +500,7 @@ impl Parser<'_> {
         }
         if self.peek("-") {
             self.pos += 1;
-            let inner = self.primary()?;
+            let inner = self.power()?;
             if self.contextual.is_some() {
                 return context::negative(inner);
             }
@@ -535,9 +555,19 @@ impl Parser<'_> {
                     .as_ref()
                     .and_then(|scope| scope.row.as_deref())
                 {
-                    return self
+                    let found = self
                         .resolved_reference(owner, name)
                         .or_else(|_| self.contextual_identifier(&text));
+                    let key = self.context.fold(name);
+                    return match self.context.measures.get(&key) {
+                        Some(measure) if found.is_err() => {
+                            let types = self.context.types.borrow();
+                            let shape = types.get(&key).copied().unwrap_or("unknown");
+                            let none = Vec::new();
+                            node("measure_ref", Value::Null, shape, measure, "", "", none)
+                        }
+                        _ => found,
+                    };
                 }
                 if self
                     .contextual
@@ -723,6 +753,12 @@ impl Parser<'_> {
                         | "DISTINCT"
                         | "HASONEVALUE"
                         | "SELECTEDVALUE"
+                        | "MEDIAN"
+                        | "STDEV.S"
+                        | "STDEV.P"
+                        | "VAR.S"
+                        | "VAR.P"
+                        | "PERCENTILE.INC"
                 )
                 && let Some(token) = self.tokens.get(self.pos).filter(|t| t.kind == "col")
             {
@@ -735,7 +771,7 @@ impl Parser<'_> {
             }
             while self.peek(",") {
                 self.pos += 1;
-                if args.len() == 1 && kind(&args[0].value) == "constructed" {
+                if args.len() == 1 && upper != "TREATAS" && kind(&args[0].value) == "constructed" {
                     let result = self.over_rows(upper, &args[0].value)?;
                     self.close()?;
                     return Ok(result);
@@ -1239,6 +1275,7 @@ fn compile(request: Value) -> Result<Value, ()> {
         digits: HashMap::new(),
         types: RefCell::new(HashMap::new()),
         english: false,
+        american: false,
         separators: ('.', ','),
         calendars: HashMap::new(),
         started: Instant::now(),

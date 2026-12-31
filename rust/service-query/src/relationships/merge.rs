@@ -13,7 +13,10 @@ use crate::{
 use dataviz_dataset_snapshot::{PhysicalField, PhysicalType};
 use dataviz_service_core::ServiceResult;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 const COMBINATIONS: [&str; 8] = [
     "total",
@@ -39,6 +42,7 @@ const FILTERS: [&str; 8] = [
 #[derive(Clone)]
 pub(crate) struct Part {
     plan: Plan,
+    model: Option<Arc<SemanticModel>>,
     foreign: bool,
     columns: Vec<usize>,
 }
@@ -53,6 +57,85 @@ struct Column {
 struct Reach {
     lookups: BTreeSet<String>,
     filters: BTreeSet<String>,
+}
+
+type Link = [(String, String); 2];
+
+struct Fact {
+    name: String,
+    links: Vec<Link>,
+    model: Option<Arc<SemanticModel>>,
+}
+
+fn link(e: &Expression) -> ServiceResult<Option<Link>> {
+    if e.kind != "modify" || e.name != "use_relationship" {
+        return Ok(None);
+    }
+    match e.children.as_slice() {
+        [_, from, to]
+            if [from, to]
+                .iter()
+                .all(|end| end.kind == "field_ref" && !end.entity.is_empty()) =>
+        {
+            Ok(Some(
+                [from, to].map(|end| (end.entity.clone(), end.name.clone())),
+            ))
+        }
+        _ => Err(unsupported()),
+    }
+}
+
+fn has_links(e: &Expression, model: &SemanticModel, seen: &mut BTreeSet<String>) -> bool {
+    if e.kind == "modify" && e.name == "use_relationship" {
+        return true;
+    }
+    if e.kind == "measure_ref" && seen.insert(e.name.clone()) {
+        let metric = model.metrics.iter().find(|metric| metric.name == e.name);
+        return metric.is_some_and(|metric| has_links(&metric.expression, model, seen));
+    }
+    e.children.iter().any(|child| has_links(child, model, seen))
+}
+
+pub(super) fn switches_links(model: &SemanticModel, q: &QuerySpec) -> bool {
+    q.select
+        .iter()
+        .map(|item| &item.expression)
+        .chain(q.filters.iter().chain(&q.selections).map(|p| &p.expression))
+        .any(|e| has_links(e, model, &mut BTreeSet::new()))
+}
+
+fn relinked(model: &SemanticModel, links: &[Link]) -> ServiceResult<SemanticModel> {
+    if !model.rls_intents.is_empty() {
+        return Err(refused(
+            "A measure that switches relationships cannot be combined with row-level security.",
+        ));
+    }
+    let mut model = model.clone();
+    for link in links {
+        let joins = |edge: &Relationship| {
+            let [Some(from), Some(to)] = [&edge.from_fields, &edge.to_fields]
+                .map(|fields| fields.first().filter(|_| fields.len() == 1))
+            else {
+                return false;
+            };
+            let ends = [(&edge.from_entity, from), (&edge.to_entity, to)];
+            let given = link.each_ref().map(|(entity, field)| (entity, field));
+            ends == given || ends == [given[1], given[0]]
+        };
+        let chosen =
+            model.relationships.iter().position(joins).ok_or_else(|| {
+                refused("The relationship that a measure uses is not in the model.")
+            })?;
+        for (index, edge) in model.relationships.iter_mut().enumerate() {
+            let ends = [&edge.from_entity, &edge.to_entity];
+            if index == chosen {
+                edge.active = true;
+            } else if link.iter().all(|(entity, _)| ends.contains(&entity)) {
+                edge.active = false;
+            }
+        }
+    }
+    Ok(model)
 }
 
 pub(super) fn reached(
@@ -92,11 +175,17 @@ pub(super) fn reached(
     found
 }
 
-type Wrap = (Expression, String);
+struct Wrap {
+    expression: Expression,
+    owner: String,
+    links: usize,
+}
 
 struct Splitter<'a> {
     model: &'a SemanticModel,
     query: &'a QuerySpec,
+    facts: Vec<Fact>,
+    links: Vec<Link>,
     reach: Vec<Reach>,
     alone: BTreeSet<String>,
     columns: Vec<Column>,
@@ -156,7 +245,8 @@ impl Splitter<'_> {
             _ => {}
         }
         let mut read = BTreeSet::new();
-        for child in &e.children {
+        let own = link(e)?.map_or(e.children.len(), |_| 1);
+        for child in &e.children[..own] {
             self.collect(child, owner, &mut read, depth + 1)?;
         }
         let named = match e.kind.as_str() {
@@ -186,11 +276,15 @@ impl Splitter<'_> {
             read.difference(&self.alone)
                 .all(|entity| reach.lookups.contains(entity))
         };
-        let facts = self.query.facts.iter().zip(&self.reach);
-        facts
-            .clone()
-            .position(|(fact, reach)| read.contains(fact) && covers(reach))
-            .or_else(|| facts.clone().position(|(_, reach)| covers(reach)))
+        let covered = |own: bool| {
+            self.facts
+                .iter()
+                .zip(&self.reach)
+                .position(|(fact, reach)| {
+                    fact.links == self.links && (!own || read.contains(&fact.name)) && covers(reach)
+                })
+        };
+        covered(true).or_else(|| covered(false))
     }
     fn sums_another_fact(
         &mut self,
@@ -209,7 +303,7 @@ impl Splitter<'_> {
             let read = self.reads(e, owner)?;
             return Ok(self
                 .home(&read)
-                .is_some_and(|home| home != fact && read.contains(&self.query.facts[home])));
+                .is_some_and(|home| home != fact && read.contains(&self.facts[home].name)));
         }
         for child in &e.children {
             if self.sums_another_fact(child, owner, fact, depth + 1)? {
@@ -219,7 +313,7 @@ impl Splitter<'_> {
         Ok(false)
     }
     fn qualified(&mut self, e: &Expression, owner: &str, fact: usize) -> ServiceResult<Expression> {
-        if owner == self.query.facts[fact] {
+        if owner == self.facts[fact].name {
             return Ok(e.clone());
         }
         let mut out = e.clone();
@@ -268,10 +362,20 @@ impl Splitter<'_> {
         wraps: &[Wrap],
     ) -> ServiceResult<Expression> {
         let mut expression = self.qualified(e, owner, fact)?;
-        for (wrap, owner) in wraps.iter().rev() {
+        for Wrap {
+            expression: wrap,
+            owner,
+            links,
+        } in wraps.iter().rev()
+        {
             let mut read = BTreeSet::new();
             for child in wrap.children.iter().skip(1) {
                 self.collect(child, owner, &mut read, 1)?;
+                if *links < self.links.len() && self.totals(child, owner, fact)? {
+                    return Err(refused(
+                        "A filter that totals the rows of a table cannot be combined with another relationship of that table.",
+                    ));
+                }
             }
             let read: BTreeSet<_> = read.difference(&self.alone).cloned().collect();
             let reach = &self.reach[fact];
@@ -303,12 +407,24 @@ impl Splitter<'_> {
         };
         Ok(Expression::field(&format!("__part_{index}")))
     }
+    fn totals(&mut self, e: &Expression, owner: &str, fact: usize) -> ServiceResult<bool> {
+        if matches!(e.kind.as_str(), "agg" | "modify" | "measure_ref") {
+            let read = self.reads(e, owner)?;
+            return Ok(read.contains(&self.facts[fact].name));
+        }
+        for child in &e.children {
+            if self.totals(child, owner, fact)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn partly(&self, read: &BTreeSet<String>, fact: usize) -> dataviz_service_core::ServiceError {
         let names: Vec<_> = read.iter().map(|name| format!("'{name}'")).collect();
         refused(&format!(
             "A filter over {} cannot be applied exactly to '{}'.",
             names.join(", "),
-            self.query.facts[fact]
+            self.facts[fact].name
         ))
     }
     fn split(
@@ -330,7 +446,14 @@ impl Splitter<'_> {
                 (depth, false),
             );
         }
-        if let Some(fact) = self.home(&read)
+        if let Some(link) = link(e)? {
+            self.links.push(link);
+            let split = self.split(&e.children[0], owner, wraps, depth + 1);
+            self.links.pop();
+            return split;
+        }
+        if !has_links(e, self.model, &mut BTreeSet::new())
+            && let Some(fact) = self.home(&read)
             && !self.sums_another_fact(e, owner, fact, depth)?
         {
             return self.part(e, owner, fact, wraps);
@@ -343,7 +466,11 @@ impl Splitter<'_> {
                 self.split(&metric.expression, owner, wraps, depth + 1)
             }
             "modify" if FILTERS.contains(&name) && !e.children.is_empty() => {
-                wraps.push((e.clone(), owner.to_owned()));
+                wraps.push(Wrap {
+                    expression: e.clone(),
+                    owner: owner.to_owned(),
+                    links: self.links.len(),
+                });
                 let split = self.split(&e.children[0], owner, wraps, depth + 1);
                 wraps.pop();
                 split
@@ -417,6 +544,105 @@ fn present(measures: &[Expression]) -> Option<Predicate> {
     })
 }
 
+type Chains = Vec<(Vec<Link>, BTreeSet<String>)>;
+
+fn chains(
+    splitter: &mut Splitter<'_>,
+    e: &Expression,
+    owner: &str,
+    depth: usize,
+    found: &mut Chains,
+) -> ServiceResult<()> {
+    splitter.spend(depth)?;
+    if !has_links(e, splitter.model, &mut BTreeSet::new()) {
+        let read = splitter.reads(e, owner)?;
+        match found.iter_mut().find(|(links, _)| *links == splitter.links) {
+            Some((_, known)) => known.extend(read),
+            None => found.push((splitter.links.clone(), read)),
+        }
+        return Ok(());
+    }
+    if e.kind == "measure_ref" {
+        let metric = splitter.metric(&e.name)?;
+        let owner = owned(&metric.entity, owner);
+        return chains(splitter, &metric.expression, owner, depth + 1, found);
+    }
+    if let Some(link) = link(e)? {
+        splitter.links.push(link);
+        let result = chains(splitter, &e.children[0], owner, depth + 1, found);
+        splitter.links.pop();
+        return result;
+    }
+    let own = if e.kind == "modify" && FILTERS.contains(&e.name.as_str()) {
+        1
+    } else {
+        e.children.len()
+    };
+    for child in e.children.iter().take(own) {
+        chains(splitter, child, owner, depth + 1, found)?;
+    }
+    Ok(())
+}
+
+fn linked_facts(splitter: &mut Splitter<'_>, base: &str) -> ServiceResult<Vec<Fact>> {
+    let (model, q) = (splitter.model, splitter.query);
+    let mut found = Chains::new();
+    for e in q
+        .select
+        .iter()
+        .map(|item| &item.expression)
+        .chain(
+            q.filters
+                .iter()
+                .chain(&q.selections)
+                .map(|p| &p.expression)
+                .filter(|e| matches!(e.kind.as_str(), "measure_ref" | "agg" | "modify")),
+        )
+        .filter(|e| !q.group_by.iter().any(|key| same(key, e, base)))
+    {
+        chains(splitter, e, base, 1, &mut found)?;
+    }
+    found.retain(|(_, read)| !read.is_empty());
+    found.sort_by_key(|(links, _)| links.len());
+    let mut names = q.facts.clone();
+    if names.is_empty() {
+        names.push(base.to_owned());
+        let near = reached(model, base, true, false);
+        let far = found.iter().flat_map(|(_, read)| read.difference(&near));
+        names.extend(
+            far.filter(|name| !splitter.alone.contains(*name))
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+        );
+    }
+    let mut facts = Vec::new();
+    for (links, read) in found {
+        let linked = if links.is_empty() {
+            None
+        } else {
+            Some(Arc::new(relinked(model, &links)?))
+        };
+        let mut own: Vec<_> = names
+            .iter()
+            .filter(|name| read.contains(*name) || (links.is_empty() && !q.facts.is_empty()))
+            .collect();
+        if own.is_empty() {
+            own.push(&names[0]);
+        }
+        facts.extend(own.into_iter().map(|name| Fact {
+            name: name.clone(),
+            links: links.clone(),
+            model: linked.clone(),
+        }));
+    }
+    if facts.len() > MAX_FACTS {
+        return Err(refused(
+            "This visual combines too many tables and relationships.",
+        ));
+    }
+    Ok(facts)
+}
+
 pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Plan> {
     q.sort_by_outputs();
     q.check_sort_names(model)?;
@@ -444,28 +670,48 @@ pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
     let mut splitter = Splitter {
         model,
         query: &q,
-        reach: q
-            .facts
-            .iter()
-            .map(|fact| Reach {
-                lookups: reached(model, fact, true, false),
-                filters: reached(model, fact, false, false),
-            })
-            .collect(),
+        facts: Vec::new(),
+        links: Vec::new(),
+        reach: Vec::new(),
         alone,
         columns: Vec::new(),
         budget: MAX_NODES,
     };
+    splitter.facts = if switches_links(model, &q) {
+        linked_facts(&mut splitter, &base)?
+    } else {
+        q.facts
+            .iter()
+            .map(|name| Fact {
+                name: name.clone(),
+                links: Vec::new(),
+                model: None,
+            })
+            .collect()
+    };
+    splitter.reach = splitter
+        .facts
+        .iter()
+        .map(|fact| {
+            let model = fact.model.as_deref().unwrap_or(model);
+            Reach {
+                lookups: reached(model, &fact.name, true, false),
+                filters: reached(model, &fact.name, false, false),
+            }
+        })
+        .collect();
     let unreached = |entity: &str, fact: &str| {
         refused(&format!(
             "grouping by a field of '{entity}' needs one active many-to-one path from '{fact}'"
         ))
     };
-    let mut bridged = vec![BTreeSet::new(); q.facts.len()];
-    let mut foreign = vec![BTreeSet::new(); q.facts.len()];
+    let mut bridged = vec![BTreeSet::new(); splitter.facts.len()];
+    let mut foreign = vec![BTreeSet::new(); splitter.facts.len()];
     for key in &q.group_by {
         let read = splitter.reads(key, &base)?;
-        for (index, (fact, reach)) in q.facts.iter().zip(&splitter.reach).enumerate() {
+        for (index, (fact, reach)) in splitter.facts.iter().zip(&splitter.reach).enumerate() {
+            let model = fact.model.as_deref().unwrap_or(model);
+            let fact = &fact.name;
             let missing = read.difference(&reach.lookups);
             for entity in missing.filter(|entity| !splitter.alone.contains(*entity)) {
                 let is_column = key.kind == "field_ref"
@@ -483,11 +729,11 @@ pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
             }
         }
     }
-    let missing = q
+    let missing = splitter
         .facts
         .iter()
         .zip(&foreign)
-        .find_map(|(fact, tables)| Some((fact, tables.first()?)));
+        .find_map(|(fact, tables)| Some((fact.name.clone(), tables.first()?)));
     if let Some((fact, entity)) = missing {
         let mut limited = false;
         for p in q.filters.iter().filter(|p| p.op == "is_not_null") {
@@ -505,11 +751,11 @@ pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
             )?;
             limited |= !changes_filters(&resolved)
                 && splitter.home(&read).is_some_and(|index| {
-                    read.contains(&q.facts[index]) && foreign[index].is_empty()
+                    read.contains(&splitter.facts[index].name) && foreign[index].is_empty()
                 });
         }
         if !limited {
-            return Err(unreached(entity, fact));
+            return Err(unreached(entity, &fact));
         }
     }
     let key_of = |e: &Expression| q.group_by.iter().position(|key| same(key, e, &base));
@@ -573,7 +819,13 @@ pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
     let columns = std::mem::take(&mut splitter.columns);
     let mut owners = vec![base.clone()];
     let mut parts = Vec::new();
-    for (fact, name) in q.facts.iter().enumerate() {
+    let facts: Vec<_> = splitter
+        .facts
+        .iter()
+        .map(|fact| (fact.name.clone(), fact.model.clone()))
+        .collect();
+    for (fact, (name, linked)) in facts.iter().enumerate() {
+        let model = linked.as_deref().unwrap_or(model);
         let own: Vec<usize> = (0..columns.len())
             .filter(|index| columns[*index].fact == fact)
             .collect();
@@ -659,6 +911,7 @@ pub(super) fn plan(model: &SemanticModel, mut q: QuerySpec) -> ServiceResult<Pla
             .collect();
         parts.push(Part {
             plan,
+            model: linked.clone(),
             foreign: !foreign[fact].is_empty(),
             columns: own,
         });
@@ -751,6 +1004,7 @@ pub(crate) fn compile(
         .collect();
     let mut joins = String::new();
     for (index, part) in plan.parts.iter_mut().enumerate() {
+        let model = part.model.as_deref().unwrap_or(model);
         let own: Vec<_> = part
             .plan
             .views

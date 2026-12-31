@@ -1,11 +1,13 @@
 use super::filters::{
-    among, calculate, captured, captures, carried, child, closed, counted, counted_through,
-    enclosed, filtered, grouped, is_rows, iterated, kept, last_with_value, looked_up, rebased,
-    row_columns, rows_of, with_row_values,
+    CHAINED, LINKED, NONBLANK, among, calculate, captured, captures, carried, child, closed,
+    columns, counted, counted_through, enclosed, entity_rows, filtered, grouped, is_rows, iterated,
+    kept, looked_up, nonblank_value, pure, reads_related, rebased, row_columns, rows_of,
+    with_row_values,
 };
 use super::functions::{
-    coalesced, extreme, func, joined, period, piece, scalar as scalar_function, separated, settle,
-    shifted, solid, unavailable, unsettled, when, whole_literal, zero_of,
+    boundary, coalesced, elapsed, extreme, func, joined, opening, period, piece,
+    scalar as scalar_function, separated, shifted, solid, statistic, unavailable, when,
+    whole_literal, zero_of,
 };
 use super::*;
 use std::collections::HashSet;
@@ -26,13 +28,43 @@ const SEPARATED: [(char, &str); 3] = [
     ('\u{202f}', "fr fr-fr"),
 ];
 pub(super) const OUTER: &str = "outer_value";
+pub(super) const RELATED: &str = "related";
 pub(super) const OVER_VALUES: &str = "FILTER VALUES";
 pub(super) const AMONG: &str = "among_values";
 const MAX_ROWS: usize = 64;
 const MAX_ADDED: usize = 8;
 const DATE_TABLES: &str = "localdatetable_";
 const FAILURE: &str = "failure";
-const TABLES: [&str; 13] = [
+const SCALARS: [&str; 25] = [
+    "IF",
+    "SWITCH",
+    "DIVIDE",
+    "COALESCE",
+    "FORMAT",
+    "ISBLANK",
+    "CONCATENATE",
+    "COMBINEVALUES",
+    "INT",
+    "ROUND",
+    "ABS",
+    "YEAR",
+    "QUARTER",
+    "MONTH",
+    "DAY",
+    "WEEKDAY",
+    "WEEKNUM",
+    "EOMONTH",
+    "EDATE",
+    "DATEDIFF",
+    "UPPER",
+    "LOWER",
+    "LEFT",
+    "RIGHT",
+    "MID",
+];
+const TABLES: [&str; 15] = [
+    CHAINED,
+    NONBLANK,
     "table",
     "filtered_table",
     "filtered_values",
@@ -82,6 +114,54 @@ impl Scope<'_> {
                 .as_str()
                 .is_some_and(|name| context.fold(name) == key)
         })
+    }
+}
+
+fn only_value(field: &Node) -> Lowered<Node> {
+    let several = binary("gt", distinct_values(field.clone())?, one()?)?;
+    let value = modified("selected_value", "", vec![field.clone(), blank()?])?;
+    when(several, unavailable()?, value)
+}
+
+fn known_single(branch: &Node, test: &Node) -> Lowered<Node> {
+    fn mapped(value: &Value, guard: &Value, shown: &Value) -> Value {
+        if value == guard {
+            return shown.clone();
+        }
+        let mut value = value.clone();
+        if let Some(inner) = value["children"].as_array_mut() {
+            for child in inner {
+                *child = mapped(child, guard, shown);
+            }
+        }
+        value
+    }
+    let [count, single] = children(&test.value) else {
+        return Ok(branch.clone());
+    };
+    let field = children(count)
+        .get(1)
+        .and_then(|count| children(count).first());
+    let Some(field) = field.filter(|field| kind(field) == "field_ref" && single["value"] == 1)
+    else {
+        return Ok(branch.clone());
+    };
+    let field = node_from_value(field.clone())?;
+    if test.value != binary("eq", distinct_values(field.clone())?, one()?)?.value {
+        return Ok(branch.clone());
+    }
+    let guard = only_value(&field)?.value;
+    let shown = child(&guard, 2)?.value;
+    let mut result = node_from_value(mapped(&branch.value, &guard, &shown))?;
+    result.class = branch.class;
+    Ok(result)
+}
+
+pub(super) fn scalared(value: Node) -> Lowered<Node> {
+    match kind(&value.value) {
+        "values" => only_value(&child(&value.value, 0)?),
+        NONBLANK => nonblank_value(&value.value),
+        _ => Ok(value),
     }
 }
 
@@ -259,16 +339,19 @@ pub(super) fn scalar_type(value: &Value) -> Option<ScalarType> {
         },
         "binary" => match value["op"].as_str()? {
             "concat" => Text,
-            "add" | "sub" | "mul" => summed_type(args),
+            "add" | "sub" | "mul" | "mod" => summed_type(args),
             "div" => Number,
             _ => Boolean,
         },
         "unary" if value["op"] == "not" => Boolean,
         "unary" => summed_type(args),
         "func" => match value["name"].as_str()? {
-            "substring" | "regexp_replace" | "to_string" => Text,
-            "round" => Number,
-            "to_integer" | "length" | "year" | "quarter" | "month" | "day" | "date_diff" => Integer,
+            "substring" | "regexp_replace" | "to_string" | "upper" | "lower" | "repeat" => Text,
+            "date_span" | "steady" => Number,
+            "position" => Integer,
+            "round" | "power" | "sqrt" | "exp" | "ln" | "log10" => Number,
+            "to_integer" | "length" | "year" | "quarter" | "month" | "day" | "hour" | "minute"
+            | "second" | "date_diff" => Integer,
             "date_trunc" | "date_add" | "today" | "now" => Date,
             "is_blank" => Boolean,
             "coalesce" => return shared_type(args),
@@ -282,12 +365,14 @@ pub(super) fn scalar_type(value: &Value) -> Option<ScalarType> {
             "rank_values" | "rank_listed" => Integer,
             "join_values" | "fixed_text" => Text,
             "unavailable" => Blank,
-            "min_values" | "max_values" if scalar_type(args.first()?)? == Date => Date,
+            "min_values" | "max_values" if matches!(scalar_type(args.first()?)?, Date | Text) => {
+                return scalar_type(args.first()?);
+            }
             "sum_values" | "min_values" | "max_values" => summed_type(args.get(..1)?),
             "selected_value" => shared_type(args).unwrap_or(Unknown),
             "replace_filter" | "add_filter" | "remove_filter" | "reset_filter"
             | "selected_filter" | "restore_filter" | "year_to_date" | "all_selected"
-            | "prior_in_partition" | "row_value" | "outer_context" | OUTER => {
+            | "prior_in_partition" | "use_relationship" | "row_value" | "outer_context" | OUTER => {
                 return scalar_type(args.first()?);
             }
             _ => return None,
@@ -330,7 +415,10 @@ pub(super) fn is_predicate(node: &Node) -> bool {
 
 pub(super) fn supported_scope(value: &Value, row_entity: Option<&str>) -> bool {
     match kind(value) {
-        "field_ref" => row_entity.is_some() && value["entity"].as_str() == row_entity,
+        "field_ref" => {
+            row_entity.is_some()
+                && (value["entity"].as_str() == row_entity || value["op"] == RELATED)
+        }
         "agg" => true,
         "modify" if value["name"] == OUTER => row_entity.is_some(),
         "modify" if value["name"] == "selected_value" => true,
@@ -372,6 +460,14 @@ pub(super) fn outer_free_fields<'a>(value: &'a Value, found: &mut Vec<&'a Value>
     }
     for child in children(value) {
         outer_free_fields(child, found);
+    }
+}
+
+fn reads_measure(value: &Value) -> bool {
+    match kind(value) {
+        "measure_ref" => true,
+        "modify" | "agg" => false,
+        _ => children(value).iter().any(reads_measure),
     }
 }
 
@@ -462,6 +558,20 @@ pub(super) fn negative(operand: Node) -> Lowered<Node> {
 }
 
 impl Parser<'_> {
+    pub(super) fn scalar_place(&self, start: usize) -> bool {
+        let operator = |index: Option<usize>, brackets: &[&str]| {
+            let token = index.and_then(|index| self.tokens.get(index));
+            token
+                .is_some_and(|token| token.kind == "op" && !brackets.contains(&token.text.as_str()))
+        };
+        let defines = start.checked_sub(3).is_some_and(|index| {
+            self.tokens[index].text.eq_ignore_ascii_case("VAR")
+                && self.tokens[start - 1].text == "="
+        });
+        (!defines && operator(start.checked_sub(1), &["(", ",", "{"]))
+            || operator(Some(self.pos), &["(", ")", ",", "}", "."])
+    }
+
     fn take(&mut self, text: &str) -> bool {
         if self.peek(text) {
             self.pos += 1;
@@ -533,7 +643,30 @@ impl Parser<'_> {
                 return Ok(field);
             }
         }
-        Err(Fail::Unsupported)
+        let given = self.context.references.iter();
+        let owned = given.filter(|(_, (value, _))| {
+            kind(value) == "field_ref" && value["entity"] == table["name"]
+        });
+        let (_, (value, _)) = owned.min_by_key(|(key, _)| *key).ok_or(Fail::Unsupported)?;
+        node_from_value(value.clone())
+    }
+
+    fn anchored(&self, body: Node, table: &Value) -> Lowered<Node> {
+        fn placed(value: &mut Value, anchor: &Value) {
+            if value["op"] == RELATED {
+                value["value"] = anchor.clone();
+            }
+            for child in value["children"].as_array_mut().into_iter().flatten() {
+                placed(child, anchor);
+            }
+        }
+        if !reads_related(&body.value) || !table["name"].is_string() {
+            return Ok(body);
+        }
+        let anchor = self.mentioned_field(table)?.value;
+        let mut value = body.value;
+        placed(&mut value, &anchor);
+        node_from_value(value)
     }
 
     fn formula(&mut self) -> Lowered<Node> {
@@ -628,7 +761,12 @@ impl Parser<'_> {
         let Some(scope) = self.contextual.as_mut() else {
             return self.expression();
         };
-        let unit = matches!(function, "DATEADD" | "PARALLELPERIOD" | "DATEDIFF") && position == 2;
+        let unit = match function {
+            "DATEADD" | "PARALLELPERIOD" | "DATEDIFF" => position == 2,
+            "DATESINPERIOD" => position == 3,
+            "CONVERT" => position == 1,
+            _ => false,
+        };
         let sorting = sorting(function, position);
         if unit || sorting {
             let token = self
@@ -641,7 +779,19 @@ impl Parser<'_> {
         }
         let body = matches!(
             (function, position),
-            ("CALCULATE" | "TOTALYTD" | "TOTALQTD" | "TOTALMTD", 0)
+            (
+                "CALCULATE"
+                    | "TOTALYTD"
+                    | "TOTALQTD"
+                    | "TOTALMTD"
+                    | "CLOSINGBALANCEMONTH"
+                    | "CLOSINGBALANCEQUARTER"
+                    | "CLOSINGBALANCEYEAR"
+                    | "OPENINGBALANCEMONTH"
+                    | "OPENINGBALANCEQUARTER"
+                    | "OPENINGBALANCEYEAR",
+                0
+            )
         );
         let framed = row.is_some();
         let moved = body
@@ -654,7 +804,7 @@ impl Parser<'_> {
         let outer = framed.then(|| scope.variables.clone());
         if let Some(Row { keys, added }) = row {
             let repeated = |key: &Value| scope.frames.iter().flatten().any(|known| known == key);
-            if keys.is_empty() || keys.iter().any(repeated) {
+            if keys.iter().any(repeated) {
                 return Err(Fail::Unsupported);
             }
             scope.frames.push(keys);
@@ -713,6 +863,12 @@ impl Parser<'_> {
         }
         self.context.work.set(work);
         let levels = scope.shifted.saturating_sub(*shifted);
+        let shown = if self.scalar_place(self.pos.saturating_sub(1)) {
+            scalared(value.clone())?
+        } else {
+            value.clone()
+        };
+        let value = &shown;
         if is_table(&value.value) {
             if levels > 0 || scope.row.is_some() {
                 return Err(Fail::Unsupported);
@@ -822,9 +978,6 @@ impl Parser<'_> {
         if matches!(name, "COUNTX" | "COUNTAX") {
             let mut rows = Vec::new();
             for (test, body) in tests.into_iter().zip(bodies) {
-                if unsettled(&body.value) {
-                    return Err(Fail::Unsupported);
-                }
                 let present = binary("ne", body, blank()?)?;
                 rows.push(chosen(and_filter(test, present)?, one()?)?);
             }
@@ -905,7 +1058,7 @@ impl Parser<'_> {
         let given = given.ok_or(Fail::Unsupported)?;
         let mut rows = Vec::new();
         for (test, text) in tests.iter().cloned().zip(texts) {
-            rows.push((test, piece(text)?, Vec::new()));
+            rows.push((test, piece(text, self.context)?, Vec::new()));
         }
         let mut directions = Vec::new();
         while self.take(",") {
@@ -960,6 +1113,12 @@ impl Parser<'_> {
             return Ok(first);
         }
         if scalar_type(&first.value) == Some(ScalarType::Date) {
+            if let [("sub", start), later @ ..] = rest.as_slice()
+                && scalar_type(&start.value) == Some(ScalarType::Date)
+            {
+                let days = nullable(elapsed(start.clone(), first)?);
+                return self.accumulated(days, later.to_vec());
+            }
             let days = rest.iter().try_fold(0_i64, |days, (op, term)| {
                 let count = whole_literal(term)?;
                 if *op == "add" {
@@ -1110,7 +1269,21 @@ impl Parser<'_> {
             | "SELECTEDVALUE"
             | "ISFILTERED"
             | "ISCROSSFILTERED"
-            | "ISINSCOPE" => true,
+            | "ISINSCOPE"
+            | "MEDIAN"
+            | "STDEV.S"
+            | "STDEV.P"
+            | "VAR.S"
+            | "VAR.P"
+            | "PERCENTILE.INC"
+            | "FIRSTDATE"
+            | "LASTDATE"
+            | "STARTOFMONTH"
+            | "STARTOFQUARTER"
+            | "STARTOFYEAR"
+            | "ENDOFMONTH"
+            | "ENDOFQUARTER"
+            | "ENDOFYEAR" => true,
             "MIN" | "MAX" => args.len() == 1,
             "COUNTROWS" | "ISEMPTY" => table
                 .is_some_and(|table| one_column(table) || !rows && kind(table) != "constructed"),
@@ -1149,8 +1322,73 @@ impl Parser<'_> {
         Ok(sorts)
     }
 
+    fn over_entity(&self, name: &str, args: &[Node]) -> Lowered<Option<Node>> {
+        let (place, bodies) = match name {
+            "TOPN" if args.len() > 2 => (1, 2),
+            "RANKX" if args.len() > 2 => (0, 1),
+            "SUMX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" if args.len() == 2 => (0, 1),
+            "AVERAGEX" if args.len() == 2 && kind(&args[1].value) != "measure_ref" => (0, 1),
+            "FILTER" if args.len() == 2 && is_predicate(&args[1]) => (0, 1),
+            _ => return Ok(None),
+        };
+        let step = if name == "TOPN" { 2 } else { 1 };
+        let read = args[bodies..].iter().step_by(step);
+        let read = read.take(if name == "RANKX" { 2 } else { usize::MAX });
+        if !read.clone().all(|body| pure(&body.value)) || read.clone().all(is_literal) {
+            return Ok(None);
+        }
+        let Some(rows) = entity_rows(&args[place].value)? else {
+            return Ok(None);
+        };
+        if name == "FILTER" {
+            return modified("filter_values", "", vec![rows, args[1].clone()]).map(Some);
+        }
+        let mut args = args.to_vec();
+        args[place] = rows;
+        self.evaluated(name, args).map(Some)
+    }
+
+    fn over_dates(&self, name: &str, args: &[Node]) -> Lowered<Option<Node>> {
+        let [dates, bodies @ ..] = args else {
+            return Ok(None);
+        };
+        if kind(&dates.value) != "reset_rows" || dates.value["op"] == "" {
+            return Ok(None);
+        }
+        let given = columns(&dates.value);
+        let field = node_from_value(given.first().ok_or(Fail::Unsupported)?.clone())?;
+        let inner = match (name, bodies) {
+            ("COUNTROWS", []) => distinct_values(field)?,
+            ("MINX" | "MAXX", [body]) if body.value == field.value => {
+                let name = name.trim_end_matches('X').to_ascii_lowercase();
+                aggregate(&name, &owner(&field)?, vec![field])?
+            }
+            ("AVERAGEX" | "SUMX" | "MINX" | "MAXX" | "COUNTX", [body]) if pure(&body.value) => {
+                let days = named("values", "", vec![field])?;
+                self.evaluated(name, vec![days, body.clone()])?
+            }
+            ("DATESYTD" | "DATESQTD" | "DATESMTD", []) => {
+                let inner = period(name, &[field])?;
+                return named(CHAINED, "", vec![inner, dates.clone()]).map(Some);
+            }
+            _ => return Ok(None),
+        };
+        calculate(inner, vec![dates.clone()]).map(Some)
+    }
+
     fn evaluated(&self, name: &str, mut args: Vec<Node>) -> Lowered<Node> {
         let active = self.active();
+        if let Some(found) = self.over_entity(name, &args)? {
+            return Ok(found);
+        }
+        if active == 0
+            && let Some(found) = self.over_dates(name, &args)?
+        {
+            return Ok(found);
+        }
+        if SCALARS.contains(&name) {
+            args = args.into_iter().map(scalared).collect::<Lowered<_>>()?;
+        }
         match (name, args.as_slice()) {
             (OVER_VALUES, [table, test])
                 if is_rows(&table.value) && is_predicate(test) && measure(test) =>
@@ -1221,7 +1459,34 @@ impl Parser<'_> {
                 }
                 grouped(&table.value, columns, names, bodies)
             }
-            ("LASTNONBLANK", [column, body]) if active == 0 => last_with_value(column, body),
+            ("LASTNONBLANK" | "FIRSTNONBLANK", [column, body]) if active == 0 && measure(body) => {
+                let shape = if name == "LASTNONBLANK" { "max" } else { "min" };
+                let given = vec![column.clone(), body.clone()];
+                node(NONBLANK, Value::Null, "unknown", "", "", shape, given)
+            }
+            ("LASTNONBLANKVALUE" | "FIRSTNONBLANKVALUE", [column, body])
+                if active == 0 && measure(body) =>
+            {
+                let name = name.trim_end_matches("VALUE");
+                let last = self.evaluated(name, vec![column.clone(), body.clone()])?;
+                calculate(body.clone(), vec![last])
+            }
+            ("TREATAS", [table, column])
+                if kind(&table.value) == "constructed" && is_field(column) =>
+            {
+                let mut tests = Vec::new();
+                for row in children(&table.value) {
+                    let [test, value] = children(row) else {
+                        return Err(Fail::Unsupported);
+                    };
+                    let value = node_from_value(value.clone())?;
+                    if test["value"] != true || !is_literal(&value) {
+                        return Err(Fail::Unsupported);
+                    }
+                    tests.push(equal("eq", column.clone(), value)?);
+                }
+                named("replacing", "", vec![balanced("or", tests)?])
+            }
             ("CONTAINS", [table, searched, field])
                 if active == 0
                     && row_columns(&table.value) == std::slice::from_ref(&searched.value) =>
@@ -1254,7 +1519,7 @@ impl Parser<'_> {
                 .ok_or(Fail::Unsupported)?;
                 let order = rest.get(1..).unwrap_or_default();
                 let mut given = vec![
-                    piece(body.clone())?,
+                    piece(body.clone(), self.context)?,
                     rows_of(&table.value, active)?,
                     separator,
                 ];
@@ -1299,7 +1564,8 @@ impl Parser<'_> {
                 if is_rows(&table.value) =>
             {
                 let dated = scalar_type(&body.value) == Some(ScalarType::Date);
-                if !measure(body) || unsettled(&body.value) {
+                let text = scalar_type(&body.value) == Some(ScalarType::Text);
+                if !measure(body) {
                     return Err(Fail::Unsupported);
                 }
                 let rows = rows_of(&table.value, active)?;
@@ -1309,8 +1575,8 @@ impl Parser<'_> {
                         let missing = binary("eq", body, blank()?)?;
                         ("sum_values", when(missing, blank()?, one()?)?)
                     }
-                    "MINX" if dated || numeric(&body) => ("min_values", body),
-                    "MAXX" if dated || numeric(&body) => ("max_values", body),
+                    "MINX" if dated || text || numeric(&body) => ("min_values", body),
+                    "MAXX" if dated || text || numeric(&body) => ("max_values", body),
                     "AVERAGEX" if numeric(&body) => ("avg_values", body),
                     "SUMX" if numeric(&body) => ("sum_values", body),
                     _ => return Err(Fail::Unsupported),
@@ -1362,12 +1628,7 @@ impl Parser<'_> {
             ("NOT", [_]) => not(args.remove(0)),
             ("AND", [_, _]) => logical("and", args.remove(0), args.remove(0)),
             ("OR", [_, _]) => logical("or", args.remove(0), args.remove(0)),
-            ("COALESCE", [_, _, ..])
-                if shared_type_of(&args).is_some()
-                    && !args.iter().any(|arg| unsettled(&arg.value)) =>
-            {
-                func("coalesce", args)
-            }
+            ("COALESCE", [_, _, ..]) if shared_type_of(&args).is_some() => func("coalesce", args),
             ("DISTINCTCOUNT", [field]) if is_field(field) => distinct_values(args.remove(0)),
             ("DISTINCTCOUNTNOBLANK", [field]) if is_field(field) => {
                 aggregate("count_distinct", &owner(field)?, args)
@@ -1380,7 +1641,7 @@ impl Parser<'_> {
             ("HASONEVALUE", [field]) if is_field(field) => {
                 binary("eq", distinct_values(args.remove(0))?, one()?)
             }
-            ("ISBLANK", [arg]) if scalar_type(&arg.value).is_some() && !unsettled(&arg.value) => {
+            ("ISBLANK", [arg]) if scalar_type(&arg.value).is_some() => {
                 binary("eq", args.remove(0), blank()?)
             }
             ("SUM" | "AVERAGE" | "MIN" | "MAX", [field]) if is_field(field) => {
@@ -1391,6 +1652,33 @@ impl Parser<'_> {
                     _ => "max",
                 };
                 aggregate(name, &owner(field)?, args)
+            }
+            ("MEDIAN" | "STDEV.S" | "STDEV.P" | "VAR.S" | "VAR.P", [field])
+                if is_field(field) && numeric(field) =>
+            {
+                statistic(name, args.remove(0), "")
+            }
+            ("PERCENTILE.INC", [field, place])
+                if is_field(field) && numeric(field) && is_literal(place) =>
+            {
+                let place = place.value["value"].as_f64().ok_or(Fail::Unsupported)?;
+                if !(0.0..=1.0).contains(&place) {
+                    return Err(Fail::Unsupported);
+                }
+                statistic(name, args.remove(0), &place.to_string())
+            }
+            ("RELATED", [field]) if is_field(field) => {
+                let table = self
+                    .contextual
+                    .as_ref()
+                    .and_then(|scope| scope.row.as_deref());
+                let mut field = args.remove(0);
+                field.value["op"] = json!(RELATED);
+                if let Some(table) = table {
+                    let anchor = self.mentioned_field(&json!({"name":table}))?;
+                    field.value["value"] = anchor.value;
+                }
+                Ok(field)
             }
             ("MIN" | "MAX", [left, right]) if numeric(left) && numeric(right) => {
                 let missing = binary("eq", func("coalesce", args.clone())?, blank()?)?;
@@ -1406,6 +1694,17 @@ impl Parser<'_> {
                 aggregate("sum", &entity, vec![one()?, present])
             }
             ("KEEPFILTERS", [_]) => kept(args.remove(0)),
+            ("ALLEXCEPT", [table, fields @ ..])
+                if kind(&table.value) == "table"
+                    && !fields.is_empty()
+                    && fields.iter().all(is_field) =>
+            {
+                let entity = table.value["name"].as_str().ok_or(Fail::Unsupported)?;
+                named("spared", entity, fields.to_vec())
+            }
+            ("USERELATIONSHIP", [from, to]) if is_field(from) && is_field(to) => {
+                named(LINKED, "", args)
+            }
             ("ALL" | "REMOVEFILTERS", []) => named("ALL", "", args),
             ("ALLSELECTED", []) => named("ALLSELECTED", "", args),
             ("ALL" | "ALLNOBLANKROW" | "REMOVEFILTERS", [_, ..]) if args.iter().all(is_field) => {
@@ -1423,6 +1722,10 @@ impl Parser<'_> {
             }
             ("FILTER", [_, _]) => {
                 let table = args.remove(0);
+                let whole = ["table", "filtered_table", "ALL", "ALLSELECTED"];
+                if whole.contains(&kind(&table.value)) && reads_measure(&args[0].value) {
+                    return Err(Fail::Unsupported);
+                }
                 filtered(&table, args.remove(0))
             }
             ("COUNTROWS", [rows]) if kind(&rows.value) == "constructed" => {
@@ -1457,14 +1760,22 @@ impl Parser<'_> {
             }
             ("COUNTAX" | "COUNTX" | "SUMX" | "MINX" | "MAXX" | "AVERAGEX", [_, _]) => {
                 let table = args.remove(0);
-                iterated(name, &table.value, args.remove(0))
+                let body = self.anchored(args.remove(0), &table.value)?;
+                iterated(name, &table.value, body)
             }
             ("CALCULATE", [_, filters @ ..])
                 if active > 0
                     && filters.iter().any(|filter| {
                         matches!(
                             kind(&filter.value),
-                            "table" | "filtered_table" | "filtered_values" | "prior_rows"
+                            "table"
+                                | "filtered_table"
+                                | "filtered_values"
+                                | "prior_rows"
+                                | "modify"
+                                | LINKED
+                                | NONBLANK
+                                | CHAINED
                         )
                     }) =>
             {
@@ -1483,6 +1794,32 @@ impl Parser<'_> {
                     modified("year_to_date", "", vec![leaf, date.clone()])
                 })
             }
+            (
+                "FIRSTDATE" | "LASTDATE" | "STARTOFMONTH" | "STARTOFQUARTER" | "STARTOFYEAR"
+                | "ENDOFMONTH" | "ENDOFQUARTER" | "ENDOFYEAR",
+                [date],
+            ) => boundary(name, date),
+            ("OPENINGBALANCEMONTH" | "OPENINGBALANCEQUARTER" | "OPENINGBALANCEYEAR", [_, date]) => {
+                let first = opening(name.trim_start_matches("OPENINGBALANCE"), date)?;
+                calculate(args.remove(0), vec![first])
+            }
+            ("TOTALYTD", [_, date, end]) if is_field(date) && is_literal(end) => {
+                let rows = period("DATESYTD", &args[1..])?;
+                calculate(args.remove(0), vec![rows])
+            }
+            ("TOTALYTD" | "TOTALQTD" | "TOTALMTD", [_, dates])
+                if kind(&dates.value) == "reset_rows" && dates.value["op"] != "" =>
+            {
+                let given = columns(&dates.value);
+                let field = node_from_value(given.first().ok_or(Fail::Unsupported)?.clone())?;
+                let dates = args.remove(1);
+                let inner = self.evaluated(name, vec![args.remove(0), field])?;
+                calculate(inner, vec![dates])
+            }
+            ("CLOSINGBALANCEMONTH" | "CLOSINGBALANCEQUARTER" | "CLOSINGBALANCEYEAR", [_, date]) => {
+                let last = boundary(&name.replace("CLOSINGBALANCE", "ENDOF"), date)?;
+                calculate(args.remove(0), vec![last])
+            }
             ("TOTALQTD" | "TOTALMTD", [_, date]) => {
                 let dates = name.replace("TOTAL", "DATES");
                 let rows = period(&dates, std::slice::from_ref(date))?;
@@ -1491,7 +1828,8 @@ impl Parser<'_> {
             (
                 "DATEADD" | "PARALLELPERIOD" | "SAMEPERIODLASTYEAR" | "DATESYTD" | "DATESQTD"
                 | "DATESMTD" | "PREVIOUSDAY" | "PREVIOUSMONTH" | "PREVIOUSQUARTER" | "PREVIOUSYEAR"
-                | "NEXTDAY" | "NEXTMONTH" | "NEXTQUARTER" | "NEXTYEAR",
+                | "NEXTDAY" | "NEXTMONTH" | "NEXTQUARTER" | "NEXTYEAR" | "DATESINPERIOD"
+                | "DATESBETWEEN",
                 _,
             ) => period(name, &args),
             ("SELECTEDVALUE", [field]) if is_field(field) => {
@@ -1516,7 +1854,16 @@ impl Parser<'_> {
             ("DIVIDE", [_, _, alternate]) if is_blank(&alternate.value) => {
                 self.binary("div", args.remove(0), args.remove(0))
             }
-            ("CONCATENATE", [_, _]) => joined(args),
+            ("CONCATENATE", [_, _]) => joined(args, self.context),
+            ("COMBINEVALUES", [separator, first, rest @ ..])
+                if is_literal(separator) && separator.value["value"].is_string() =>
+            {
+                let mut parts = vec![first.clone()];
+                for part in rest {
+                    parts.extend([separator.clone(), part.clone()]);
+                }
+                joined(parts, self.context)
+            }
             ("IF", [condition, _, rest @ ..]) if is_predicate(condition) && rest.len() < 2 => {
                 if rest.is_empty() {
                     args.push(blank()?);
@@ -1524,6 +1871,20 @@ impl Parser<'_> {
                 for branch in &mut args[1..] {
                     if kind(&branch.value) == FAILURE {
                         *branch = unavailable()?;
+                    }
+                }
+                args[1] = known_single(&args[1], &args[0])?;
+                if let [_, field, other] = args.as_slice()
+                    && field.value["name"] == "selected_value"
+                    && scalar_type(&field.value) == Some(ScalarType::Integer)
+                    && scalar_type(&other.value) == Some(ScalarType::Text)
+                    && is_literal(other)
+                    && is_blank(&child(&field.value, 1)?.value)
+                {
+                    let field = child(&field.value, 0)?;
+                    if args[0].value == binary("eq", distinct_values(field.clone())?, one()?)?.value
+                    {
+                        return modified("selected_value", "", vec![field, args.remove(2)]);
                     }
                 }
                 shared_type_of(&args[1..]).ok_or(Fail::Unsupported)?;
@@ -1720,6 +2081,8 @@ fn tree_height(value: &Value) -> usize {
 
 fn untyped(mut value: Value) -> Value {
     if matches!(kind(&value), "field_ref" | "measure_ref") {
+        value["op"] = json!("");
+        value["value"] = Value::Null;
         value["data_type"] = json!("unknown");
     }
     if let Some(children) = value["children"].as_array_mut() {
@@ -1762,11 +2125,17 @@ fn formula(
             barrier: 0,
         }),
     };
-    let result = parser.formula()?;
+    let result = scalared(parser.formula()?)?;
     if parser.pos != parser.tokens.len() || !measure(&result) || captures(&result.value) {
         return Err(Fail::Unsupported);
     }
-    settle(result)
+    let counted = children(&result.value).first();
+    if result.value["name"] == "coalesce"
+        && let Some(length) = counted.filter(|inner| inner["name"] == "length")
+    {
+        return node_from_value(length.clone());
+    }
+    Ok(result)
 }
 
 fn mentioned(text: &str, regex: &Regex, context: &Context) -> Result<HashSet<String>, ()> {
@@ -1890,6 +2259,7 @@ fn compile_after(request: &Value, spent: usize) -> Result<Value, ()> {
         digits: HashMap::new(),
         types: RefCell::new(HashMap::new()),
         english: culture.is_some_and(is_english),
+        american: culture.is_some_and(|culture| culture.eq_ignore_ascii_case("en-US")),
         separators: separators(culture.unwrap_or_default()),
         calendars: HashMap::new(),
         started: Instant::now(),
@@ -2001,7 +2371,7 @@ fn compile_after(request: &Value, spent: usize) -> Result<Value, ()> {
     }
 
     let regex = Regex::new(
-        r#"^(?:(?P<comment>--[^\r\n]*|//[^\r\n]*|/\*(?s:.*?)\*/)|(?P<str>"(?:[^"]|"")*")|(?P<num>\d+\.\d+|\.\d+|\d+)|(?P<ref>'(?:''|[^'])*'\s*\[[^\]]+\])|(?P<table>'(?:''|[^'])*')|(?P<col>\[[^\]]+\])|(?P<id>[\p{L}_][\p{L}\p{N}_]*)|(?P<op>&&|\|\||==|<>|<=|>=|[+\-*/&(),=<>{}.]))"#,
+        r#"^(?:(?P<comment>--[^\r\n]*|//[^\r\n]*|/\*(?s:.*?)\*/)|(?P<str>"(?:[^"]|"")*")|(?P<num>\d+\.\d+|\.\d+|\d+)|(?P<ref>'(?:''|[^'])*'\s*\[[^\]]+\])|(?P<table>'(?:''|[^'])*')|(?P<col>\[[^\]]+\])|(?P<id>(?i:STDEV|VAR)\.(?i:S|P)\b|(?i:PERCENTILE\.INC)\b|[\p{L}_][\p{L}\p{N}_]*)|(?P<op>&&|\|\||==|<>|<=|>=|[+\-*/^&(),=<>{}.]))"#,
     ).map_err(|_| ())?;
     let mut lowered: Vec<Lowered<Node>> = items.iter().map(|_| Err(Fail::Unsupported)).collect();
     let mut mentions = Vec::with_capacity(items.len());
@@ -2172,7 +2542,9 @@ mod tests {
         assert_eq!(replaced["name"], "replace_filter");
         assert_eq!(replaced["children"][1]["op"], "or");
         assert!(lowered(r#"CALCULATE([Total], FILTER(Sales, Sales[Kind] IN {}))"#).is_null());
-        assert!(lowered("CALCULATE([Total], FILTER(Sales, [Total] > 3))").is_null());
+        let rows = lowered("CALCULATE([Total], FILTER(Sales, [Total] > 3))");
+        assert_eq!(rows["name"], "add_filter");
+        assert_eq!(rows["children"][1]["name"], "among_values");
     }
 
     #[test]
@@ -2350,25 +2722,25 @@ mod tests {
             ("INT(SUM(Sales[Units]))", "sum(Sales[Units])"),
             (
                 "TRUNC(SUM(Sales[Amount]))",
-                "to_integer(sum(Sales[Amount]))",
+                "to_integer(steady(sum(Sales[Amount])))",
             ),
             (
                 "INT([Total])",
-                "if(lt([Total], to_integer([Total])), sub(to_integer([Total]), 1), to_integer([Total]))",
+                "if(lt(steady([Total]), to_integer(steady([Total]))), sub(to_integer(steady([Total])), 1), to_integer(steady([Total])))",
             ),
             (
                 "VALUE(MID(\"2.7\", 1, 3))",
                 "to_integer(substring(to_string(\"2.7\"), 0, 3))",
             ),
             ("ABS([Total])", "if(lt([Total], 0), neg([Total]), [Total])"),
-            ("ROUNDDOWN([Total], 0)", "to_integer([Total])"),
+            ("ROUNDDOWN([Total], 0)", "to_integer(steady([Total]))"),
             (
                 "ROUNDUP([Total], 0)",
-                "if(lt([Total], to_integer([Total])), sub(to_integer([Total]), 1), if(gt([Total], to_integer([Total])), add(to_integer([Total]), 1), to_integer([Total])))",
+                "if(lt(steady([Total]), to_integer(steady([Total]))), sub(to_integer(steady([Total])), 1), if(gt(steady([Total]), to_integer(steady([Total]))), add(to_integer(steady([Total])), 1), to_integer(steady([Total]))))",
             ),
             (
                 "ROUNDDOWN([Total], -2)",
-                "mul(to_integer(div([Total], 100)), 100)",
+                "mul(to_integer(steady(div([Total], 100))), 100)",
             ),
             (
                 "ROUND([Total], 0)",
@@ -2381,7 +2753,7 @@ mod tests {
             ("COALESCE([Total], 0)", "coalesce([Total], 0)"),
             (
                 "LEFT(SELECTEDVALUE(Sales[Kind]), 2)",
-                "if(eq(to_string(selected_value(Sales[Kind], blank)), blank), unavailable(blank), substring(to_string(selected_value(Sales[Kind], blank)), 0, 2))",
+                "substring(to_string(selected_value(Sales[Kind], blank)), 0, 2)",
             ),
             (
                 "FORMAT([Total], \"0.00\")",
@@ -2392,7 +2764,7 @@ mod tests {
                 "coalesce(concat(fixed_text([Total], 1, 100), \"%\"), \"\")",
             ),
         ]);
-        opaque(&["\"x\" & [Total]", "UPPER(\"a\")"]);
+        opaque(&["\"x\" & [Total]"]);
     }
 
     #[test]
@@ -2425,7 +2797,7 @@ mod tests {
             ),
             (
                 "DATEDIFF(MIN(Calendar[Day]), TODAY(), DAY)",
-                "if(eq(min(Calendar[Day]), blank), unavailable(blank), date_diff(date_trunc(min(Calendar[Day]), \"day\"), date_trunc(today(), \"day\")))",
+                "if(eq(min(Calendar[Day]), blank), blank, date_diff(date_trunc(min(Calendar[Day]), \"day\"), date_trunc(today(), \"day\")))",
             ),
             (
                 "DATEDIFF(DATE(MAX(Sales[Units]), MAX(Product[Size]), 1), TODAY(), DAY)",
@@ -2465,7 +2837,6 @@ mod tests {
             ("VAR a\u{f1}o = 1 RETURN a\u{f1}o + 1", "add(1, 1)"),
         ]);
         opaque(&[
-            "CALCULATE([Total], Sales[Kind] = \"a\", Sales[Kind] = \"b\")",
             "CALCULATE([Total], Sales[Kind] = \"a\" || Product[Color] = \"b\")",
             "CALCULATE([Total], FILTER(ALLSELECTED(Sales), Sales[Units] > 1), Product[Color] = \"b\")",
             "VAR t = [Total] RETURN SUMX(Sales, Sales[Units] * t)",
@@ -2508,7 +2879,6 @@ mod tests {
         opaque(&[
             "CALCULATE([Total], DATESYTD(Calendar[Month]))",
             "CALCULATE([Total], DATEADD(Calendar[Day], [Total], MONTH))",
-            "CALCULATE([Total], DATESYTD(Calendar[Day], \"06-30\"))",
             "CALCULATE([Total], DATESYTD(Calendar[Day]), ALL())",
             "CALCULATE([Total], REMOVEFILTERS(), ALLSELECTED(Calendar), Product[Size] = MAX(Sales[Units]))",
             "DATEVALUE(\"02/01/2024\")",
@@ -2550,7 +2920,6 @@ mod tests {
                 "if(gt(5, 1), 1, blank)",
             ),
         ]);
-        opaque(&["CALCULATE([Total], FILTER(ALLSELECTED(Sales[Kind]), Sales[Kind] = \"a\"))"]);
     }
 
     #[test]
@@ -2612,7 +2981,6 @@ mod tests {
             ),
         ]);
         opaque(&[
-            "RANKX(ALL(Product), [Total])",
             "RANKX(ALL(Sales[Kind]), SELECTEDVALUE(Sales[Kind]))",
             "SUMX(TOPN(3, VALUES(Sales[Kind])), [Total])",
         ]);
@@ -2640,7 +3008,7 @@ mod tests {
         let chain =
             format!(r#"concat(concat(coalesce({first}, ""), " "), coalesce({second}, ""))"#);
         let bare = format!(
-            r#"if(eq(coalesce(if(ne({first}, blank), 1, blank), if(ne({second}, blank), 1, blank)), blank), unavailable(blank), concat(coalesce({first}, ""), coalesce({second}, "")))"#
+            r#"if(eq(coalesce(if(ne({first}, blank), 1, blank), if(ne({second}, blank), 1, blank)), blank), blank, concat(coalesce({first}, ""), coalesce({second}, "")))"#
         );
         check(&[
             (
@@ -2835,7 +3203,7 @@ mod tests {
         );
         let shown = format!(r#"if(eq({clean}, ""), "No filters", {clean})"#);
         let left = format!(
-            "if(or(eq(sum(Sales[Units]), blank), lt(sum(Sales[Units]), 0)), unavailable(blank), if(eq(to_string({selected}), blank), unavailable(blank), substring(to_string({selected}), 0, sum(Sales[Units]))))"
+            "if(lt(coalesce(sum(Sales[Units]), 0), 0), unavailable(blank), substring(to_string({selected}), 0, coalesce(sum(Sales[Units]), 0)))"
         );
         check(&[
             (
@@ -2942,7 +3310,6 @@ mod tests {
         opaque(&[
             "FORMAT(MAX(Calendar[Day]), \"MMM yyyy\")",
             "FORMAT(MAX(Calendar[Day]), \"dddd\")",
-            "FORMAT(MAX(Calendar[Day]), \"hh:mm\")",
             "FORMAT(MAX(Calendar[Day]), \"HH:MM\")",
             "FORMAT(MAX(Calendar[Day]), \"d\")",
         ]);
@@ -3026,7 +3393,7 @@ mod tests {
             assert_eq!(shown_in(culture, long), None, "{culture:?}");
         }
         assert_eq!(
-            shown_in(Some("en-US"), r#"FORMAT(MAX(Calendar[Day]), "dddd")"#),
+            shown_in(Some("es-ES"), r#"FORMAT(MAX(Calendar[Day]), "dddd")"#),
             None
         );
     }
@@ -3274,7 +3641,6 @@ mod tests {
         opaque(&[
             "CALCULATE(SUM(Sales[Amount]), LASTNONBLANK(Product[Color], [Total]))",
             "CALCULATE(SUM(Sales[Amount]), LASTNONBLANK(Product[Size], 1))",
-            "LASTNONBLANK(Product[Size], [Total])",
         ]);
     }
 
@@ -3304,6 +3670,10 @@ mod tests {
     fn filters_on_a_table_are_recognized_through_a_column_of_the_formula() {
         check(&[
             (
+                "ISCROSSFILTERED(Product)",
+                "is_cross_filtered(Product[Color])",
+            ),
+            (
                 "IF(ISCROSSFILTERED(Product), [Total], CALCULATE([Total], REMOVEFILTERS(Product), Product[Size] = 3))",
                 "if(is_cross_filtered(Product[Size]), [Total], remove_filter@Product(replace_filter([Total], eq(Product[Size], 3))))",
             ),
@@ -3312,7 +3682,6 @@ mod tests {
                 r#"reset_filter@Product([Total], eq(coalesce(Product[Size], 0), coalesce(sub(if(eq(year(coalesce(remove_filter(max(Calendar[Day])), "1899-12-30")), blank), 0, year(coalesce(remove_filter(max(Calendar[Day])), "1899-12-30"))), 1), 0)))"#,
             ),
         ]);
-        opaque(&["ISCROSSFILTERED(Product)"]);
     }
 
     #[test]
@@ -3327,5 +3696,107 @@ mod tests {
         ] {
             assert!(typed(text).is_object(), "{text}");
         }
+    }
+
+    #[test]
+    fn popular_formulas_have_an_exact_shape() {
+        check(&[
+            (
+                "CALCULATE([Total], DATESYTD(Calendar[Day], \"06-30\"))",
+                "reset_filter@Calendar/calendar([Total], and(ge(Calendar[Day], date_add(date_trunc(date_add(max(Calendar[Day]), \"months\", 6), \"year\"), \"months\", -6)), le(Calendar[Day], max(Calendar[Day]))))",
+            ),
+            (
+                "FORMAT(MAX(Calendar[Day]), \"hh:mm\")",
+                "coalesce(concat(concat(if(lt(hour(max(Calendar[Day])), 10), concat(\"0\", to_string(hour(max(Calendar[Day])))), to_string(hour(max(Calendar[Day])))), \":\"), if(lt(minute(max(Calendar[Day])), 10), concat(\"0\", to_string(minute(max(Calendar[Day])))), to_string(minute(max(Calendar[Day]))))), \"\")",
+            ),
+            (
+                "RANKX(ALL(Product), [Total])",
+                "rank_values/desc_skip([Total], [Total], table_rows@Product/all())",
+            ),
+            (
+                "CALCULATE([Total], FILTER(ALLSELECTED(Sales[Kind]), Sales[Kind] = \"a\"))",
+                "replace_filter([Total], among_values(Sales[Kind], filter_values(table_values/selected(Sales[Kind]), eq(row_value(Sales[Kind]), \"a\"))))",
+            ),
+            ("UPPER(\"a\")", "upper(to_string(\"a\"))"),
+            (
+                "LASTNONBLANK(Product[Size], [Total])",
+                "max_values(if(eq([Total], blank), blank, row_value(Product[Size])), Product[Size])",
+            ),
+            (
+                "CALCULATE([Total], Sales[Kind] = \"a\", Sales[Kind] = \"b\")",
+                "replace_filter([Total], and(eq(Sales[Kind], \"a\"), eq(Sales[Kind], \"b\")))",
+            ),
+            (
+                "\"Year: \" & IF(HASONEVALUE(Product[Size]), VALUES(Product[Size]), \"Many\")",
+                "concat(\"Year: \", if(eq(if(is_blank(sum(1, eq(Product[Size], blank))), count_distinct(Product[Size]), add(count_distinct(Product[Size]), 1)), 1), coalesce(to_string(to_integer(selected_value(Product[Size], blank))), \"\"), \"Many\"))",
+            ),
+            (
+                "AVERAGEX(Sales, RELATED(Product[Size]))",
+                "avg(Product[Size], eq(Sales[Amount], Sales[Amount]))",
+            ),
+            (
+                "CALCULATE([Total], USERELATIONSHIP(Sales[Units], Product[Size]))",
+                "use_relationship([Total], Sales[Units], Product[Size])",
+            ),
+            (
+                "CALCULATE([Total], ALLEXCEPT(Product, Product[Color]))",
+                "remove_filter@Product/except([Total], Product[Color])",
+            ),
+            (
+                "CALCULATE([Total], TREATAS({\"red\"}, Product[Color]))",
+                "replace_filter([Total], eq(Product[Color], \"red\"))",
+            ),
+            (
+                "CALCULATE([Total], TOPN(3, ALL(Product[Color]), [Total]))",
+                "replace_filter([Total], among_values(Product[Color], top_values(table_values/all(Product[Color]), 3, descending([Total]))))",
+            ),
+            (
+                "CALCULATE([Total], Calendar[Day] >= DATE(2024, 1, 1), Calendar[Day] < DATE(2024, 7, 1))",
+                "replace_filter([Total], and(ge(Calendar[Day], \"2024-01-01\"), lt(coalesce(Calendar[Day], \"1899-12-30\"), \"2024-07-01\")))",
+            ),
+            (
+                "COUNTROWS(FILTER(Product, [Total] > 5))",
+                "sum_values(1, filter_values(table_rows@Product(), gt(coalesce([Total], 0), 5)))",
+            ),
+            (
+                "PERCENTILE.INC(Sales[Amount], 0.9)",
+                "percentile(Sales[Amount])",
+            ),
+            ("STDEV.P(Sales[Amount])", "stddev_pop(Sales[Amount])"),
+            ("POWER([Total], 2)", "power([Total], 2)"),
+            (
+                "IFERROR(SUM(Sales[Amount]) / SUM(Sales[Units]), 0)",
+                "if(and(ne(sum(Sales[Amount]), blank), eq(coalesce(sum(Sales[Units]), 0), 0)), 0, div(sum(Sales[Amount]), sum(Sales[Units])))",
+            ),
+            (
+                "CONTAINSSTRING(SELECTEDVALUE(Sales[Kind]), \"bi\")",
+                "gt(coalesce(position(to_string(selected_value(Sales[Kind], blank)), \"bi\"), 0), 0)",
+            ),
+            (
+                "REPT(\"*\", SUM(Sales[Units]))",
+                "if(lt(coalesce(sum(Sales[Units]), 0), 0), unavailable(blank), repeat(to_string(\"*\"), coalesce(sum(Sales[Units]), 0)))",
+            ),
+            (
+                "WEEKNUM(MAX(Calendar[Day]), 2)",
+                "add(to_integer(div(date_diff(date_trunc(date_trunc(max(Calendar[Day]), \"year\"), \"week_monday\"), date_trunc(max(Calendar[Day]), \"week_monday\")), 7)), 1)",
+            ),
+            (
+                "MAX(Calendar[Day]) - MIN(Calendar[Day])",
+                "if(eq(coalesce(max(Calendar[Day]), min(Calendar[Day])), blank), blank, date_span(coalesce(min(Calendar[Day]), \"1899-12-30\"), coalesce(max(Calendar[Day]), \"1899-12-30\")))",
+            ),
+            (
+                "CEILING(SUM(Sales[Amount]), 0.5)",
+                "mul(neg(if(lt(steady(neg(div(sum(Sales[Amount]), 0.5))), to_integer(steady(neg(div(sum(Sales[Amount]), 0.5))))), sub(to_integer(steady(neg(div(sum(Sales[Amount]), 0.5)))), 1), to_integer(steady(neg(div(sum(Sales[Amount]), 0.5)))))), 0.5)",
+            ),
+        ]);
+        opaque(&[
+            "IFERROR([Total] / 0, 0)",
+            "CALCULATE([Total], FILTER(ALL(Product), [Total] > Product[Size]))",
+            "CALCULATE([Total], CROSSFILTER(Sales[Units], Product[Size], BOTH))",
+            "SEARCH(\"a?\", SELECTEDVALUE(Sales[Kind]), 1, 0)",
+            "CEILING(SUM(Sales[Amount]), -1)",
+            "CALCULATE([Total], DATESYTD(Calendar[Day], \"02-28\"))",
+            "PERCENTILE.INC(Sales[Amount], 1.5)",
+        ]);
     }
 }

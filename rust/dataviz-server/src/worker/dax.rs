@@ -317,6 +317,7 @@ fn lowered_measures(model: &Value, culture: Option<&str>) -> BTreeMap<String, Va
             .iter()
             .map(|(entity, name, _)| (*entity, *name))
             .collect(),
+        links: items(model, "relationships"),
         costs: BTreeMap::new(),
     };
     candidates
@@ -372,6 +373,7 @@ struct CostFrame<'a> {
 struct ContextCheck<'a> {
     measures: BTreeMap<&'a str, (&'a str, &'a Value)>,
     fields: BTreeSet<(&'a str, &'a str)>,
+    links: &'a [Value],
     costs: BTreeMap<&'a str, Option<(usize, usize)>>,
 }
 
@@ -474,19 +476,42 @@ impl<'a> ContextCheck<'a> {
         }
     }
 
+    fn keyed(&self, entity: &str) -> bool {
+        let alone = |link: &Value, key: &str| items(link, key).len() == 1;
+        self.links
+            .iter()
+            .filter(|link| link["active"] == true)
+            .any(|link| {
+                let one = link["cardinality"] == "one_to_one";
+                link["to_entity"] == entity
+                    && alone(link, "to_fields")
+                    && (one || link["cardinality"] == "many_to_one")
+                    || link["from_entity"] == entity
+                        && alone(link, "from_fields")
+                        && (one || link["cardinality"] == "one_to_many")
+            })
+    }
+
     fn modifies(&self, node: &Value, name: &str, children: &[Value]) -> bool {
         match name {
             "year_to_date" | "replace_filter" | "selected_value" | "multiple_round"
             | "add_filter" | "reset_filter" | "selected_filter" | "avg_values" | "sum_values"
-            | "min_values" | "max_values" | "filter_values" | "among_values" => children.len() == 2,
+            | "min_values" | "max_values" | "filter_values" => children.len() == 2,
+            "among_values" => matches!(children.len(), 1 | 2),
+            "table_rows" => {
+                children.is_empty() && node["entity"].as_str().is_some_and(|name| self.keyed(name))
+            }
             "in_scope" | "all_selected" | "is_filtered" | "is_cross_filtered" | "row_value"
             | "outer_context" | "descending" | "unavailable" => children.len() == 1,
             "table_values" | "total" | "largest" | "smallest" | "mean" => !children.is_empty(),
-            "rank_values" | "fixed_text" => children.len() == 3,
+            "rank_values" | "fixed_text" | "use_relationship" => children.len() == 3,
             "restore_filter" | "rank_listed" => children.len() >= 2,
             "join_values" | "top_values" => children.len() >= 3,
             "remove_filter" => !children.is_empty(),
             "prior_in_partition" => children.len() == 3,
+            "average_rows" if node["entity"].as_str().is_some_and(|name| self.keyed(name)) => {
+                children.len() == 1
+            }
             "average_rows" => children.first().is_some_and(|metric| {
                 metric["kind"] == "measure_ref"
                     && children.len() == 1
@@ -732,6 +757,33 @@ mod tests {
         assert!(kept[..29].iter().all(|ok| !ok));
         assert!(kept[29..61].iter().all(|ok| *ok));
         assert_eq!(&kept[61..], &[false, false]);
+    }
+
+    #[test]
+    fn rows_of_a_table_are_read_only_through_its_relationship_key() {
+        let measure = |name: &str, text: &str| {
+            json!({"name":name,"entity":"Sales",
+                "expression":{"kind":"opaque","name":"dax","value":text,"children":[]}})
+        };
+        let field = |name: &str| json!({"name":name,"data_type":"integer"});
+        let mut model = json!({
+            "entities":[
+                {"name":"Sales","fields":[field("Item"), field("Amount")]},
+                {"name":"Product","fields":[field("Item"), field("Size")]}],
+            "metrics":[
+                measure("Total", "SUM(Sales[Amount])"),
+                measure("Rank", "RANKX(ALL('Product'), [Total])"),
+                measure("Rows", "COUNTROWS(FILTER(Sales, [Total] > 3))")],
+            "relationships":[{"from_entity":"Sales","from_fields":["Item"],"to_entity":"Product",
+                "to_fields":["Item"],"cardinality":"many_to_one","active":true}]});
+        let lowered = |model: &Value| {
+            lowered_measures(model, None)
+                .into_keys()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lowered(&model), ["Rank", "Total"]);
+        model["relationships"][0]["active"] = json!(false);
+        assert_eq!(lowered(&model), ["Total"]);
     }
 
     #[test]

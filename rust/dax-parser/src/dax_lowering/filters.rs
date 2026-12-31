@@ -1,20 +1,25 @@
 use super::context::{
-    AMONG, OUTER, ScalarType, aggregate, and_filter, calculated, children, distinct_values, equal,
-    is_field, is_literal, is_predicate, listing, measure, modified, named, node_from_value,
-    nullable, numeric, one, outer_free_fields, scalar_type, shaped, supported_scope, true_node,
-    unwrap_outer,
+    AMONG, OUTER, RELATED, ScalarType, aggregate, and_filter, calculated, children,
+    distinct_values, equal, is_field, is_literal, is_predicate, listing, measure, modified, named,
+    node_from_value, nullable, numeric, one, outer_free_fields, scalar_type, shaped,
+    supported_scope, true_node, unwrap_outer,
 };
 use super::functions::{unavailable, when};
 use super::*;
 
 const ASIDE: &str = "aside";
-const ORDER: [&str; 8] = [
+pub(super) const LINKED: &str = "linked";
+pub(super) const CHAINED: &str = "chained";
+pub(super) const NONBLANK: &str = "nonblank";
+const SPARED: &str = "spared";
+const ORDER: [&str; 9] = [
     "kept",
     "replacing",
     "selected_rows",
     "reset_rows",
     "cleared",
     "restored",
+    SPARED,
     "ALL",
     "ALLSELECTED",
 ];
@@ -26,9 +31,12 @@ fn entity_of(value: &Value) -> Lowered<&str> {
         .ok_or(Fail::Unsupported)
 }
 
-fn columns(filter: &Value) -> Vec<Value> {
+pub(super) fn columns(filter: &Value) -> Vec<Value> {
     if matches!(kind(filter), "cleared" | "restored") {
         return children(filter).to_vec();
+    }
+    if kind(filter) == SPARED {
+        return Vec::new();
     }
     let Some(test) = children(filter).first().map(unwrap_outer) else {
         return Vec::new();
@@ -77,19 +85,28 @@ fn context_bound(value: &Value) -> bool {
 fn depends(filter: &Value) -> bool {
     match kind(filter) {
         "prior_rows" => true,
-        "cleared" | "restored" => false,
+        "cleared" | "restored" | SPARED => false,
         _ => children(filter).first().is_some_and(context_bound),
     }
 }
 
-fn row_entity(predicate: &Node) -> Lowered<String> {
+pub(super) fn reads_related(predicate: &Value) -> bool {
+    let shown = unwrap_outer(predicate);
+    let mut fields = Vec::new();
+    outer_free_fields(&shown, &mut fields);
+    fields.iter().any(|field| field["op"] == RELATED)
+}
+
+fn row_entity(predicate: &Node, table: Option<&str>) -> Lowered<String> {
     let shown = unwrap_outer(&predicate.value);
     let mut fields = Vec::new();
     outer_free_fields(&shown, &mut fields);
-    let entity = fields
-        .first()
-        .and_then(|field| field["entity"].as_str())
-        .ok_or(Fail::Unsupported)?;
+    let own = fields.iter().find(|field| field["op"] != RELATED);
+    let entity = match own {
+        Some(field) => field["entity"].as_str(),
+        None => table.filter(|_| !fields.is_empty()),
+    };
+    let entity = entity.ok_or(Fail::Unsupported)?;
     if !is_predicate(predicate) || !supported_scope(&predicate.value, Some(entity)) {
         return Err(Fail::Unsupported);
     }
@@ -103,7 +120,7 @@ pub(super) fn child(value: &Value, index: usize) -> Lowered<Node> {
 pub(super) fn kept(filter: Node) -> Lowered<Node> {
     if matches!(
         kind(&filter.value),
-        "table" | "filtered_table" | "filtered_values"
+        "table" | "filtered_table" | "filtered_values" | "values"
     ) {
         return Ok(filter);
     }
@@ -112,14 +129,14 @@ pub(super) fn kept(filter: Node) -> Lowered<Node> {
     } else {
         filter
     };
-    let entity = row_entity(&predicate)?;
+    let entity = row_entity(&predicate, None)?;
     named("kept", &entity, vec![predicate])
 }
 
 pub(super) fn filtered(table: &Node, predicate: Node) -> Lowered<Node> {
     let source = kind(&table.value);
     if matches!(source, "cleared" | "values") {
-        let entity = row_entity(&predicate)?;
+        let entity = row_entity(&predicate, None)?;
         let replacing = named("replacing", "", vec![predicate.clone()])?;
         let given = children(&table.value);
         let used = columns(&replacing.value);
@@ -141,7 +158,8 @@ pub(super) fn filtered(table: &Node, predicate: Node) -> Lowered<Node> {
         let fields = vec![node_from_value(partition)?, node_from_value(order)?];
         return named("prior_rows", entity, fields);
     }
-    if row_entity(&predicate)? != entity {
+    let joined = source.starts_with("ALL") && reads_related(&predicate.value);
+    if joined || row_entity(&predicate, Some(entity))? != entity {
         return Err(Fail::Unsupported);
     }
     let (rows, predicate) = match source {
@@ -232,7 +250,8 @@ fn clash(inner: &Value, outer: &Value) -> bool {
                 "cleared" | "restored" | "ALL" | "ALLSELECTED",
                 "ALLSELECTED"
             )
-            | ("restored", "ALL")
+            | ("restored", "ALL" | SPARED)
+            | (SPARED, "restored" | "ALLSELECTED")
     )
 }
 
@@ -293,6 +312,94 @@ fn settled(layers: &mut Vec<Node>, mut outer: Node) -> Lowered<Node> {
     Ok(outer)
 }
 
+fn single_date(value: &Value) -> Lowered<Node> {
+    let value = unwrap_outer(value);
+    let mut found = &value;
+    while kind(found) == "modify" {
+        found = children(found).first().ok_or(Fail::Unsupported)?;
+    }
+    if kind(found) != "agg" {
+        return Err(Fail::Unsupported);
+    }
+    let field = child(found, 0)?;
+    let entity = field.value["entity"].as_str().ok_or(Fail::Unsupported)?;
+    if !is_field(&field) {
+        return Err(Fail::Unsupported);
+    }
+    let test = binary("eq", field.clone(), node_from_value(value.clone())?)?;
+    node(
+        "reset_rows",
+        Value::Null,
+        "unknown",
+        entity,
+        "",
+        "calendar",
+        vec![test],
+    )
+}
+
+fn dated_entity(filter: &Value) -> Option<Value> {
+    if kind(filter) != "replacing" {
+        return None;
+    }
+    let mut given = columns(filter).into_iter();
+    let dated = given.find(|field| scalar_type(field) == Some(ScalarType::Date))?;
+    Some(dated["entity"].clone())
+}
+
+pub(super) fn pure(value: &Value) -> bool {
+    match kind(value) {
+        "literal" | "measure_ref" => true,
+        "unary" | "binary" | "conditional" | "func" => children(value).iter().all(pure),
+        _ => false,
+    }
+}
+
+pub(super) fn entity_rows(table: &Value) -> Lowered<Option<Node>> {
+    let shape = match kind(table) {
+        "table" => "",
+        "ALL" => "all",
+        "ALLSELECTED" => "selected",
+        _ => return Ok(None),
+    };
+    let entity = table["name"].as_str().filter(|name| !name.is_empty());
+    let rows = entity.map(|entity| shaped("table_rows", entity, shape, Vec::new()));
+    rows.transpose()
+}
+
+fn row_table(rows: &Value) -> Option<&Value> {
+    if kind(rows) == "modify" && rows["name"] == "table_rows" {
+        return rows["entity"].as_str().map(|_| &rows["entity"]);
+    }
+    children(rows).first().and_then(row_table)
+}
+
+fn by_entity(filter: &Value) -> bool {
+    kind(filter) == "kept" && children(filter)[0]["name"] == AMONG
+}
+
+fn met(filters: Vec<Node>) -> Lowered<Vec<Node>> {
+    let mut found: Vec<Node> = Vec::with_capacity(filters.len());
+    for filter in filters {
+        let steady = kind(&filter.value) == "replacing" && !depends(&filter.value);
+        let given = columns(&filter.value);
+        let same = |known: &&mut Node| {
+            let known = &known.value;
+            let shared = columns(known);
+            let equal = shared.len() == given.len() && shared.iter().all(|f| given.contains(f));
+            kind(known) == "replacing" && !depends(known) && equal
+        };
+        let known = found.iter_mut().filter(|_| steady).find(same);
+        if let Some(known) = known {
+            let both = binary("and", child(&known.value, 0)?, child(&filter.value, 0)?)?;
+            *known = named("replacing", "", vec![both])?;
+        } else {
+            found.push(filter);
+        }
+    }
+    Ok(found)
+}
+
 fn layered(filters: Vec<Node>) -> Lowered<Vec<Node>> {
     let rows = |filter: &Node| {
         matches!(
@@ -302,14 +409,38 @@ fn layered(filters: Vec<Node>) -> Lowered<Vec<Node>> {
     };
     let mut given = Vec::with_capacity(filters.len());
     for filter in filters {
+        if planned(&filter.value) {
+            let [column]: [Value; 1] = row_columns(&filter.value)
+                .try_into()
+                .map_err(|_| Fail::Unsupported)?;
+            let test = among(node_from_value(column)?, &filter.value)?;
+            given.push(named("replacing", "", vec![test])?);
+            continue;
+        }
+        if kind(&filter.value) == NONBLANK {
+            given.push(nonblank_rows(&filter.value)?);
+            continue;
+        }
+        if kind(&filter.value) == "values" {
+            let test = among(child(&filter.value, 0)?, &filter.value)?;
+            given.push(named("replacing", "", vec![test])?);
+            continue;
+        }
         given.push(if rows(&filter) || ORDER.contains(&kind(&filter.value)) {
             filter
+        } else if scalar_type(&filter.value) == Some(ScalarType::Date) {
+            single_date(&filter.value)?
         } else {
-            row_entity(&filter)?;
+            row_entity(&filter, None)?;
             named("replacing", "", vec![filter])?
         });
     }
-    if given.len() < 2 {
+    let given = met(given)?;
+    let several = given.len() > 1;
+    if several && given.iter().any(|filter| by_entity(&filter.value)) {
+        return Err(Fail::Unsupported);
+    }
+    if !several {
         return Ok(given);
     }
     if given.iter().any(rows) {
@@ -324,8 +455,25 @@ fn layered(filters: Vec<Node>) -> Lowered<Vec<Node>> {
         Some(outer) => Some(settled(&mut layers, outer)?),
         None => None,
     };
-    layers.sort_by_key(|layer| ORDER.iter().position(|name| *name == kind(&layer.value)));
+    layers.sort_by_key(|layer| {
+        let place = ORDER.iter().position(|name| *name == kind(&layer.value));
+        (place, dated_entity(&layer.value).is_some())
+    });
     layers.extend(outer);
+    for (index, inner) in layers.iter().enumerate() {
+        let Some(entity) = dated_entity(&inner.value) else {
+            continue;
+        };
+        let cleared = |outer: &&Node| !matches!(kind(&outer.value), "ALL" | "cleared");
+        let lost = |outer: &Node| {
+            let name = &outer.value["name"];
+            let whole = kind(&outer.value) != "replacing" && (*name == entity || name == "");
+            whole || owned(&outer.value, &entity)
+        };
+        if layers[index + 1..].iter().filter(cleared).any(lost) {
+            return Err(Fail::Unsupported);
+        }
+    }
     for (index, outer) in layers.iter().enumerate() {
         if layers[..index]
             .iter()
@@ -348,6 +496,16 @@ fn applied(body: Node, filter: &Value) -> Lowered<Node> {
         "cleared" | "ALL" => "remove_filter",
         "restored" => "restore_filter",
         "ALLSELECTED" => "all_selected",
+        SPARED => {
+            let mut args = vec![body];
+            args.extend(
+                children(filter)
+                    .iter()
+                    .map(|field| node_from_value(field.clone()))
+                    .collect::<Lowered<Vec<_>>>()?,
+            );
+            return shaped("remove_filter", entity, "except", args);
+        }
         "prior_rows"
             if kind(&body.value) == "agg"
                 && body.value["entity"] == entity
@@ -383,7 +541,10 @@ fn filter_aggregate(body: Node, filter: &Value) -> Lowered<Node> {
 
 fn planned(table: &Value) -> bool {
     kind(table) == "modify"
-        && matches!(table["name"].as_str(), Some("filter_values" | "top_values"))
+        && matches!(
+            table["name"].as_str(),
+            Some("filter_values" | "top_values" | "table_rows")
+        )
 }
 
 pub(super) fn is_rows(table: &Value) -> bool {
@@ -418,6 +579,7 @@ pub(super) fn row_columns(table: &Value) -> Vec<Value> {
         "filtered_values" => inner[1..].to_vec(),
         "replacing" => columns(table),
         "captured" | "extended" => row_columns(&inner[0]),
+        "modify" if table["name"] == "table_rows" => Vec::new(),
         "modify" if table["name"] != "table_values" => row_columns(&inner[0]),
         _ => inner.to_vec(),
     }
@@ -497,10 +659,11 @@ pub(super) fn among(column: Node, table: &Value) -> Lowered<Node> {
     let [given]: [Value; 1] = row_columns(table)
         .try_into()
         .map_err(|_| Fail::Unsupported)?;
-    let exact = matches!(
-        scalar_type(&given),
-        Some(ScalarType::Integer | ScalarType::Date)
-    );
+    let exact = given == column.value
+        || matches!(
+            scalar_type(&given),
+            Some(ScalarType::Integer | ScalarType::Date)
+        );
     if !exact || !is_field(&column) || scalar_type(&column.value) != scalar_type(&given) {
         return Err(Fail::Unsupported);
     }
@@ -576,12 +739,40 @@ pub(super) fn counted_through(body: &Node, table: &Value) -> Lowered<Node> {
     Ok(nullable(when(missing, blank()?, count)?))
 }
 
-pub(super) fn last_with_value(column: &Node, body: &Node) -> Lowered<Node> {
-    let rows = match kind(&column.value) {
-        "field_ref" => named("values", "", vec![column.clone()])?,
-        "cleared" => column.clone(),
-        _ => return Err(Fail::Unsupported),
-    };
+fn searched_rows(given: &Value) -> Lowered<Node> {
+    let column = child(given, 0)?;
+    match kind(&column.value) {
+        "field_ref" => named("values", "", vec![column]),
+        "cleared" => Ok(column),
+        _ => Err(Fail::Unsupported),
+    }
+}
+
+pub(super) fn nonblank_value(given: &Value) -> Lowered<Node> {
+    let (column, body) = (child(given, 0)?, child(given, 1)?);
+    let shape = given["op"].as_str().ok_or(Fail::Unsupported)?;
+    let rows = searched_rows(given)?;
+    if is_literal(&body) && !is_blank(&body.value) && is_field(&column) {
+        let entity = column.value["entity"].as_str().ok_or(Fail::Unsupported)?;
+        return aggregate(shape, entity, vec![column.clone()]);
+    }
+    let [field]: [Value; 1] = row_columns(&rows.value)
+        .try_into()
+        .map_err(|_| Fail::Unsupported)?;
+    let known = scalar_type(&field).is_some_and(|kind| kind != ScalarType::Unknown);
+    if !known || kind(&body.value) != "measure_ref" {
+        return Err(Fail::Unsupported);
+    }
+    let shown = modified("row_value", "", vec![node_from_value(field)?])?;
+    let shown = when(binary("eq", body, blank()?)?, blank()?, shown)?;
+    let name = format!("{shape}_values");
+    modified(&name, "", vec![shown, rows_of(&rows.value, 0)?])
+}
+
+fn nonblank_rows(given: &Value) -> Lowered<Node> {
+    let body = child(given, 1)?;
+    let shape = given["op"].as_str().ok_or(Fail::Unsupported)?;
+    let rows = searched_rows(given)?;
     let [field]: [Value; 1] = row_columns(&rows.value)
         .try_into()
         .map_err(|_| Fail::Unsupported)?;
@@ -601,7 +792,7 @@ pub(super) fn last_with_value(column: &Node, body: &Node) -> Lowered<Node> {
         named("modify", OUTER, vec![value])
     };
     let last = over(
-        "max_values",
+        &format!("{shape}_values"),
         modified("row_value", "", vec![field.clone()])?,
     )?;
     let found = over("sum_values", one()?)?;
@@ -713,8 +904,34 @@ pub(super) fn calculate(body: Node, filters: Vec<Node>) -> Lowered<Node> {
     if !measure(&body) {
         return Err(Fail::Unsupported);
     }
+    let (links, filters): (Vec<_>, Vec<_>) = filters
+        .into_iter()
+        .partition(|filter| kind(&filter.value) == LINKED);
+    let (chained, mut filters): (Vec<_>, Vec<_>) = filters
+        .into_iter()
+        .partition(|filter| kind(&filter.value) == CHAINED);
+    if let Some(chain) = chained.first() {
+        if chained.len() > 1 || !links.is_empty() {
+            return Err(Fail::Unsupported);
+        }
+        let inner = calculate(body, vec![child(&chain.value, 0)?])?;
+        filters.push(child(&chain.value, 1)?);
+        return calculate(inner, filters);
+    }
+    for filter in &mut filters {
+        if planned(&filter.value)
+            && let Some(entity) = row_table(&filter.value).and_then(Value::as_str)
+        {
+            let test = modified(AMONG, "", vec![filter.clone()])?;
+            *filter = named("kept", entity, vec![test])?;
+        }
+    }
     let layers = layered(filters)?;
     enclosed(body, &|leaf| {
+        let leaf = links.iter().try_fold(leaf, |body, link| {
+            let args = vec![body, child(&link.value, 0)?, child(&link.value, 1)?];
+            modified("use_relationship", "", args)
+        })?;
         layers
             .iter()
             .try_fold(leaf, |body, filter| applied(body, &filter.value))
@@ -779,7 +996,22 @@ pub(super) fn iterated(name: &str, table: &Value, operand: Node) -> Lowered<Node
     modified(modifier, "", vec![iterated(name, &rows, operand)?])
 }
 
+fn related_only(values: &[&Value]) -> Option<Value> {
+    let mut fields = Vec::new();
+    for value in values {
+        outer_free_fields(value, &mut fields);
+    }
+    let related = fields.iter().all(|field| field["op"] == RELATED);
+    let anchor = &fields.first()?["value"];
+    (related && !anchor.is_null()).then(|| anchor.clone())
+}
+
 fn row_aggregate(name: &str, entity: &str, operand: Node, mut predicate: Node) -> Lowered<Node> {
+    if let Some(anchor) = related_only(&[&operand.value, &predicate.value]) {
+        let anchor = node_from_value(anchor)?;
+        let own = binary("eq", anchor.clone(), anchor)?;
+        predicate = and_filter(predicate, own)?;
+    }
     let own = supported_scope(&operand.value, Some(entity)) && !calculated(&operand.value);
     let dated = scalar_type(&operand.value) == Some(ScalarType::Date);
     let operand = match name {

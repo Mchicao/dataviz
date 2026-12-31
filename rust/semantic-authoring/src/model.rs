@@ -143,6 +143,15 @@ const SCALAR_FUNCS: &[&str] = &[
     "split",
     "to_string",
     "to_integer",
+    "power",
+    "sqrt",
+    "exp",
+    "ln",
+    "log10",
+    "steady",
+    "date_span",
+    "repeat",
+    "position",
 ];
 const AGG_FUNCS: &[&str] = &[
     "sum",
@@ -152,6 +161,11 @@ const AGG_FUNCS: &[&str] = &[
     "min",
     "max",
     "median",
+    "stddev_samp",
+    "stddev_pop",
+    "var_samp",
+    "var_pop",
+    "percentile",
 ];
 const LOD_NAMES: &[&str] = &["fixed", "include", "exclude"];
 const WINDOW_FUNCS: &[&str] = &["lookup", "min", "max", "sum", "size"];
@@ -494,7 +508,9 @@ fn validate_expression_node(
                 return Err("agg requires one or two children (expression [, filter])".to_owned());
             }
         }
-        "modify" if children < 1 => return Err("modify requires a body expression".to_owned()),
+        "modify" if children < 1 && name != "table_rows" => {
+            return Err("modify requires a body expression".to_owned());
+        }
         "conditional" if children != 3 => {
             return Err("conditional requires condition, true and false expressions".to_owned());
         }
