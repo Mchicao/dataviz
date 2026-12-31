@@ -20,15 +20,17 @@ type Load = { status: 'loading' } | { status: 'error'; error: unknown } | { stat
 const ROLES: WorkspaceRole[] = ['viewer', 'editor', 'owner'];
 const EXPIRY_DAYS = [1, 3, 7];
 
-function MemberRow({ member, name, t, busy, onSave, onRemove }: {
-  member: Member; name: string; t: WorkspaceCopy; busy: boolean;
+function MemberRow({ member, name, t, busy, roleSaving, onSave, onRemove }: {
+  member: Member; name: string; t: WorkspaceCopy; busy: boolean; roleSaving: boolean;
   onSave: (member: Member, role: WorkspaceRole) => void; onRemove: (member: Member) => void;
 }) {
   const [role, setRole] = useState<WorkspaceRole | ''>(member.role ?? '');
   const [confirming, setConfirming] = useState(false);
   const [row, returnFocus] = useReturnFocus<HTMLTableRowElement>();
   const selectId = useId();
+  useEffect(() => { setRole(member.role ?? ''); }, [member.role]);
   const confirm = (next: boolean) => { setConfirming(next); returnFocus(`[data-focus="${next ? 'cancel' : 'remove'}"]`); };
+  const removeDisabled = busy || roleSaving;
   return <tr ref={row}>
     <th scope="row"><span className="dv-ws-id" title={member.principal_id}>{name}</span> {member.is_self && <span>{t.you}</span>}
       {member.permissions.length > 0 && <div className="dv-ws-muted">{t.directPermissions(member.permissions.join(', '))}</div>}</th>
@@ -40,11 +42,11 @@ function MemberRow({ member, name, t, busy, onSave, onRemove }: {
       </select>
     </td>
     <td className="dv-ws-actions">
-      {role !== '' && role !== member.role && <button type="button" disabled={busy} onClick={() => onSave(member, role)}>{busy ? t.saving : t.save}</button>}
+      {role !== '' && role !== member.role && <button type="button" disabled={busy} onClick={() => onSave(member, role)}>{t.save}</button>}
       {confirming
-        ? <><button type="button" className="dv-ws-danger" disabled={busy} onClick={() => onRemove(member)} aria-label={t.confirmRemove(name)}>{t.remove}</button>
+        ? <><button type="button" className="dv-ws-danger" disabled={removeDisabled} onClick={() => onRemove(member)} aria-label={t.confirmRemove(name)}>{t.remove}</button>
           <button type="button" data-focus="cancel" aria-describedby={`${selectId}-confirm`} disabled={busy} onClick={() => confirm(false)}>{t.cancel}</button></>
-        : <button type="button" data-focus="remove" disabled={busy} onClick={() => confirm(true)}>{t.remove}</button>}
+        : <button type="button" data-focus="remove" disabled={removeDisabled} onClick={() => confirm(true)}>{t.remove}</button>}
       {confirming && <p className="dv-ws-muted" role="note" id={`${selectId}-confirm`}>{t.confirmRemove(name)}</p>}
     </td>
   </tr>;
@@ -88,6 +90,7 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
   const [cursor, setCursor] = useState<string | null>(null);
   const [invitations, setInvitations] = useState<Invitation[]>([]);
   const [busy, setBusy] = useState(false);
+  const [savingMembers, setSavingMembers] = useState<ReadonlySet<string>>(() => new Set());
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
   const [issued, setIssued] = useState<IssuedInvitation | null>(null);
   const [inviteRole, setInviteRole] = useState<InvitableRole>('viewer');
@@ -97,10 +100,29 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
   const membersController = useRef<AbortController | null>(null);
   const invitationsController = useRef<AbortController | null>(null);
   const operation = useRef<AbortController | null>(null);
+  const membersRef = useRef(members);
+  membersRef.current = members;
+  const copyRef = useRef(t);
+  copyRef.current = t;
+  const roleGeneration = useRef(0);
+  const roleQueues = useRef(new Map<string, {
+    confirmed: WorkspaceRole | null;
+    controller: AbortController | null;
+    running: boolean;
+    tasks: { generation: number; role: WorkspaceRole }[];
+  }>());
   const ids = { role: useId(), expiry: useId(), label: useId(), pin: useId() };
+
+  const abortRoleQueues = useCallback(() => {
+    roleGeneration.current += 1;
+    for (const entry of roleQueues.current.values()) { entry.controller?.abort(); }
+    roleQueues.current.clear();
+    setSavingMembers(new Set());
+  }, []);
 
   const reloadMembers = useCallback(async () => {
     membersController.current?.abort();
+    abortRoleQueues();
     const current = new AbortController();
     membersController.current = current;
     setMembersLoad({ status: 'loading' });
@@ -113,7 +135,7 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
     } catch (error) {
       if (!current.signal.aborted) { setMembersLoad({ error, status: 'error' }); }
     }
-  }, [api, target]);
+  }, [abortRoleQueues, api, target]);
 
   const reloadInvitations = useCallback(async () => {
     invitationsController.current?.abort();
@@ -134,7 +156,11 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
     await Promise.all([reloadMembers(), reloadInvitations()]);
   }, [reloadMembers, reloadInvitations]);
 
-  useLayoutEffect(() => () => operation.current?.abort(), []);
+  useLayoutEffect(() => () => {
+    operation.current?.abort();
+    for (const entry of roleQueues.current.values()) { entry.controller?.abort(); }
+    roleQueues.current.clear();
+  }, []);
 
   useEffect(() => {
     void reloadMembers();
@@ -166,12 +192,72 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
     }
   };
 
-  const saveRole = (member: Member, role: WorkspaceRole) => run(async (signal) => {
-    await api.setRole(target, { expectedRole: member.role, principalId: member.principal_id, role }, signal);
-    signal.throwIfAborted();
-    setMembers((items) => items.map((item) => item.principal_id === member.principal_id ? { ...item, role } : item));
-    return t.roleSaved(personName(members, member.principal_id));
-  });
+  const drainRoleQueue = (principalId: string) => {
+    const queue = roleQueues.current.get(principalId);
+    if (!queue || queue.running) { return; }
+    const next = queue.tasks.shift();
+    if (!next) {
+      roleQueues.current.delete(principalId);
+      setSavingMembers((items) => {
+        if (!items.has(principalId)) { return items; }
+        const updated = new Set(items);
+        updated.delete(principalId);
+        return updated;
+      });
+      return;
+    }
+    if (roleGeneration.current !== next.generation) {
+      drainRoleQueue(principalId);
+      return;
+    }
+    queue.running = true;
+    const current = new AbortController();
+    queue.controller = current;
+    const expectedRole = queue.confirmed;
+    void (async () => {
+      try {
+        await api.setRole(target, { expectedRole, principalId, role: next.role }, current.signal);
+        if (current.signal.aborted || roleGeneration.current !== next.generation) { return; }
+        queue.confirmed = next.role;
+        if (queue.tasks.length === 0) {
+          setNotice({ error: false, text: copyRef.current.roleSaved(personName(membersRef.current, principalId)) });
+        }
+      } catch (error) {
+        if (current.signal.aborted || roleGeneration.current !== next.generation) { return; }
+        if (queue.tasks.length === 0) {
+          const revertedRole = queue.confirmed;
+          setMembers((items) => items.map((item) => item.principal_id === principalId ? { ...item, role: revertedRole } : item));
+        }
+        setNotice({ error: true, text: errorMessage(copyRef.current, error) });
+        const code = (error as { code?: string } | null)?.code;
+        if (code === 'MEMBERSHIP_CONFLICT' || code === 'MEMBER_NOT_FOUND') { await reload(); }
+      }
+      if (queue.controller === current) { queue.controller = null; }
+      queue.running = false;
+      if (roleGeneration.current === next.generation) { drainRoleQueue(principalId); }
+    })();
+  };
+
+  const saveRole = (member: Member, role: WorkspaceRole) => {
+    if (operation.current) { return; }
+    const principalId = member.principal_id;
+    const generation = roleGeneration.current;
+    let entry = roleQueues.current.get(principalId);
+    if (!entry) {
+      entry = { confirmed: member.role, controller: null, running: false, tasks: [] };
+      roleQueues.current.set(principalId, entry);
+    }
+    entry.tasks.push({ generation, role });
+    setSavingMembers((current) => {
+      if (current.has(principalId)) { return current; }
+      const next = new Set(current);
+      next.add(principalId);
+      return next;
+    });
+    setNotice(null);
+    setMembers((items) => items.map((item) => item.principal_id === principalId ? { ...item, role } : item));
+    drainRoleQueue(principalId);
+  };
 
   const remove = (member: Member) => run(async (signal) => {
     const name = personName(members, member.principal_id);
@@ -232,7 +318,7 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
         <table>
           <caption>{t.members}</caption>
           <thead><tr><th scope="col">{t.member}</th><th scope="col">{t.inviteRole}</th><th scope="col">{t.actions}</th></tr></thead>
-          <tbody>{members.map((member) => <MemberRow key={`${member.role}:${member.principal_id}`} member={member} name={personName(members, member.principal_id)} t={t} busy={busy} onSave={saveRole} onRemove={remove} />)}</tbody>
+          <tbody>{members.map((member) => <MemberRow key={member.principal_id} member={member} name={personName(members, member.principal_id)} t={t} busy={busy} roleSaving={savingMembers.has(member.principal_id)} onSave={saveRole} onRemove={remove} />)}</tbody>
         </table>
       </div>
       {cursor && <button type="button" disabled={busy} onClick={loadMore}>{t.loadMore}</button>}

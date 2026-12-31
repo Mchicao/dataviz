@@ -73,6 +73,11 @@ export function RefreshSchedules({ api, profiles, canManage, locale }: {
   const t = COPY[locale];
   const id = useId();
   const active = useRef<AbortController | null>(null);
+  const savingControllers = useRef(new Set<AbortController>());
+  const savingProfiles = useRef(new Set<string>());
+  const generation = useRef(0);
+  const copyRef = useRef(t);
+  copyRef.current = t;
   const [schedules, setSchedules] = useState<RefreshSchedule[]>([]);
   const [runs, setRuns] = useState<{ scheduleId: string; items: RefreshRun[] } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -84,6 +89,12 @@ export function RefreshSchedules({ api, profiles, canManage, locale }: {
   const [policy, setPolicy] = useState<RefreshScheduleDraft['missed_run_policy']>('coalesce');
   const [attempts, setAttempts] = useState('3');
 
+  function abortSaves() {
+    generation.current += 1;
+    for (const controller of savingControllers.current) { controller.abort(); }
+    savingControllers.current.clear();
+    savingProfiles.current.clear();
+  }
   async function request(work: (signal: AbortSignal, current: () => boolean) => Promise<void>) {
     if (active.current) { return; }
     const controller = new AbortController();
@@ -93,10 +104,11 @@ export function RefreshSchedules({ api, profiles, canManage, locale }: {
     const current = () => owned() && !signal.aborted;
     setBusy(true); setError(''); setNotice('');
     try { await work(signal, current); }
-    catch (error) { if (owned()) { setError(described(error) || t.error); } }
-    if (owned()) { if (signal.aborted) { setError(t.error); } active.current = null; setBusy(false); }
+    catch (error) { if (owned()) { setError(described(error) || copyRef.current.error); } }
+    if (owned()) { if (signal.aborted) { setError(copyRef.current.error); } active.current = null; setBusy(false); }
   }
   function reload() {
+    abortSaves();
     void request(async (signal, current) => {
       const items = await api.schedules(signal);
       if (current()) { setSchedules(items); setRuns(null); }
@@ -104,21 +116,72 @@ export function RefreshSchedules({ api, profiles, canManage, locale }: {
   }
   useEffect(() => {
     setSchedules([]); setRuns(null); reload();
-    return () => { active.current?.abort(); active.current = null; };
+    return () => { active.current?.abort(); active.current = null; abortSaves(); };
   }, [api, canManage]);
 
   function save() {
-    if (!canManage || active.current) { return; }
+    if (!canManage || active.current || savingProfiles.current.has(profile)) { return; }
     const seconds = Number(interval);
     const maxAttempts = Number(attempts);
     const due = first ? new Date(first) : undefined;
     if (!profiles.some((item) => item.id === profile) || !Number.isSafeInteger(seconds) || seconds < 60 || seconds > 604800
       || !Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 5 || due && !Number.isFinite(due.getTime())) { setError(t.invalid); return; }
-    void request(async (signal, current) => {
-      const saved = await api.saveSchedule({ profile_id: profile, interval_seconds: seconds,
-        missed_run_policy: policy, max_attempts: maxAttempts, ...(due ? { next_due_at: due.toISOString() } : {}) }, signal);
-      if (current()) { setSchedules((items) => [saved, ...items.filter((item) => item.id !== saved.id)].slice(0, 50)); setRuns(null); setNotice(t.saved); }
+    const targetProfile = profile;
+    const optimisticId = `optimistic:${crypto.randomUUID()}`;
+    const nextDueAt = (due ?? new Date(Date.now() + seconds * 1000)).toISOString();
+    const saveGeneration = generation.current;
+    const previousIndex = schedules.findIndex((item) => item.profile_id === targetProfile && item.enabled);
+    const previous = previousIndex === -1 ? null : schedules[previousIndex];
+    const optimistic: RefreshSchedule = {
+      enabled: true,
+      id: optimisticId,
+      interval_seconds: seconds,
+      last_failure_code: previous?.last_failure_code ?? null,
+      last_success_version_id: previous?.last_success_version_id ?? null,
+      next_due_at: nextDueAt,
+      profile_id: targetProfile,
+    };
+    setError('');
+    setNotice('');
+    setSchedules((items) => {
+      const rest = previous ? items.filter((item) => item.id !== previous.id) : items;
+      return [optimistic, ...rest].slice(0, 50);
     });
+    if (previous) {
+      setRuns((current) => (current?.scheduleId === previous.id ? null : current));
+    }
+    const controller = new AbortController();
+    savingControllers.current.add(controller);
+    savingProfiles.current.add(targetProfile);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+    const activeSave = () => generation.current === saveGeneration && !controller.signal.aborted;
+    void (async () => {
+      try {
+        const saved = await api.saveSchedule({
+          profile_id: targetProfile,
+          interval_seconds: seconds,
+          missed_run_policy: policy,
+          max_attempts: maxAttempts,
+          ...(due ? { next_due_at: due.toISOString() } : {}),
+        }, signal);
+        if (!activeSave() || signal.aborted) { return; }
+        setSchedules((items) => [saved, ...items.filter((item) => item.id !== optimisticId && item.id !== saved.id)].slice(0, 50));
+        setRuns(null);
+        setNotice(copyRef.current.saved);
+      } catch (error_) {
+        if (!activeSave()) { return; }
+        setSchedules((items) => {
+          const withoutOptimistic = items.filter((item) => item.id !== optimisticId);
+          if (!previous || withoutOptimistic.some((item) => item.id === previous!.id)) { return withoutOptimistic; }
+          const copy = [...withoutOptimistic];
+          copy.splice(Math.min(Math.max(previousIndex, 0), copy.length), 0, previous);
+          return copy.slice(0, 50);
+        });
+        setError(described(error_) || copyRef.current.error);
+      }
+      savingControllers.current.delete(controller);
+      savingProfiles.current.delete(targetProfile);
+    })();
   }
   function cancel(scheduleId: string) {
     if (!canManage) { return; }
@@ -141,13 +204,15 @@ export function RefreshSchedules({ api, profiles, canManage, locale }: {
     <p>{t.rules}</p>
     {busy && <p role="status">{t.loading}</p>}{error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
     {!busy && schedules.length === 0 && <p>{t.empty}</p>}
-    <ul className="dv-refresh-list">{schedules.map((schedule) => <li key={schedule.id}>
+    <ul className="dv-refresh-list">{schedules.map((schedule) => {
+      const pendingSave = schedule.id.startsWith('optimistic:');
+      return <li key={schedule.id}>
       <strong>{profileName(schedule.profile_id)}</strong><p>{schedule.enabled ? t.enabled : t.disabled} · {schedule.interval_seconds}s · {t.next}: <time dateTime={schedule.next_due_at}>{new Date(schedule.next_due_at).toLocaleString(locale)}</time></p>
       {schedule.last_success_version_id && <p>{t.draft}: <code>{schedule.last_success_version_id}</code></p>}
       {schedule.last_failure_code && <p>{LAST_FAILURE[locale]} {reason(schedule.last_failure_code)}</p>}
-      <div className="dv-refresh-actions"><button disabled={busy} onClick={() => history(schedule.id)} type="button">{t.history}: {profileName(schedule.profile_id)}</button>
-        {canManage && schedule.enabled && <button disabled={busy} onClick={() => cancel(schedule.id)} type="button">{t.cancel}: {profileName(schedule.profile_id)}</button>}</div>
-    </li>)}</ul>
+      <div className="dv-refresh-actions"><button disabled={busy || pendingSave} onClick={() => history(schedule.id)} type="button">{t.history}: {profileName(schedule.profile_id)}</button>
+        {canManage && schedule.enabled && <button disabled={busy || pendingSave} onClick={() => cancel(schedule.id)} type="button">{t.cancel}: {profileName(schedule.profile_id)}</button>}</div>
+    </li>; })}</ul>
     {runs && <div className="dv-refresh-history"><h4>{t.history}: {profileName(schedules.find((item) => item.id === runs.scheduleId)?.profile_id ?? '')}</h4>
       {runs.items.length === 0 ? <p>{t.noRuns}</p> : <table><thead><tr><th>{SCHEDULED_FOR[locale]}</th><th>{t.status}</th><th>{t.attempt}</th><th>{t.draft}</th></tr></thead><tbody>{runs.items.map((run) => <tr key={run.id}>
         <td><time dateTime={run.scheduled_for}>{new Date(run.scheduled_for).toLocaleString(locale)}</time></td><td>{STATUS[locale][run.status]}{run.error_code && <> · {reason(run.error_code)}</>}</td><td>{run.attempt}</td><td>{run.draft_version_id ?? '—'}</td>

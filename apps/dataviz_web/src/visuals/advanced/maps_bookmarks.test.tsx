@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../app';
 import {
@@ -350,6 +350,8 @@ describe('SaaS remoteBookmarks wiring without localStorage fallback', () => {
     fireEvent.change(screen.getByLabelText('Usuarios autorizados'), { target: { value: 'carol' } });
     fireEvent.click(screen.getByRole('button', { name: 'Guardar uso compartido' }));
     await waitFor(() => expect(calls.some((call) => call.url.endsWith('/share'))).toBe(true));
+    const share = fetchImpl.mock.calls.find(([url]) => url.endsWith('/share'));
+    expect(JSON.parse(String(share?.[1].body))).toMatchObject({ expected_updated_at: createdRemote.updated_at });
 
     fireEvent.click(screen.getByRole('button', { name: 'Eliminar marcador My Cloud View' }));
     await waitFor(() => expect(screen.queryByText('My Cloud View')).toBeNull());
@@ -467,5 +469,90 @@ describe('SaaS remoteBookmarks wiring without localStorage fallback', () => {
     expect(
       screen.queryByText('Los filtros de este marcador no se incluyen porque el informe tiene seguridad a nivel de fila.'),
     ).toBeNull();
+  });
+
+  it('updates remote bookmarks optimistically and undoes only the mutation that fails', async () => {
+    const kept: RemoteBookmark = {
+      created_at: '2026-12-12T10:00:00Z',
+      description: null,
+      id: 'bm_11111111111111111111111111111111',
+      is_owner: true,
+      name: 'Kept View',
+      owner_principal_id: 'bob',
+      project_id: 'proj-1',
+      shared_with: [],
+      state: { target_page_id: 'Overview' },
+      updated_at: '2026-12-12T10:00:00Z',
+      values_withheld: false,
+      version_id: 'ver_1',
+      visibility: 'private',
+    };
+    const other: RemoteBookmark = {
+      ...kept,
+      id: 'bm_22222222222222222222222222222222',
+      name: 'Other View',
+    };
+    const pending: { method: string; resolve: (value: Response) => void; url: string }[] = [];
+    const fetchImpl = vi.fn<RuntimeFetch>((url, init) => {
+      const method = init.method ?? 'GET';
+      if (url === 'https://api.example.test/api/versions/ver_1/bookmarks' && method === 'GET') {
+        return Promise.resolve(response({ items: [kept, other] }));
+      }
+      return new Promise<Response>((resolve) => { pending.push({ method, resolve, url }); });
+    });
+
+    render(
+      <App
+        initialPayload={samplePayload()}
+        endpoint="https://api.example.test/api/versions/ver_1/runtime"
+        fetchImpl={fetchImpl}
+        persistBookmarks={false}
+        remoteBookmarks
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Marcadores personales' }).textContent).toContain('(3)'));
+    fireEvent.click(screen.getByRole('button', { name: 'Marcadores personales' }));
+    await screen.findByText('Kept View');
+
+    fireEvent.change(screen.getByLabelText('Nombre del marcador nuevo'), { target: { value: 'Failed Draft' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar vista' }));
+    expect(screen.getByText('Failed Draft')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Compartir marcador Other View' }));
+    fireEvent.change(screen.getByLabelText('Visibilidad del marcador'), { target: { value: 'version' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar uso compartido' }));
+    expect(screen.getByRole('option', { name: /Other View/ }).textContent).toContain('Compartido con lectores');
+
+    await waitFor(() => expect(pending).toHaveLength(2));
+    await act(async () => {
+      pending.find((item) => item.method === 'POST' && item.url.endsWith('/bookmarks'))?.resolve(response({ error: 'SERVICE_UNAVAILABLE' }, 503));
+      pending.find((item) => item.url.endsWith('/share'))?.resolve(response({ ...other, visibility: 'version' }));
+    });
+    await waitFor(() => expect(screen.queryByText('Failed Draft')).toBeNull());
+    expect(screen.getByRole('option', { name: /Other View/ }).textContent).toContain('Compartido con lectores');
+    expect(screen.getByRole('alert')).toBeTruthy();
+
+    pending.length = 0;
+    fireEvent.click(screen.getByRole('button', { name: 'Compartir marcador Kept View' }));
+    fireEvent.change(screen.getByLabelText('Visibilidad del marcador'), { target: { value: 'version' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar uso compartido' }));
+    expect(screen.getByRole('option', { name: /Kept View/ }).textContent).toContain('Compartido con lectores');
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => {
+      pending.shift()?.resolve(response({ error: 'SERVICE_UNAVAILABLE' }, 503));
+    });
+    await waitFor(() => expect(screen.getByRole('option', { name: /Kept View/ }).textContent).toContain('Privado'));
+    expect(screen.getByRole('option', { name: /Other View/ }).textContent).toContain('Compartido con lectores');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Eliminar marcador Kept View' }));
+    expect(screen.queryByText('Kept View')).toBeNull();
+    expect(screen.getByText('Other View')).toBeTruthy();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => {
+      pending.shift()?.resolve(response({ error: 'SERVICE_UNAVAILABLE' }, 503));
+    });
+    await screen.findByText('Kept View');
+    expect(screen.getByText('Other View')).toBeTruthy();
   });
 });

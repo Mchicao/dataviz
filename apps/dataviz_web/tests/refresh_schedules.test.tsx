@@ -130,4 +130,45 @@ describe('scheduled dataset refresh', () => {
     await act(async () => finish(json({ items: [{ ...schedule, last_success_version_id: 'OLD_SESSION' }] })));
     expect(screen.queryByText('OLD_SESSION')).toBeNull();
   });
+
+  it('shows a saved schedule immediately, undoes only the failed save, and keeps cancel server-confirmed', async () => {
+    const secondProfile = { id: 'costs', source_id: `pgsrc_${'b'.repeat(64)}`, name: 'Costs extract' };
+    const existing = { ...schedule, id: 'sched-sales', interval_seconds: 3600, profile_id: 'sales' };
+    const other = { ...schedule, id: 'sched-costs', interval_seconds: 1800, profile_id: 'costs' };
+    const pending: { path: string; resolve: (value: Response) => void }[] = [];
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (init?.method !== 'POST') { return Promise.resolve(json({ items: [existing, other] })); }
+      return new Promise<Response>((resolve) => { pending.push({ path: url.pathname, resolve }); });
+    });
+    const api = new ConnectionsApi({ apiBaseUrl: 'https://synthetic.test', fetchImpl, getAccessToken: () => 'synthetic', projectId: 'project' });
+
+    render(<RefreshSchedules api={api} profiles={[profile, secondProfile]} canManage locale="en" />);
+    await screen.findByText(/3600s/);
+    expect(screen.getByText(/1800s/)).toBeTruthy();
+
+    fireEvent.click(screen.getByText('Schedule or replace refresh'));
+    fireEvent.change(screen.getByLabelText('Interval (seconds)'), { target: { value: '600' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save schedule' }));
+    expect(screen.getByText(/\b600s\b/)).toBeTruthy();
+    expect(screen.getByText(/\b1800s\b/)).toBeTruthy();
+    expect(screen.queryByText('Loading refresh schedules…')).toBeNull();
+
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => {
+      pending.shift()?.resolve(json({ error: 'REFRESH_UNAVAILABLE' }, 503));
+    });
+    await waitFor(() => expect(screen.queryByText(/\b600s\b/)).toBeNull());
+    expect(screen.getByText(/\b3600s\b/)).toBeTruthy();
+    expect(screen.getByText(/\b1800s\b/)).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toBe('Managed data storage is unavailable.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel schedule: Costs extract' }));
+    expect(screen.getByText(/Enabled · 1800s/)).toBeTruthy();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => {
+      pending.shift()?.resolve(json({ ...other, enabled: false }));
+    });
+    await screen.findByText(/Cancelled · 1800s/);
+  });
 });

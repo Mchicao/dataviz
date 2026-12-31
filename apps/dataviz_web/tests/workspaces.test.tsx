@@ -255,18 +255,18 @@ describe('invitation acceptance', () => {
     for (const [typed, id] of [[' ANA@x.example ', 'idp#1'], ['Luis@x.example (idp#3)', 'idp#3'], ['idp#9', 'idp#9']] as const) {
       add(typed);
       expect(screen.queryByRole('alert')).toBeNull();
-      await waitFor(() => expect(changeDataRole).toHaveBeenLastCalledWith('p1', expect.objectContaining({ add: [id], expected_members: expect.any(Array), role: 'North' }), expect.anything()));
+      await waitFor(() => expect(changeDataRole).toHaveBeenLastCalledWith('p1', expect.objectContaining({ add: [id], role: 'North' }), expect.anything()));
       await waitFor(() => expect((input as HTMLInputElement).value).toBe(''));
     }
   });
 
-  it('ignores a second data-role change while the first request is still pending', async () => {
-    let finishFirst: ((value: { role: string; members: string[] }[]) => void) | undefined;
+  it('applies data-role changes immediately, saves them in order, and undoes only the change that fails', async () => {
+    const pending: { resolve: (value: { role: string; members: string[] }[]) => void; reject: (error: unknown) => void }[] = [];
     const changeDataRole = vi.fn(
-      () => new Promise<{ role: string; members: string[] }[]>((resolve) => { finishFirst = resolve; }),
+      () => new Promise<{ role: string; members: string[] }[]>((resolve, reject) => { pending.push({ reject, resolve }); }),
     );
     const listDataRoles = vi.fn(async () => [
-      { members: [], role: 'North' },
+      { members: ['bob'], role: 'North' },
       { members: [], role: 'South' },
     ]);
     const api = { changeDataRole, listDataRoles, listMembers: async () => ({ items: [], next_cursor: null }) } as unknown as WorkspaceApi;
@@ -278,25 +278,87 @@ describe('invitation acceptance', () => {
     fireEvent.change(southInput, { target: { value: 'luis' } });
 
     fireEvent.submit(northInput.closest('form') as HTMLFormElement);
+    expect(screen.getByText('ana')).toBeTruthy();
+    expect((northInput as HTMLInputElement).value).toBe('');
+
     fireEvent.submit(southInput.closest('form') as HTMLFormElement);
-    expect(changeDataRole).toHaveBeenCalledOnce();
+    expect(screen.getByText('luis')).toBeTruthy();
+    expect((southInput as HTMLInputElement).value).toBe('');
+    expect(changeDataRole).toHaveBeenCalledExactlyOnceWith('p1', { add: ['ana'], expected_members: ['bob'], role: 'North' }, expect.anything());
 
     await act(async () => {
-      finishFirst?.([
-        { members: ['ana'], role: 'North' },
-        { members: [], role: 'South' },
-      ]);
+      pending.shift()?.reject(new TypeError('network down'));
     });
-    await expect(screen.findByText('ana')).resolves.toBeTruthy();
-
-    fireEvent.submit(southInput.closest('form') as HTMLFormElement);
+    expect(screen.queryByText('ana')).toBeNull();
+    expect(screen.getByText('luis')).toBeTruthy();
+    expect(screen.getByText('bob')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('Something went wrong');
     expect(changeDataRole).toHaveBeenCalledTimes(2);
+    expect(changeDataRole).toHaveBeenLastCalledWith('p1', { add: ['luis'], expected_members: [], role: 'South' }, expect.anything());
+
     await act(async () => {
-      finishFirst?.([
-        { members: ['ana'], role: 'North' },
+      pending.shift()?.resolve([
+        { members: ['bob'], role: 'North' },
         { members: ['luis'], role: 'South' },
       ]);
     });
-    await expect(screen.findByText('luis')).resolves.toBeTruthy();
+    expect(screen.queryByText('ana')).toBeNull();
+    expect(screen.getByText('luis')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove bob from North' }));
+    expect(screen.queryByText('bob')).toBeNull();
+    expect(screen.getByText('luis')).toBeTruthy();
+    await act(async () => {
+      pending.shift()?.reject(new TypeError('network down'));
+    });
+    expect(screen.getByText('bob')).toBeTruthy();
+    expect(screen.getByText('luis')).toBeTruthy();
+  });
+
+  it('applies member role changes immediately, undoes only the failed member, and keeps member removal server-confirmed', async () => {
+    const roleCalls = new Map<string, { resolve: () => void; reject: (error: unknown) => void }>();
+    let resolveRemove!: (value: { retains_workspace_access: boolean }) => void;
+    const members = [
+      { granted_at: null, is_self: true, permissions: [], principal_id: 'owner-sub', role: 'owner' as const },
+      { granted_at: null, is_self: false, permissions: [], principal_id: 'vera-sub', role: 'viewer' as const },
+      { granted_at: null, is_self: false, permissions: [], principal_id: 'alex-sub', role: 'viewer' as const },
+    ];
+    const api = {
+      listInvitations: async () => [],
+      listMembers: async () => ({ items: members, next_cursor: null }),
+      removeMember: vi.fn(() => new Promise<{ retains_workspace_access: boolean }>((resolve) => { resolveRemove = resolve; })),
+      setRole: vi.fn((_target: unknown, input: { principalId: string }) => new Promise<void>((resolve, reject) => {
+        roleCalls.set(input.principalId, { reject, resolve });
+      })),
+    } as unknown as WorkspaceApi;
+
+    render(<AccessPanel api={api} locale="en" target={{ workspaceId: 'w' }} title="Access" onClose={() => {}} />);
+    const veraSelect = await screen.findByLabelText('Role for vera-sub') as HTMLSelectElement;
+    const alexSelect = screen.getByLabelText('Role for alex-sub') as HTMLSelectElement;
+
+    fireEvent.change(veraSelect, { target: { value: 'editor' } });
+    fireEvent.click(within(veraSelect.closest('tr') as HTMLElement).getByRole('button', { name: 'Save' }));
+    expect(veraSelect.value).toBe('editor');
+    expect(within(veraSelect.closest('tr') as HTMLElement).queryByRole('button', { name: 'Save' })).toBeNull();
+
+    fireEvent.change(alexSelect, { target: { value: 'owner' } });
+    fireEvent.click(within(alexSelect.closest('tr') as HTMLElement).getByRole('button', { name: 'Save' }));
+    expect(alexSelect.value).toBe('owner');
+    expect(within(alexSelect.closest('tr') as HTMLElement).queryByRole('button', { name: 'Save' })).toBeNull();
+
+    await act(async () => {
+      roleCalls.get('vera-sub')?.reject(new TypeError('network down'));
+      roleCalls.get('alex-sub')?.resolve();
+    });
+    expect(veraSelect.value).toBe('viewer');
+    expect(alexSelect.value).toBe('owner');
+    expect(screen.getByRole('status').textContent).toBe('Updated alex-sub.');
+
+    const alexRow = alexSelect.closest('tr') as HTMLElement;
+    fireEvent.click(within(alexRow).getByRole('button', { name: 'Remove' }));
+    fireEvent.click(within(alexRow).getByRole('button', { name: 'Remove alex-sub? They lose access immediately.' }));
+    expect(screen.getByRole('rowheader', { name: /alex-sub/ })).toBeTruthy();
+    await act(async () => { resolveRemove({ retains_workspace_access: false }); });
+    expect(screen.queryByRole('rowheader', { name: /alex-sub/ })).toBeNull();
   });
 });

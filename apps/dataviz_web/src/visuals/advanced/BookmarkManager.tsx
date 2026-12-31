@@ -189,23 +189,26 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
   const [store] = useState(() => new BookmarkStore(initialBookmarks));
   const [bookmarks, setBookmarks] = useState<BookmarkSnapshot[]>(() => store.list());
   const [internalName, setInternalName] = useState(draftName ?? '');
-  const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState('');
   const [sharingId, setSharingId] = useState<string | null>(null);
   const shareButton = useRef<HTMLButtonElement>(null);
   const visibility = useRef<HTMLSelectElement>(null);
+  const shareVersions = useRef(new Map<string, number>());
+  const latestName = useRef(draftName ?? '');
   useLayoutEffect(() => {
-    if (sharingId && !busy) {visibility.current?.focus();}
-    else if (!busy && shareButton.current) {
+    if (sharingId) {visibility.current?.focus();}
+    else if (shareButton.current) {
       shareButton.current.focus();
       shareButton.current = null;
     }
-  }, [sharingId, busy]);
+  }, [sharingId]);
   const [shareVisibility, setShareVisibility] = useState<BookmarkVisibility>('private');
   const [shareRecipients, setShareRecipients] = useState('');
   const newBookmarkName = draftName ?? internalName;
+  latestName.current = newBookmarkName;
 
   const updateName = (value: string) => {
+    latestName.current = value;
     setInternalName(value);
     onDraftNameChange?.(value);
   };
@@ -227,13 +230,12 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
 
   const handleCapture = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newBookmarkName.trim() || busy) {return;}
+    if (!newBookmarkName.trim()) {return;}
     setActionError('');
 
     if (remoteMode && onCreateBookmark) {
-      setBusy(true);
-      try {
-        const draft = buildBookmarkSnapshot(
+      const draft: BookmarkSnapshot = {
+        ...buildBookmarkSnapshot(
           newBookmarkName,
           currentAppState.currentPageId,
           currentAppState.activeFilters,
@@ -241,14 +243,27 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
           currentAppState.parameterStates,
           undefined,
           captureExtras(),
-        );
+        ),
+        isOwner: true,
+        sharedWith: [],
+        visibility: 'private',
+      };
+      setBookmarks((current) => [draft, ...current.filter((item) => item.id !== draft.id)]);
+      updateName('');
+      onCaptured?.(draft.id);
+      try {
         const created = await onCreateBookmark(draft);
-        updateName('');
-        onCaptured?.(created.id);
-        setBusy(false);
+        setBookmarks((current) => current.map((item) => (
+          item.id === draft.id
+            ? { ...created, sharedWith: shareVersions.current.has(draft.id) ? item.sharedWith : created.sharedWith, visibility: shareVersions.current.has(draft.id) ? item.visibility : created.visibility }
+            : item
+        )));
+        setSharingId((current) => (current === draft.id ? created.id : current));
       } catch (error_: unknown) {
+        setBookmarks((current) => current.filter((item) => item.id !== draft.id));
+        setSharingId((current) => (current === draft.id ? null : current));
+        if (!latestName.current.trim()) {updateName(draft.name);}
         setActionError(error_ instanceof Error ? error_.message : String(error_));
-        setBusy(false);
       }
       return;
     }
@@ -271,18 +286,25 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
 
   const handleRemove = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (busy) {return;}
     setActionError('');
 
     if (remoteMode && onDeleteBookmark) {
-      setBusy(true);
+      const removedIndex = bookmarks.findIndex((item) => item.id === id);
+      const removed = removedIndex === -1 ? null : bookmarks[removedIndex];
+      setBookmarks((current) => current.filter((item) => item.id !== id));
+      if (sharingId === id) {setSharingId(null);}
       try {
         await onDeleteBookmark(id);
-        if (sharingId === id) {setSharingId(null);}
-        setBusy(false);
       } catch (error_: unknown) {
+        if (removed) {
+          setBookmarks((current) => {
+            if (current.some((item) => item.id === removed.id)) {return current;}
+            const copy = [...current];
+            copy.splice(Math.min(Math.max(removedIndex, 0), copy.length), 0, removed);
+            return copy;
+          });
+        }
         setActionError(error_ instanceof Error ? error_.message : String(error_));
-        setBusy(false);
       }
       return;
     }
@@ -308,7 +330,7 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
   const handleShareSubmit = async (id: string, e: React.FormEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    if (!onShareBookmark || busy) {return;}
+    if (!onShareBookmark) {return;}
     setActionError('');
     const recipients = shareVisibility === 'shared'
       ? shareRecipients.split(',').map((item) => item.trim()).filter(Boolean)
@@ -317,14 +339,28 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
       setActionError(tr('Indica al menos un usuario autorizado para compartir.', 'Enter at least one authorized user to share with.'));
       return;
     }
-    setBusy(true);
+    const seq = (shareVersions.current.get(id) ?? 0) + 1;
+    shareVersions.current.set(id, seq);
+    const existing = bookmarks.find((item) => item.id === id);
+    const previous = existing
+      ? { sharedWith: existing.sharedWith ? [...existing.sharedWith] : undefined, visibility: existing.visibility }
+      : null;
+    setBookmarks((current) => current.map((item) => (
+      item.id === id ? { ...item, sharedWith: recipients, visibility: shareVisibility } : item
+    )));
+    setSharingId(null);
     try {
-      await onShareBookmark(id, shareVisibility, recipients);
-      setSharingId(null);
-      setBusy(false);
+      const updated = await onShareBookmark(id, shareVisibility, recipients);
+      if (shareVersions.current.get(id) === seq) {
+        setBookmarks((current) => current.map((item) => (item.id === id || item.id === updated.id ? updated : item)));
+      }
     } catch (error_: unknown) {
+      if (shareVersions.current.get(id) === seq && previous) {
+        setBookmarks((current) => current.map((item) => (
+          item.id === id ? { ...item, sharedWith: previous.sharedWith, visibility: previous.visibility } : item
+        )));
+      }
       setActionError(error_ instanceof Error ? error_.message : String(error_));
-      setBusy(false);
     }
   };
 
@@ -373,7 +409,6 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
                   aria-expanded={isSharing}
                   aria-haspopup="dialog"
                   aria-label={tr(`Compartir marcador ${bm.name}`, `Share bookmark ${bm.name}`)}
-                  disabled={busy}
                   onClick={(e) => openShare(bm, e)}
                 >
                   {tr('Compartir', 'Share')}
@@ -381,7 +416,6 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
               )}
               <button
                 type="button"
-                disabled={busy}
                 onClick={(e) => { void handleRemove(bm.id, e); }}
                 aria-label={tr(`Eliminar marcador ${bm.name}`, `Delete bookmark ${bm.name}`)}
               >
@@ -429,7 +463,7 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
               </label>
             )}
             <div className="dataviz-bookmark-share-controls">
-              <button type="submit" disabled={busy}>
+              <button type="submit">
                 {tr('Guardar uso compartido', 'Save sharing')}
               </button>
               <button type="button" onClick={() => setSharingId(null)}>
@@ -472,11 +506,10 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
           type="text"
           placeholder={tr('Nombre del marcador…', 'New bookmark name...')}
           value={newBookmarkName}
-          disabled={busy}
           onChange={(e) => updateName(e.target.value)}
           aria-label={tr('Nombre del marcador nuevo', 'New bookmark name')}
         />
-        <button type="submit" disabled={busy || !newBookmarkName.trim()}>
+        <button type="submit" disabled={!newBookmarkName.trim()}>
           {tr('Guardar vista', 'Capture')}
         </button>
       </form>

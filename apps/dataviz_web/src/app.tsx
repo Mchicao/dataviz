@@ -676,11 +676,60 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
     () => ({ endpoint: runtimeEndpoint, plan: payload?.plan ?? { schema_version: '', visuals: [] }, versionId }),
     [payload?.plan, runtimeEndpoint, versionId],
   );
-  const remoteActions = useCallback(async () => {
+  const savedBookmarksRef = useRef(savedBookmarks);
+  savedBookmarksRef.current = savedBookmarks;
+  const removedActiveBookmark = useRef<string | null>(null);
+  const loadRemoteBookmarkActions = useCallback(async () => {
     if (!runtimeEndpoint) {throw new Error('Runtime endpoint unavailable');}
     const [{ deriveBookmarkScopeKey, remoteBookmarkActions }, client] = await Promise.all([loadBookmarks(), loadRuntimeClient()]);
-    return remoteBookmarkActions(client, { authToken, baseUrl, fetchImpl, runtimeEndpoint }, deriveBookmarkScopeKey(bookmarkScope), setSavedBookmarks);
+    return remoteBookmarkActions(client, { authToken, baseUrl, fetchImpl, runtimeEndpoint }, deriveBookmarkScopeKey(bookmarkScope), setSavedBookmarks, {
+      getSaved: () => savedBookmarksRef.current,
+      onCreateReverted: (tempId) => {
+        setActiveBookmarkId((current) => (current === tempId ? null : current));
+      },
+      onIdResolved: (tempId, serverId) => {
+        setActiveBookmarkId((current) => (current === tempId ? serverId : current));
+      },
+      onRemoveReverted: (bookmark) => {
+        if (removedActiveBookmark.current === bookmark.id) {
+          removedActiveBookmark.current = null;
+          setActiveBookmarkId((current) => (current === null ? bookmark.id : current));
+        }
+      },
+      onRemoved: (bookmarkId) => {
+        setActiveBookmarkId((current) => {
+          if (current === bookmarkId) {
+            removedActiveBookmark.current = bookmarkId;
+            return null;
+          }
+          return current;
+        });
+      },
+    });
   }, [authToken, baseUrl, bookmarkScope, fetchImpl, runtimeEndpoint]);
+  type RemoteBookmarkController = Awaited<ReturnType<typeof loadRemoteBookmarkActions>>;
+  const remoteActionsCache = useRef<{
+    actions?: RemoteBookmarkController;
+    readonly loader: typeof loadRemoteBookmarkActions;
+    readonly promise: Promise<RemoteBookmarkController>;
+  } | null>(null);
+  const remoteActions = useCallback(() => {
+    const cached = remoteActionsCache.current;
+    if (cached && cached.loader === loadRemoteBookmarkActions) {return cached.promise;}
+    const entry: {
+      actions?: RemoteBookmarkController;
+      readonly loader: typeof loadRemoteBookmarkActions;
+      readonly promise: Promise<RemoteBookmarkController>;
+    } = {
+      loader: loadRemoteBookmarkActions,
+      promise: loadRemoteBookmarkActions().then((actions) => {
+        entry.actions = actions;
+        return actions;
+      }),
+    };
+    remoteActionsCache.current = entry;
+    return entry.promise;
+  }, [loadRemoteBookmarkActions]);
 
   useEffect(() => {
     if (navViewportWidth !== undefined || typeof ResizeObserver === 'undefined') {return;}
@@ -1788,16 +1837,20 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
     }
   };
 
-  const handleCreateRemoteBookmark = async (draft: BookmarkSnapshot) => (await remoteActions()).create(draft);
-
-  const handleDeleteRemoteBookmark = async (bookmarkId: string) => {
-    await (await remoteActions()).remove(bookmarkId);
-    setActiveBookmarkId((current) => (current === bookmarkId ? null : current));
+  const handleCreateRemoteBookmark = (draft: BookmarkSnapshot) => {
+    const ready = remoteActionsCache.current?.loader === loadRemoteBookmarkActions ? remoteActionsCache.current.actions : undefined;
+    return ready ? ready.create(draft) : remoteActions().then((actions) => actions.create(draft));
   };
 
-  const handleShareRemoteBookmark = async (bookmarkId: string, visibility: BookmarkVisibility, sharedWith: readonly string[]) => (
-    (await remoteActions()).share(bookmarkId, visibility, sharedWith, savedBookmarks.find((item) => item.id === bookmarkId)?.updatedAt)
-  );
+  const handleDeleteRemoteBookmark = (bookmarkId: string) => {
+    const ready = remoteActionsCache.current?.loader === loadRemoteBookmarkActions ? remoteActionsCache.current.actions : undefined;
+    return ready ? ready.remove(bookmarkId) : remoteActions().then((actions) => actions.remove(bookmarkId));
+  };
+
+  const handleShareRemoteBookmark = (bookmarkId: string, visibility: BookmarkVisibility, sharedWith: readonly string[]) => {
+    const ready = remoteActionsCache.current?.loader === loadRemoteBookmarkActions ? remoteActionsCache.current.actions : undefined;
+    return ready ? ready.share(bookmarkId, visibility, sharedWith) : remoteActions().then((actions) => actions.share(bookmarkId, visibility, sharedWith));
+  };
 
   let activeTooltipPlan: RenderPlan | undefined;
   if (tooltipPage && tooltipReady) {
