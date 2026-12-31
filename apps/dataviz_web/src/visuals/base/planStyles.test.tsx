@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { validateCanonicalExpression } from '../../authoring/types';
 import type { InterpretedVisual, RenderPlan, Scalar, VisualSpec } from '../../runtime/types';
 import { seriesColor } from './chartPrimitives';
+import { inkOn } from './measureColor';
 import { renderPlan } from './registry';
 import { addition } from './RowTotals';
 import type { VisualProps } from './types';
@@ -332,6 +333,20 @@ describe('the look a workbook declares', () => {
 
   it('paints categories by name', () => {
     expect(fills(draw('tableau', 'bar', { x_axis: sales, y_axis: regions }, { look: { category_colors: { East: '#AD631E', West: '#77B9FF' } } }))).toEqual(['#AD631E', '#77B9FF']);
+  });
+
+  it('paints flows and rings with the chosen colors', async () => {
+    const chosen = { look: { category_colors: { East: '#AD631E', West: '#F8E9A1' }, color_palette: ['#1F77B4', '#FF7F0E', '#2CA02C'] } };
+    const flow = draw('tableau', 'sankey', { row: regions, column: ['field:Kind', ['A', 'A']], value: sales }, chosen);
+    await waitFor(() => expect(flow.querySelectorAll('.dv-sankey-node')).toHaveLength(3));
+    const nodes = Object.fromEntries([...flow.querySelectorAll<SVGElement>('.dv-sankey-node')].map((node) => [node.dataset.sankeyNode, node.getAttribute('fill')]));
+    expect(nodes).toMatchObject({ East: '#AD631E', West: '#F8E9A1' });
+    expect(chosen.look.color_palette).toContain(nodes.A);
+    const rings = draw('tableau', 'sunburst', { category: regions, value: sales }, chosen);
+    await waitFor(() => expect(fills(rings, '.dv-sunburst-arc')).toEqual(['#F8E9A1', '#AD631E']));
+    const west = [...rings.querySelectorAll('svg text')].find((label) => label.textContent === 'West');
+    expect(west?.getAttribute('fill')).toBe(inkOn('#F8E9A1'));
+    expect(inkOn('#F8E9A1')).not.toBe('#ffffff');
   });
 
   it('paints and names the texts a measure returns', () => {

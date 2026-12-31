@@ -4,8 +4,9 @@ import type { VisualProps } from '../base/types';
 import { withRowTotals } from '../base/RowTotals';
 import { truncateLabel } from '../base/axisDensity';
 import { roleFormat } from '../base/data';
-import { AXIS_TEXT, ChartFrame, EmptyVisual, chartSummary, formatAxis, formatDetail, maxOf, roleColumn, seriesColor, tr, useVisualMeta } from '../base/chartPrimitives';
-import { MUTED_OPACITY, familyRole, familyRoles, isBlank, isField, isMeasure, isNumber, markSelection, textOf } from '../base/markPrimitives';
+import { paintOf } from '../base/visualLook';
+import { AXIS_TEXT, ChartFrame, EmptyVisual, chartSummary, formatAxis, formatDetail, maxOf, roleColumn, tr, useVisualMeta } from '../base/chartPrimitives';
+import { MUTED_OPACITY, familyRole, familyRoles, inkOn, isBlank, isField, isMeasure, isNumber, markSelection, textOf } from '../base/markPrimitives';
 
 interface FlowLink { muted: boolean; row: number; source: string; target: string; value: number }
 interface FlowNode { depth: number; incoming: number; key: string; label: string; outgoing: number; row: number; side: 'source' | 'target'; size: number; y: number }
@@ -125,7 +126,8 @@ const SankeyPlot: React.FC<VisualProps> = (props) => {
   const edge = Math.min(width * 0.24, maxOf([...nodes.values()].map((node) => node.label.length), 4) * fontSize * 0.55 + 10);
   const maxChars = Math.max(3, Math.floor((edge - 8) / (fontSize * 0.55)));
   const xAt = (depth: number) => edge + (depth / Math.max(1, lastDepth)) * (width - edge * 2 - NODE_WIDTH);
-  const colorOf = new Map([...nodes.keys()].map((key, index) => [key, seriesColor(index)]));
+  const paint = paintOf(visual.look);
+  const colorOf = new Map([...nodes.values()].map((node, index) => [node.key, paint(index, node.label)]));
   const out = new Map<string, number>();
   const into = new Map<string, number>();
   const yOf = (key: string) => nodes.get(key)?.y ?? 0;
@@ -258,7 +260,7 @@ const SunburstPlot: React.FC<VisualProps> = (props) => {
       const turn = wide ? (degrees > 90 && degrees < 270 ? degrees + 180 : degrees) : degrees > 180 ? degrees + 90 : degrees - 90;
       const [x, y] = [cx + radius * Math.sin(middle), cy - radius * Math.cos(middle)];
       labels.push(
-        <text dominantBaseline="central" fill={node.depth > 1 ? '#172536' : '#ffffff'} fontSize={fontSize} key={label} pointerEvents="none" textAnchor="middle" transform={`rotate(${turn} ${x} ${y})`} x={x} y={y}>
+        <text dominantBaseline="central" fill={node.depth > 1 ? '#172536' : inkOn(color)} fontSize={fontSize} key={label} pointerEvents="none" textAnchor="middle" transform={`rotate(${turn} ${x} ${y})`} x={x} y={y}>
           {truncateLabel(node.label, room)}
         </text>,
       );
@@ -270,10 +272,11 @@ const SunburstPlot: React.FC<VisualProps> = (props) => {
       cursor = next;
     }
   };
+  const paint = paintOf(visual.look);
   let cursor = 0;
   [...root.children.values()].sort((left, right) => right.value - left.value).forEach((node, index) => {
     const next = cursor + (node.value / root.value) * Math.PI * 2;
-    draw(node, cursor, next, seriesColor(index), '');
+    draw(node, cursor, next, paint(index, node.label), '');
     cursor = next;
   });
   const total = formatAxis(root.value, valueRef, format);
