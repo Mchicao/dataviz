@@ -46,6 +46,7 @@ test('changing the embedded view clears the filters of the previous one', () => 
 });
 
 test('clicking a chart enlarges that chart alone and changing the view closes it', () => {
+  const sent = vi.spyOn(window.parent, 'postMessage');
   open('?embed&lang=en&view=finance');
   const zoom = () => document.querySelector<HTMLElement>('dialog.report-zoom');
   fireEvent.click(document.querySelector('main [data-visual="kpi-0"]')!);
@@ -53,6 +54,7 @@ test('clicking a chart enlarges that chart alone and changing the view closes it
   fireEvent.click(document.querySelector('main [data-visual="curves"]')!);
   expect(zoom()!.getAttribute('aria-label')).toBe('Collection curve by payer');
   expect([...zoom()!.querySelectorAll<HTMLElement>('[data-visual]')].map((chart) => chart.dataset.visual)).toEqual(['curves']);
+  expect(sent).toHaveBeenLastCalledWith('dataviz-dashboard-zoomed', '*');
   fireEvent.click(zoom()!.querySelector('[aria-label="Close enlarged chart"]')!);
   expect(zoom()).toBeNull();
   fireEvent.click(document.querySelector('main [data-visual="states"]')!);

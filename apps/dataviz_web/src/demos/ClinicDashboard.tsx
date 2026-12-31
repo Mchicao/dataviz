@@ -78,6 +78,7 @@ export default function ClinicDashboard() {
     if (!chart?.dataset.visual || !canZoom(chart.dataset.visualKind)) {return;}
     const box = chart.getBoundingClientRect();
     setZoomed({ across: (clientX - box.left) / box.width, down: (clientY - box.top) / box.height, name: chart.dataset.visual });
+    if (embedded) {window.parent.postMessage('dataviz-dashboard-zoomed', '*');}
   };
   useEffect(() => {
     if (!embedded) {return;}
