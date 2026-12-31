@@ -212,7 +212,7 @@ export class WorkspaceApi {
     return list(row(await this.request(WorkspaceApi.dataRoles(projectId), signal)).items).map(dataRole);
   }
 
-  async changeDataRole(projectId: string, input: { role: string; add?: string[]; remove?: string[] }, signal?: AbortSignal): Promise<DataRole[]> {
+  async changeDataRole(projectId: string, input: { role: string; add?: string[]; remove?: string[]; expected_members?: readonly string[] }, signal?: AbortSignal): Promise<DataRole[]> {
     return list(row(await this.request(WorkspaceApi.dataRoles(projectId), signal, { body: input, method: 'POST' })).items).map(dataRole);
   }
 

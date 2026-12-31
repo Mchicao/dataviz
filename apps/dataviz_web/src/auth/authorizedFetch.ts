@@ -33,6 +33,11 @@ export function createAuthorizedFetch(options: AuthorizedFetchOptions): typeof f
     const headers = new Headers(input instanceof Request ? input.headers : undefined);
     new Headers(init?.headers).forEach((value, key) => headers.set(key, value));
     headers.delete('authorization');
+    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    if (['POST', 'PATCH', 'DELETE'].includes(method) && !headers.has('Idempotency-Key')
+      && /\/(?:invitations|upload-links|uploads|bookmarks(?:\/[^/]+(?:\/share)?)?|analysis|data-roles|connector-credentials\/[^/]+|data-sources\/credentials|revoke|role|remove)$/.test(target.pathname)) {
+      headers.set('Idempotency-Key', crypto.randomUUID());
+    }
     if (token !== null) {headers.set('Authorization', `Bearer ${token}`);}
 
     const request = input instanceof Request

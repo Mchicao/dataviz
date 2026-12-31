@@ -1,12 +1,24 @@
 import type { Scalar } from '../runtime/types';
 import { DEFAULT_CSV_LIMITS, LOCAL_DATASET_SCHEMA_VERSION } from './dataset';
 import type { CsvLimits, LocalDataset } from './dataset';
+import { extractLocalDraftEnvelope, tryBackupCorrupt } from './draftReader';
 import type { DataType } from './types';
 
 const ALLOWED_DATA_TYPES = new Set<DataType>([
   'string', 'integer', 'decimal', 'boolean', 'date', 'datetime', 'time',
   'binary', 'variant', 'unknown',
 ]);
+
+export type ReadLocalDatasetResult =
+  | { readonly status: 'empty' }
+  | { readonly status: 'ok'; readonly dataset: LocalDataset }
+  | {
+    readonly status: 'error';
+    readonly kind: 'storage' | 'corrupt';
+    readonly message: string;
+    readonly backupSaved: boolean;
+    readonly backupError?: string;
+  };
 
 export function validateLocalDataset(
   value: unknown,
@@ -58,28 +70,87 @@ export function validateLocalDataset(
   }
 }
 
+export function readLocalDatasetResult(
+  storage: Storage,
+  key: string,
+  limits: CsvLimits = DEFAULT_CSV_LIMITS,
+): ReadLocalDatasetResult {
+  if (key.endsWith('.dataset')) {
+    const parentKey = key.slice(0, -'.dataset'.length);
+    if (parentKey) {
+      let parentRaw: string | null = null;
+      try {
+        parentRaw = storage.getItem(parentKey);
+      } catch (error: unknown) {
+        return {
+          backupSaved: false,
+          kind: 'storage',
+          message: error instanceof Error ? error.message : String(error),
+          status: 'error',
+        };
+      }
+      if (parentRaw) {
+        try {
+          const envelope = extractLocalDraftEnvelope(JSON.parse(parentRaw));
+          if (envelope && envelope.dataset_bundled === true) {
+            if (envelope.dataset === null || envelope.dataset === undefined) {
+              return { status: 'empty' };
+            }
+            validateLocalDataset(envelope.dataset, limits);
+            return { dataset: envelope.dataset, status: 'ok' };
+          }
+        } catch (error: unknown) {
+          try {
+            const envelope = extractLocalDraftEnvelope(JSON.parse(parentRaw));
+            if (envelope && envelope.dataset_bundled === true) {
+              const backup = tryBackupCorrupt(storage, key, JSON.stringify(envelope.dataset));
+              return {
+                ...backup,
+                kind: 'corrupt',
+                message: error instanceof Error ? error.message : String(error),
+                status: 'error',
+              };
+            }
+          } catch {}
+        }
+      }
+    }
+  }
+
+  let raw: string | null;
+  try {
+    raw = storage.getItem(key);
+  } catch (error: unknown) {
+    return {
+      backupSaved: false,
+      kind: 'storage',
+      message: error instanceof Error ? error.message : String(error),
+      status: 'error',
+    };
+  }
+  if (!raw) {return { status: 'empty' };}
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    validateLocalDataset(parsed, limits);
+    return { dataset: parsed, status: 'ok' };
+  } catch (error: unknown) {
+    const backup = tryBackupCorrupt(storage, key, raw);
+    return {
+      ...backup,
+      kind: 'corrupt',
+      message: error instanceof Error ? error.message : String(error),
+      status: 'error',
+    };
+  }
+}
+
 export function loadLocalDataset(
   storage: Storage,
   key: string,
   limits: CsvLimits = DEFAULT_CSV_LIMITS,
 ): LocalDataset | null {
-  let raw: string | null;
-  try {
-    raw = storage.getItem(key);
-  } catch {
-    return null;
-  }
-  if (!raw) {return null;}
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    validateLocalDataset(parsed, limits);
-    return parsed;
-  } catch {
-    try {
-      storage.setItem(`${key}.corrupt`, raw);
-    } catch {}
-    return null;
-  }
+  const result = readLocalDatasetResult(storage, key, limits);
+  return result.status === 'ok' ? result.dataset : null;
 }
 
 export function saveLocalDataset(

@@ -33,8 +33,8 @@ export function remoteBookmarkActions(
       await deleteRemoteBookmark(options, bookmarkId);
       setSaved((current) => current.filter((item) => item.id !== bookmarkId));
     },
-    share: async (bookmarkId: string, visibility: BookmarkVisibility, sharedWith: readonly string[]): Promise<BookmarkSnapshot> => {
-      const mapped = bookmarkFromRemote(await shareRemoteBookmark(options, bookmarkId, { shared_with: sharedWith, visibility }), scopeKey);
+    share: async (bookmarkId: string, visibility: BookmarkVisibility, sharedWith: readonly string[], expectedUpdatedAt?: string): Promise<BookmarkSnapshot> => {
+      const mapped = bookmarkFromRemote(await shareRemoteBookmark(options, bookmarkId, { expected_updated_at: expectedUpdatedAt, shared_with: sharedWith, visibility }), scopeKey);
       setSaved((current) => current.map((item) => (item.id === mapped.id ? mapped : item)));
       return mapped;
     },

@@ -56,8 +56,11 @@ function RoleMembers({ item, people, t, busy, suggestions, onChange }: {
   </tr>;
 }
 
+const MAX_COLLEAGUE_PAGES = 50;
+
 export function DataRoles({ api, projectId, workspaceId, members, t }: DataRolesProps) {
   const [roles, setRoles] = useState<DataRole[]>([]);
+  const [colleaguesIncomplete, setColleaguesIncomplete] = useState(false);
   const [colleagues, setColleagues] = useState<Person[]>([]);
   const people = useMemo(() => [...new Map([...colleagues, ...members].map((person) => [person.principal_id, person])).values()], [colleagues, members]);
   const declared = roles.length > 0;
@@ -78,10 +81,45 @@ export function DataRoles({ api, projectId, workspaceId, members, t }: DataRoles
   }, [api, projectId]);
 
   useEffect(() => {
+    if (!declared) {
+      setColleagues([]);
+      setColleaguesIncomplete(false);
+      return;
+    }
     const current = new AbortController();
-    if (declared) { api.listMembers({ workspaceId }, null, current.signal).then((page) => {
-      if (!current.signal.aborted) { setColleagues(page.items); }
-    }).catch(() => null); }
+    setColleaguesIncomplete(false);
+    void (async () => {
+      const collected = new Map<string, Person>();
+      const seenCursors = new Set<string>();
+      let cursor: string | null = null;
+      let pages = 0;
+      let incomplete = false;
+      try {
+        while (!current.signal.aborted) {
+          const page = await api.listMembers({ workspaceId }, cursor, current.signal);
+          if (current.signal.aborted) { return; }
+          for (const item of page.items) {
+            collected.set(item.principal_id, item);
+          }
+          setColleagues([...collected.values()]);
+          pages += 1;
+          const next = page.next_cursor;
+          if (!next) { break; }
+          if (seenCursors.has(next) || pages >= MAX_COLLEAGUE_PAGES) {
+            incomplete = true;
+            break;
+          }
+          seenCursors.add(next);
+          cursor = next;
+        }
+      } catch {
+        if (current.signal.aborted) { return; }
+        incomplete = true;
+      }
+      if (!current.signal.aborted) {
+        setColleaguesIncomplete(incomplete);
+      }
+    })();
     return () => current.abort();
   }, [api, declared, workspaceId]);
 
@@ -94,7 +132,8 @@ export function DataRoles({ api, projectId, workspaceId, members, t }: DataRoles
     setNotice('');
     let done = false;
     try {
-      const items = await api.changeDataRole(projectId, input, current.signal);
+      const expected = roles.find((item) => item.role === input.role)?.members ?? [];
+      const items = await api.changeDataRole(projectId, { ...input, expected_members: expected }, current.signal);
       if (!current.signal.aborted) {
         setRoles(items);
         setNotice(t.dataRoleSaved(input.role));
@@ -117,6 +156,9 @@ export function DataRoles({ api, projectId, workspaceId, members, t }: DataRoles
     {notice && <p role="status">{notice}</p>}
     {roles.length > 0 && <>
       <p className="dv-ws-muted">{t.dataRolesHelp}</p>
+      {colleaguesIncomplete && <p role="status" className="dv-ws-muted" data-testid="data-roles-colleagues-incomplete">
+        {t.colleaguesIncomplete}
+      </p>}
       <datalist id={suggestions}>{people.map((person) => <option key={person.principal_id} value={personName(people, person.principal_id)} />)}</datalist>
       <div className="dv-ws-table"><table>
         <thead><tr><th scope="col">{t.inviteRole}</th><th scope="col">{t.members}</th><th scope="col">{t.actions}</th></tr></thead>

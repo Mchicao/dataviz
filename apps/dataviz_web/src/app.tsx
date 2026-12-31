@@ -599,6 +599,13 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
   const [authoredBookmarks, setAuthoredBookmarks] = useState<BookmarkSnapshot[]>([]);
   const [bookmarksLoading, setBookmarksLoading] = useState(false);
   const [bookmarksError, setBookmarksError] = useState('');
+  const bookmarkWriteSeq = useRef(0);
+  const persistedBookmarksRef = useRef<BookmarkSnapshot[]>([]);
+  const bookmarksMountedRef = useRef(true);
+  useEffect(() => {
+    bookmarksMountedRef.current = true;
+    return () => { bookmarksMountedRef.current = false; };
+  }, []);
   const [bookmarksReload, setBookmarksReload] = useState(0);
   const [pictureState, setPictureState] = useState<PictureState | null>(null);
   const [mapViews, setMapViews] = useState<Record<string, MapViewState>>({});
@@ -708,8 +715,15 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
       const scopeKey = codec.deriveBookmarkScopeKey(bookmarkScope);
       setAuthoredBookmarks(codec.authoredBookmarksFromPlan(plan, scopeKey));
       if (stored) {
-        setSavedBookmarks(codec.loadScopedBookmarks(scopeKey));
-        setBookmarksError('');
+        bookmarkWriteSeq.current += 1;
+        const loaded = codec.loadScopedBookmarksResult(scopeKey);
+        if (loaded.status === 'error') {
+          setBookmarksError(tr('No se pudieron cargar los marcadores guardados.', 'Saved bookmarks could not be loaded.'));
+        } else {
+          persistedBookmarksRef.current = loaded.bookmarks;
+          setSavedBookmarks(loaded.bookmarks);
+          setBookmarksError('');
+        }
       }
     }).catch(() => {
       if (current) {setBookmarksError(tr('No se pudieron cargar los marcadores.', 'Bookmarks could not be loaded.'));}
@@ -1752,7 +1766,25 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
   const handleBookmarkListChange = (nextBookmarks: BookmarkSnapshot[]) => {
     setSavedBookmarks(nextBookmarks);
     if (bookmarkCodec && storeBookmarks && !bookmarksError) {
-      bookmarkCodec.saveScopedBookmarks(bookmarkCodec.deriveBookmarkScopeKey(bookmarkScope), nextBookmarks);
+      const scopeKey = bookmarkCodec.deriveBookmarkScopeKey(bookmarkScope);
+      const mySeq = ++bookmarkWriteSeq.current;
+      bookmarkCodec.saveScopedBookmarksLocked(scopeKey, nextBookmarks, {
+        isStale: () => bookmarkWriteSeq.current !== mySeq,
+        onComplete: (result) => {
+          if (!bookmarksMountedRef.current || bookmarkWriteSeq.current !== mySeq) {return;}
+          if (result.ok) {
+            persistedBookmarksRef.current = result.bookmarks;
+            setSavedBookmarks(result.bookmarks);
+            setBookmarksError('');
+          } else {
+            setBookmarksError(tr(
+              `No se pudieron guardar los marcadores localmente. ${result.message}`,
+              `Bookmarks could not be saved locally. ${result.message}`,
+            ));
+          }
+        },
+        previousBookmarks: () => persistedBookmarksRef.current,
+      });
     }
   };
 
@@ -1764,7 +1796,7 @@ export const App: React.FC<AppProps & { renderer?: typeof Renderer }> = ({
   };
 
   const handleShareRemoteBookmark = async (bookmarkId: string, visibility: BookmarkVisibility, sharedWith: readonly string[]) => (
-    (await remoteActions()).share(bookmarkId, visibility, sharedWith)
+    (await remoteActions()).share(bookmarkId, visibility, sharedWith, savedBookmarks.find((item) => item.id === bookmarkId)?.updatedAt)
   );
 
   let activeTooltipPlan: RenderPlan | undefined;

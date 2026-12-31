@@ -100,7 +100,7 @@ function connectionState(value: unknown, locale?: ConnectionsLocale): Connection
       || !value.postgres_profiles.every(postgresProfile)))
     || (value.migrated_sources !== undefined && !positiveInteger(value.migrated_sources))
     || (value.migration_warnings !== undefined && !positiveInteger(value.migration_warnings))
-    || (value.migration_review !== undefined && !positiveInteger(value.migration_review))
+    || (value.migration_review !== undefined && value.migration_review !== 0 && !positiveInteger(value.migration_review))
     || !Array.isArray(value.sources) || !value.sources.every(managedSource)) {
     throw new Error(connectionCopy(locale).invalidSchema);
   }
@@ -111,7 +111,9 @@ function connectionState(value: unknown, locale?: ConnectionsLocale): Connection
     postgres_profiles: value.postgres_profiles ?? [], dataset_refresh_status: value.dataset_refresh_status ?? 'unconfigured',
     ...(value.migrated_sources === undefined ? {} : { migrated_sources: value.migrated_sources }),
     ...(value.migration_warnings === undefined ? {} : { migration_warnings: value.migration_warnings }),
-    ...(value.migration_review === undefined ? {} : { migration_review: value.migration_review }) };
+    ...(value.migration_review === undefined
+      ? value.migration_review_complete === true ? { migration_review: 0 } : {}
+      : { migration_review: value.migration_review }) };
 }
 
 function importResult(value: unknown, projectId: string, locale?: ConnectionsLocale): ImportResult {

@@ -1,5 +1,6 @@
 import { DEMO_TEXTS, useDemoLang } from '../demos/demoLang';
 import { keepFocusInside } from '../keepFocus';
+import { withLocalStorageLock } from '../localStorageLock';
 import { usePanelFocus } from '../usePanelFocus';
 import React, { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { name } from '@gdp-ts/core';
@@ -31,14 +32,20 @@ import { ALL_AUTHORING_PERMISSIONS, hasAuthoringPermission } from './permissions
 import type { AuthoringPermission } from './permissions';
 import { DEFAULT_CSV_LIMITS, datasetFingerprint } from './dataset';
 import type { LocalDataset } from './dataset';
-import { saveLocalDataset } from './datasetStorage';
 import { diff, diffCanonicalAuthoring } from './diff';
 import { jsonEqual } from './jsonEqual';
 import { documentLabel, modelLabel } from './modelLabel';
 import { addFilter, addMetric, removeFilter, removeMetric, updateFilter } from './operations';
 import { duplicatePage, duplicateVisual, interactionOperations, newVisualIds, pageOperations, pruneInteractions, removeScopes } from './pageEdits';
 import { createVisual } from './seed';
-import { saveDraft } from './storage';
+import {
+  createLocalWriterId,
+  formatLocalLoadError,
+  inspectDraftToken,
+  loadLocalProject,
+  saveLocalProject,
+} from './storage';
+import type { LocalDraftToken } from './storage';
 import { presentationFromIR, updatePresentationIRFromSnapshot, visualFromIR } from './presentationBridge';
 import { isAnalysisKind, normalizeAnalysisRoles, rolesForKindChange } from './analysisRoles';
 import type { RemoteHistory } from './remoteHistory';
@@ -105,6 +112,13 @@ export type AuthoringPaneKey = 'agent' | 'data' | 'filters' | 'visual';
 
 const narrowQuery = '(max-width: 900px)';
 
+export interface LocalPersistenceBootstrap {
+  readonly blockedByLoadError: boolean;
+  readonly datasetError: string;
+  readonly loadError: string;
+  readonly token?: LocalDraftToken;
+}
+
 export interface VisualAuthoringEditorProps {
   headerNavigation?: React.ReactNode;
   labels?: Partial<Record<'canvas' | 'changes' | 'versions' | 'projects' | 'saved_locally' | 'visualizations' | 'filters' | 'data' | 'undo' | 'redo', string>>;
@@ -116,6 +130,7 @@ export interface VisualAuthoringEditorProps {
   initialHistory?: RemoteHistory;
   initialVisuals?: VisualLayoutSpec[];
   initialDataset?: LocalDataset | null;
+  initialLocalState?: LocalPersistenceBootstrap;
   onDocumentChange?: (doc: Document) => void;
   storageKey?: string;
   permissions?: readonly AuthoringPermission[];
@@ -162,6 +177,7 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
   initialHistory,
   initialVisuals = [],
   initialDataset = null,
+  initialLocalState,
   onDocumentChange,
   storageKey,
   permissions = ALL_AUTHORING_PERMISSIONS,
@@ -190,10 +206,44 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
   useEffect(() => () => agentRequest.current?.abort(), []);
   const [view, setView] = useState<WorkspaceView>('canvas');
   const [validationError, setValidationError] = useState('');
-  const [storageError, setStorageError] = useState('');
-  const [datasetStorageError, setDatasetStorageError] = useState('');
+  const [initialLocalBootstrap] = useState<LocalPersistenceBootstrap>(() => {
+    if (initialLocalState) {return initialLocalState;}
+    if (remoteMode || !storageKey || typeof window === 'undefined') {
+      return { blockedByLoadError: false, datasetError: '', loadError: '', token: undefined };
+    }
+    const inspected = inspectDraftToken(window.localStorage, storageKey);
+    if (inspected.status === 'ok') {
+      return { blockedByLoadError: false, datasetError: '', loadError: '', token: inspected.token };
+    }
+    return {
+      blockedByLoadError: true,
+      datasetError: '',
+      loadError: formatLocalLoadError(inspected),
+      token: undefined,
+    };
+  });
+  const localWriterIdRef = useRef<string>(createLocalWriterId());
+  const localTokenRef = useRef<LocalDraftToken | undefined>(initialLocalBootstrap.token);
+  const persistedLocalRef = useRef<{ dataset: LocalDataset | null; doc: Document; storageKey: string | undefined }>({
+    dataset,
+    doc,
+    storageKey,
+  });
+  const [storageError, setStorageError] = useState(() => initialLocalBootstrap.loadError);
+  const [datasetStorageError, setDatasetStorageError] = useState(() => initialLocalBootstrap.datasetError);
+  const [localBlockedByLoadError, setLocalBlockedByLoadError] = useState(() => initialLocalBootstrap.blockedByLoadError);
+  const [localConflict, setLocalConflict] = useState(false);
   const [saveAttempt, setSaveAttempt] = useState(0);
-  const localUnsaved = !remoteMode && Boolean(storageError || datasetStorageError);
+  const [forceSaveAttempt, setForceSaveAttempt] = useState(0);
+  const lastSaveAttemptRef = useRef(0);
+  const lastForceSaveAttemptRef = useRef(0);
+  const localSaveSeqRef = useRef(0);
+  const editorMountedRef = useRef(true);
+  useEffect(() => {
+    editorMountedRef.current = true;
+    return () => { editorMountedRef.current = false; };
+  }, []);
+  const localUnsaved = !remoteMode && Boolean(storageError || datasetStorageError || localConflict || localBlockedByLoadError);
   const [importingCsv, setImportingCsv] = useState(false);
   const [dataPaneCollapsed, setDataPaneCollapsed] = useState(defaultCollapsedPanes.includes('data'));
   const [dataSearch, setDataSearch] = useState('');
@@ -930,26 +980,138 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
   }, [documentTitle]);
 
   useEffect(() => {
-    if (remoteMode || !storageKey || typeof window === 'undefined') {return;}
-    try {
-      saveDraft(window.localStorage, storageKey, doc);
-      setStorageError('');
-    } catch (error: unknown) {
-      const detail = error instanceof Error ? ` ${error.message}` : '';
-      setStorageError(tr(`El cambio sigue abierto, pero no se pudo guardar localmente.${detail}`, `The change is still open, but it could not be saved locally.${detail}`));
+    if (remoteMode || !storageKey || typeof window === 'undefined') {
+      localSaveSeqRef.current += 1;
+      return;
     }
-  }, [doc, storageKey, remoteMode, saveAttempt]);
+    if (persistedLocalRef.current.storageKey !== storageKey) {
+      localSaveSeqRef.current += 1;
+      persistedLocalRef.current = { dataset, doc, storageKey };
+      const inspected = inspectDraftToken(window.localStorage, storageKey);
+      if (inspected.status === 'ok') {
+        localTokenRef.current = inspected.token;
+        setLocalBlockedByLoadError(false);
+        setLocalConflict(false);
+        setStorageError('');
+      } else {
+        localTokenRef.current = undefined;
+        setLocalBlockedByLoadError(true);
+        setLocalConflict(false);
+        setStorageError(formatLocalLoadError(inspected));
+      }
+      return;
+    }
+
+    const changed = persistedLocalRef.current.doc !== doc || persistedLocalRef.current.dataset !== dataset;
+    const forced = forceSaveAttempt > lastForceSaveAttemptRef.current;
+    const retried = saveAttempt > lastSaveAttemptRef.current;
+    if (!changed && !forced && !retried) {return;}
+
+    lastForceSaveAttemptRef.current = forceSaveAttempt;
+    lastSaveAttemptRef.current = saveAttempt;
+
+    if ((localBlockedByLoadError || localConflict) && !forced) {return;}
+
+    const mySeq = ++localSaveSeqRef.current;
+    const snapshotKey = storageKey;
+    const snapshotDoc = doc;
+    const snapshotDataset = dataset;
+
+    withLocalStorageLock(
+      `dataviz.local.draft:${snapshotKey}`,
+      () => {
+        if (localSaveSeqRef.current !== mySeq) {return null;}
+        return saveLocalProject(
+          window.localStorage,
+          snapshotKey,
+          { dataset: snapshotDataset, document: snapshotDoc },
+          {
+            expectedToken: forced ? undefined : localTokenRef.current,
+            force: forced,
+            writerId: localWriterIdRef.current,
+          },
+        );
+      },
+      (result) => {
+        if (!result || !editorMountedRef.current || localSaveSeqRef.current !== mySeq) {return;}
+        if (result.ok) {
+          localTokenRef.current = result.token;
+          persistedLocalRef.current = { dataset: snapshotDataset, doc: snapshotDoc, storageKey: snapshotKey };
+          setStorageError('');
+          setDatasetStorageError('');
+          setLocalConflict(false);
+          setLocalBlockedByLoadError(false);
+          return;
+        }
+        if (result.kind === 'conflict') {
+          setLocalConflict(true);
+          setStorageError(result.message);
+          return;
+        }
+        setStorageError(tr(
+          `El cambio sigue abierto, pero no se pudo guardar localmente. ${result.message}`,
+          `The change is still open, but it could not be saved locally. ${result.message}`,
+        ));
+      },
+      (error: unknown) => {
+        if (!editorMountedRef.current || localSaveSeqRef.current !== mySeq) {return;}
+        const detail = error instanceof Error ? ` ${error.message}` : '';
+        setStorageError(tr(
+          `El cambio sigue abierto, pero no se pudo guardar localmente.${detail}`,
+          `The change is still open, but it could not be saved locally.${detail}`,
+        ));
+      },
+    );
+  }, [doc, dataset, storageKey, remoteMode, saveAttempt, forceSaveAttempt, localBlockedByLoadError, localConflict]);
 
   useEffect(() => {
-    if (remoteMode || !storageKey || !dataset || typeof window === 'undefined') {return;}
-    try {
-      saveLocalDataset(window.localStorage, `${storageKey}.dataset`, dataset);
-      setDatasetStorageError('');
-    } catch (error: unknown) {
-      const detail = error instanceof Error ? ` ${error.message}` : '';
-      setDatasetStorageError(tr(`Los datos siguen abiertos, pero no se pudieron guardar localmente.${detail}`, `The data is still open, but it could not be saved locally.${detail}`));
+    if (remoteMode || !storageKey || typeof window === 'undefined') {return;}
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea !== window.localStorage) {return;}
+      if (event.key !== null && event.key !== storageKey && event.key !== `${storageKey}.dataset`) {return;}
+      const inspected = inspectDraftToken(window.localStorage, storageKey);
+      if (inspected.status === 'ok' && jsonEqual(inspected.token, localTokenRef.current)) {return;}
+      setLocalConflict(true);
+      setStorageError(tr(
+        'El borrador cambió en otra pestaña. Recarga la versión guardada o confirma si deseas sobrescribirla.',
+        'The draft changed in another tab. Reload the saved version or confirm if you want to overwrite it.',
+      ));
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [remoteMode, storageKey]);
+
+  const reloadLocalDraft = () => {
+    if (remoteMode || !storageKey || typeof window === 'undefined') {return;}
+    localSaveSeqRef.current += 1;
+    const result = loadLocalProject(window.localStorage, storageKey);
+    if (result.status === 'ok') {
+      localTokenRef.current = result.token;
+      persistedLocalRef.current = { dataset: result.dataset, doc: result.document, storageKey };
+      setDoc(result.document);
+      setDataset(result.dataset);
+      setSelectedId(null);
+      setProposal(null);
+      clearSessionHistory();
+      setLocalConflict(false);
+      setLocalBlockedByLoadError(Boolean(result.datasetError));
+      setStorageError('');
+      setDatasetStorageError(result.datasetError ?? '');
+      onDocumentChange?.(result.document);
+      return;
     }
-  }, [dataset, storageKey, remoteMode, saveAttempt]);
+    if (result.status === 'empty') {
+      localTokenRef.current = result.token;
+      persistedLocalRef.current = { dataset, doc, storageKey };
+      setLocalConflict(false);
+      setLocalBlockedByLoadError(false);
+      setStorageError('');
+      setDatasetStorageError('');
+      return;
+    }
+    setLocalBlockedByLoadError(true);
+    setStorageError(formatLocalLoadError(result));
+  };
 
   const savingEdit = remoteState === 'saving' && !undoAfterSave
     && (pendingRemote.current ? pendingRemote.current.kind === 'draft' : savedHead.current !== null);
@@ -1812,7 +1974,12 @@ export const VisualAuthoringEditor: React.FC<VisualAuthoringEditorProps> = ({
       {localUnsaved && <div className="dv-validation-error" role="alert">
         {storageError && <span><strong>{tr('Borrador sin guardar.', 'Draft not saved.')}</strong> {storageError}</span>}
         {datasetStorageError && <span><strong>{tr('Datos sin guardar.', 'Data not saved.')}</strong> {datasetStorageError}</span>}
-        <button onClick={() => setSaveAttempt((n) => n + 1)} type="button">{tr('Reintentar guardado', 'Retry save')}</button>
+        {(localConflict || localBlockedByLoadError)
+          ? <>
+            {' '}<button onClick={reloadLocalDraft} type="button">{tr('Recargar borrador', 'Reload saved draft')}</button>
+            {' '}<button onClick={() => setForceSaveAttempt((n) => n + 1)} type="button">{tr('Sobrescribir borrador guardado', 'Overwrite saved draft')}</button>
+          </>
+          : <button onClick={() => setSaveAttempt((n) => n + 1)} type="button">{tr('Reintentar guardado', 'Retry save')}</button>}
       </div>}
       {datasetMissing && <div className="dv-validation-error" role="alert" data-testid="dataset-missing-banner"><strong>{tr('Datos importados no disponibles.', 'Imported data not available.')}</strong> {tr('Esta versión se creó desde un CSV que no coincide con los datos cargados; las vistas usan datos de muestra. Reimporta el CSV antes de solicitar publicación.', 'This version was created from a CSV that does not match the loaded data; the views use sample data. Import the CSV again before requesting publication.')}</div>}
       {remoteMode && remoteError && (

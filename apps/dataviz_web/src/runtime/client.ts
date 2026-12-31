@@ -397,6 +397,7 @@ export interface CreateRemoteBookmarkInput {
 }
 
 export interface ShareRemoteBookmarkInput {
+  readonly expected_updated_at?: string;
   readonly visibility: 'private' | 'shared' | 'version';
   readonly shared_with?: readonly string[];
 }
@@ -493,6 +494,7 @@ export const shareRemoteBookmarkEffect = Effect.fn('DataViz.shareRemoteBookmark'
       const endpoint = `${base}/${encodeURIComponent(bookmarkId)}/share`;
       const body = yield* requestJsonEffect({
         body: JSON.stringify({
+          expected_updated_at: input.expected_updated_at,
           shared_with: [...(input.shared_with ?? [])],
           visibility: input.visibility,
         }),

@@ -55,7 +55,10 @@ function ImportResult({ name, ...props }: Omit<ImportPanelProps, 'onBusyChange' 
       new ConnectionsApi(config).migratedReport(signal).then((value) => { if (!signal.aborted) { setReport(value); } })
         .catch(() => { if (!signal.aborted) { setIncomplete(true); } });
     } else {
-      new ConnectionsApi(config).discover(signal).then((state) => { if (!signal.aborted) { setReview(state.migration_review ?? 0); } })
+      new ConnectionsApi(config).discover(signal).then((state) => {
+        if (signal.aborted) { return; }
+        if (state.migration_review === undefined) { setIncomplete(true); } else { setReview(state.migration_review); }
+      })
         .catch(() => { if (!signal.aborted) { setIncomplete(true); } });
     }
     new WorkspaceApi(config).listDataRoles(projectId, signal).then((value) => { if (!signal.aborted) { setRoles(value); } })
@@ -90,6 +93,7 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
   const [file, setFile] = useState<File | null>(null);
   const [pending, setPending] = useState(() => readPendingImport(pendingKey));
   const [taken, setTaken] = useState(false);
+  const [check, setCheck] = useState<'checking' | 'ready' | 'failed'>('checking');
   const [phase, setPhase] = useState<ImportPhase | null>(null);
   const [ahead, setAhead] = useState(0);
   const [stopping, setStopping] = useState(false);
@@ -110,6 +114,7 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
       if (value === 'cancelFailed') { setStopping(false); }
     },
     onPhase: (value, jobs) => { setPhase(value); setAhead(jobs); },
+    onStart: (start) => savePendingImport(pendingKey, { start, name: subject.name }),
     onJob: (job) => { savePendingImport(pendingKey, job ? { id: job, name: subject.name } : null); },
   }, subject instanceof File ? staged : undefined);
   useEffect(() => {
@@ -120,12 +125,12 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
     return () => work.current?.dispose();
   }, [api]);
   useEffect(() => {
-    if (pending || imported) { return; }
+    if (pending || imported || check !== 'checking') { return; }
     const controller = new AbortController();
-    api.hasContent(controller.signal).then((value) => { if (!controller.signal.aborted) { setTaken(value); } })
-      .catch(() => { if (!controller.signal.aborted) { setTaken(false); } });
+    api.hasContent(controller.signal).then((value) => { if (!controller.signal.aborted) { setTaken(value); setCheck('ready'); } })
+      .catch(() => { if (!controller.signal.aborted) { setCheck('failed'); } });
     return () => controller.abort();
-  }, [api, pending, imported]);
+  }, [api, pending, imported, check]);
   useEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
   const handledError = useRef<unknown>(null);
   useEffect(() => {
@@ -143,7 +148,7 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
   }, [busy, uploadState, staged]);
 
   const choose = (files: FileList | File[] | null | undefined) => {
-    if (busy || taken || !files || files.length === 0) { return; }
+    if (busy || taken || check === 'failed' || !files || files.length === 0) { return; }
     setNotice(null);
     const [next] = files;
     const code = files.length > 1 ? 'MULTIPLE_FILES' : fileProblem(next);
@@ -173,8 +178,9 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
   };
 
   const subject = file ?? pending;
-  const blocked = taken && !busy;
-  const code = blocked ? 'IDEMPOTENCY_CONFLICT' : problem?.code;
+  const blocked = (taken || check === 'failed') && !busy;
+  const canStart = !blocked && (check === 'ready' || Boolean(pending));
+  const code = taken ? 'IDEMPOTENCY_CONFLICT' : check === 'failed' ? 'CHECK_FAILED' : problem?.code;
   const known = code && Object.hasOwn(copy.errors, code);
   const errorText = code && (known ? copy.errors[code] : copy.unknown);
   const detail = !known && problem?.message;
@@ -196,7 +202,7 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
     </div>
     {imported ? <ImportResult {...props} name={imported} /> : <form ref={form} onSubmit={(event) => {
       event.preventDefault();
-      if (subject && !busy && !blocked) { void run(subject); }
+      if (subject && !busy && canStart) { void run(subject); }
     }}>
       <label htmlFor={`${id}-file`}>{copy.file}</label>
       <input ref={input} id={`${id}-file`} type="file" accept={UPLOAD_EXTENSIONS.join(',')} disabled={busy || blocked}
@@ -218,7 +224,8 @@ export default function ImportPanel({ onBusyChange, onClose, onImported, pending
       </>}
       {errorText && <div role="alert" id={`${id}-error`}><p>{errorText}{code === 'IDEMPOTENCY_CONFLICT' && <> <a href={props.projectsHref}>{copy.openProjects}</a></>}</p>{detail && !blocked && <p lang="en">{detail}</p>}</div>}
       <div className="dv-migrated-row">
-        <button type="submit" className="dv-button-primary" disabled={!subject || blocked} aria-disabled={busy}>{problem && subject ? copy.retry : copy.start}</button>
+        {check === 'failed' && <button type="button" onClick={() => setCheck('checking')}>{copy.retry}</button>}
+        <button type="submit" className="dv-button-primary" disabled={!subject || !canStart} aria-disabled={busy}>{problem && subject ? copy.retry : copy.start}</button>
         {busy && <button type="button" className="dv-button-secondary" aria-disabled={stopping} onClick={() => { if (!stopping) { setStopping(true); work.current?.cancel(); } }}>{stopping ? copy.cancelling : copy.cancel}</button>}
       </div>
     </form>}

@@ -117,7 +117,11 @@ export class UploadApi {
 
   async hasContent(signal: AbortSignal): Promise<boolean> {
     const body = await this.quick(`${this.project}/authoring/versions?limit=1`, signal);
-    return record(body) && record(body.anchor) && Number(body.anchor.version_number) > 1;
+    if (!record(body) || !record(body.anchor) || !filled(body.anchor.id)
+      || !Number.isSafeInteger(body.anchor.version_number) || Number(body.anchor.version_number) < 1) {
+      throw new UploadError('INVALID_RESPONSE');
+    }
+    return Number(body.anchor.version_number) > 1;
   }
 
   async currentVersion(signal: AbortSignal): Promise<string> {

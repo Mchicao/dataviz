@@ -255,7 +255,7 @@ describe('invitation acceptance', () => {
     for (const [typed, id] of [[' ANA@x.example ', 'idp#1'], ['Luis@x.example (idp#3)', 'idp#3'], ['idp#9', 'idp#9']] as const) {
       add(typed);
       expect(screen.queryByRole('alert')).toBeNull();
-      await waitFor(() => expect(changeDataRole).toHaveBeenLastCalledWith('p1', { add: [id], role: 'North' }, expect.anything()));
+      await waitFor(() => expect(changeDataRole).toHaveBeenLastCalledWith('p1', expect.objectContaining({ add: [id], expected_members: expect.any(Array), role: 'North' }), expect.anything()));
       await waitFor(() => expect((input as HTMLInputElement).value).toBe(''));
     }
   });

@@ -8,6 +8,7 @@ import type {
   Scalar,
 } from '../runtime/types';
 import { defaultBookmarkStorage } from './bookmarkScope';
+import { withLocalStorageLock } from '../localStorageLock';
 import { sanitizeAnalysisState } from '../visuals/advanced/analysisState';
 import type {
   BookmarkSnapshot,
@@ -332,30 +333,133 @@ interface StoredBookmarkEnvelope {
   readonly schemaVersion: string;
   readonly scopeKey: string;
   readonly bookmarks: BookmarkSnapshot[];
+  readonly revision?: number;
+  readonly deletedIds?: Record<string, string>;
 }
 
-export function loadScopedBookmarks(
-  scopeKey: string,
-  storage: Pick<Storage, 'getItem'> | null | undefined = defaultBookmarkStorage(),
-): BookmarkSnapshot[] {
-  if (!storage || !scopeKey) {return [];}
-  let raw: string | null = null;
-  try {
-    raw = storage.getItem(scopeKey);
-  } catch {
-    return [];
+export type LoadScopedBookmarksResult =
+  | {
+    readonly status: 'empty';
+    readonly bookmarks: [];
+    readonly revision: 0;
+    readonly deletedIds: Record<string, string>;
   }
-  if (!raw) {return [];}
+  | {
+    readonly status: 'ok';
+    readonly bookmarks: BookmarkSnapshot[];
+    readonly revision: number;
+    readonly deletedIds: Record<string, string>;
+  }
+  | {
+    readonly status: 'error';
+    readonly kind: 'storage' | 'corrupt';
+    readonly message: string;
+    readonly backupSaved: boolean;
+    readonly backupError?: string;
+  };
+
+export type SaveScopedBookmarksResult =
+  | {
+    readonly ok: true;
+    readonly bookmarks: BookmarkSnapshot[];
+    readonly revision: number;
+  }
+  | {
+    readonly ok: false;
+    readonly kind: 'storage' | 'corrupt';
+    readonly message: string;
+  };
+
+export interface SaveScopedBookmarksOptions {
+  readonly force?: boolean;
+  readonly previousBookmarks?: readonly BookmarkSnapshot[];
+}
+
+type BookmarkStorageReader = Pick<Storage, 'getItem'> & Partial<Pick<Storage, 'setItem'>>;
+type BookmarkStorageWriter = Pick<Storage, 'setItem'> & Partial<Pick<Storage, 'getItem'>>;
+
+const MAX_TOMBSTONES = 200;
+const lastKnownByStorage = new WeakMap<object, Map<string, BookmarkSnapshot[]>>();
+
+function getLastKnownBookmarks(storage: object, scopeKey: string): BookmarkSnapshot[] | undefined {
+  return lastKnownByStorage.get(storage)?.get(scopeKey);
+}
+
+function setLastKnownBookmarks(storage: object, scopeKey: string, bookmarks: BookmarkSnapshot[]): void {
+  let perScope = lastKnownByStorage.get(storage);
+  if (!perScope) {
+    perScope = new Map();
+    lastKnownByStorage.set(storage, perScope);
+  }
+  perScope.set(scopeKey, bookmarks.map((item) => structuredClone(item)));
+}
+
+function sanitizeDeletedIds(raw: unknown): Record<string, string> {
+  const safe: Record<string, string> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {return safe;}
+  for (const [id, timestamp] of Object.entries(raw as Record<string, unknown>)) {
+    if (isSafeKey(id) && typeof timestamp === 'string' && timestamp.length > 0) {
+      safe[id] = timestamp;
+    }
+  }
+  return safe;
+}
+
+function pruneDeletedIds(deletedIds: Record<string, string>): Record<string, string> {
+  const entries = Object.entries(deletedIds);
+  if (entries.length <= MAX_TOMBSTONES) {return deletedIds;}
+  entries.sort((a, b) => b[1].localeCompare(a[1]));
+  return Object.fromEntries(entries.slice(0, MAX_TOMBSTONES));
+}
+
+function tryBackupCorruptBookmarks(
+  storage: BookmarkStorageReader,
+  scopeKey: string,
+  raw: string,
+): { readonly backupSaved: boolean; readonly backupError?: string } {
+  if (typeof storage.setItem !== 'function') {
+    return { backupSaved: false };
+  }
+  try {
+    storage.setItem(`${scopeKey}.corrupt`, raw);
+    return { backupSaved: true };
+  } catch (error: unknown) {
+    return {
+      backupError: error instanceof Error ? error.message : String(error),
+      backupSaved: false,
+    };
+  }
+}
+
+function parseEnvelopeBookmarks(
+  scopeKey: string,
+  raw: string,
+  storage: BookmarkStorageReader,
+): LoadScopedBookmarksResult {
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object') {return [];}
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      const backup = tryBackupCorruptBookmarks(storage, scopeKey, raw);
+      return {
+        ...backup,
+        kind: 'corrupt',
+        message: 'Stored bookmarks envelope is not an object.',
+        status: 'error',
+      };
+    }
     const envelope = parsed as Partial<StoredBookmarkEnvelope>;
     if (
       envelope.schemaVersion !== INTERACTION_IR_SCHEMA_VERSION
       || envelope.scopeKey !== scopeKey
       || !Array.isArray(envelope.bookmarks)
     ) {
-      return [];
+      const backup = tryBackupCorruptBookmarks(storage, scopeKey, raw);
+      return {
+        ...backup,
+        kind: 'corrupt',
+        message: 'Stored bookmarks envelope has an invalid schema or scope.',
+        status: 'error',
+      };
     }
     const valid: BookmarkSnapshot[] = [];
     for (const item of envelope.bookmarks) {
@@ -373,27 +477,228 @@ export function loadScopedBookmarks(
         valid.push(sanitizeBookmarkSnapshot(item as BookmarkSnapshot, scopeKey));
       }
     }
-    return valid;
-  } catch {
-    return [];
+    const revision = typeof envelope.revision === 'number' && Number.isInteger(envelope.revision) && envelope.revision >= 0
+      ? envelope.revision
+      : 0;
+    const deletedIds = sanitizeDeletedIds(envelope.deletedIds);
+    return { bookmarks: valid, deletedIds, revision, status: 'ok' };
+  } catch (error: unknown) {
+    const backup = tryBackupCorruptBookmarks(storage, scopeKey, raw);
+    return {
+      ...backup,
+      kind: 'corrupt',
+      message: error instanceof Error ? error.message : String(error),
+      status: 'error',
+    };
   }
+}
+
+export function loadScopedBookmarksResult(
+  scopeKey: string,
+  storage: BookmarkStorageReader | null | undefined = defaultBookmarkStorage(),
+): LoadScopedBookmarksResult {
+  if (!storage || !scopeKey) {
+    return { bookmarks: [], deletedIds: {}, revision: 0, status: 'empty' };
+  }
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(scopeKey);
+  } catch (error: unknown) {
+    return {
+      backupSaved: false,
+      kind: 'storage',
+      message: error instanceof Error ? error.message : String(error),
+      status: 'error',
+    };
+  }
+  if (!raw) {
+    setLastKnownBookmarks(storage, scopeKey, []);
+    return { bookmarks: [], deletedIds: {}, revision: 0, status: 'empty' };
+  }
+  const result = parseEnvelopeBookmarks(scopeKey, raw, storage);
+  if (result.status === 'ok') {
+    setLastKnownBookmarks(storage, scopeKey, result.bookmarks);
+  }
+  return result;
+}
+
+export function loadScopedBookmarks(
+  scopeKey: string,
+  storage: BookmarkStorageReader | null | undefined = defaultBookmarkStorage(),
+): BookmarkSnapshot[] {
+  const result = loadScopedBookmarksResult(scopeKey, storage);
+  return result.status === 'ok' ? result.bookmarks : [];
+}
+
+function sanitizeLocalBookmarkList(
+  scopeKey: string,
+  bookmarks: readonly BookmarkSnapshot[],
+): BookmarkSnapshot[] {
+  return bookmarks
+    .filter((bm) => !bm.authored && !bm.id.startsWith(AUTHORED_BOOKMARK_ID_PREFIX) && !bm.remote)
+    .map((bm) => sanitizeBookmarkSnapshot(bm, scopeKey));
+}
+
+function mergeBookmarkLists(
+  current: readonly BookmarkSnapshot[],
+  currentDeletedIds: Readonly<Record<string, string>>,
+  next: readonly BookmarkSnapshot[],
+  previous?: readonly BookmarkSnapshot[],
+): { readonly bookmarks: BookmarkSnapshot[]; readonly deletedIds: Record<string, string> } {
+  const deletedIds: Record<string, string> = { ...currentDeletedIds };
+  const merged = new Map<string, BookmarkSnapshot>();
+  for (const bm of current) {
+    merged.set(bm.id, bm);
+  }
+
+  if (previous === undefined) {
+    for (const bm of next) {
+      delete deletedIds[bm.id];
+      merged.set(bm.id, bm);
+    }
+  } else {
+    const prevById = new Map<string, string>();
+    for (const bm of previous) {
+      prevById.set(bm.id, JSON.stringify(bm));
+    }
+    const nextById = new Map<string, BookmarkSnapshot>();
+    for (const bm of next) {
+      nextById.set(bm.id, bm);
+    }
+    const now = new Date().toISOString();
+    for (const prevId of prevById.keys()) {
+      if (!nextById.has(prevId)) {
+        merged.delete(prevId);
+        deletedIds[prevId] = now;
+      }
+    }
+    for (const bm of next) {
+      const prevSerialized = prevById.get(bm.id);
+      if (prevSerialized === undefined || prevSerialized !== JSON.stringify(bm)) {
+        delete deletedIds[bm.id];
+        merged.set(bm.id, bm);
+      }
+    }
+  }
+
+  return {
+    bookmarks: [...merged.values()],
+    deletedIds: pruneDeletedIds(deletedIds),
+  };
+}
+
+export function saveScopedBookmarksResult(
+  scopeKey: string,
+  bookmarks: readonly BookmarkSnapshot[],
+  storage: BookmarkStorageWriter | null | undefined = defaultBookmarkStorage(),
+  options: SaveScopedBookmarksOptions = {},
+): SaveScopedBookmarksResult {
+  if (!storage || !scopeKey) {
+    return { bookmarks: [], ok: true, revision: 0 };
+  }
+  const sanitizedNext = sanitizeLocalBookmarkList(scopeKey, bookmarks);
+  const previous = options.previousBookmarks === undefined
+    ? getLastKnownBookmarks(storage, scopeKey)
+    : sanitizeLocalBookmarkList(scopeKey, options.previousBookmarks);
+
+  let mergedBookmarks = sanitizedNext;
+  let mergedDeletedIds: Record<string, string> = {};
+  let nextRevision = 1;
+
+  if (!options.force && typeof storage.getItem === 'function') {
+    let currentRaw: string | null;
+    try {
+      currentRaw = storage.getItem(scopeKey);
+    } catch (error: unknown) {
+      return {
+        kind: 'storage',
+        message: error instanceof Error ? error.message : String(error),
+        ok: false,
+      };
+    }
+    if (currentRaw) {
+      const current = parseEnvelopeBookmarks(scopeKey, currentRaw, storage as BookmarkStorageReader);
+      if (current.status === 'error') {
+        return { kind: current.kind, message: current.message, ok: false };
+      }
+      const merged = mergeBookmarkLists(current.bookmarks, current.deletedIds, sanitizedNext, previous);
+      mergedBookmarks = merged.bookmarks;
+      mergedDeletedIds = merged.deletedIds;
+      nextRevision = current.revision + 1;
+    }
+  }
+
+  const envelope: StoredBookmarkEnvelope = {
+    bookmarks: mergedBookmarks,
+    ...(Object.keys(mergedDeletedIds).length > 0 ? { deletedIds: mergedDeletedIds } : {}),
+    revision: nextRevision,
+    schemaVersion: INTERACTION_IR_SCHEMA_VERSION,
+    scopeKey,
+  };
+
+  try {
+    storage.setItem(scopeKey, JSON.stringify(envelope));
+  } catch (error: unknown) {
+    return {
+      kind: 'storage',
+      message: error instanceof Error ? error.message : String(error),
+      ok: false,
+    };
+  }
+
+  setLastKnownBookmarks(storage, scopeKey, mergedBookmarks);
+  return { bookmarks: mergedBookmarks, ok: true, revision: nextRevision };
+}
+
+export interface SaveScopedBookmarksLockedOptions {
+  readonly force?: boolean;
+  readonly isStale?: () => boolean;
+  readonly onComplete?: (result: SaveScopedBookmarksResult) => void;
+  readonly previousBookmarks?: readonly BookmarkSnapshot[] | (() => readonly BookmarkSnapshot[] | undefined);
+  readonly storage?: BookmarkStorageWriter | null;
+}
+
+export function saveScopedBookmarksLocked(
+  scopeKey: string,
+  bookmarks: readonly BookmarkSnapshot[],
+  options: SaveScopedBookmarksLockedOptions = {},
+): void {
+  const storage = options.storage === undefined ? defaultBookmarkStorage() : options.storage;
+  withLocalStorageLock(
+    `dataviz.local.bookmarks:${scopeKey}`,
+    () => {
+      if (options.isStale?.()) {return null;}
+      const previousBookmarks = typeof options.previousBookmarks === 'function'
+        ? options.previousBookmarks()
+        : options.previousBookmarks;
+      return saveScopedBookmarksResult(scopeKey, bookmarks, storage, {
+        force: options.force,
+        previousBookmarks,
+      });
+    },
+    (result) => {
+      if (!result || options.isStale?.()) {return;}
+      options.onComplete?.(result);
+    },
+    (error: unknown) => {
+      if (options.isStale?.()) {return;}
+      options.onComplete?.({
+        kind: 'storage',
+        message: error instanceof Error ? error.message : String(error),
+        ok: false,
+      });
+    },
+  );
 }
 
 export function saveScopedBookmarks(
   scopeKey: string,
   bookmarks: readonly BookmarkSnapshot[],
-  storage: Pick<Storage, 'setItem'> | null | undefined = defaultBookmarkStorage(),
+  storage: BookmarkStorageWriter | null | undefined = defaultBookmarkStorage(),
+  options: SaveScopedBookmarksOptions = {},
 ): void {
-  if (!storage || !scopeKey) {return;}
-  const sanitized = bookmarks
-    .filter((bm) => !bm.authored && !bm.id.startsWith(AUTHORED_BOOKMARK_ID_PREFIX) && !bm.remote)
-    .map((bm) => sanitizeBookmarkSnapshot(bm, scopeKey));
-  const envelope: StoredBookmarkEnvelope = {
-    bookmarks: sanitized,
-    scopeKey,
-    schemaVersion: INTERACTION_IR_SCHEMA_VERSION,
-  };
-  try {
-    storage.setItem(scopeKey, JSON.stringify(envelope));
-  } catch {}
+  const result = saveScopedBookmarksResult(scopeKey, bookmarks, storage, options);
+  if (!result.ok) {
+    throw new Error(result.message);
+  }
 }

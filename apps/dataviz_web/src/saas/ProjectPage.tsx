@@ -19,6 +19,8 @@ export default function ProjectPage({ api, controller, apiBase, projectId, revie
 }) {
   const [access, setAccess] = useState<ProjectAccess>();
   const [name, setName] = useState<string>();
+  const [nameLookupFailed, setNameLookupFailed] = useState(false);
+  const [nameAttempt, setNameAttempt] = useState(0);
   const [failure, setFailure] = useState<{ status?: number } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [importing, setImporting] = useState(false);
@@ -48,13 +50,30 @@ export default function ProjectPage({ api, controller, apiBase, projectId, revie
   }, [controller, apiBase, projectId, attempt]);
   useEffect(() => {
     if (!access) { return; }
-    if (access.projectName) { setName(access.projectName); return; }
+    if (access.projectName) {
+      setName(access.projectName);
+      setNameLookupFailed(false);
+      return;
+    }
     const pending = new AbortController();
+    setNameLookupFailed(false);
     void findProjectName(api, projectId, pending.signal).then((value) => {
-      if (!pending.signal.aborted) { setName(value); }
-    }).catch(() => { if (!pending.signal.aborted) { setName(''); } });
+      if (pending.signal.aborted) { return; }
+      if (value) {
+        setName(value);
+        setNameLookupFailed(false);
+      } else {
+        setName(projectId);
+        setNameLookupFailed(true);
+      }
+    }).catch(() => {
+      if (pending.signal.aborted) { return; }
+      console.warn('Failed to resolve project name', { projectId });
+      setName(projectId);
+      setNameLookupFailed(true);
+    });
     return () => pending.abort();
-  }, [access, api, projectId]);
+  }, [access, api, projectId, nameAttempt]);
   useEffect(() => {
     if (access?.permissions.includes('author') && !review && readPendingImport(pendingImportKey(access.principal, projectId))) { setImporting(true); }
   }, [access, projectId, review]);
@@ -108,5 +127,17 @@ export default function ProjectPage({ api, controller, apiBase, projectId, revie
           viewerHref: (versionId) => `/app/view?version=${encodeURIComponent(versionId)}&project=${encodeURIComponent(projectId)}` }} permissions={access.permissions} /></div>
         : <p role="status">{locale === 'es' ? 'No tienes permiso de edición. Abre la versión publicada desde el catálogo.' : 'You cannot edit this project. Open its published version from the catalog.'}</p>}
     </Suspense>
+    {nameLookupFailed && (
+      <footer className="dv-saas-project-footer">
+        <span role="status">
+          {locale === 'es'
+            ? `No se pudo cargar el nombre del proyecto. Se muestra el identificador (${projectId}).`
+            : `Could not load the project name. Showing project ID (${projectId}).`}
+        </span>{' '}
+        <button type="button" onClick={() => setNameAttempt((value) => value + 1)}>
+          {locale === 'es' ? 'Volver a buscar el nombre' : 'Retry project name lookup'}
+        </button>
+      </footer>
+    )}
   </>;
 }

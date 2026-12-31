@@ -25,7 +25,7 @@ type Reply = Response | Promise<Response>;
 function service(routes: Record<string, ((call: Call) => Reply)[]> = {}, permissions = ['author', 'manage_connections'], person = 'p', locale: 'en' | 'es' = 'en') {
   const calls: Call[] = [];
   const defaults: Record<string, () => Reply> = {
-    'GET /access': () => reply({ schema_version: '1.0', project_id: 'project', permissions, principal: { id: person, tenant_id: 't', organization_id: 'o' } }),
+    'GET /access': () => reply({ schema_version: '1.0', project_id: 'project', project_name: 'Sales', permissions, principal: { id: person, tenant_id: 't', organization_id: 'o' } }),
     'POST /uploads?name=sales.twbx': () => reply(source, 201),
     'GET /authoring/versions?limit=1': () => reply({ anchor: { id: 'v1', version_number: 1 } }),
     'POST /versions/v1/jobs': () => reply(job('PENDING'), 201),
@@ -68,14 +68,14 @@ afterEach(() => { cleanup(); vi.useRealTimers(); sessionStorage.clear(); });
 
 describe('dashboard import', () => {
   it('explains a rejected package in Spanish without appending the English message', async () => {
+    vi.useRealTimers();
     service({ 'GET /api/jobs/job-1': [() => reply(job('FAILED', {
       error_code: 'MIGRATION_INPUT_TOO_MANY_FILES', error_message: 'Too many files.',
     }))] }, undefined, undefined, 'es');
     fireEvent.click(await screen.findByRole('button', { name: 'Importar dashboard' }));
     fireEvent.change(await screen.findByLabelText('Archivo de Tableau o Power BI'), { target: { files: [report()] } });
     fireEvent.click(button('Importar'));
-    await tick(1500);
-    expect((await screen.findByRole('alert')).textContent).toBe('El paquete contiene demasiados archivos. Quita los archivos innecesarios y vuelve a empaquetarlo.');
+    expect((await screen.findByRole('alert', {}, { timeout: 3000 })).textContent).toBe('El paquete contiene demasiados archivos. Quita los archivos innecesarios y vuelve a empaquetarlo.');
     expect(button('Importar').disabled).toBe(true);
   });
 
@@ -118,6 +118,7 @@ describe('dashboard import', () => {
   const sources = (extra = {}) => reply({ base_version: 2, base_checksum: 'a'.repeat(64), status: 'ready', max_import_bytes: 1024, sources: [], ...extra });
 
   it.each([
+    [() => sources(), /Could not check whether the import left items to review/],
     [() => sources({ migration_review: 3 }), /The import left 3 items to review before sharing\. A project owner can see them/],
     [() => sources({ migration_review: 1 }), /The import left 1 item to review before sharing/],
     [() => reply({ error: 'DATABASE_BUSY' }, 503), /Could not check whether the import left items to review/],
@@ -132,7 +133,7 @@ describe('dashboard import', () => {
   });
 
   it('does not invent items to review', async () => {
-    const { sent } = service({ 'GET /tabular-sources': [() => sources()] }, ['author']);
+    const { sent } = service({ 'GET /tabular-sources': [() => sources({ migration_review_complete: true })] }, ['author']);
     await openWith();
     fireEvent.click(button('Import'));
     await tick(1500);
@@ -349,13 +350,40 @@ describe('dashboard import', () => {
     expect(calls.some((call) => call.method === 'POST')).toBe(false);
   });
 
-  it('allows the import when the content check fails', async () => {
-    service({ 'GET /authoring/versions?limit=1': [() => reply({ error: 'DATABASE_BUSY' }, 503)] });
+  it('does not submit an unresumable job when storage is full', async () => {
+    const { sent } = service();
     await openWith();
-    await tick(100);
-    expect(screen.queryByRole('alert')).toBeNull();
+    const denied = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('QuotaExceededError'); });
+    try {
+      fireEvent.click(button('Import'));
+      expect((await screen.findByRole('alert')).textContent).toContain('Could not save import progress');
+      expect(sent('POST /versions/v1/jobs')).toHaveLength(0);
+    } finally { denied.mockRestore(); }
+  });
+
+  it('resubmits the identical start after losing its response and reloading', async () => {
+    const first = service({ 'POST /versions/v1/jobs': [() => Promise.reject(new TypeError('offline'))] });
+    await openWith();
     fireEvent.click(button('Import'));
+    await screen.findByRole('alert');
+    first.view.unmount();
+    const second = service();
     await tick(1500);
     await screen.findByRole('heading', { name: 'Draft ready' });
+    const request = first.sent('POST /versions/v1/jobs')[0];
+    expect(second.sent('POST /versions/v1/jobs')).toMatchObject([{ key: request.key, body: request.body }]);
+    expect(second.sent('POST /uploads?name=sales.twbx')).toHaveLength(0);
+    expect(first.calls.some((call) => call.method === 'DELETE')).toBe(false);
+  });
+
+  it.each([503, 200])('blocks import and allows a fresh check on an unavailable or malformed anchor (%s)', async (status) => {
+    const { calls } = service({ 'GET /authoring/versions?limit=1': [() => reply({}, status)] });
+    fireEvent.click(await screen.findByRole('button', { name: 'Import dashboard' }));
+    await screen.findByRole('alert');
+    expect(button('Import').disabled).toBe(true);
+    expect(calls.some((call) => call.method === 'POST')).toBe(false);
+    fireEvent.click(button('Retry'));
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(screen.getByLabelText<HTMLInputElement>('Tableau or Power BI file').disabled).toBe(false);
   });
 });

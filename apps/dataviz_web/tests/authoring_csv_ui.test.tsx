@@ -7,6 +7,7 @@ import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
 import { applyOps, getHeadVersion } from '../src/authoring/versioning';
 import { createAuthoringDocument, createVisual } from '../src/authoring/seed';
 import { loadDraft } from '../src/authoring/storage';
+import { loadLocalDataset } from '../src/authoring/datasetStorage';
 import { visualToIR } from '../src/authoring/presentationBridge';
 
 afterEach(() => {
@@ -86,7 +87,7 @@ describe('CSV authoring flow', () => {
     expect(screen.getByText('ventas.csv · 2 filas')).toBeTruthy();
     expect(screen.getByText('Sum_Monto')).toBeTruthy();
     expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
-    await waitFor(() => expect(window.localStorage.getItem('csv-project.dataset')).toContain('ventas.csv'));
+    await waitFor(() => expect(loadLocalDataset(window.localStorage, 'csv-project.dataset')?.source_filename).toBe('ventas.csv'));
 
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
     await expect(screen.findByRole('figure', { name: /35/ })).resolves.toBeTruthy();

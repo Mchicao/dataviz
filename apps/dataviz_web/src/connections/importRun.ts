@@ -1,5 +1,5 @@
 import type { MigrationJob, UploadApi, UploadedSource } from './upload';
-import type { PendingImport } from './pendingImport';
+import type { PendingImport, PendingStart } from './pendingImport';
 import type { StagedUpload } from './stagedUpload';
 import { UploadError, uploadError } from './uploadError';
 
@@ -10,6 +10,7 @@ export interface ImportListener {
   onPhase: (phase: ImportPhase, ahead: number) => void;
   onNotice: (notice: ImportNotice | null) => void;
   onJob: (id: string | null) => void;
+  onStart?: (start: PendingStart) => void;
 }
 
 const FIRST_POLL_MS = 1000;
@@ -71,14 +72,18 @@ export class ImportRun {
   }
 
   private async migrate(signal: AbortSignal): Promise<'completed' | 'cancelled' | 'unknown'> {
-    if (!(this.subject instanceof File)) { return this.resume(this.subject.id, signal); }
+    if (!(this.subject instanceof File)) {
+      if ('id' in this.subject) { return this.resume(this.subject.id, signal); }
+      this.attempt = this.subject.start;
+    }
     const ready = Boolean(this.attempt.source || this.staged?.snapshot().status === 'ready');
     this.enter(ready ? 'starting' : 'uploading');
-    const source = this.attempt.source ?? (this.staged ? await this.staged.wait(signal) : await this.api.upload(this.subject, signal));
+    const source = this.subject instanceof File
+      ? this.attempt.source ?? (this.staged ? await this.staged.wait(signal) : await this.api.upload(this.subject, signal))
+      : this.subject.start.source;
     this.attempt.source = source;
     this.enter('starting');
     const started = await this.submit(source, signal);
-    this.staged?.attach();
     this.listener.onJob(started.id);
     const job = await this.follow(started, FIRST_POLL_MS, signal);
     this.attempt = job.status === 'CANCELLED' ? { source } : {};
@@ -107,14 +112,18 @@ export class ImportRun {
       attempt.version ??= await this.api.currentVersion(signal);
       if (this.stopping) { throw new UploadError('CANCELLED'); }
       attempt.key ??= crypto.randomUUID();
+      this.listener.onStart?.({ source, version: attempt.version, key: attempt.key });
+      this.staged?.attach();
       return await this.api.start(source, attempt.version, attempt.key, signal);
     } catch (error) {
       const { status } = uploadError(error);
+      if (refused(status) || status === 429) { this.listener.onJob(null); }
       if (status === 400 || status === 404) {
         this.attempt = {};
         this.staged?.invalidate();
+      } else if (refused(status) || status === 429) {
+        this.attempt = { source };
       }
-      else if (refused(status) || status === 429) { this.attempt = { source }; }
       throw error;
     }
   }
