@@ -1,4 +1,5 @@
 import { describe, expect, it, test, vi } from 'vitest';
+import { demoRoute } from '../src/demos/routes';
 import { applyModelReply, handleRequest } from '../src/worker';
 import type { DemoEnvironment } from '../src/worker';
 import { createClinicDemo } from '../src/authoring/clinicDemo';
@@ -150,5 +151,16 @@ describe('public assistant boundary', () => {
     } }] }, body.semantic_model, body.presentation, body.page_id)).toThrow();
     const provider = vi.fn(async () => Response.json({ choices: [{ finish_reason: 'length', message: { content: '{}' } }] }));
     expect((await handleRequest(post(body), { ASSETS: assets, ZAI_API_KEY: 'test-only', AI_PER_IP: limiter(), AI_GLOBAL: limiter() }, provider)).status).toBe(502);
+  });
+
+  it('removes the /migration demo route and redirects to the canonical landing page', async () => {
+    expect(demoRoute('/migration')).toBeUndefined();
+    expect(demoRoute('/migration/')).toBeUndefined();
+    const en = await handleRequest(new Request('https://demo.example/migration'), { ASSETS: assets });
+    expect(en.status).toBe(301);
+    expect(en.headers.get('location')).toBe('https://dataviz.matiaschicao.cl/migration/');
+    const es = await handleRequest(new Request('https://demo.example/migration/?lang=es'), { ASSETS: assets });
+    expect(es.status).toBe(301);
+    expect(es.headers.get('location')).toBe('https://dataviz.matiaschicao.cl/es/migracion/');
   });
 });

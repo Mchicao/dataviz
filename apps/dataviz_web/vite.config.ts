@@ -52,8 +52,6 @@ const domTests = [
   'tests/knowledge_panel.test.tsx',
   'tests/mark_actions.test.tsx',
   'tests/migrated_sources.test.tsx',
-  'tests/migration_showcase_entry.test.tsx',
-  'tests/migration_showcase_interaction.test.tsx',
   'tests/mobile_authoring.test.tsx',
   'tests/modeling_authoring.test.tsx',
   'tests/modeling_pending.test.tsx',

@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/app';
 import AuthoringEntry from '../src/authoring/AuthoringEntry';
 import UploadPage from '../src/connections/UploadPage';
-import MigrationEntry from '../src/demos/migration/MigrationEntry';
 import type { RuntimeFetch, RuntimePayload, RuntimeResponse } from '../src/runtime/client';
 import { RENDER_PLAN_SCHEMA_VERSION, RUNTIME_RESULTS_SCHEMA_VERSION } from '../src/runtime/types';
 import ProjectPage from '../src/saas/ProjectPage';
@@ -214,16 +213,6 @@ describe('box-matched skeletons and progressive arrival', () => {
 
     await screen.findByText('No pending invitations.');
     expect(container.querySelectorAll('[data-skeleton="workspace-table"]')).toHaveLength(0);
-  });
-
-  it('renders MigrationEntry chrome immediately with a body skeleton while the artifact fetches', () => {
-    const pending = deferred<Response>();
-    vi.stubGlobal('fetch', vi.fn(() => pending.promise));
-
-    const { container } = render(<MigrationEntry />);
-    expect(screen.getByRole('heading', { level: 1, name: /Power BI/ })).toBeTruthy();
-    expect(screen.getByRole('navigation')).toBeTruthy();
-    expect(container.querySelector('[data-skeleton="migration"]')).toBeTruthy();
   });
 
   it('renders ProjectPage and AuthoringEntry studio skeletons matching layout before data resolves', async () => {

@@ -14,7 +14,6 @@ export function DemoNav({ current, embedded = false }: { current: DemoRoute; emb
             ['studio', t.create_dashboards],
             ['dashboard', t.view_dashboard],
             ['agents', t.agents],
-            ['migration', t.migration],
           ] as const).map(([route, label]) => (
             <a key={route} href={`/${route}`} aria-current={current === route ? 'page' : undefined}>
               {label}

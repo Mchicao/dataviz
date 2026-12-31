@@ -130,7 +130,7 @@ function Shell() {
     <main ref={main} tabIndex={-1}><Suspense fallback={fallback}>
       {url.pathname === callbackPath ? <AuthCallbackPage locale={locale} callbackUrl={href} homePath="/app" onComplete={(path) => navigate(path, true)} />
         : route.kind === 'invitation' ? <InvitationPage key={snapshot.epoch} controller={controller} apiBase={apiBase} locale={locale} />
-        : localDemo ? <section><h1>{locale === 'es' ? 'Demos de DataVIZ' : 'DataVIZ demos'}</h1><p>{locale === 'es' ? 'El modo demo no concede acceso a espacios de trabajo.' : 'Demo mode grants no workspace access.'}</p><a href="/studio">Studio</a> · <a href="/migration">BI migration</a></section>
+        : localDemo ? <section><h1>{locale === 'es' ? 'Demos de DataVIZ' : 'DataVIZ demos'}</h1><p>{locale === 'es' ? 'El modo demo no concede acceso a espacios de trabajo.' : 'Demo mode grants no workspace access.'}</p><a href="/studio">Studio</a> · <a href="https://dataviz.matiaschicao.cl/migration/">BI migration</a></section>
         : <RequireAuth locale={locale} returnPath={`${url.pathname}${url.search}`} invitationHref="/app/invitations/accept"><div key={snapshot.epoch}>{content}</div></RequireAuth>}
     </Suspense></main>
   </div>;

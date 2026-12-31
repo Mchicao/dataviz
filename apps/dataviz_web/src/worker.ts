@@ -269,6 +269,12 @@ Si la pregunta no se resuelve con la evidencia, explica la limitación. Cita al 
     }
   }
   if (url.pathname.startsWith('/api/')) {return json({ error: 'Ruta no disponible en la demo.' }, 404);}
+  if (url.pathname === '/migration' || url.pathname === '/migration/') {
+    const target = url.searchParams.get('lang') === 'es'
+      ? 'https://dataviz.matiaschicao.cl/es/migracion/'
+      : 'https://dataviz.matiaschicao.cl/migration/';
+    return Response.redirect(target, 301);
+  }
   const response = await env.ASSETS.fetch(request);
   const headers = new Headers(response.headers);
   headers.set('X-Content-Type-Options', 'nosniff');

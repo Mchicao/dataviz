@@ -15,7 +15,6 @@ const AnalysisEntry = React.lazy(() => import('./analysis/AnalysisEntry'));
 const demos = {
   agents: () => import('./demos/Specialists'),
   dashboard: () => import('./demos/ClinicDashboard'),
-  migration: () => import('./demos/migration/MigrationEntry'),
   studio: () => import('./demos/ClinicStudio'),
 };
 const SaaSEntry = React.lazy(() => import('./saas/SaaSEntry'));
@@ -34,7 +33,7 @@ reloadStaleBuild(() => window.location.reload());
       import('./demos/demos.css'), import('./demos/demoLang'), demos[route](),
     ]);
     const copy = DEMO_TEXTS[lang];
-    document.title = `${route === 'agents' ? copy.agents : route === 'dashboard' ? copy.view_dashboard : route === 'migration' ? copy.migration : copy.create_dashboards} · ${copy.clinic_title} · DataVIZ`;
+    document.title = `${route === 'agents' ? copy.agents : route === 'dashboard' ? copy.view_dashboard : copy.create_dashboards} · ${copy.clinic_title} · DataVIZ`;
     return entry;
   });
   if (route) {document.documentElement.dataset.demoRoute = route;}
