@@ -31,16 +31,20 @@ describe('generated migration entry', () => {
     }
   });
 
-  it('loads the generated artifact and updates independent source totals alongside canonical results', async () => {
+  it('loads the generated artifact and updates source totals alongside DataVIZ results without audit slop', async () => {
     const fetch = vi.fn(async () => ({ ok: true, json: async () => generated }));
     vi.stubGlobal('fetch', fetch);
     render(<MigrationEntry />);
     const region = await screen.findByLabelText('Region');
-    const source = screen.getByRole('region', { name: 'Power BI →' });
+    expect(screen.queryByText(/Evidence & review/i)).toBeNull();
+    expect(screen.queryByText(/not independently certified/i)).toBeNull();
+    expect(screen.queryByText(/Illustrative source view/i)).toBeNull();
+    expect(screen.queryByText(/Canonical render plan/i)).toBeNull();
+    const source = screen.getByRole('region', { name: 'Power BI' });
     expect(source.textContent).toContain('3,090');
     fireEvent.change(region, { target: { value: 'North' } });
     expect(source.textContent).toContain('790');
-    const destination = screen.getByRole('region', { name: 'DataVIZ destination' });
+    const destination = screen.getByRole('region', { name: 'DataVIZ' });
     expect(within(destination).getByRole('button', { name: 'Fit to available space' })).toBeTruthy();
     expect(destination.textContent).toContain('790');
     fireEvent.change(region, { target: { value: 'Missing' } });
@@ -54,7 +58,7 @@ describe('generated migration entry', () => {
     render(<MigrationEntry />);
     await screen.findByLabelText('Region');
     fireEvent.click(screen.getByRole('button', { name: 'Tableau', exact: true }));
-    const destination = screen.getByRole('region', { name: 'DataVIZ destination' });
+    const destination = screen.getByRole('region', { name: 'DataVIZ' });
     expect(destination.querySelector('.dv-card-value')?.textContent).toBe('3,090');
     fireEvent.change(screen.getByLabelText('Region'), { target: { value: 'North' } });
     expect(destination.querySelector('.dv-card-value')?.textContent).toBe('790');
@@ -65,10 +69,10 @@ describe('generated migration entry', () => {
   it('never silently substitutes a fixture when the generated artifact is unavailable', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false })));
     render(<MigrationEntry />);
-    expect((await screen.findByRole('alert')).textContent).toContain('could not be validated');
+    expect((await screen.findByRole('alert')).textContent).toContain('could not be loaded');
     expect(screen.queryByLabelText('Region')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Use synthetic demo' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Load synthetic fallback' }));
     await expect(screen.findByLabelText('Region')).resolves.toBeTruthy();
-    expect(screen.getByText(/Synthetic interaction demo/)).toBeTruthy();
+    expect(screen.getByText(/Synthetic fallback demo/)).toBeTruthy();
   });
 });

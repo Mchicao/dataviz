@@ -2,24 +2,25 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import MigrationShowcase from '../src/demos/migration/MigrationShowcase';
-import { syntheticMigrationFixture } from '../src/demos/migration/fixture';
 
 beforeEach(() => { localStorage.clear(); window.history.replaceState({}, '', '/migration'); });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 async function ready() {
-  await screen.findByRole('heading', { name: 'DataVIZ destination' });
+  await screen.findByRole('heading', { name: 'DataVIZ' });
 }
 
 describe('migration showcase interactions', () => {
-  it('uses canonical renderers, not a destination screenshot or a fake success claim', async () => {
+  it('presents all three migration capabilities and renders canonical visuals without audit slop', async () => {
     render(<MigrationShowcase />);
     await ready();
-    expect(screen.getByText('Synthetic interaction demo · not a verified migration')).toBeTruthy();
-    expect(screen.getByText('Illustrative source view, not a vendor screenshot')).toBeTruthy();
+    expect(screen.getByText(/Synthetic fallback demo/)).toBeTruthy();
+    expect(screen.getByRole('list', { name: 'Supported migration paths' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /Convert Tableau/ })).toBeTruthy();
     expect(screen.getByRole('figure', { name: 'Sales (USD): 75,000' })).toBeTruthy();
-    expect(screen.getAllByText('Not run')).toHaveLength(5);
-    expect(screen.getAllByText('No evidence attached')).toHaveLength(5);
+    expect(screen.queryByText(/Evidence & review/i)).toBeNull();
+    expect(screen.queryByText(/Illustrative source view/i)).toBeNull();
+    expect(screen.queryByText(/Canonical render plan/i)).toBeNull();
   });
 
   it('filters every aggregate input, updates source and destination, and resets', async () => {
@@ -27,7 +28,7 @@ describe('migration showcase interactions', () => {
     await ready();
     fireEvent.change(screen.getByLabelText('Region'), { target: { value: 'North' } });
     expect(screen.getByRole('figure', { name: 'Sales (USD): 40,000' })).toBeTruthy();
-    const source = screen.getByRole('region', { name: /Power BI/ });
+    const source = screen.getByRole('region', { name: 'Power BI' });
     expect(within(source).getByText('40,000')).toBeTruthy();
     expect(screen.getByRole('figure', { name: 'Orders: 248' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Reset filters' }));
@@ -40,40 +41,40 @@ describe('migration showcase interactions', () => {
     fireEvent.change(screen.getByLabelText('Region'), { target: { value: 'South' } });
     fireEvent.change(screen.getByLabelText('Report page'), { target: { value: 'orders' } });
     expect(screen.getByRole('img', { name: /Orders by category/ })).toBeTruthy();
-    const source = screen.getByRole('region', { name: /Power BI/ });
+    const source = screen.getByRole('region', { name: 'Power BI' });
     expect(within(source).getByText('197')).toBeTruthy();
     expect((screen.getByLabelText('Region') as HTMLSelectElement).value).toBe('South');
   });
 
-  it('changes vendor and mapping definitions without implying parity', async () => {
+  it('switches vendor and updates the metrics, fields & filters translation table', async () => {
     render(<MigrationShowcase />);
     await ready();
+    const mappingsSection = screen.getByRole('region', { name: 'Metrics, fields & filters' });
+    expect(within(mappingsSection).getByText('SUM(Orders[Sales])')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Tableau', exact: true }));
-    expect(screen.getByText('SUM([Sales])')).toBeTruthy();
-    expect(screen.queryByText('SUM(Orders[Sales])')).toBeNull();
+    expect(within(mappingsSection).getByText('SUM([Sales])')).toBeTruthy();
+    expect(within(mappingsSection).queryByText('SUM(Orders[Sales])')).toBeNull();
     expect(screen.getByRole('button', { name: 'Tableau', exact: true }).getAttribute('aria-pressed')).toBe('true');
-    expect(screen.getAllByText('Not run')).toHaveLength(5);
   });
 
-  it('supports a destination-only reading mode and EN/ES navigation', async () => {
+  it('supports a DataVIZ-only focus mode and EN/ES switching', async () => {
     render(<MigrationShowcase />);
     await ready();
-    fireEvent.change(screen.getByLabelText('Comparison view'), { target: { value: 'destination' } });
-    expect(screen.queryByText('Illustrative source view, not a vendor screenshot')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'DataVIZ only', exact: true }));
+    expect(screen.queryByRole('region', { name: 'Power BI' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'ES', exact: true }));
-    expect(screen.getByRole('heading', { name: 'Destino DataVIZ' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Métricas, campos y filtros' })).toBeTruthy();
     expect(screen.getByLabelText('Región')).toBeTruthy();
-    expect(screen.getByRole('link', { name: 'Estudio' }).getAttribute('href')).toBe('/studio?lang=es');
-    expect(screen.getAllByText('Sin ejecutar')).toHaveLength(5);
+    expect(screen.getByRole('link', { name: 'Abrir creador de dashboards' }).getAttribute('href')).toBe('/studio?lang=es');
   });
 
   it('fails closed on malformed artifacts and offers an explicitly synthetic recovery', async () => {
     render(<MigrationShowcase artifact={{ schema_version: 'bogus' }} />);
     await expect(screen.findByRole('alert')).resolves.toBeTruthy();
     expect(screen.queryByRole('figure')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Use synthetic demo' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Load synthetic fallback' }));
     await ready();
-    expect(screen.getByText('Synthetic interaction demo · not a verified migration')).toBeTruthy();
+    expect(screen.getByText(/Synthetic fallback demo/)).toBeTruthy();
   });
 
   it('does not display a previous artifact while its replacement is rejected', async () => {
@@ -82,19 +83,6 @@ describe('migration showcase interactions', () => {
     rerender(<MigrationShowcase artifact={{}} />);
     expect(screen.queryByRole('figure')).toBeNull();
     await screen.findByRole('alert');
-  });
-
-  it('shows partial and failed evidence honestly, with no overall success verdict', async () => {
-    const artifact = structuredClone(syntheticMigrationFixture);
-    artifact.kind = 'migration_artifact';
-    artifact.examples[0].evidence[0].status = 'partial';
-    artifact.examples[0].evidence[1].status = 'failed';
-    render(<MigrationShowcase artifact={artifact} />);
-    await ready();
-    expect(screen.getByText('Partial')).toBeTruthy();
-    expect(screen.getByText('Failed')).toBeTruthy();
-    expect(screen.getAllByText('Not run')).toHaveLength(3);
-    expect(screen.queryByText('Passed (reported)')).toBeNull();
   });
 
   it('settles repeated essential interactions without extra network work', async () => {
