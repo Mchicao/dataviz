@@ -249,6 +249,16 @@ impl Runtime {
 
 #[async_trait]
 impl api::RuntimeStore for Runtime {
+    async fn reserve_write(
+        &self,
+        principal: &Principal,
+        operation: &str,
+        key: &str,
+    ) -> ServiceResult<bool> {
+        self.store
+            .reserve_write(&principal.tenant_id, &principal.id, operation, key)
+            .await
+    }
     async fn ready(&self) -> ServiceResult<bool> {
         self.store.ready().await
     }
@@ -637,9 +647,17 @@ impl api::RuntimeStore for Runtime {
         role: &str,
         add: &BTreeSet<String>,
         remove: &BTreeSet<String>,
+        expected_members: Option<&BTreeSet<String>>,
     ) -> ServiceResult<()> {
         self.store
-            .change_data_role_members(&p.tenant_id, &p.id, project, role, add, remove)
+            .change_data_role_members_if_current(
+                &p.tenant_id,
+                &p.id,
+                project,
+                role,
+                (add, remove),
+                expected_members,
+            )
             .await
     }
     async fn get_authoring_state(&self, t: &str, id: &str) -> ServiceResult<Value> {

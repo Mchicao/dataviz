@@ -112,7 +112,26 @@ async fn removing_a_member_takes_their_data_roles_with_them() {
     assert_eq!(email().await.1.as_deref(), Some("ana@new.example"));
     remove("organization", &tenant).await;
     assert_eq!(members().await, ["west:bo"]);
+    repository
+        .workspace_record_email(&tenant, "ana", "late@example.com")
+        .await
+        .unwrap();
     assert_eq!(email().await, (None, None));
+    let tx = db.transaction(&tenant).await.unwrap();
+    tx.execute("INSERT INTO workspace_invitations(tenant_id,id,scope,resource_id,role,token_sha256,created_by,created_at,expires_at)
+                VALUES ($1,'inv_00000000000000000000000000000000','organization',$1,'viewer',repeat('a',64),'owner',now()-interval '2 hours',now()-interval '1 hour')",
+               &[&tenant]).await.unwrap();
+    tx.commit().await.unwrap();
+    let error = repository
+        .workspace_accept_invitation(
+            &tenant,
+            &"a".repeat(64),
+            "ana",
+            Utc::now() - chrono::TimeDelta::minutes(90),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.code.contains("EXPIRED"));
     db.close();
 }
 

@@ -91,7 +91,7 @@ fn expired_image(
     crate::images::key(tenant, project, digest).as_deref().ok() == Some(key)
 }
 
-fn maintenance_active() -> ServiceError {
+pub(crate) fn maintenance_active() -> ServiceError {
     runtime_materialization("Dataset lifecycle maintenance is active; retry operation.")
 }
 

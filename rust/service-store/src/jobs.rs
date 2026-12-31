@@ -192,6 +192,29 @@ impl PostgresStore {
             transaction.commit().await?;
             return Ok((job_from_row(&existing)?, false));
         }
+        if self.lifecycle.enabled
+            && let Some(storage) = &self.image_storage
+            && let Some(key) = request
+                .input_payload
+                .get("source_key")
+                .and_then(Value::as_str)
+            && key.starts_with(&format!("{tenant_id}/uploads/"))
+        {
+            let lock = crate::canonical::advisory_key(&format!("dataviz:lifecycle:{tenant_id}"));
+            let held: bool = transaction
+                .query_one(
+                    "SELECT pg_try_advisory_xact_lock_shared($1::bigint)",
+                    &[&lock],
+                )
+                .await?
+                .try_get(0)?;
+            if !held {
+                return Err(crate::lifecycle::maintenance_active());
+            }
+            if !storage.exists(key).await? {
+                return Err(ServiceError::not_found("Upload", "source"));
+            }
+        }
         let JobQuota {
             job_limit,
             queue_limit,
@@ -314,7 +337,9 @@ impl PostgresStore {
                 tenant_id,
                 "SELECT (SELECT count(*) FROM jobs earlier
                           WHERE earlier.tenant_id = j.tenant_id AND earlier.status = 'PENDING'
-                            AND (earlier.created_at, earlier.id) < (j.created_at, j.id)) AS ahead
+                            AND earlier.attempt < earlier.max_attempts
+                     AND (earlier.lease_expires_at IS NULL OR earlier.lease_expires_at <= clock_timestamp())
+                     AND (earlier.created_at, earlier.id) < (j.created_at, j.id)) AS ahead
                    FROM jobs j
                    WHERE j.tenant_id = $1 AND j.id = $2 AND j.status = 'PENDING'",
                 &[&tenant_id, &job_id],
@@ -497,7 +522,7 @@ impl PostgresStore {
         let transaction = self.transaction(tenant_id).await?;
         let cancelled = transaction
             .execute(
-                "UPDATE jobs SET status='CANCELLED', completed_at=now(),
+                "UPDATE jobs SET status='CANCELLED', completed_at=now(), error_code=NULL, error_message=NULL,
                        lease_token=NULL, lease_expires_at=NULL
                    WHERE tenant_id=$1 AND id=$2 AND status IN ('PENDING','RUNNING')",
                 &[&tenant_id, &job_id],

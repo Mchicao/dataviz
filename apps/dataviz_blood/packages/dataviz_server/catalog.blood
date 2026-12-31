@@ -52,6 +52,11 @@ pub fn bookmark_creation(payload: std.json.Value) -> dv.service_catalog.Bookmark
 pub fn bookmark_changes(payload: std.json.Value) -> dv.service_catalog.BookmarkUpdateRequest fails { dv.service_core.ServiceError } {
     expect_object(payload, INVALID_BOOKMARK)?
     let out = dv.service_catalog.BookmarkUpdateRequest {}
+    if has(payload, "expected_updated_at") {
+        let stamp = required_string(payload, "expected_updated_at", INVALID_BOOKMARK)?
+        let at = std.time.parse_rfc3339(stamp) catch { _ => fail refused_request(INVALID_BOOKMARK, "Invalid expected_updated_at.") }
+        out.expected_updated_at = .Some(dv.service_core.Moment { at })
+    }
     if has(payload, "name") { out.name = .Value(required_string(payload, "name", INVALID_BOOKMARK)?) }
     if has(payload, "description") { out.description = .Value(optional_string(payload, "description", INVALID_BOOKMARK)?) }
     if has(payload, "visibility") { out.visibility = .Value(visibility_of(field(payload, "visibility"))?) }
@@ -138,11 +143,12 @@ pub layer BookmarkService.Postgres(pool: sql.pg.Pool): dv.service_http.BookmarkS
     }
     fn share_bookmark(principal: dv.service_core.Principal, version: str, id: str, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
         expect_object(payload, INVALID_BOOKMARK)?
-        let visibility = visibility_of(field(payload, "visibility"))?
-        let shared_with: Vec<str> = if has(payload, "shared_with") { recipients_of(field(payload, "shared_with"))? } else { [] }
+        let request = bookmark_changes(payload)?
+        if !has(payload, "visibility") { fail refused_request(INVALID_BOOKMARK, "Invalid visibility.") }
+        if !has(payload, "shared_with") { request.shared_with = .Value([]) }
         provide { sql.pg.Pooled(pool) } {
             provide { dv.service_catalog.BookmarkRepository.Postgres } {
-                dv.service_catalog.BookmarkService.new().share_bookmark(principal, version, id, visibility, shared_with)?.to_value()
+                dv.service_catalog.BookmarkService.new().update_bookmark(principal, version, id, request)?.to_value()
             }
         }
     }
@@ -242,14 +248,14 @@ priv fn credential_service(cipher: Option<dv.service_catalog.CredentialCipher>) 
 
 pub layer ConnectorCredentialService.Postgres(pool: sql.pg.Pool, cipher: Option<dv.service_catalog.CredentialCipher>): dv.service_http.ConnectorCredentialService needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     fn wired() -> bool { cipher.is_some() }
-    fn save(tenant: str, principal: str, project: str, source: str, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    fn save(tenant: str, principal: str, project: str, source: str, payload: std.json.Value, expected: Option<i64>) -> std.json.Value fails { dv.service_core.ServiceError } {
         let secret = dv.service_catalog.ConnectorCredentialSecret.validate(payload) catch {
             _ => fail refused_request(INVALID_CREDENTIAL, "Invalid connector credential."),
         }
         let service = credential_service(cipher)?
         defer dv.service_catalog.ConnectorCredentialService.close(move service)
         provide { sql.pg.Pooled(pool) } {
-            provide { dv.service_catalog.ConnectorCredentialRecords.Postgres } { service.save(tenant, principal, project, source, secret)?.to_value() }
+            provide { dv.service_catalog.ConnectorCredentialRecords.Postgres } { service.save_if_generation(tenant, principal, project, source, secret, expected)?.to_value() }
         }
     }
     fn list(tenant: str, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
@@ -266,11 +272,11 @@ pub layer ConnectorCredentialService.Postgres(pool: sql.pg.Pool, cipher: Option<
             provide { dv.service_catalog.ConnectorCredentialRecords.Postgres } { if service.get(tenant, project, source)? is .Some(found) { Option<std.json.Value>.Some(found.to_value()) } else { Option<std.json.Value>.None } }
         }
     }
-    fn delete(tenant: str, project: str, source: str) -> bool fails { dv.service_core.ServiceError } {
+    fn delete(tenant: str, project: str, source: str, expected: Option<i64>) -> bool fails { dv.service_core.ServiceError } {
         let service = credential_service(cipher)?
         defer dv.service_catalog.ConnectorCredentialService.close(move service)
         provide { sql.pg.Pooled(pool) } {
-            provide { dv.service_catalog.ConnectorCredentialRecords.Postgres } { service.delete(tenant, project, source)? }
+            provide { dv.service_catalog.ConnectorCredentialRecords.Postgres } { service.delete_if_generation(tenant, project, source, expected)? }
         }
     }
 }

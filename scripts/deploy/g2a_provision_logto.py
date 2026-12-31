@@ -9,7 +9,8 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,8 @@ SCOPES = bootstrap.API_SCOPES
 ROLE_SCOPES = {"viewer": SCOPES[:1], "editor": SCOPES[:3], "owner": SCOPES}
 APP_NAME = "DataVIZ SPA"
 API_NAME = "DataVIZ API"
+CLAIMS_LABEL = "DataVIZ organization claims"
+STRONG_ETAG = re.compile(r'"[!#-~]+"')
 OBJECT_ID = re.compile(r"(?!--)[a-zA-Z0-9_-]{1,128}")
 DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 MAX_BYTES = 4 * 1024 * 1024
@@ -80,12 +83,29 @@ def unique(rows: list[Record], key: str, value: str) -> Record | None:
     return next(iter(matches), None)
 
 
+def confirm(matches: bool, label: str) -> None:
+    if not matches:
+        raise ProvisionError(
+            f"Could not confirm {label} after the update. Another operation may have changed it. "
+            "Run the command again"
+        )
+
+
 class Management:
-    def __init__(self, endpoint: str, machine: Record, dry_run: bool, opener: bootstrap.Opener):
+    def __init__(
+        self,
+        endpoint: str,
+        machine: Record,
+        dry_run: bool,
+        opener: bootstrap.Opener,
+        applied: list[str],
+    ):
         self.endpoint = endpoint
         self.opener = opener
         self.dry_run = dry_run
         self.plan: list[str] = []
+        self.applied = applied
+        self.etags: dict[str, str] = {}
         basic = base64.b64encode(f"{machine['clientId']}:{machine['clientSecret']}".encode())
         self.authorization = "Basic " + basic.decode("ascii")
         result = self.request(
@@ -121,11 +141,17 @@ class Management:
                 "application/x-www-form-urlencoded" if login else "application/json"
             )
             data = (urllib.parse.urlencode(body) if login else json.dumps(body)).encode()
+        etag = self.etags.pop(path, None)
+        if method == "PUT" and etag:
+            headers["If-Match"] = etag
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with self.opener(request, timeout=bootstrap.DEFAULT_TIMEOUT_SECONDS) as response:
                 status = response.status
                 raw = response.read(MAX_BYTES + 1) if status in (200, 201) else b""
+                etag = getattr(response, "headers", {}).get("ETag") if method == "GET" else None
+                if etag and STRONG_ETAG.fullmatch(etag):
+                    self.etags[path] = etag
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
@@ -136,6 +162,11 @@ class Management:
             return None
         if (status == 204 and method != "GET") or (status == 201 and "/jit/" in path):
             return None
+        if status == 412:
+            raise ProvisionError(
+                f"{method} {path} was refused because another operation changed it. "
+                "Run the command again"
+            )
         if status not in (200, 201):
             hint = (
                 " Check M2M credentials and the Logto Management API role."
@@ -167,10 +198,33 @@ class Management:
         raise ProvisionError(f"Too many pages from {path}")
 
     def change(self, method: str, path: str, body: Record, label: str) -> Any:
-        self.plan.append(f"{method} {path} ({label})")
+        entry = f"{method} {path} ({label})"
+        self.plan.append(entry)
+        if self.dry_run:
+            return None
+        self.applied.append("unconfirmed: " + entry)
+        result = self.request(method, path, body)
+        self.applied[-1] = entry
+        return result
+
+    def replace(
+        self,
+        path: str,
+        body: Record,
+        label: str,
+        *,
+        read: Callable[[], Any],
+        planned: Any,
+        matches: Callable[[Any], bool],
+    ) -> None:
+        if not self.dry_run and read() != planned:
+            raise ProvisionError(
+                f"Another operation changed {label} during this run, so it was not replaced. "
+                "Run the command again"
+            )
+        self.change("PUT", path, body, label)
         if not self.dry_run:
-            return self.request(method, path, body)
-        return None
+            confirm(matches(read()), label)
 
     def ensure(
         self, path: str, current: Record | None, identity: Record, fields: Record, label: str
@@ -216,6 +270,24 @@ def application(api: Management, origin: str) -> str:
     )
 
 
+def role_scopes(roles: list[Record], name: str) -> set[str] | None:
+    role = unique(roles, "name", name)
+    return {object_id(scope) for scope in role["resourceScopes"]} if role else None
+
+
+def replace_role_scopes(
+    api: Management, name: str, role_id: str, existing: set[str], wanted: list[str]
+) -> None:
+    api.replace(
+        f"/organization-roles/{role_id}/resource-scopes",
+        {"scopeIds": wanted},
+        name,
+        read=lambda: role_scopes(api.rows("/organization-roles", paginate=True), name),
+        planned=existing,
+        matches=lambda stored: stored == set(wanted),
+    )
+
+
 def resource_roles(api: Management, audience: str, *, use_jit: bool) -> list[Record]:
     resources = api.rows("/resources")
     resource = unique(resources, "indicator", audience)
@@ -253,12 +325,7 @@ def resource_roles(api: Management, audience: str, *, use_jit: bool) -> list[Rec
             if use_jit and name == "viewer" and (retained or current["scopes"]):
                 raise ProvisionError("JIT viewer would grant unrelated permissions")
             if existing.intersection(ids.values()) != set(desired):
-                api.change(
-                    "PUT",
-                    f"/organization-roles/{role_id}/resource-scopes",
-                    {"scopeIds": retained + desired},
-                    name,
-                )
+                replace_role_scopes(api, name, role_id, existing, retained + desired)
         else:
             role_id = api.ensure(
                 "/organization-roles",
@@ -278,15 +345,27 @@ def configure_claims(
     roles: list[Record],
     current: Record | None,
     domains: dict[str, str],
-) -> None:
+) -> Callable[[Any], bool]:
     policy = {"clientId": client, "resource": audience, "roles": roles, "domains": domains}
     payload = {
         "script": Path(__file__).with_name("g2a_logto_claims.js").read_text(encoding="utf-8"),
         "environmentVariables": {"DATAVIZ_POLICY": json.dumps(policy, sort_keys=True)},
         "blockIssuanceOnError": True,
     }
-    if current is None or any(current.get(k) != v for k, v in payload.items()):
-        api.change("PUT", CUSTOMIZER, payload, "DataVIZ organization claims")
+
+    def matches(stored: Any) -> bool:
+        return isinstance(stored, dict) and all(stored.get(k) == v for k, v in payload.items())
+
+    if not matches(current):
+        api.replace(
+            CUSTOMIZER,
+            payload,
+            CLAIMS_LABEL,
+            read=lambda: api.request("GET", CUSTOMIZER),
+            planned=current,
+            matches=matches,
+        )
+    return matches
 
 
 def connector_settings(
@@ -390,7 +469,17 @@ def configure_connectors(
         callbacks[target] = api.endpoint + "/callback/" + connector_id
     if sso_id:
         callbacks["sso"] = api.endpoint + "/callback/" + sso_id
-    experience = api.request("GET", "/sign-in-exp")
+    patch = sign_in_patch(api.request("GET", "/sign-in-exp"), social, sso_id)
+    if patch:
+        label = "enable configured providers"
+        api.change("PATCH", "/sign-in-exp", patch, label)
+        if not api.dry_run:
+            stored = api.request("GET", "/sign-in-exp")
+            confirm(not sign_in_patch(stored, social, sso_id), label)
+    return callbacks
+
+
+def sign_in_patch(experience: Record, social: dict[str, Record], sso_id: str | None) -> Record:
     patch: Record = {}
     if social:
         targets = experience["socialSignInConnectorTargets"]
@@ -403,9 +492,7 @@ def configure_connectors(
             patch["socialSignIn"] = {**policy, "skipRequiredIdentifiers": True}
     if sso_id and experience.get("singleSignOnEnabled") is not True:
         patch["singleSignOnEnabled"] = True
-    if patch:
-        api.change("PATCH", "/sign-in-exp", patch, "enable configured providers")
-    return callbacks
+    return patch
 
 
 def organization(api: Management, name: str, expected: str) -> str | None:
@@ -462,7 +549,12 @@ def assign_owner(api: Management, key: str | None, subject: str, role: str) -> N
         api.change("POST", path, {"organizationRoleIds": [role]}, "grant organization owner")
 
 
-def provision(args: argparse.Namespace, env: Mapping[str, str], opener: bootstrap.Opener) -> Record:
+def provision(
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+    opener: bootstrap.Opener,
+    applied: list[str],
+) -> Record:
     endpoint = bootstrap.validate_url(
         args.endpoint, label="endpoint", allow_http=args.allow_http, allow_path=False
     )
@@ -498,7 +590,7 @@ def provision(args: argparse.Namespace, env: Mapping[str, str], opener: bootstra
         email = email.lower()
         if sso and email.split("@")[1] != sso["domain"]:
             raise ProvisionError("The owner email must match LOGTO_SSO_DOMAIN")
-    api = Management(endpoint, machine, args.dry_run, opener)
+    api = Management(endpoint, machine, args.dry_run, opener, applied)
     subject = owner_subject(api, email) if email else None
     current = api.request("GET", CUSTOMIZER)
     if current is not None and set(current.get("environmentVariables", {})) != {"DATAVIZ_POLICY"}:
@@ -516,7 +608,7 @@ def provision(args: argparse.Namespace, env: Mapping[str, str], opener: bootstra
     if name is not None:
         key = organization(api, name, sso["organization"] if sso else "")
         planned = key is None
-        onboarding["organizationId"] = key
+        onboarding.update(organizationId=key, tenantProvisioning="manual")
         if email and key in domains and not sso and email.split("@")[1] != domains[key]:
             raise ProvisionError("The owner email must match the configured organization domain")
         if sso:
@@ -527,7 +619,7 @@ def provision(args: argparse.Namespace, env: Mapping[str, str], opener: bootstra
     state = check_enterprise(api, sso, viewer, planned=planned) if sso else None
     if sso:
         domains[sso["organization"]] = sso["domain"]
-    configure_claims(api, client, audience, roles, current, domains)
+    claims_match = configure_claims(api, client, audience, roles, current, domains)
     sso_id = enterprise(api, sso, viewer, state) if sso and state else None
     callbacks = configure_connectors(api, social, sso_id)
     if subject:
@@ -547,6 +639,8 @@ def provision(args: argparse.Namespace, env: Mapping[str, str], opener: bootstra
                 endpoint + "/oidc",
                 "--dry-run",
             ]
+    if not args.dry_run:
+        confirm(claims_match(api.request("GET", CUSTOMIZER)), CLAIMS_LABEL)
     auth = bootstrap.build_spa_auth_config(
         issuer=endpoint + "/oidc",
         client_id=client,
@@ -561,6 +655,14 @@ def provision(args: argparse.Namespace, env: Mapping[str, str], opener: bootstra
         "auth": auth,
         **onboarding,
     }
+
+
+def failed(message: str, applied: list[str]) -> int:
+    print(f"error: {message}", file=sys.stderr)
+    if applied:
+        report = json.dumps({"partial": True, "applied": applied}, sort_keys=True)
+        print(report, file=sys.stderr)
+    return 1
 
 
 def main(
@@ -594,16 +696,19 @@ def main(
             file=sys.stderr,
         )
         return 1
+    applied: list[str] = []
     try:
-        summary = provision(
-            args, os.environ if env is None else env, opener or bootstrap._default_opener
-        )
+        with nullcontext() if args.dry_run else bootstrap.exclusive_run("provision"):
+            summary = provision(
+                args,
+                os.environ if env is None else env,
+                opener or bootstrap._default_opener,
+                applied,
+            )
     except (ProvisionError, bootstrap.BootstrapError) as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
+        return failed(str(error), applied)
     except (KeyError, AttributeError, TypeError, ValueError, OSError):
-        print("error: Invalid Logto response, URL or unreadable claims script", file=sys.stderr)
-        return 1
+        return failed("Invalid Logto response, URL or unreadable claims script", applied)
     print(json.dumps(summary, sort_keys=True))
     return 0
 

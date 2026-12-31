@@ -69,9 +69,18 @@ priv fn enforce_binding_commit(source: ProjectSource, documents: Vec<EnterpriseD
         BindingCredentials.validate_commit(source.tenant_id, source.project_id, source.source_id, generation, readers)?
         return ()
     }
-    if !BindingCredentials.wired() { return () }
-    let current = BindingCredentials.binding_generation(source.tenant_id, source.project_id, source.source_id)?
-    if current > 0 { BindingCredentials.validate_commit(source.tenant_id, source.project_id, source.source_id, current, readers)? }
+    if BindingCredentials.wired() && BindingCredentials.binding_generation(source.tenant_id, source.project_id, source.source_id)? != 0 {
+        fail dv.service_core.ServiceError.new("Connector binding changed.", 409, CONNECTOR_BINDING_STALE)
+    }
+}
+
+priv fn stored_generation(tx: dv.store.Tenant, source: ProjectSource) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let current = tx.scalar<i64>("SELECT COALESCE(b.generation,1) FROM enterprise_source_bindings b FULL JOIN connector_credentials c USING (tenant_id,project_id,source_id) WHERE tenant_id=$$1 AND project_id=$$2 AND source_id=$$3", [sql.text(source.tenant_id),sql.text(source.project_id),sql.text(source.source_id)])?
+    current ?? 0
+}
+
+priv fn check_generation(tx: dv.store.Tenant, source: ProjectSource, expected: i64) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    if stored_generation(tx, source)? != expected { fail dv.service_core.ServiceError.new("Connector binding changed.", 409, CONNECTOR_BINDING_STALE) }
 }
 
 priv fn source_allows_reader(source: ProjectSource, principal_id: str) -> bool needs { BindingCredentials } fails { dv.service_core.ServiceError } {
@@ -120,7 +129,7 @@ pub fn replace_source_with_generation(source: ProjectSource, documents: Vec<Ente
         if tx.first<IdRow>(PROJECT_LOCK_SQL, [sql.text(source.tenant_id), sql.text(source.project_id)])?.is_none() {
             fail bad_request("Proyecto de conocimiento inexistente")
         }
-        enforce_binding_commit(source, documents, expected)?
+        check_generation(tx, source, expected ?? 0)?
         write_source(tx, source, documents)?
     })?
 }
@@ -188,18 +197,41 @@ pub fn document_candidates(project: ProjectSource, principal_id: str, query: Can
                 sql.int((MAX_CANDIDATES + 1).cast_signed()),
             ])?
         })?
-        let denied = denied_sources(project, [row.source_id.clone() for row in rows], principal_id)?
-        if denied.is_empty() { return [candidate_from(row) for row in rows] }
+        let legacy = dv.store.tenant(project.tenant_id, |mut tx: dv.store.Tenant| -> Vec<DocumentRow> {
+            tx.all<DocumentRow>("SELECT d.payload,d.readers FROM enterprise_documents d WHERE d.tenant_id=$$1 AND d.project_id=$$2 AND $$3=ANY(d.readers) AND (d.expires_at IS NULL OR d.expires_at>$$4) AND NOT (d.source_id=ANY($$5::text[])) AND (NOT $$7::boolean OR d.source_id=ANY($$8::text[])) AND (NOT $$9::boolean OR d.payload->>'kind'=ANY($$10::text[])) AND d.payload->>'source_id'=d.source_id AND d.payload->>'id'=d.document_id AND NOT EXISTS (SELECT 1 FROM enterprise_document_chunks c WHERE (c.tenant_id,c.project_id,c.source_id,c.document_id)=(d.tenant_id,d.project_id,d.source_id,d.document_id)) ORDER BY EXISTS (SELECT 1 FROM unnest($$6::text[]) term WHERE strpos(d.search_text,term)>0) DESC,d.source_id COLLATE \"C\",d.document_id COLLATE \"C\" LIMIT 32", [
+                sql.text(project.tenant_id), sql.text(project.project_id), sql.text(principal_id), instant_param(query.as_of),
+                dv.store_platform.text_array(blocked), dv.store_platform.text_array(query.terms), sql.bool(query.source_ids.is_some()),
+                dv.store_platform.text_array(query.source_ids ?? []), sql.bool(query.kinds.is_some()), dv.store_platform.text_array(query.kinds ?? []),
+            ])?
+        })?
+        let out = [candidate_from(row) for row in rows]
+        for row in legacy {
+            let doc = stored_document(row.payload, row.readers.items)?
+            let stored = StoredDocument { document: doc.clone(), checksum: doc.content_checksum(), chunks: doc.chunks()? }
+            matching_rows(stored, query, mut out)
+        }
+        let denied = denied_sources(project, [row.source_id.clone() for row in out], principal_id)?
+        if denied.is_empty() {
+            out.sort_by(|a: CandidateRow, b: CandidateRow| {
+                if a.source_id != b.source_id { return a.source_id.cmp(b.source_id) }
+                if a.document_id != b.document_id { return a.document_id.cmp(b.document_id) }
+                a.ordinal.cmp(b.ordinal)
+            })
+            while out.len() > MAX_CANDIDATES + 1 { let _ = try out.pop() }
+            return out
+        }
         blocked = with_denied(blocked, denied)
     }
 }
 
-pub fn revoke_stored_source(source: ProjectSource) needs { sql.Db, BindingCredentials } fails { dv.service_core.ServiceError } {
-    if BindingCredentials.wired() { BindingCredentials.invalidate_binding(source.tenant_id, source.project_id, source.source_id)? }
+pub fn revoke_stored_source(source: ProjectSource, expected: Option<i64>) needs { sql.Db } fails { dv.service_core.ServiceError } {
     dv.store.tenant(source.tenant_id, |mut tx: dv.store.Tenant| -> () {
         let params = [sql.text(source.tenant_id), sql.text(source.project_id), sql.text(source.source_id)]
+        let generation = if expected is .Some(value) { value } else { stored_generation(tx, source)? }
         let _ = tx.exec("UPDATE enterprise_refresh_schedules SET enabled=false WHERE tenant_id=$$1::text AND project_id=$$2::text AND source_id=$$3::text", params)?
-        let _ = tx.first<IdRow>(PROJECT_LOCK_SQL, [sql.text(source.tenant_id), sql.text(source.project_id)])?
+        if tx.first<IdRow>(PROJECT_LOCK_SQL, [sql.text(source.tenant_id), sql.text(source.project_id)])?.is_none() { fail dv.service_core.ServiceError.not_found("project", source.project_id) }
+        check_generation(tx, source, generation)?
+        let _ = tx.exec("INSERT INTO enterprise_source_bindings AS b (tenant_id,project_id,source_id,generation,binding_kind,active) VALUES ($$1,$$2,$$3,$$4::bigint+1,CASE WHEN $$4::bigint=0 THEN 'managed' ELSE 'credential' END,false) ON CONFLICT (tenant_id,project_id,source_id) DO UPDATE SET generation=b.generation+1,active=false,allowed_principals=NULL,updated_at=clock_timestamp() WHERE b.active", [sql.text(source.tenant_id),sql.text(source.project_id),sql.text(source.source_id),sql.int(generation)])?
         let _ = tx.exec("DELETE FROM enterprise_documents WHERE tenant_id=$$1::text AND project_id=$$2::text AND source_id=$$3::text", params)?
     })?
 }

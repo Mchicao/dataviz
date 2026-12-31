@@ -19,11 +19,13 @@ use crate::knowledge::read::KnowledgeReadRepository;
 const UNPROJECTED_VERSIONS_SQL: &str = "SELECT p.id AS project_id, \
            v.version_number::bigint AS version_number \
     FROM projects p JOIN versions v ON v.tenant_id=p.tenant_id AND v.project_id=p.id \
-      AND v.version_number=p.published_version \
-    WHERE p.tenant_id=$1::text AND NOT EXISTS (\
+     WHERE p.tenant_id=$1::text AND EXISTS (\
+         SELECT 1 FROM publication_records r WHERE r.tenant_id=v.tenant_id \
+          AND r.project_id=v.project_id AND r.target_version=v.version_number) \
+       AND NOT EXISTS (\
       SELECT 1 FROM knowledge_assets a WHERE a.tenant_id=v.tenant_id \
         AND a.asset_kind='semantic_model' AND a.natural_key='semantic:' || v.checksum) \
-    ORDER BY p.id LIMIT 100";
+     ORDER BY hashtextextended(v.id, floor(extract(epoch from now())/60)::bigint) LIMIT 100";
 
 const INSIGHT_VISIBILITY_SQL: &str = "(asset_kind <> 'insight' OR EXISTS (\
     SELECT 1 FROM versions v \

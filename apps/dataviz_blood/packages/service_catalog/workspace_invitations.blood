@@ -15,6 +15,7 @@ priv struct InvitationRow {
 
 @derive(sql.Row)
 priv struct ClaimRow {
+    checked_at: dv.service_core.Moment
     id: str
     scope: str
     resource_id: str
@@ -78,18 +79,19 @@ priv fn revoke_in(tx: dv.store.Tenant, tenant_id: str, scope: str, resource_id: 
 priv fn accept_in(tx: dv.store.Tenant, tenant_id: str, token_sha256: str, principal_id: str, now: dv.service_core.Moment) -> AcceptedRow needs { sql.Db } fails { dv.service_core.ServiceError } {
     dv.store_platform.workspace_lock(tx, tenant_id)?
     let found = tx.first<ClaimRow>(
-        "SELECT id, scope, resource_id, role, invitee_principal_id, expires_at, accepted_at, revoked_at FROM workspace_invitations WHERE tenant_id = $$1::text AND token_sha256 = $$2::text FOR UPDATE",
+        "SELECT clock_timestamp() AS checked_at, id, scope, resource_id, role, invitee_principal_id, expires_at, accepted_at, revoked_at FROM workspace_invitations WHERE tenant_id = $$1::text AND token_sha256 = $$2::text FOR UPDATE",
         [sql.text(tenant_id), sql.text(token_sha256)],
     )?
     let .Some(item) = found else { fail invitation_invalid_error() }
-    check_acceptable(item.invitee_principal_id, principal_id, item.accepted_at.is_some() || item.revoked_at.is_some(), item.expires_at, now)?
+    let checked = if now.at.ns > item.checked_at.at.ns { now } else { item.checked_at }
+    check_acceptable(item.invitee_principal_id, principal_id, item.accepted_at.is_some() || item.revoked_at.is_some(), item.expires_at, checked)?
     require_resource(tx, tenant_id, item.scope, item.resource_id)?
     let current = current_role(tx, tenant_id, principal_id, item.scope, item.resource_id)?
     let role = accepted_role(current, item.role)
     if current != Option.Some(role.clone()) { store_role(tx, tenant_id, principal_id, item.scope, item.resource_id, role)? }
     let _ = tx.exec(
         "UPDATE workspace_invitations SET accepted_by = $$1::text, accepted_at = $$2::timestamptz WHERE tenant_id = $$3::text AND id = $$4::text",
-        [sql.text(principal_id), dv.store_platform.moment_param(now.at), sql.text(tenant_id), sql.text(item.id)],
+        [sql.text(principal_id), dv.store_platform.moment_param(checked.at), sql.text(tenant_id), sql.text(item.id)],
     )?
     AcceptedRow { scope: item.scope.clone(), resource_id: item.resource_id.clone(), role }
 }

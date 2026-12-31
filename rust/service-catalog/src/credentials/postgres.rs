@@ -135,6 +135,20 @@ impl PostgresConnectorCredentialStore {
         Ok(())
     }
 
+    async fn check_generation(
+        tx: &TenantTransaction,
+        tenant: &str,
+        project: &str,
+        source: &str,
+        expected: i64,
+    ) -> ServiceResult<()> {
+        let current = Self::source_bindings_in_tx(tx, tenant, project, Some(source)).await?;
+        super::repository::check_generation(
+            expected,
+            current.get(source).map_or(0, |b| b.generation),
+        )
+    }
+
     async fn advance_binding(
         tx: &TenantTransaction,
         tenant_id: &str,
@@ -182,6 +196,14 @@ impl ConnectorCredentialRecords for PostgresConnectorCredentialStore {
     ) -> ServiceResult<CredentialRecord> {
         let tx = self.db.transaction(tenant_id).await?;
         Self::lock_binding_project(&tx, tenant_id, project_id, source_id).await?;
+        Self::check_generation(
+            &tx,
+            tenant_id,
+            project_id,
+            source_id,
+            params.expected_generation,
+        )
+        .await?;
         let row = tx
             .query_one(
                 "INSERT INTO connector_credentials \
@@ -288,9 +310,11 @@ impl ConnectorCredentialRecords for PostgresConnectorCredentialStore {
         tenant_id: &str,
         project_id: &str,
         source_id: &str,
+        expected_generation: i64,
     ) -> ServiceResult<bool> {
         let tx = self.db.transaction(tenant_id).await?;
         Self::lock_binding_project(&tx, tenant_id, project_id, source_id).await?;
+        Self::check_generation(&tx, tenant_id, project_id, source_id, expected_generation).await?;
         let deleted = tx
             .query_opt(
                 "DELETE FROM connector_credentials \

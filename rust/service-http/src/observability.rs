@@ -147,7 +147,7 @@ fn vary(headers: &mut HeaderMap, name: &'static str) {
     }
 }
 
-const CORS_HEADERS: &str = "Accept, Accept-Language, Authorization, Content-Language, Content-Type, Idempotency-Key, X-Upload-Link";
+const CORS_HEADERS: &str = "Accept, Accept-Language, Authorization, Content-Language, Content-Type, Idempotency-Key, If-Match, X-Upload-Link";
 const CORS_METHODS: &str = "GET, POST, PATCH, DELETE";
 
 fn preflight(headers: &HeaderMap, origin: Option<&HeaderValue>) -> Response {

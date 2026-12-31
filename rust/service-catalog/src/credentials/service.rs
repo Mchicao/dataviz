@@ -201,6 +201,26 @@ impl ConnectorCredentialService {
         source_id: &str,
         secret: &ConnectorCredentialSecret,
     ) -> ServiceResult<CredentialRecord> {
+        self.save_if_generation(
+            principal_tenant_id,
+            principal_id,
+            project_id,
+            source_id,
+            secret,
+            None,
+        )
+        .await
+    }
+
+    pub async fn save_if_generation(
+        &self,
+        principal_tenant_id: &str,
+        principal_id: &str,
+        project_id: &str,
+        source_id: &str,
+        secret: &ConnectorCredentialSecret,
+        expected: Option<i64>,
+    ) -> ServiceResult<CredentialRecord> {
         let mut fields = Map::new();
         fields.insert("has_cipher".to_owned(), Value::Bool(self.cipher.is_some()));
         fields.insert(
@@ -226,6 +246,13 @@ impl ConnectorCredentialService {
             .cipher
             .as_ref()
             .ok_or_else(|| ServiceError::internal("missing cipher after prepare_save"))?;
+        let expected_generation = match expected {
+            Some(generation) => generation,
+            None => {
+                self.binding_generation(principal_tenant_id, project_id, source_id)
+                    .await?
+            }
+        };
         let plaintext = secret.to_json_bytes()?;
         let (key_id, ciphertext) = cipher.encrypt_with_aad(aad.as_bytes(), &plaintext)?;
         self.store
@@ -234,6 +261,7 @@ impl ConnectorCredentialService {
                 project_id,
                 source_id,
                 PutCredentialParams {
+                    expected_generation,
                     key_id,
                     ciphertext,
                     created_by: principal_id.to_owned(),
@@ -270,8 +298,26 @@ impl ConnectorCredentialService {
         project_id: &str,
         source_id: &str,
     ) -> ServiceResult<bool> {
+        self.delete_if_generation(tenant_id, project_id, source_id, None)
+            .await
+    }
+
+    pub async fn delete_if_generation(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        source_id: &str,
+        expected: Option<i64>,
+    ) -> ServiceResult<bool> {
+        let expected_generation = match expected {
+            Some(generation) => generation,
+            None => {
+                self.binding_generation(tenant_id, project_id, source_id)
+                    .await?
+            }
+        };
         self.store
-            .delete_connector_credential(tenant_id, project_id, source_id)
+            .delete_connector_credential(tenant_id, project_id, source_id, expected_generation)
             .await
     }
 

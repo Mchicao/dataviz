@@ -271,7 +271,10 @@ impl Context {
             return ok(json!({"credentials":records})).await;
         }
         if self.method == Method::DELETE {
-            if !svc.delete(t, project, source).await? {
+            if !svc
+                .delete_if_generation(t, project, source, expected_generation(&self.headers)?)
+                .await?
+            {
                 return Err(missing());
             }
             return ok(json!({"deleted":true})).await;
@@ -280,12 +283,20 @@ impl Context {
             let input = self.json(body, SECRET).await?;
             let secret = blocking(move || validate_secret(input)).await?;
             let result = svc
-                .save(t, &self.p.id, project, source, secret)
+                .save_if_generation(
+                    t,
+                    &self.p.id,
+                    project,
+                    source,
+                    secret,
+                    expected_generation(&self.headers)?,
+                )
                 .await
                 .map_err(|e| match e.code.as_str() {
                     credentials::MULTI_SECRET_UNSUPPORTED => {
                         explained(e.status, credentials::MULTI_SECRET_UNSUPPORTED, e.message)
                     }
+                    _ if e.status == 409 || e.status == 412 => e,
                     _ => bad_input(e, SECRET),
                 })?;
             if !safe(&result) {
@@ -454,6 +465,8 @@ impl Context {
                 let pending = service.review_count(&self.p, self.project()).await?;
                 if pending > 0 {
                     data["migration_review"] = json!(pending);
+                } else {
+                    data["migration_review_complete"] = json!(true);
                 }
             }
         } else if data.get("model_tables").is_some() {

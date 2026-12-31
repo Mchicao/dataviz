@@ -2,10 +2,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use chrono::{TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use dataviz_service_core::{Database, Permission, Principal, Scope, ServiceError, ServiceResult};
 use dataviz_service_insight::{
-    AssetKind, AuthorizationPort, EnterpriseDocument, JobEnqueuer, JobRequest,
+    AssetKind, AuthorizationPort, DocumentRepository, EnterpriseDocument, JobEnqueuer, JobRequest,
     PostgresDocumentRepository, PostgresKnowledgeRegistry, PostgresRefreshScheduler,
     ProjectVersionAuthority, RefreshSchedule, ResourceRef, SaveRefreshScheduleRequest,
     VersionRecord, publication_version_checksum,
@@ -18,9 +18,7 @@ fn test_db() -> Database {
     Database::new(&dsn, 4).expect("database pool initializes")
 }
 
-#[tokio::test]
-#[ignore = "requires PostgreSQL"]
-async fn knowledge_registry_and_documents_round_trip() {
+async fn seed_knowledge_version() -> (Database, String, &'static str, &'static str, String) {
     let db = test_db();
     let tenant = format!("t_insight_{}", uuid::Uuid::new_v4().simple());
     let project = "project-1";
@@ -115,7 +113,40 @@ async fn knowledge_registry_and_documents_round_trip() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    (db, tenant, project, version, checksum)
+}
 
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn repair_recovers_a_publication_outside_the_current_pointer_once() {
+    let (db, tenant, project, _, checksum) = seed_knowledge_version().await;
+    let registry = PostgresKnowledgeRegistry::new(db.clone());
+    assert_eq!(registry.project_missing_versions(&tenant).await.unwrap(), 0);
+    let tx = db.transaction(&tenant).await.unwrap();
+    tx.execute(
+        "INSERT INTO publication_candidates(id,tenant_id,organization_id,project_id,target_version,kind,target_checksum,diff_sha256,requested_by)
+         VALUES ('c',$1,$1,$2,1,'publish',$3,$3,'requester')",
+        &[&tenant, &project, &checksum],
+    ).await.unwrap();
+    tx.execute(
+        "INSERT INTO publication_approvals(id,candidate_id,tenant_id,organization_id,project_id,target_version,kind,target_checksum,diff_sha256,approved_by)
+         VALUES ('a','c',$1,$1,$2,1,'publish',$3,$3,'approver')",
+        &[&tenant, &project, &checksum],
+    ).await.unwrap();
+    tx.execute(
+        "INSERT INTO publication_records(id,candidate_id,approval_id,tenant_id,organization_id,project_id,target_version,kind,target_checksum,diff_sha256,approved_by,approved_at,published_by)
+         VALUES ('r','c','a',$1,$1,$2,1,'publish',$3,$3,'approver',now(),'publisher')",
+        &[&tenant, &project, &checksum],
+    ).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(registry.project_missing_versions(&tenant).await.unwrap(), 1);
+    assert_eq!(registry.project_missing_versions(&tenant).await.unwrap(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn knowledge_registry_and_documents_round_trip() {
+    let (db, tenant, project, version, checksum) = seed_knowledge_version().await;
     let registry = PostgresKnowledgeRegistry::new(db.clone());
     let projected = registry
         .project_canonical_version(
@@ -171,9 +202,99 @@ async fn knowledge_registry_and_documents_round_trip() {
         expires_at: None,
         readers: vec!["reader".to_owned()],
     };
-    docs.replace_source_with_generation(&tenant, project, "jira", &[doc], None)
+    docs.replace_source_with_generation(&tenant, project, "jira", std::slice::from_ref(&doc), None)
         .await
         .unwrap();
+    let terms = ["spike".to_owned()];
+    let query = dataviz_service_insight::CandidateQuery {
+        as_of: Utc::now(),
+        terms: &terms,
+        identifier: "@spike",
+        source_ids: None,
+        kinds: None,
+        require_all: true,
+    };
+    let indexed = docs
+        .candidates(&tenant, project, "reader", &query)
+        .await
+        .unwrap();
+    assert_eq!(indexed.len(), 1);
+    let tx = db.transaction(&tenant).await.unwrap();
+    tx.execute(
+        "DELETE FROM enterprise_document_chunks WHERE tenant_id=$1 AND project_id=$2 AND source_id='jira'",
+        &[&tenant, &project],
+    ).await.unwrap();
+    tx.commit().await.unwrap();
+    let legacy = docs
+        .candidates(&tenant, project, "reader", &query)
+        .await
+        .unwrap();
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].chunk_id, indexed[0].chunk_id);
+    assert!(
+        docs.candidates(&tenant, project, "outsider", &query)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let tx = db.transaction(&tenant).await.unwrap();
+    tx.execute(
+        "INSERT INTO enterprise_source_bindings (tenant_id,project_id,source_id,generation,binding_kind,active)
+         VALUES ($1,$2,'jira',2,'managed',true)",
+        &[&tenant,&project],
+    ).await.unwrap();
+    tx.execute(
+        "INSERT INTO enterprise_refresh_schedules(tenant_id,id,project_id,version_id,source_id,principal_id,generation,interval_seconds,next_due_at)
+         VALUES ($1,'schedule',$2,$3,'jira','owner','g',3600,now())",
+        &[&tenant,&project,&version],
+    ).await.unwrap();
+    tx.commit().await.unwrap();
+    let enabled = async || {
+        let tx = db.transaction(&tenant).await.unwrap();
+        let row = tx.query_one("SELECT enabled FROM enterprise_refresh_schedules WHERE tenant_id=$1 AND id='schedule'", &[&tenant]).await.unwrap();
+        tx.commit().await.unwrap();
+        row.get::<_, bool>("enabled")
+    };
+    assert_eq!(
+        docs.revoke_source_if_generation(&tenant, project, "jira", Some(1))
+            .await
+            .unwrap_err()
+            .code,
+        "CONNECTOR_BINDING_STALE"
+    );
+    assert!(enabled().await);
+    let references = [("jira".to_owned(), doc.id.clone())];
+    assert_eq!(
+        docs.get_documents(&tenant, project, "reader", &references)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    docs.revoke_source(&tenant, project, "jira").await.unwrap();
+    assert!(!enabled().await);
+    docs.revoke_source(&tenant, project, "jira").await.unwrap();
+    let tx = db.transaction(&tenant).await.unwrap();
+    let row = tx.query_one(
+        "SELECT generation,active FROM enterprise_source_bindings WHERE tenant_id=$1 AND project_id=$2 AND source_id='jira'",
+        &[&tenant,&project],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, i64>("generation"), 3);
+    assert!(!row.get::<_, bool>("active"));
+    tx.commit().await.unwrap();
+    assert_eq!(
+        docs.replace_source(&tenant, project, "jira", &[doc])
+            .await
+            .unwrap_err()
+            .code,
+        "CONNECTOR_BINDING_STALE"
+    );
+    assert!(
+        docs.get_documents(&tenant, project, "reader", &references)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 struct Allowed;
@@ -263,7 +384,12 @@ impl Ticks {
         }
     }
 
-    async fn due(&self, source_id: &str, seconds_ago: i64) -> RefreshSchedule {
+    async fn save(
+        &self,
+        source_id: &str,
+        interval_seconds: i32,
+        next_due_at: Option<DateTime<Utc>>,
+    ) -> RefreshSchedule {
         let owner = Principal {
             id: "owner".to_owned(),
             tenant_id: self.tenant.clone(),
@@ -278,12 +404,16 @@ impl Ticks {
             project_id: "project-1",
             version_id: "version-1",
             source_id,
-            interval_seconds: 3600,
-            next_due_at: Some(Utc::now() - TimeDelta::seconds(seconds_ago)),
+            interval_seconds,
+            next_due_at,
             enabled: true,
         };
-        let saved = self.scheduler.save(&owner, &request).await.unwrap();
-        self.stored(&saved.id).await
+        self.scheduler.save(&owner, &request).await.unwrap()
+    }
+
+    async fn due(&self, source_id: &str, seconds_ago: i64) -> RefreshSchedule {
+        let due_at = Utc::now() - TimeDelta::seconds(seconds_ago);
+        self.save(source_id, 3600, Some(due_at)).await
     }
 
     async fn stored(&self, id: &str) -> RefreshSchedule {
@@ -339,4 +469,30 @@ async fn refresh_tick_isolates_a_failing_schedule_from_a_healthy_one() {
     *ticks.queue.refused_schedule.lock().unwrap() = None;
     assert_eq!(ticks.tick().await.len(), 1);
     assert!(ticks.stored(&failing.id).await.next_due_at > Utc::now());
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn repeated_refresh_schedules_keep_their_generation() {
+    let ticks = Ticks::new().await;
+    let due_at = Some(Utc::now() - TimeDelta::seconds(10));
+    let (first, simultaneous) = tokio::join!(
+        ticks.save("jira", 3600, due_at),
+        ticks.save("jira", 3600, due_at),
+    );
+    assert_eq!(first, simultaneous);
+    assert_eq!(ticks.tick().await.len(), 1);
+
+    let repeated = ticks.save("jira", 3600, due_at).await;
+    assert_eq!(repeated.generation, first.generation);
+    assert!(repeated.next_due_at > Utc::now());
+    assert_eq!(ticks.stored(&first.id).await, repeated);
+    assert!(ticks.tick().await.is_empty());
+
+    let changed = ticks.save("jira", 7200, due_at).await;
+    assert_ne!(changed.generation, first.generation);
+    assert_eq!(ticks.tick().await.len(), 1);
+
+    let unspecified = ticks.save("wiki", 3600, None).await;
+    assert_eq!(ticks.save("wiki", 3600, None).await, unspecified);
 }

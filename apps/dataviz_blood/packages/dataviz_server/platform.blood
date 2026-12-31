@@ -12,7 +12,8 @@ priv struct RecordedDigest {
 priv fn schema_state(migrations: Vec<dv.store.Migration>) -> bool needs { sql.Db } fails { sql.Error } {
     if !(sql.scalar_opt<bool>(SCHEMA_EXISTS_SQL, [])? ?? false) { return false }
     if !(sql.scalar_opt<bool>(HASH_COLUMN_SQL, [])? ?? false) { return false }
-    let recorded = sql.query_as<RecordedDigest>("SELECT version::bigint AS version, sha256 FROM schema_migrations ORDER BY version", [])?
+    if migrations.len() == 0 { return false }
+    let recorded = sql.query_as<RecordedDigest>("SELECT version::bigint AS version, sha256 FROM schema_migrations AS m WHERE version <= $$1::bigint OR sha256 IS NULL OR NOT COALESCE((to_jsonb(m)->>'minimum_reader')::bigint BETWEEN 36 AND $$1::bigint, false) ORDER BY version", [sql.int(migrations[migrations.len() - 1].version)])?
     if recorded.len() != migrations.len() { return false }
     for i in 0..recorded.len() {
         let .Some(digest) = recorded[i].sha256 else { return false }
@@ -153,8 +154,8 @@ pub layer RuntimeStore.Postgres(pool: sql.pg.Pool, migrations: Vec<dv.store.Migr
         let held = provide { sql.pg.Pooled(pool) } { dv.store_platform.data_role_members(principal.tenant_id, principal.id, project_id)? }
         [dv.service_http.RoleMembers { role: entry.role_name.clone(), members: entry.members.clone() } for entry in held]
     }
-    fn change_data_role_members(principal: dv.service_core.Principal, project_id: str, role: str, add: Vec<str>, remove: Vec<str>) fails { dv.service_core.ServiceError } {
-        provide { sql.pg.Pooled(pool) } { dv.store_platform.change_data_role_members(principal.tenant_id, principal.id, project_id, role, add, remove)? }
+    fn change_data_role_members(principal: dv.service_core.Principal, project_id: str, role: str, add: Vec<str>, remove: Vec<str>, expected: Option<Vec<str>>) fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.change_data_role_members_if_current(principal.tenant_id, principal.id, project_id, role, add, remove, expected)? }
     }
     fn create_upload_link(principal: dv.service_core.Principal, project_id: str, source_name: str, token_sha256: str) -> dv.service_core.UploadLink fails { dv.service_core.ServiceError } {
         provide { sql.pg.Pooled(pool) } { dv.store_platform.create_upload_link(principal, project_id, source_name, token_sha256)? }

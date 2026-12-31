@@ -191,6 +191,10 @@ priv fn enqueue_in(tx: dv.store.Tenant, request: JobRequest) -> Enqueued needs {
         }
         return Enqueued { job: job_from_row(row)?, created: false }
     }
+    if is_import_job(request.job_type) {
+        let held = tx.scalar<bool>("SELECT pg_try_advisory_xact_lock_shared($$1::bigint)", [sql.int(advisory_key("dataviz:lifecycle:$tenant_id"))])? ?? false
+        if !held { fail dv.service_core.ServiceError.idempotency_conflict("Dataset lifecycle maintenance is active. Retry operation.") }
+    }
     let quota = job_quota(tx, tenant_id)?
     if quota.job_limit == 0 { fail quota_exceeded("Jobs are disabled for this workspace.") }
     if quota.queued_jobs >= quota.queue_limit {
@@ -255,7 +259,7 @@ pub fn get_job_checkpoint(tenant_id: str, job_id: str) -> Option<std.json.Value>
 pub fn jobs_ahead(tenant_id: str, job_id: str) -> Option<i64> needs { sql.Db } fails { dv.service_core.ServiceError } {
     dv.store.read_scalar<i64>(
         tenant_id,
-        "SELECT (SELECT count(*) FROM jobs earlier WHERE earlier.tenant_id = j.tenant_id AND earlier.status = 'PENDING' AND (earlier.created_at, earlier.id) < (j.created_at, j.id)) AS ahead FROM jobs j WHERE j.tenant_id = $$1 AND j.id = $$2 AND j.status = 'PENDING'",
+        "SELECT (SELECT count(*) FROM jobs earlier WHERE earlier.tenant_id = j.tenant_id AND earlier.status = 'PENDING' AND earlier.attempt < earlier.max_attempts AND (earlier.lease_expires_at IS NULL OR earlier.lease_expires_at <= clock_timestamp()) AND (earlier.created_at, earlier.id) < (j.created_at, j.id)) AS ahead FROM jobs j WHERE j.tenant_id = $$1 AND j.id = $$2 AND j.status = 'PENDING'",
         [sql.text(tenant_id), sql.text(job_id)],
     )?
 }
@@ -346,7 +350,7 @@ pub fn fail_job(
 pub fn cancel_job(tenant_id: str, job_id: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
     dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool {
         tx.exec(
-            "UPDATE jobs SET status='CANCELLED', completed_at=now(), lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=$$1 AND id=$$2 AND status IN ('PENDING','RUNNING')",
+            "UPDATE jobs SET status='CANCELLED', completed_at=now(), error_code=NULL, error_message=NULL, lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=$$1 AND id=$$2 AND status IN ('PENDING','RUNNING')",
             [sql.text(tenant_id), sql.text(job_id)],
         )? == 1
     })?

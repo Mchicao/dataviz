@@ -9,6 +9,14 @@ use crate::store::PostgresStore;
 
 const MAX_ENTITY_CHARS: usize = 500;
 
+const CURRENT_SOURCES: &str = "FROM external_sources s
+    LEFT JOIN version_dataset_bindings b
+      ON b.tenant_id=s.tenant_id AND b.datasource=s.entity
+     AND b.version_id=(SELECT v.id FROM versions v WHERE v.tenant_id=$1 AND v.project_id=$2
+                       ORDER BY v.version_number DESC LIMIT 1)
+    LEFT JOIN dataset_snapshots d
+      ON d.tenant_id=b.tenant_id AND d.manifest_sha256=b.manifest_sha256";
+
 #[derive(Debug, Clone)]
 pub struct ExternalSourceRecord {
     pub source: EntitySource,
@@ -81,6 +89,43 @@ pub(crate) async fn replace_external_sources(
 }
 
 impl PostgresStore {
+    pub async fn external_load_replay(
+        &self,
+        tenant_id: &str,
+        actor_id: &str,
+        project_id: &str,
+        key: &str,
+        digest: &str,
+    ) -> ServiceResult<Option<Value>> {
+        let tx = self.transaction(tenant_id).await?;
+        ProjectAccess::new(tenant_id, actor_id, project_id)
+            .require(&tx, Permission::ManageConnections.as_str(), &[])
+            .await?;
+        let row = tx
+            .query_opt(
+                "SELECT request_sha256, created_by, external_load_result FROM authoring_mutations
+             WHERE tenant_id=$1 AND project_id=$2 AND idempotency_key=$3",
+                &[&tenant_id, &project_id, &key],
+            )
+            .await?;
+        tx.commit().await?;
+        let Some(row) = row else { return Ok(None) };
+        if row.try_get::<_, String>("request_sha256")? != digest
+            || row.try_get::<_, String>("created_by")? != actor_id
+        {
+            return Err(ServiceError::idempotency_conflict(
+                "Import idempotency key has different content.",
+            ));
+        }
+        let mut result = row
+            .try_get::<_, Option<Value>>("external_load_result")?
+            .ok_or_else(|| {
+                ServiceError::idempotency_conflict("Original load details are unavailable.")
+            })?;
+        result["replayed"] = Value::Bool(true);
+        Ok(Some(result))
+    }
+
     pub async fn external_sources(
         &self,
         tenant_id: &str,
@@ -93,23 +138,17 @@ impl PostgresStore {
             .await?;
         let rows = transaction
             .query(
-                "SELECT s.definition,
+                &format!(
+                    "SELECT s.definition,
                         CASE WHEN d.total_rows IS NOT NULL THEN s.loaded_at END AS loaded_at,
                         CASE WHEN s.loaded_at IS NOT NULL THEN d.total_rows END AS loaded_rows,
                         c.username,c.updated_at AS credential_updated_at
-                   FROM external_sources s
+                   {CURRENT_SOURCES}
                    LEFT JOIN external_source_credentials c
                      ON c.tenant_id=s.tenant_id AND c.project_id=s.project_id
                     AND c.server_key=s.server_key
-                   LEFT JOIN version_dataset_bindings b
-                     ON b.tenant_id=s.tenant_id AND b.datasource=s.entity
-                    AND b.version_id=(
-                        SELECT v.id FROM versions v
-                        WHERE v.tenant_id=$1 AND v.project_id=$2
-                        ORDER BY v.version_number DESC LIMIT 1)
-                   LEFT JOIN dataset_snapshots d
-                     ON d.tenant_id=b.tenant_id AND d.manifest_sha256=b.manifest_sha256
-                   WHERE s.tenant_id=$1 AND s.project_id=$2 ORDER BY s.entity",
+                   WHERE s.tenant_id=$1 AND s.project_id=$2 ORDER BY s.entity"
+                ),
                 &[&tenant_id, &project_id],
             )
             .await?;
@@ -158,14 +197,14 @@ impl PostgresStore {
             .await?;
         let row = transaction
             .query_one(
-                "SELECT (SELECT count(*) FROM external_sources
-                          WHERE tenant_id=$1 AND project_id=$2 AND loaded_at IS NULL)
+                &format!("SELECT (SELECT count(*) {CURRENT_SOURCES}
+                          WHERE s.tenant_id=$1 AND s.project_id=$2 AND (s.loaded_at IS NULL OR d.total_rows IS NULL))
                       + COALESCE((SELECT CASE WHEN jsonb_typeof(result->'warnings')='array'
                                               THEN jsonb_array_length(result->'warnings') END
                                     FROM jobs
                                    WHERE tenant_id=$1 AND project_id=$2 AND status='COMPLETED'
                                      AND job_type IN ('TABLEAU_IMPORT','POWER_BI_IMPORT')
-                                   ORDER BY completed_at DESC LIMIT 1),0) AS pending",
+                                   ORDER BY completed_at DESC LIMIT 1),0) AS pending"),
                 &[&tenant_id, &project_id],
             )
             .await?;

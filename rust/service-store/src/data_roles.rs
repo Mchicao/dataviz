@@ -69,9 +69,13 @@ impl PostgresStore {
         let declared = transaction
             .query(
                 "SELECT DISTINCT substr(name #>> '{}', length($3::text) + 1)
-                   FROM (SELECT semantic_model FROM versions
+                   FROM ((SELECT semantic_model FROM versions
                          WHERE tenant_id=$1 AND project_id=$2
-                         ORDER BY version_number DESC LIMIT 20) recent,
+                         ORDER BY version_number DESC LIMIT 20)
+                         UNION ALL
+                         SELECT v.semantic_model FROM versions v JOIN projects p
+                           ON p.tenant_id=v.tenant_id AND p.id=v.project_id AND p.published_version=v.version_number
+                         WHERE v.tenant_id=$1 AND v.project_id=$2) recent,
                         jsonb_path_query(
                             semantic_model -> 'rls_intents',
                             'strict $.**.name ? (@ starts with \"data_role:\")',
@@ -110,7 +114,34 @@ impl PostgresStore {
         add: &BTreeSet<String>,
         remove: &BTreeSet<String>,
     ) -> ServiceResult<()> {
-        if !valid_name(role_name) || add.iter().chain(remove).any(|member| !valid_name(member)) {
+        self.change_data_role_members_if_current(
+            tenant_id,
+            actor_id,
+            project_id,
+            role_name,
+            (add, remove),
+            None,
+        )
+        .await
+    }
+
+    pub async fn change_data_role_members_if_current(
+        &self,
+        tenant_id: &str,
+        actor_id: &str,
+        project_id: &str,
+        role_name: &str,
+        (add, remove): (&BTreeSet<String>, &BTreeSet<String>),
+        expected_members: Option<&BTreeSet<String>>,
+    ) -> ServiceResult<()> {
+        if !valid_name(role_name)
+            || expected_members.is_some_and(|members| members.len() > MAX_ROLE_MEMBERS as usize)
+            || add
+                .iter()
+                .chain(remove)
+                .chain(expected_members.into_iter().flatten())
+                .any(|member| !valid_name(member))
+        {
             return Err(ServiceError::bad_request("Invalid role members."));
         }
         let list = |members: &BTreeSet<String>| members.iter().cloned().collect::<Vec<String>>();
@@ -119,6 +150,19 @@ impl PostgresStore {
         ProjectAccess::new(tenant_id, actor_id, project_id)
             .require(&transaction, Permission::ManageRls.as_str(), &[])
             .await?;
+        if let Some(expected) = expected_members {
+            let current = transaction.query(
+                "SELECT principal_id FROM data_role_members WHERE tenant_id=$1 AND project_id=$2 AND role_name=$3",
+                &[&tenant_id, &project_id, &role_name],
+            ).await?.into_iter().map(|row| row.try_get(0)).collect::<Result<BTreeSet<String>, _>>()?;
+            if &current != expected {
+                return Err(ServiceError::new(
+                    "Role members changed.",
+                    409,
+                    "DATA_ROLE_STALE",
+                ));
+            }
+        }
         transaction
             .execute(
                 "DELETE FROM data_role_members

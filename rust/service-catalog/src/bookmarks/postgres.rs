@@ -426,6 +426,7 @@ impl BookmarkRepository for PostgresBookmarkRepository {
             return Ok(None);
         };
         let existing = decode_bookmark_row(&existing_row)?;
+        let effective_now = params.next_timestamp(&existing)?;
         let next_name = match params.name {
             Patch::Unset => existing.name,
             Patch::Value(name) => name,
@@ -462,7 +463,6 @@ impl BookmarkRepository for PostgresBookmarkRepository {
             Self::require_readable_recipients(&tx, tenant_id, &params.version_id, &next_recipients)
                 .await?;
         }
-        let effective_now = params.now.max(existing.created_at).max(existing.updated_at);
         let state_json = Value::Object(next_state);
         let visibility_str = next_visibility.as_str();
         let updated_row = tx

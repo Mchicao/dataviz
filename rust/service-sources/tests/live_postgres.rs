@@ -6,13 +6,15 @@ use arrow_array::array::{
     Array, Date32Array, Decimal128Array, Int64Array, StringArray, TimestampMicrosecondArray,
 };
 use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
 use dataviz_service_core::{Database, ServiceResult};
 use dataviz_service_sources::{
-    AlwaysAuthorized, AuthorizeGuard, CredentialRef, EXTRACT_BATCH_SIZE, NeverCancelled,
-    PgTabularRefreshRepository, PhysicalField, PhysicalType, PostgresConfig,
-    PostgresConnectionFactory, PostgresExtractSession, PostgresSourceDirectory,
-    PostgresSourceProfile, SecretResolver, SyncAuthorizeGuard, TabularRefreshRepository,
-    TimestampUnit, TokioPostgresSession, VerifiedTlsPostgresFactory, quote_column,
+    AlwaysAuthorized, AuthorizeGuard, CredentialRef, EXTRACT_BATCH_SIZE, InsertRunOutcome,
+    MissedRunPolicy, NeverCancelled, PgTabularRefreshRepository, PhysicalField, PhysicalType,
+    PostgresConfig, PostgresConnectionFactory, PostgresExtractSession, PostgresSourceDirectory,
+    PostgresSourceProfile, RunFailure, SecretResolver, SyncAuthorizeGuard,
+    TabularRefreshRepository, TabularRefreshRun, TabularRefreshRunStatus, TabularRefreshSchedule,
+    TimestampUnit, TokioPostgresSession, VerifiedTlsPostgresFactory, quote_column, refresh_run_id,
 };
 use dataviz_tabular_ingest::MAX_IMPORT_BYTES;
 use tokio_postgres::Client;
@@ -107,6 +109,224 @@ async fn live_postgres_refresh_repository_smoke() {
         .await
         .expect("list schedules");
     assert!(schedules.is_empty());
+}
+
+async fn refresh_project() -> (PgTabularRefreshRepository, String) {
+    let dsn = std::env::var("DATAVIZ_TEST_DATABASE_URL").expect("DATAVIZ_TEST_DATABASE_URL");
+    let db = Database::new(&dsn, 2).expect("database pool");
+    let tenant = format!("t_sources_{}", Uuid::new_v4().simple());
+    let tx = db.transaction(&tenant).await.expect("transaction");
+    for statement in [
+        "INSERT INTO tenants(id,name) VALUES ($1::text,'Refresh Test')",
+        "INSERT INTO projects(tenant_id,id,name) VALUES ($1::text,'project-1','Refresh')",
+    ] {
+        tx.execute(statement, &[&tenant]).await.expect("seed");
+    }
+    tx.commit().await.expect("commit");
+    (PgTabularRefreshRepository::new(db), tenant)
+}
+
+fn schedule_of(tenant: &str, generation: &str, due: DateTime<Utc>) -> TabularRefreshSchedule {
+    TabularRefreshSchedule {
+        tenant_id: tenant.into(),
+        id: "schedule-1".into(),
+        project_id: "project-1".into(),
+        profile_id: "warehouse".into(),
+        expected_source_id: format!("pgsrc_{}", "a".repeat(64)),
+        principal_id: "editor".into(),
+        generation: generation.into(),
+        interval_seconds: 3600,
+        missed_run_policy: MissedRunPolicy::Coalesce,
+        max_attempts: 1,
+        next_due_at: due,
+        enabled: true,
+        last_success_at: None,
+        last_success_run_id: None,
+        last_success_version_id: None,
+        last_success_rows: None,
+        last_failure_at: None,
+        last_failure_code: None,
+        last_failure_message: None,
+        created_at: due,
+    }
+}
+
+fn run_of(schedule: &TabularRefreshSchedule, slot: DateTime<Utc>) -> TabularRefreshRun {
+    TabularRefreshRun {
+        tenant_id: schedule.tenant_id.clone(),
+        id: refresh_run_id(
+            &schedule.tenant_id,
+            &format!("{}:{}", schedule.id, schedule.generation),
+            slot,
+        ),
+        schedule_id: schedule.id.clone(),
+        project_id: schedule.project_id.clone(),
+        profile_id: schedule.profile_id.clone(),
+        generation: schedule.generation.clone(),
+        scheduled_for: slot,
+        status: TabularRefreshRunStatus::Pending,
+        attempt: 0,
+        max_attempts: schedule.max_attempts,
+        next_attempt_at: slot,
+        cancel_requested: false,
+        draft_version_id: None,
+        source_rows: None,
+        error_code: None,
+        error_message: None,
+        created_at: slot,
+        started_at: None,
+        finished_at: None,
+    }
+}
+
+fn stopped(now: DateTime<Utc>) -> RunFailure<'static> {
+    RunFailure {
+        code: "SOURCE_UNAVAILABLE",
+        message: "stopped",
+        retryable: false,
+        now,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn live_postgres_repeated_schedules_keep_their_generation() {
+    let (repo, tenant) = refresh_project().await;
+    let due = Utc::now() - TimeDelta::minutes(1);
+    let (one, other) = (
+        schedule_of(&tenant, "one", due),
+        schedule_of(&tenant, "other", due),
+    );
+    let (one, other) = tokio::join!(
+        repo.save_schedule(&one, Some(due)),
+        repo.save_schedule(&other, Some(due)),
+    );
+    let first = one.expect("first save");
+    assert_eq!(first, other.expect("simultaneous save"));
+
+    let next = first.next_due_at + TimeDelta::hours(1);
+    repo.advance_next_due(
+        &tenant,
+        &first.id,
+        next,
+        &first.generation,
+        first.next_due_at,
+    )
+    .await
+    .expect("advance");
+    let repeated = repo
+        .save_schedule(&schedule_of(&tenant, "repeated", due), Some(due))
+        .await
+        .expect("repeated save");
+    assert_eq!(repeated.generation, first.generation);
+    assert_eq!(repeated.next_due_at, next);
+
+    let unspecified = repo
+        .save_schedule(&schedule_of(&tenant, "now", Utc::now()), None)
+        .await
+        .expect("save without a due time");
+    assert_eq!(unspecified.generation, "now");
+    let later = Utc::now() + TimeDelta::minutes(5);
+    assert_eq!(
+        repo.save_schedule(&schedule_of(&tenant, "later", later), None)
+            .await
+            .expect("repeated save without a due time"),
+        unspecified
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn live_postgres_replaced_schedules_keep_history_and_rerun_the_slot() {
+    let (repo, tenant) = refresh_project().await;
+    let due = Utc::now() - TimeDelta::minutes(1);
+    let first = repo
+        .save_schedule(&schedule_of(&tenant, "first", due), Some(due))
+        .await
+        .expect("first save");
+    let slot = first.next_due_at;
+    let run = run_of(&first, slot);
+    assert_eq!(
+        repo.insert_run(&run).await.expect("first run"),
+        InsertRunOutcome::Inserted
+    );
+    let now = Utc::now();
+    let (claimed, lease) = repo
+        .claim_run(&tenant, now, 60)
+        .await
+        .expect("claim")
+        .expect("claimed run");
+    assert!(claimed.started_at.is_some());
+    assert_eq!(claimed.attempt, 1);
+    assert_eq!(
+        Some(claimed),
+        repo.get_run(&tenant, &run.id).await.expect("stored run")
+    );
+    assert!(
+        repo.fail_run(&tenant, &run.id, &lease, stopped(now))
+            .await
+            .expect("failure")
+    );
+
+    let mut change = schedule_of(&tenant, "second", due);
+    change.interval_seconds = 7200;
+    let second = repo
+        .save_schedule(&change, Some(due))
+        .await
+        .expect("replacement");
+    assert_eq!(second.generation, "second");
+    assert_eq!(second.created_at, first.created_at);
+    assert_eq!(
+        second.last_failure_code.as_deref(),
+        Some("SOURCE_UNAVAILABLE")
+    );
+    let rerun = run_of(&second, slot);
+    assert_eq!(
+        repo.insert_run(&rerun).await.expect("replacement run"),
+        InsertRunOutcome::Inserted
+    );
+    assert_eq!(
+        repo.insert_run(&rerun).await.expect("repeated run"),
+        InsertRunOutcome::Exists
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn live_postgres_late_results_do_not_reach_a_replaced_schedule() {
+    let (repo, tenant) = refresh_project().await;
+    let due = Utc::now() - TimeDelta::minutes(1);
+    for succeeds in [false, true] {
+        let mut old = schedule_of(&tenant, &format!("old-{succeeds}"), due);
+        old.interval_seconds = 1800;
+        let old = repo.save_schedule(&old, Some(due)).await.expect("save");
+        let run = run_of(&old, old.next_due_at);
+        repo.insert_run(&run).await.expect("run");
+        let now = Utc::now();
+        let (_, lease) = repo
+            .claim_run(&tenant, now, 60)
+            .await
+            .expect("claim")
+            .expect("claimed run");
+        let replacement = schedule_of(&tenant, &format!("new-{succeeds}"), due);
+        let replaced = repo
+            .save_schedule(&replacement, Some(due))
+            .await
+            .expect("replacement");
+        let recorded = if succeeds {
+            repo.complete_run(&tenant, &run.id, &lease, now, "version-1", Some(3))
+                .await
+        } else {
+            repo.fail_run(&tenant, &run.id, &lease, stopped(now)).await
+        };
+        assert!(recorded.expect("late result"));
+        assert_eq!(
+            repo.get_schedule(&tenant, &replaced.id)
+                .await
+                .expect("stored schedule"),
+            Some(replaced)
+        );
+    }
 }
 
 #[tokio::test]

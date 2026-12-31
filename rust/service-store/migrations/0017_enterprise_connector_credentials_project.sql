@@ -9,7 +9,8 @@
 
 BEGIN;
 
-DROP TABLE IF EXISTS connector_credentials;
+SET LOCAL lock_timeout = '5s';
+ALTER TABLE connector_credentials RENAME TO connector_credentials_legacy_0016;
 
 CREATE TABLE connector_credentials (
     tenant_id text NOT NULL,
@@ -33,6 +34,7 @@ BEGIN
     IF to_regrole('dataviz_runtime') IS NOT NULL THEN
         GRANT USAGE ON SCHEMA public TO dataviz_runtime;
         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO dataviz_runtime;
+        REVOKE ALL ON connector_credentials_legacy_0016 FROM dataviz_runtime;
         GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO dataviz_runtime;
         ALTER DEFAULT PRIVILEGES IN SCHEMA public
             GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dataviz_runtime;

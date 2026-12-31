@@ -184,6 +184,7 @@ impl CredentialRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PutCredentialParams {
+    pub expected_generation: i64,
     pub key_id: String,
     pub ciphertext: Vec<u8>,
     pub created_by: String,

@@ -152,6 +152,12 @@ pub struct ImportRequest {
     pub scheduled: bool,
 }
 
+impl ImportRequest {
+    pub fn request_sha256(&self) -> ServiceResult<String> {
+        compute_request_sha256(self)
+    }
+}
+
 struct CheckedProfileAuthorizeGuard {
     inner: Arc<dyn AuthorizeGuard>,
     directory: Arc<dyn SourceDirectory>,
@@ -1102,6 +1108,7 @@ impl ManagedSourcesService {
         };
         let version = row_to_version(&version_row)?;
 
+        let observed: Vec<_> = changed.keys().cloned().collect();
         if !unchanged {
             bind_draft(&tx, &request.tenant_id, &head_id, &version.id, changed).await?;
         }
@@ -1127,6 +1134,13 @@ impl ManagedSourcesService {
         let checked_at = mutation
             .try_get("created_at")
             .map_err(ServiceError::internal)?;
+        for datasource in observed {
+            tx.execute(
+                "INSERT INTO pending_source_observations(tenant_id,version_id,datasource,checked_at)
+                 VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+                &[&request.tenant_id, &version.id, &datasource, &checked_at],
+            ).await?;
+        }
         request.authorize.authorize().await?;
         if let Some(finalizer) = &request.finalizer {
             finalizer.finalize(&tx, &version, Some(source_rows)).await?;

@@ -7,17 +7,26 @@ import os
 import re
 import secrets
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 MAX_URL_LENGTH = 2048
 MAX_JWKS_BYTES = 256 * 1024
 DEFAULT_TIMEOUT_SECONDS = 10.0
 MAX_TIMEOUT_SECONDS = 60.0
+LOCK_TIMEOUT_SECONDS = 60.0
 EXIT_DRIFT = 2
 
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -393,28 +402,75 @@ def upsert_env_assignment(existing: str, key: str, value: str) -> str:
     return f"{existing}{assignment}{line_ending}"
 
 
-def _prepare_output_content(path: Path, jwks_env_value: str) -> str:
-    if path.suffix.lower() == ".json":
-        return f"{jwks_env_value}\n"
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    return upsert_env_assignment(existing, "DATAVIZ_JWKS_JSON", jwks_env_value)
+def _try_lock(descriptor: int) -> bool:
+    try:
+        if sys.platform == "win32":
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
 
 
-def _sync_file(path: Path, content: str, *, mode: int, mutate: bool) -> str:
+@contextmanager
+def exclusive_run(name: str) -> Generator[None, None, None]:
+    path = Path(tempfile.gettempdir()) / f"dataviz-logto-{name}.lock"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        try:
+            descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o644)
+            os.chmod(path, 0o644)
+        except FileExistsError:
+            descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise BootstrapError(f"cannot open the lock file {path}") from exc
+    try:
+        deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+        while not _try_lock(descriptor):
+            if time.monotonic() >= deadline:
+                raise BootstrapError("another run is still in progress on this computer")
+            time.sleep(0.05)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _sync_directory(path: Path) -> None:
+    if sys.platform == "win32":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _read_output(path: Path) -> str | None:
     if path.is_symlink():
         raise BootstrapError(f"refusing to write through symlink: {path}")
-    existed = path.exists()
-    if existed:
-        current = path.read_text(encoding="utf-8")
-        if current == content:
-            if mutate and mode == 0o600:
-                os.chmod(path, mode)
-            return "unchanged"
-        if not mutate:
-            return "would_update"
-    elif not mutate:
-        return "would_create"
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except UnicodeError:
+        raise BootstrapError(f"{path} is not valid UTF-8") from None
+
+
+def _sync_file(path: Path, render: Callable[[str], str], *, mode: int, mutate: bool) -> str:
+    current = _read_output(path)
+    content = render(current or "")
+    if current == content:
+        if mutate and mode == 0o600:
+            os.chmod(path, mode)
+        return "unchanged"
+    if not mutate:
+        return "would_create" if current is None else "would_update"
     path.parent.mkdir(parents=True, exist_ok=True)
+    abandoned = re.compile(re.escape(f".{path.name}.") + r"[0-9a-f]{16}\.tmp")
+    for item in list(path.parent.iterdir()):
+        if abandoned.fullmatch(item.name):
+            item.unlink(missing_ok=True)
     tmp_path = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
@@ -423,12 +479,76 @@ def _sync_file(path: Path, content: str, *, mode: int, mutate: bool) -> str:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_path, mode)
+        if _read_output(path) != current:
+            raise BootstrapError(f"{path} changed during this run and was not replaced")
         os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return "updated" if existed else "created"
+        _sync_directory(path.parent)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return "created" if current is None else "updated"
+
+
+def publish(
+    output: Path | None,
+    jwks_env_value: str,
+    spa_output: Path | None,
+    spa_snippet: str | None,
+    *,
+    mutate: bool,
+) -> dict[str, str]:
+    status = {
+        "jwks_status": "validated",
+        "spa_config_status": "skipped" if spa_snippet is None else "validated",
+        "interrupted_run": "none",
+    }
+    files: list[tuple[str, Path, Callable[[str], str], int]] = []
+    if output is not None:
+        as_json = output.suffix.lower() == ".json"
+
+        def render_jwks(existing: str) -> str:
+            if as_json:
+                return f"{jwks_env_value}\n"
+            return upsert_env_assignment(existing, "DATAVIZ_JWKS_JSON", jwks_env_value)
+
+        files.append(("jwks_status", output, render_jwks, 0o600))
+    if spa_output is not None and spa_snippet is not None:
+        files.append(("spa_config_status", spa_output, lambda _: spa_snippet, 0o644))
+
+    marker = output.with_name(output.name + ".logto-incomplete") if output is not None else None
+    companion = f"{spa_output.resolve()}\n" if spa_output is not None else ""
+    recorded = _read_output(marker) if marker is not None else None
+    if recorded is not None:
+        status["interrupted_run"] = "detected"
+        if mutate and recorded != companion:
+            raise BootstrapError(
+                "an earlier run stopped before it wrote both files. Run it again with the same "
+                f"--output and --spa-config-output {recorded.strip()}"
+            )
+    for key, path, render, mode in files:
+        status[key] = _sync_file(path, render, mode=mode, mutate=False)
+    if not mutate:
+        return status
+
+    changing = any(status[key] != "unchanged" for key, *_ in files)
+    written: list[str] = []
+    try:
+        if marker is not None and companion and changing:
+            _sync_file(marker, lambda _: companion, mode=0o644, mutate=True)
+        for key, path, render, mode in files:
+            status[key] = _sync_file(path, render, mode=mode, mutate=True)
+            if status[key] != "unchanged":
+                written.append(str(path))
+        if marker is not None and companion:
+            marker.unlink(missing_ok=True)
+            _sync_directory(marker.parent)
+    except (BootstrapError, OSError) as exc:
+        raise BootstrapError(
+            f"{exc}. Files written by this run: {', '.join(written) or 'none'}. "
+            "Run the same command again"
+        ) from exc
+    if recorded is not None:
+        status["interrupted_run"] = "recovered"
+    return status
 
 
 def provisioned_spa(path: Path, issuer: str) -> tuple[str, str, list[str]]:
@@ -539,22 +659,11 @@ def main(argv: Sequence[str] | None = None, *, opener: Opener | None = None) -> 
             allow_http=args.allow_http,
             jwks_uri=jwks_uri,
         )
-        jwks_status = "validated"
-        if args.output is not None:
-            output_content = _prepare_output_content(args.output, jwks_env_value)
-            jwks_status = _sync_file(args.output, output_content, mode=0o600, mutate=mutate)
-        spa_status = "skipped"
-        if spa_snippet is not None:
-            if args.spa_config_output is not None:
-                spa_status = _sync_file(
-                    args.spa_config_output,
-                    spa_snippet,
-                    mode=0o644,
-                    mutate=mutate,
-                )
-            else:
-                spa_status = "validated"
-    except BootstrapError as exc:
+        with exclusive_run("bootstrap") if mutate else nullcontext():
+            status = publish(
+                args.output, jwks_env_value, args.spa_config_output, spa_snippet, mutate=mutate
+            )
+    except (BootstrapError, OSError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 1
 
@@ -569,14 +678,10 @@ def main(argv: Sequence[str] | None = None, *, opener: Opener | None = None) -> 
         "jwks_uri": jwks_uri,
         "key_count": len(jwks_doc["keys"]),
         "key_ids": key_ids,
-        "jwks_status": jwks_status,
-        "spa_config_status": spa_status,
+        **status,
     }
     sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
-    if args.check and (
-        jwks_status in {"would_create", "would_update"}
-        or spa_status in {"would_create", "would_update"}
-    ):
+    if args.check and {"would_create", "would_update", "detected"}.intersection(status.values()):
         return EXIT_DRIFT
     return 0
 

@@ -40,6 +40,7 @@ pub struct BookmarkCreateRequest {
 
 #[derive(Debug, Clone, Default)]
 pub struct BookmarkUpdateRequest {
+    pub expected_updated_at: Option<DateTime<Utc>>,
     pub name: Patch<String>,
     pub description: Patch<Option<String>>,
     pub state: Patch<Map<String, Value>>,
@@ -304,6 +305,7 @@ impl BookmarkService {
             .bookmark_update(
                 &principal.tenant_id,
                 BookmarkUpdateParams {
+                    expected_updated_at: request.expected_updated_at,
                     version_id: clean_version_id.clone(),
                     bookmark_id: clean_id.clone(),
                     owner_principal_id: principal.id.clone(),

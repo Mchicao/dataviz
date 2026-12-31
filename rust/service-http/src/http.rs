@@ -190,9 +190,27 @@ pub(crate) fn decimal(s: &str, width: usize) -> Option<u64> {
     s.parse().ok()
 }
 
+pub(crate) fn expected_generation(headers: &HeaderMap) -> ServiceResult<Option<i64>> {
+    let mut values = headers.get_all(header::IF_MATCH).iter();
+    let Some(raw) = values.next() else {
+        return Ok(None);
+    };
+    let malformed = || invalid("INVALID_IF_MATCH");
+    let tag = raw.to_str().map_err(|_| malformed())?;
+    let digits = tag
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(malformed)?;
+    let generation = digits.parse::<i64>().map_err(|_| malformed())?;
+    if generation < 0 || generation.to_string() != digits || values.next().is_some() {
+        return Err(malformed());
+    }
+    Ok(Some(generation))
+}
+
 pub(crate) fn checked_key(headers: &HeaderMap, code: &str) -> ServiceResult<String> {
     let key = header_value(headers, "idempotency-key").trim();
-    if key.is_empty() || key.len() > 255 {
+    if key.is_empty() || key.len() > 255 || headers.get_all("idempotency-key").iter().count() != 1 {
         return Err(invalid(code));
     }
     Ok(key.to_owned())
@@ -340,6 +358,20 @@ impl JsonModelEncoder {
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    #[test]
+    fn expected_generation_requires_one_strong_numeric_tag() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(expected_generation(&headers).unwrap(), None);
+        for bad in ["1", "W/\"1\"", "*", "\"-1\"", "\"01\"", "\"1\", \"2\""] {
+            headers.insert(header::IF_MATCH, bad.parse().unwrap());
+            assert_eq!(expected_generation(&headers).unwrap_err().status, 400);
+        }
+        headers.insert(header::IF_MATCH, "\"7\"".parse().unwrap());
+        assert_eq!(expected_generation(&headers).unwrap(), Some(7));
+        headers.append(header::IF_MATCH, "\"7\"".parse().unwrap());
+        assert!(expected_generation(&headers).is_err());
+    }
 
     const LONG: Duration = Duration::from_secs(60);
     const SHORT: Duration = Duration::from_millis(100);

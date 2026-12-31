@@ -107,6 +107,27 @@ async fn bookmark_adapter_preserves_patch_unset_vs_null_and_exact_json_shape() {
         .unwrap();
     assert_eq!(renamed["name"], "Q1 Renamed");
     assert_eq!(renamed["description"], "Initial summary");
+    assert_ne!(created["updated_at"], renamed["updated_at"]);
+    let stale = adapter
+        .share_bookmark(
+            &alice,
+            "ver-1",
+            &id,
+            json!({"visibility":"version","expected_updated_at":created["updated_at"]}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, "BOOKMARK_STALE");
+    let invalid = adapter
+        .update_bookmark(
+            &alice,
+            "ver-1",
+            &id,
+            json!({"name":"obsolete","expected_updated_at":null}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.status, 400);
 
     let cleared = adapter
         .update_bookmark(&alice, "ver-1", &id, json!({"description": null}))
@@ -127,7 +148,7 @@ async fn bookmark_adapter_preserves_patch_unset_vs_null_and_exact_json_shape() {
             &alice,
             "ver-1",
             &id,
-            json!({"visibility": "shared", "shared_with": ["bob"]}),
+            json!({"visibility": "shared", "shared_with": ["bob"], "expected_updated_at": cleared["updated_at"]}),
         )
         .await
         .unwrap();

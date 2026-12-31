@@ -94,6 +94,10 @@ priv fn documents_scenario() needs {
     expect(found(seed, "reader", "cpu spike")? == ["OPS-1"], "a reader finds only the current documents shared with them")?
     expect(found(seed, "owner", "cpu spike")? == ["OPS-2"], "each document keeps its own readers")?
     expect(found(seed, "reader", "zurich")? == ["OPS-1"], "accents do not matter")?
+    dv.store.tenant(seed.tenant, |mut tx: dv.store.Tenant| -> () {
+        let _ = tx.exec("DELETE FROM enterprise_document_chunks WHERE tenant_id=$$1 AND project_id=$$2 AND source_id='jira'", [sql.text(seed.tenant),sql.text(seed.project)])?
+    })?
+    expect(found(seed, "reader", "cpu spike")? == ["OPS-1"], "legacy documents without chunks retain their readers and expiry")?
     expect(found(other, "reader", "cpu spike")?.is_empty(), "another tenant finds nothing")?
     expect(outcome(try found(seed, "stranger", "cpu spike")).starts_with("403"), "a missing grant is refused")?
     dv.service_insight.DocumentRecords.replace_source(seed.tenant, seed.project, "jira", [report("OPS-3", "Disk report", ["reader"])])?
@@ -117,6 +121,7 @@ priv fn documents_scenario() needs {
     expect(dv.service_insight.purge_expired_documents(other.tenant, dv.service_insight.Instant.now())? == 0, "a purge stays in its tenant")?
     expect(dv.service_insight.purge_expired_documents(seed.tenant, dv.service_insight.Instant.now())? == 1, "only the expired document is purged")?
     dv.service_insight.revoke_source(owner, resource, "jira")?
+    expect(outcome(try dv.service_insight.DocumentRecords.replace_source(seed.tenant, seed.project, "jira", documents)) == "409 CONNECTOR_BINDING_STALE", "a stale write cannot recreate a revoked source")?
     expect(found(seed, "reader", "fresh")?.is_empty() && found(seed, "owner", "turnover")? == ["policy"], "a revoked source disappears and the others stay")?
     passed("expired and revoked documents are removed")
 }
@@ -169,8 +174,12 @@ priv fn refresh_scenario() needs {
     expect(!dv.service_insight.complete_refresh_job(completion(older, schedule, "Again")?)?, "a finished job cannot be completed again")?
     passed("refresh jobs run once and never go back in time")
 
-    let changed = dv.service_insight.save_refresh_schedule(owner, request)?
-    expect(changed.id == schedule.id && changed.generation != schedule.generation, "saving again starts a new generation")?
+    let repeated = dv.service_insight.save_refresh_schedule(owner, request)?
+    expect(repeated.generation == schedule.generation && schedule.next_due_at.is_before(repeated.next_due_at), "a repeated request keeps the schedule and its next run")?
+    let faster = request.clone()
+    faster.interval_seconds = 1800
+    let changed = dv.service_insight.save_refresh_schedule(owner, faster)?
+    expect(changed.id == schedule.id && changed.generation != schedule.generation, "a changed schedule starts a new generation")?
     expect(dv.service_insight.enqueue_due_refreshes(seed.tenant, .None, 10)?.len() == 1, "the changed schedule is due")?
     let claim = claimed(seed.tenant)?
     expect(outcome(try dv.service_insight.complete_refresh_job(completion(claim, schedule, "Stale")?)) == "409 REFRESH_SCHEDULE_CHANGED", "an old generation cannot write")?

@@ -437,6 +437,131 @@ async fn job_leases_fence_completion_and_enqueue_is_idempotent() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
+async fn simultaneous_write_receipts_have_one_winner_per_principal_and_operation() {
+    let seed = new_project().await;
+    let claim = |actor, op| seed.store.reserve_write(&seed.tenant, actor, op, "retry");
+    for operation in [
+        "Invitations",
+        "UploadLinks",
+        "Bookmarks",
+        "Bookmark",
+        "Analysis",
+        "Upload",
+        "DataRoles",
+    ] {
+        let (a, b) = tokio::join!(claim("alice", operation), claim("alice", operation));
+        assert_ne!(a.unwrap(), b.unwrap());
+        assert!(!claim("alice", operation).await.unwrap());
+        assert!(claim("bob", operation).await.unwrap());
+    }
+    seed.store.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn upload_submission_is_fenced_and_only_abandoned_staging_expires() {
+    let seed = new_project().await;
+    let tenant = &seed.tenant;
+    let objects = Arc::new(MemoryObjects::default());
+    let mut options = StoreOptions::default();
+    options.lifecycle.enabled = true;
+    options.image_storage = Some(objects.clone());
+    let store = PostgresStore::from_database(seed.store.database().clone(), options)
+        .await
+        .unwrap();
+    let mut request = seed.job("gc", &seed.version);
+    let key = format!("{tenant}/uploads/{}/file.twbx", seed.project);
+    request
+        .input_payload
+        .insert("source_key".to_owned(), json!(key));
+    let maintenance = store.transaction(tenant).await.unwrap();
+    let lock = dataviz_service_store::advisory_key(&format!("dataviz:lifecycle:{tenant}"));
+    maintenance
+        .query_one("SELECT pg_advisory_xact_lock($1)", &[&lock])
+        .await
+        .unwrap();
+    assert!(
+        store
+            .enqueue_job(&request)
+            .await
+            .unwrap_err()
+            .message
+            .contains("maintenance")
+    );
+    maintenance.commit().await.unwrap();
+    assert_eq!(store.enqueue_job(&request).await.unwrap_err().status, 404);
+    objects.put_if_absent(&key, b"data").await.unwrap();
+    assert!(store.enqueue_job(&request).await.unwrap().1);
+    let (job, token) = store.claim_job(tenant, 60).await.unwrap().unwrap();
+    let prefix = format!(
+        "{tenant}/projects/{}/versions/{}/staging/{}",
+        seed.project, seed.version, job.id
+    );
+    let keep = format!("{prefix}/retry-abc/plan.json");
+    let discard = format!("{prefix}/plan.json");
+    let foreign = format!("{prefix}/../other");
+    for path in [&keep, &discard, &foreign] {
+        objects.put_if_absent(path, b"artifact").await.unwrap();
+    }
+    let later = Utc::now() + TimeDelta::days(2);
+    assert_eq!(
+        store
+            .collect_abandoned_uploads(tenant, later)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        store
+            .complete_job(tenant, &job.id, &token, &json!({"artifact_keys":[keep]}))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .collect_abandoned_uploads(tenant, later)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!objects.exists(&discard).await.unwrap());
+    for path in [&keep, &key, &foreign] {
+        assert!(objects.exists(path).await.unwrap());
+    }
+    assert!(!store.enqueue_job(&request).await.unwrap().1);
+    seed.store.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn delayed_jobs_do_not_block_a_ready_job_or_leak_errors_after_cancel() {
+    let seed = new_project().await;
+    let store = &seed.store;
+    let tenant = &seed.tenant;
+    let first = seed.job("waiting", &seed.version);
+    store.enqueue_job(&first).await.unwrap();
+    let (job, token) = store.claim_job(tenant, 60).await.unwrap().unwrap();
+    assert!(
+        store
+            .fail_job(tenant, &job.id, &token, "TEMPORARY", "try again", true)
+            .await
+            .unwrap()
+    );
+    let next = seed.job("ready", &seed.version);
+    store.enqueue_job(&next).await.unwrap();
+    assert_eq!(
+        store.jobs_ahead(tenant, &next.job_id).await.unwrap(),
+        Some(0)
+    );
+    assert!(store.cancel_job(tenant, &job.id).await.unwrap());
+    let cancelled = store.get_job(tenant, &job.id).await.unwrap();
+    assert_eq!(cancelled.status, JobStatus::Cancelled);
+    assert!(cancelled.error_code.is_none() && cancelled.error_message.is_none());
+    store.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
 async fn a_failed_job_waits_before_its_next_attempt() {
     let seed = new_project().await;
     let request = seed.job("transient", &seed.version);
@@ -1062,6 +1187,57 @@ async fn many_tenants_at_once_only_reach_their_own_rows() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
+async fn a_published_unassigned_data_role_survives_twenty_newer_drafts() {
+    let seed = seed().await;
+    let mut secured = canonical("Secured");
+    secured.payload["semantic"]["rls_intents"] = json!([{
+        "name":"data_role:Regional","entity":"Sales",
+        "expression":{"kind":"literal","value":true,"data_type":"boolean"}
+    }]);
+    let snapshot = dataviz_service_store::CanonicalIr::parse(
+        &secured.payload["semantic"],
+        &secured.payload["presentation"],
+        &secured.payload["interaction"],
+    )
+    .unwrap()
+    .snapshot()
+    .unwrap();
+    insert_version(
+        &seed.store,
+        (&seed.tenant, &seed.project, "secured"),
+        2,
+        &snapshot,
+    )
+    .await;
+    let candidate = seed.candidate(2, PublicationKind::Publish).await;
+    let approval = seed.approval(&candidate, "approver").await.unwrap();
+    seed.grant("approver", "publish").await;
+    seed.activate(&candidate, &approval).await.unwrap();
+    seed.store
+        .upsert_role_assignment(&seed.tenant, "owner", "project", &seed.project, "owner")
+        .await
+        .unwrap();
+    let newer = canonical("newer");
+    for n in 3..=22 {
+        insert_version(
+            &seed.store,
+            (&seed.tenant, &seed.project, &format!("draft-{n}")),
+            n,
+            &newer,
+        )
+        .await;
+    }
+    let roster = seed
+        .store
+        .data_role_members(&seed.tenant, "owner", &seed.project)
+        .await
+        .unwrap();
+    assert_eq!(roster.get("Regional"), Some(&Vec::new()));
+    seed.store.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
 async fn data_roles_belong_to_members_and_say_which_roles_are_in_use() {
     let seed = seed().await;
     let names = |names: &[&str]| {
@@ -1099,7 +1275,22 @@ async fn data_roles_belong_to_members_and_say_which_roles_are_in_use() {
     let member = names(&["data_role:West", "data_role_assigned:West"]);
     assert_eq!(held("ana").await, member);
     assert_eq!(held("cy").await, names(&["data_role_assigned:West"]));
-    change("owner", &["cy"], &["ana"]).await.unwrap();
+    let checked = async |expected: &[&str]| {
+        seed.store
+            .change_data_role_members_if_current(
+                &seed.tenant,
+                "owner",
+                &seed.project,
+                "West",
+                (&names(&["cy"]), &names(&["ana"])),
+                Some(&names(expected)),
+            )
+            .await
+    };
+    assert_eq!(checked(&[]).await.unwrap_err().code, "DATA_ROLE_STALE");
+    assert_eq!(held("ana").await, member);
+    checked(&["bo", "ana"]).await.unwrap();
+    assert_eq!(checked(&["ana", "bo"]).await.unwrap_err().status, 409);
     assert_eq!(held("cy").await, member);
     assert_eq!(held("ana").await, names(&["data_role_assigned:West"]));
     let members = seed
@@ -2046,6 +2237,7 @@ async fn wide_numbers_survive_an_import() {
         materialization: Materialization {
             render_plan: json!({"schema_version": "2.1.0", "visuals": [], "interactions": []}),
             semantic_model: Some(imported["semantic"].take()),
+            datasets: Some(json!({"sales":[]})),
             presentation_ir: Some(imported["presentation"].take()),
             interaction_ir: Some(imported["interaction"].take()),
             ..Materialization::default()
@@ -2059,6 +2251,18 @@ async fn wide_numbers_survive_an_import() {
             .unwrap()
     );
     assert_wide_head(&seed, 2).await;
+    let tx = seed.store.transaction(&seed.tenant).await.unwrap();
+    let row = tx
+        .query_one(
+            "SELECT v.version_number::bigint FROM pending_source_observations o
+        JOIN versions v ON v.tenant_id=o.tenant_id AND v.id=o.version_id
+        WHERE o.tenant_id=$1 AND o.datasource='sales'",
+            &[&seed.tenant],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 2);
+    tx.commit().await.unwrap();
     seed.store.close().await;
 }
 
@@ -2310,6 +2514,7 @@ async fn a_rollback_leaves_no_external_source_loaded_without_its_data() {
         .await
         .unwrap();
     assert_eq!(state().await, (false, None));
+    assert_eq!(review("owner").await.unwrap(), 1);
     store.close().await;
     seed.store.close().await;
 }

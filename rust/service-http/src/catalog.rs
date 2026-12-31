@@ -194,11 +194,24 @@ impl Context {
         }
         let mut input = read_json(&self.headers, body, 32_768, BOOKMARK).await?;
         let allowed: &[&str] = if self.endpoint == Share {
-            &["visibility", "shared_with"]
+            &["visibility", "shared_with", "expected_updated_at"]
         } else {
-            &["name", "description", "visibility", "shared_with", "state"]
+            &[
+                "name",
+                "description",
+                "visibility",
+                "shared_with",
+                "state",
+                "expected_updated_at",
+            ]
         };
         if !fields(&input, allowed)
+            || input.get("expected_updated_at").is_some_and(|value| {
+                self.endpoint == Bookmarks
+                    || !value
+                        .as_str()
+                        .is_some_and(|text| chrono::DateTime::parse_from_rfc3339(text).is_ok())
+            })
             || input.as_object().is_none_or(|m| m.is_empty())
             || input.get("name").is_some_and(|v| !text(v, 1, 120))
             || (!input["description"].is_null() && !text(&input["description"], 0, 500))
@@ -248,7 +261,9 @@ impl Context {
         if write {
             let bad = || invalid(DATA_ROLE);
             let input = read_json(&self.headers, body, 262_144, DATA_ROLE).await?;
-            if !fields(&input, &["role", "add", "remove"]) || !text(&input["role"], 1, 200) {
+            if !fields(&input, &["role", "add", "remove", "expected_members"])
+                || !text(&input["role"], 1, 200)
+            {
                 return Err(bad());
             }
             let members = |key: &str| -> ServiceResult<BTreeSet<String>> {
@@ -274,8 +289,19 @@ impl Context {
                 return Err(bad());
             }
             let role = input["role"].as_str().ok_or_else(bad)?;
+            let expected = input
+                .get("expected_members")
+                .map(|_| members("expected_members"))
+                .transpose()?;
             store
-                .change_data_role_members(&self.p, self.project(), role, &add, &remove)
+                .change_data_role_members(
+                    &self.p,
+                    self.project(),
+                    role,
+                    &add,
+                    &remove,
+                    expected.as_ref(),
+                )
                 .await?;
         }
         let items = store

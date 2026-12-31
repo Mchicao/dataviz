@@ -180,6 +180,26 @@ const RESTRICTED_LOGIN_SQL: &str =
 const LOGIN_UNVERIFIED: &str = "PostgreSQL runtime login could not be verified";
 
 impl PostgresStore {
+    pub async fn reserve_write(
+        &self,
+        tenant: &str,
+        principal: &str,
+        operation: &str,
+        key: &str,
+    ) -> ServiceResult<bool> {
+        let digest = crate::canonical::sha256_hex(key.as_bytes());
+        let tx = self.transaction(tenant).await?;
+        let claimed = tx
+            .execute(
+                "INSERT INTO write_receipts(tenant_id,principal_id,operation,key_digest)
+             VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+                &[&tenant, &principal, &operation, &digest],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(claimed == 1)
+    }
+
     pub async fn new(dsn: &str, options: StoreOptions) -> Result<Self, String> {
         if dsn.trim().is_empty() {
             return Err("PostgreSQL DSN is required".into());

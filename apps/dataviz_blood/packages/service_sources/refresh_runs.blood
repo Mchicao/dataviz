@@ -16,8 +16,11 @@ priv struct AttemptRow {
 }
 
 @derive(sql.Row)
-priv struct ScheduleIdRow {
+priv struct FinishedRun {
+    id: str
     schedule_id: str
+    generation: str
+    finished_at: dv.service_core.Moment
 }
 
 priv const NO_LEASE: LeaseState = LeaseState { inactive: true, expires_at: .None }
@@ -28,7 +31,7 @@ priv fn active_tenant(tx: dv.store.Tenant, tenant_id: str) -> bool needs { sql.D
 
 priv fn try_store_run(tx: dv.store.Tenant, run: TabularRefreshRun) -> i64 needs { sql.Db } fails { sql.Error } {
     tx.try_exec(
-        "INSERT INTO tabular_refresh_runs (tenant_id,id,schedule_id,project_id,profile_id,generation,scheduled_for,status,max_attempts,next_attempt_at,error_code,error_message,finished_at) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::text,$$6::text,$$7,$$8::text,$$9::bigint,$$10,$$11::text,$$12::text,$$13) ON CONFLICT (tenant_id,schedule_id,scheduled_for) DO NOTHING",
+        "INSERT INTO tabular_refresh_runs (tenant_id,id,schedule_id,project_id,profile_id,generation,scheduled_for,status,max_attempts,next_attempt_at,error_code,error_message,finished_at) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::text,$$6::text,$$7,$$8::text,$$9::bigint,$$10,$$11::text,$$12::text,$$13) ON CONFLICT (tenant_id,schedule_id,generation,scheduled_for) DO NOTHING",
         [
             sql.text(run.tenant_id), sql.text(run.id), sql.text(run.schedule_id), sql.text(run.project_id), sql.text(run.profile_id), sql.text(run.generation),
             at_param(run.scheduled_for), sql.text(run.status.text()), sql.int(run.max_attempts), at_param(run.next_attempt_at),
@@ -56,8 +59,8 @@ priv fn store_run(run: TabularRefreshRun) -> InsertRunOutcome needs { sql.Db } f
     }
     let exists = dv.store.tenant(run.tenant_id, |mut tx: dv.store.Tenant| -> bool {
         tx.scalar<i64>(
-            "SELECT 1 FROM tabular_refresh_runs WHERE tenant_id=$$1::text AND schedule_id=$$2::text AND scheduled_for=$$3",
-            [sql.text(run.tenant_id), sql.text(run.schedule_id), at_param(run.scheduled_for)],
+            "SELECT 1 FROM tabular_refresh_runs WHERE tenant_id=$$1::text AND schedule_id=$$2::text AND scheduled_for=$$3 AND generation=$$4::text",
+            [sql.text(run.tenant_id), sql.text(run.schedule_id), at_param(run.scheduled_for), sql.text(run.generation)],
         )?.is_some()
     })?
     if exists { .Exists } else { .Coalesced }
@@ -77,16 +80,11 @@ priv fn sweep_in(tx: dv.store.Tenant, tenant_id: str, now: dv.service_core.Momen
         "UPDATE tabular_refresh_runs r SET status='cancelled', error_code='TABULAR_REFRESH_SCHEDULE_CHANGED', error_message='Schedule changed or was disabled.', finished_at=$$1, lease_token=NULL, lease_expires_at=NULL WHERE r.tenant_id=$$2::text AND r.status IN ('pending','running') AND NOT EXISTS ( SELECT 1 FROM tabular_refresh_schedules s WHERE s.tenant_id=r.tenant_id AND s.id=r.schedule_id AND s.enabled AND s.generation=r.generation)",
         params,
     )?
-    let exhausted = tx.all<ScheduleIdRow>(
-        "UPDATE tabular_refresh_runs SET status='failed', error_code='LEASE_EXPIRED', error_message='Run lease expired before completion.', finished_at=$$1, lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=$$2::text AND status='running' AND lease_expires_at<=$$1 AND attempt>=max_attempts RETURNING schedule_id",
+    let exhausted = tx.all<FinishedRun>(
+        "UPDATE tabular_refresh_runs SET status='failed', error_code='LEASE_EXPIRED', error_message='Run lease expired before completion.', finished_at=$$1, lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=$$2::text AND status='running' AND lease_expires_at<=$$1 AND attempt>=max_attempts RETURNING id,schedule_id,generation,finished_at",
         params,
     )?
-    for row in exhausted {
-        let _ = tx.exec(
-            "UPDATE tabular_refresh_schedules SET last_failure_at=$$1, last_failure_code='LEASE_EXPIRED', last_failure_message='Run lease expired before completion.' WHERE tenant_id=$$2::text AND id=$$3::text",
-            [at_param(now), sql.text(tenant_id), sql.text(row.schedule_id)],
-        )?
-    }
+    for run in exhausted { stamp_failure(tx, tenant_id, run, "LEASE_EXPIRED", "Run lease expired before completion.")? }
     exhausted.len()
 }
 
@@ -100,20 +98,12 @@ priv fn claim_next(tenant_id: str, now: dv.service_core.Moment, lease_seconds: i
 priv fn claim_in(tx: dv.store.Tenant, tenant_id: str, now: dv.service_core.Moment, lease_seconds: i64, token: str) -> Option<ClaimedRun>
     needs { sql.Db } fails { dv.service_core.ServiceError } {
     if !active_tenant(tx, tenant_id)? { return .None }
-    let found = tx.first<TabularRefreshRun>(
-        "SELECT $RUN_COLUMNS FROM tabular_refresh_runs WHERE tenant_id=$$1::text AND NOT cancel_requested AND ( (status='pending' AND next_attempt_at<=$$2) OR (status='running' AND lease_expires_at<=$$2 AND attempt<max_attempts)) ORDER BY next_attempt_at, id LIMIT 1 FOR UPDATE SKIP LOCKED",
-        [sql.text(tenant_id), at_param(now)],
+    let claimed = tx.first<TabularRefreshRun>(
+        "UPDATE tabular_refresh_runs SET status='running', lease_token=$$1::text, lease_expires_at=GREATEST($$2, clock_timestamp()) + $$3::double precision * interval '1 second', attempt=attempt+1, started_at=COALESCE(started_at,$$2) WHERE tenant_id=$$4::text AND id=( SELECT id FROM tabular_refresh_runs WHERE tenant_id=$$4::text AND NOT cancel_requested AND ( (status='pending' AND next_attempt_at<=$$2) OR (status='running' AND lease_expires_at<=$$2 AND attempt<max_attempts)) ORDER BY next_attempt_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING $RUN_COLUMNS",
+        [sql.text(token), at_param(now), sql.text("$lease_seconds"), sql.text(tenant_id)],
     )?
-    let .Some(row) = found else { return .None }
-    let updated = tx.scalar<str>(
-        "UPDATE tabular_refresh_runs SET status='running', lease_token=$$1::text, lease_expires_at=GREATEST($$2, clock_timestamp()) + $$3::double precision * interval '1 second', attempt=attempt+1, started_at=COALESCE(started_at,$$2) WHERE tenant_id=$$4::text AND id=$$5::text RETURNING id",
-        [sql.text(token), at_param(now), sql.text("$lease_seconds"), sql.text(tenant_id), sql.text(row.id)],
-    )?
-    if updated.is_none() { return .None }
-    let run = row.clone()
-    run.status = .Running
-    run.attempt += 1
-    .Some(ClaimedRun { run, token: token.clone() })
+    let .Some(run) = claimed else { return .None }
+    .Some(ClaimedRun { run: run.clone(), token: token.clone() })
 }
 
 priv fn read_lease(tenant_id: str, run_id: str, lease_token: str, now: dv.service_core.Moment, lock: bool) -> LeaseState needs { sql.Db } fails { dv.service_core.ServiceError } {
@@ -152,21 +142,30 @@ priv fn extend_lease(tenant_id: str, run_id: str, lease_token: str, now: dv.serv
 priv fn finish_run(tenant_id: str, run_id: str, lease_token: str, now: dv.service_core.Moment, draft_version_id: str, source_rows: Option<i64>) -> bool
     needs { sql.Db } fails { dv.service_core.ServiceError } {
     dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool {
-        let found = tx.scalar<str>(
-            "UPDATE tabular_refresh_runs SET status='succeeded', draft_version_id=$$1::text, source_rows=$$2::bigint, finished_at=$$3, lease_token=NULL, lease_expires_at=NULL, error_code=NULL, error_message=NULL, cancel_requested=false WHERE tenant_id=$$4::text AND id=$$5::text AND status='running' AND lease_token=$$6::text AND lease_expires_at>$$3 AND NOT cancel_requested RETURNING schedule_id",
+        let found = tx.first<FinishedRun>(
+            "UPDATE tabular_refresh_runs SET status='succeeded', draft_version_id=$$1::text, source_rows=$$2::bigint, finished_at=$$3, lease_token=NULL, lease_expires_at=NULL, error_code=NULL, error_message=NULL, cancel_requested=false WHERE tenant_id=$$4::text AND id=$$5::text AND status='running' AND lease_token=$$6::text AND lease_expires_at>$$3 AND NOT cancel_requested RETURNING id,schedule_id,generation,finished_at",
             [sql.text(draft_version_id), optional_int_param(source_rows), at_param(now), sql.text(tenant_id), sql.text(run_id), sql.text(lease_token)],
         )?
-        let .Some(schedule_id) = found else { return false }
-        record_success(tx, tenant_id, schedule_id, run_id, draft_version_id, source_rows, now)?
+        let .Some(run) = found else { return false }
+        stamp_success(tx, tenant_id, run, draft_version_id, source_rows)?
         true
     })?
 }
 
-priv fn record_success(tx: dv.store.Tenant, tenant_id: str, schedule_id: str, run_id: str, version_id: str, source_rows: Option<i64>, at: dv.service_core.Moment)
-    needs { sql.Db } fails { dv.service_core.ServiceError } {
+priv fn stamp_success(tx: dv.store.Tenant, tenant_id: str, run: FinishedRun, version_id: str, source_rows: Option<i64>) needs { sql.Db } fails { dv.service_core.ServiceError } {
     let _ = tx.exec(
-        "UPDATE tabular_refresh_schedules SET last_success_at=$$1, last_success_run_id=$$2::text, last_success_version_id=$$3::text, last_success_rows=$$4::bigint, last_failure_at=NULL, last_failure_code=NULL, last_failure_message=NULL WHERE tenant_id=$$5::text AND id=$$6::text",
-        [at_param(at), sql.text(run_id), sql.text(version_id), optional_int_param(source_rows), sql.text(tenant_id), sql.text(schedule_id)],
+        "UPDATE tabular_refresh_schedules SET last_success_at=$$1, last_success_run_id=$$2::text, last_success_version_id=$$3::text, last_success_rows=$$4::bigint, last_failure_at=NULL, last_failure_code=NULL, last_failure_message=NULL WHERE tenant_id=$$5::text AND id=$$6::text AND generation=$$7::text",
+        [
+            at_param(run.finished_at), sql.text(run.id), sql.text(version_id), optional_int_param(source_rows), sql.text(tenant_id), sql.text(run.schedule_id),
+            sql.text(run.generation),
+        ],
+    )?
+}
+
+priv fn stamp_failure(tx: dv.store.Tenant, tenant_id: str, run: FinishedRun, code: str, message: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = tx.exec(
+        "UPDATE tabular_refresh_schedules SET last_failure_at=$$1, last_failure_code=$$2::text, last_failure_message=$$3::text WHERE tenant_id=$$4::text AND id=$$5::text AND generation=$$6::text",
+        [at_param(run.finished_at), sql.text(code), sql.text(message), sql.text(tenant_id), sql.text(run.schedule_id), sql.text(run.generation)],
     )?
 }
 
@@ -202,15 +201,12 @@ priv fn failure_in(tx: dv.store.Tenant, tenant_id: str, run_id: str, lease_token
             [at_param(next_attempt_at), sql.text(code), sql.text(message), sql.text(tenant_id), sql.text(run_id), sql.text(lease_token), at_param(failure.now)],
         )? == 1
     }
-    let terminal = tx.scalar<str>(
-        "UPDATE tabular_refresh_runs SET status='failed', finished_at=$$1, lease_token=NULL, lease_expires_at=NULL, error_code=$$2::text, error_message=$$3::text WHERE tenant_id=$$4::text AND id=$$5::text AND status='running' AND lease_token=$$6::text AND lease_expires_at>$$1 AND NOT cancel_requested RETURNING schedule_id",
+    let terminal = tx.first<FinishedRun>(
+        "UPDATE tabular_refresh_runs SET status='failed', finished_at=$$1, lease_token=NULL, lease_expires_at=NULL, error_code=$$2::text, error_message=$$3::text WHERE tenant_id=$$4::text AND id=$$5::text AND status='running' AND lease_token=$$6::text AND lease_expires_at>$$1 AND NOT cancel_requested RETURNING id,schedule_id,generation,finished_at",
         [at_param(failure.now), sql.text(code), sql.text(message), sql.text(tenant_id), sql.text(run_id), sql.text(lease_token)],
     )?
-    let .Some(schedule_id) = terminal else { return false }
-    let _ = tx.exec(
-        "UPDATE tabular_refresh_schedules SET last_failure_at=$$1, last_failure_code=$$2::text, last_failure_message=$$3::text WHERE tenant_id=$$4::text AND id=$$5::text",
-        [at_param(failure.now), sql.text(code), sql.text(message), sql.text(tenant_id), sql.text(schedule_id)],
-    )?
+    let .Some(run) = terminal else { return false }
+    stamp_failure(tx, tenant_id, run, code, message)?
     true
 }
 
@@ -250,10 +246,10 @@ pub fn finalize_refresh_import(tx: dv.store.Tenant, run: TabularRefreshRun, leas
     )?
     if locked_schedule.is_none() { fail extraction_cancelled() }
     let rows = rows_param(source_rows)
-    let finished = tx.scalar<dv.service_core.Moment>(
-        "UPDATE tabular_refresh_runs SET status='succeeded', draft_version_id=$$1::text, source_rows=$$2::bigint, finished_at=clock_timestamp(), lease_token=NULL, lease_expires_at=NULL, error_code=NULL, error_message=NULL WHERE tenant_id=$$3::text AND id=$$4::text AND schedule_id=$$5::text AND generation=$$6::text AND status='running' AND lease_token=$$7::text AND NOT cancel_requested AND lease_expires_at>clock_timestamp() RETURNING finished_at",
+    let finished = tx.first<FinishedRun>(
+        "UPDATE tabular_refresh_runs SET status='succeeded', draft_version_id=$$1::text, source_rows=$$2::bigint, finished_at=clock_timestamp(), lease_token=NULL, lease_expires_at=NULL, error_code=NULL, error_message=NULL WHERE tenant_id=$$3::text AND id=$$4::text AND schedule_id=$$5::text AND generation=$$6::text AND status='running' AND lease_token=$$7::text AND NOT cancel_requested AND lease_expires_at>clock_timestamp() RETURNING id,schedule_id,generation,finished_at",
         [sql.text(version.id), optional_int_param(rows), sql.text(run.tenant_id), sql.text(run.id), sql.text(run.schedule_id), sql.text(run.generation), sql.text(lease_token)],
     )?
-    let .Some(finished_at) = finished else { fail extraction_cancelled() }
-    record_success(tx, run.tenant_id, run.schedule_id, run.id, version.id, rows, finished_at)?
+    let .Some(done) = finished else { fail extraction_cancelled() }
+    stamp_success(tx, run.tenant_id, done, version.id, rows)?
 }

@@ -32,6 +32,56 @@ pub struct SourceFreshnessAdapter {
 }
 
 impl SourceFreshnessAdapter {
+    pub async fn drain(
+        &self,
+        store: &PostgresStore,
+        tenant: &str,
+        version: Option<&str>,
+    ) -> ServiceResult<()> {
+        let tx = store.transaction(tenant).await?;
+        let rows = tx
+            .query(
+                "WITH due AS (
+                SELECT tenant_id,version_id,datasource,checked_at FROM pending_source_observations
+                WHERE tenant_id=$1 AND retry_at<=now() AND ($2::text IS NULL OR version_id=$2)
+                ORDER BY retry_at,checked_at LIMIT 100 FOR UPDATE SKIP LOCKED
+             )
+             UPDATE pending_source_observations o SET retry_at=now()+interval '1 minute'
+             FROM due d JOIN versions v ON v.tenant_id=d.tenant_id AND v.id=d.version_id
+             WHERE (o.tenant_id,o.version_id,o.datasource,o.checked_at) =
+                   (d.tenant_id,d.version_id,d.datasource,d.checked_at)
+             RETURNING v.project_id,o.version_id,o.datasource,o.checked_at",
+                &[&tenant, &version],
+            )
+            .await?;
+        tx.commit().await?;
+        for row in rows {
+            let project: &str = row.try_get(0)?;
+            let version: &str = row.try_get(1)?;
+            let source: &str = row.try_get(2)?;
+            let checked = row.try_get(3)?;
+            let observation = SourceObservation::materialized(version, source, checked);
+            let principal = recorder(tenant, observation.valid_until);
+            if let Err(error) = self
+                .observations
+                .record(&principal, project, &observation)
+                .await
+            {
+                tracing::warn!(tenant_id=tenant, version_id=version, code=%error.code, "source_freshness_retry_pending");
+                continue;
+            }
+            let tx = store.transaction(tenant).await?;
+            tx.execute(
+                "DELETE FROM pending_source_observations
+                        WHERE tenant_id=$1 AND version_id=$2 AND datasource=$3 AND checked_at=$4",
+                &[&tenant, &version, &source, &checked],
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
     pub fn new(objects: SharedObjects) -> Self {
         Self {
             observations: ArtifactSourceObservations::new(objects),
@@ -169,31 +219,22 @@ impl DurableJobStore for FreshnessJobStore {
         lease_token: &str,
         completion: &VersionJobCompletion,
     ) -> ServiceResult<bool> {
-        let observed_at = Utc::now();
         let completed = self
             .jobs
             .complete_version_job(job, lease_token, completion)
             .await?;
-        let datasources: Vec<String> = completion
-            .materialization
-            .datasets
-            .keys()
-            .cloned()
-            .collect();
-        if !completed || datasources.is_empty() {
+        if !completed || completion.materialization.datasets.is_empty() {
             return Ok(completed);
         }
         match self.store.get_job(&job.tenant_id, &job.id).await {
             Ok(stored) => {
-                self.freshness
-                    .record(
-                        &stored.tenant_id,
-                        &stored.project_id,
-                        &stored.version_id,
-                        &datasources,
-                        observed_at,
-                    )
-                    .await;
+                if let Err(error) = self
+                    .freshness
+                    .drain(&self.store, &stored.tenant_id, Some(&stored.version_id))
+                    .await
+                {
+                    tracing::warn!(tenant_id=%job.tenant_id, code=%error.code, "source_freshness_retry_pending");
+                }
             }
             Err(error) => tracing::warn!(
                 tenant_id = %job.tenant_id,

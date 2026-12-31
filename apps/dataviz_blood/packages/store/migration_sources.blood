@@ -1134,7 +1134,8 @@ priv fn migration_0017() -> str {
 
 BEGIN;
 
-DROP TABLE IF EXISTS connector_credentials;
+SET LOCAL lock_timeout = '5s';
+ALTER TABLE connector_credentials RENAME TO connector_credentials_legacy_0016;
 
 CREATE TABLE connector_credentials (
     tenant_id text NOT NULL,
@@ -1158,6 +1159,7 @@ BEGIN
     IF to_regrole('dataviz_runtime') IS NOT NULL THEN
         GRANT USAGE ON SCHEMA public TO dataviz_runtime;
         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO dataviz_runtime;
+        REVOKE ALL ON connector_credentials_legacy_0016 FROM dataviz_runtime;
         GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO dataviz_runtime;
         ALTER DEFAULT PRIVILEGES IN SCHEMA public
             GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dataviz_runtime;
@@ -1983,6 +1985,110 @@ COMMIT;
 "#
 }
 
+priv fn migration_0034() -> str {
+    r#"BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
+
+ALTER TABLE public.tabular_refresh_schedules ADD COLUMN requested_due_at timestamptz;
+ALTER TABLE public.enterprise_refresh_schedules ADD COLUMN requested_due_at timestamptz;
+
+ALTER TABLE public.tabular_refresh_runs
+    ADD CONSTRAINT tabular_refresh_runs_generation_slot_key
+    UNIQUE (tenant_id, schedule_id, generation, scheduled_for);
+ALTER TABLE public.tabular_refresh_runs
+    DROP CONSTRAINT tabular_refresh_runs_tenant_id_schedule_id_scheduled_for_key;
+
+INSERT INTO public.schema_migrations(version) VALUES (34);
+COMMIT;
+"#
+}
+
+priv fn migration_0035() -> str {
+    r#"BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
+ALTER TABLE public.authoring_mutations ADD COLUMN external_load_result jsonb;
+ALTER TABLE public.authoring_mutations ADD CONSTRAINT external_load_shape CHECK (
+    external_load_result IS NULL OR (
+        jsonb_typeof(external_load_result) = 'object'
+        AND external_load_result ?& ARRAY['version','rows','skipped_columns']
+        AND jsonb_typeof(external_load_result->'rows') = 'object'
+        AND jsonb_typeof(external_load_result->'skipped_columns') = 'object'
+        AND (external_load_result->'version'->>'id') IS NOT DISTINCT FROM result_version_id
+    )
+) NOT VALID;
+INSERT INTO public.schema_migrations(version) VALUES (35);
+COMMIT;
+"#
+}
+
+priv fn migration_0036() -> str {
+    r#"BEGIN;
+SET LOCAL lock_timeout = '5s';
+
+ALTER TABLE public.schema_migrations ADD COLUMN minimum_reader integer
+    CHECK (minimum_reader BETWEEN 36 AND version);
+ALTER TABLE public.jobs ADD CONSTRAINT jobs_state_consistent CHECK (
+    attempt <= max_attempts AND (status <> 'PENDING' OR attempt < max_attempts)
+    AND (status = 'RUNNING') = (lease_token IS NOT NULL)
+    AND (status <> 'RUNNING' OR (lease_expires_at IS NOT NULL AND started_at IS NOT NULL))
+    AND (status IN ('COMPLETED','FAILED','CANCELLED')) = (completed_at IS NOT NULL)
+    AND (completed_at IS NULL OR lease_expires_at IS NULL)
+) NOT VALID;
+ALTER TABLE public.tabular_refresh_runs ADD CONSTRAINT refresh_state_consistent CHECK (
+    attempt <= max_attempts
+    AND (status = 'running') = (lease_token IS NOT NULL)
+    AND (status = 'running') = (lease_expires_at IS NOT NULL)
+    AND (status <> 'running' OR started_at IS NOT NULL)
+    AND (status NOT IN ('pending','running')) = (finished_at IS NOT NULL)
+) NOT VALID;
+ALTER TABLE public.upload_links ADD CONSTRAINT consumed_link_unclaimed
+    CHECK (used_at IS NULL OR claim_id IS NULL) NOT VALID;
+
+CREATE TABLE public.pending_source_observations (
+    tenant_id text NOT NULL,
+    version_id text NOT NULL,
+    datasource text NOT NULL,
+    checked_at timestamptz NOT NULL,
+    retry_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, version_id, datasource, checked_at),
+    FOREIGN KEY (tenant_id, version_id) REFERENCES public.versions(tenant_id,id) ON DELETE CASCADE
+);
+CREATE TABLE public.write_receipts (
+    tenant_id text NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
+    principal_id text NOT NULL,
+    operation text NOT NULL,
+    key_digest text NOT NULL CHECK (length(key_digest) = 64),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id,principal_id,operation,key_digest)
+);
+
+ALTER TABLE public.pending_source_observations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.pending_source_observations FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON public.pending_source_observations
+    USING (tenant_id = current_setting('app.tenant_id',true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id',true));
+ALTER TABLE public.write_receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.write_receipts FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON public.write_receipts
+    USING (tenant_id = current_setting('app.tenant_id',true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id',true));
+
+DO $$
+BEGIN
+    IF to_regrole('dataviz_runtime') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON public.pending_source_observations TO dataviz_runtime;
+        GRANT SELECT, INSERT ON public.write_receipts TO dataviz_runtime;
+        REVOKE UPDATE, DELETE ON public.write_receipts FROM dataviz_runtime;
+        REVOKE INSERT, UPDATE, DELETE ON public.schema_migrations FROM dataviz_runtime;
+    END IF;
+END $$;
+INSERT INTO public.schema_migrations(version) VALUES (36);
+COMMIT;
+"#
+}
+
 priv fn compatibility_source() -> str {
     r#"{
   "1": {
@@ -2091,8 +2197,9 @@ priv fn compatibility_source() -> str {
     ]
   },
   "17": {
-    "source_sha256": "7e035b583a4978079432aaf86a4c522f764e14c7c67fce1eccb5a47b56753731",
+    "source_sha256": "7f4a2cf8b2a0768c6c676f832a0a4ae88a831c4d70a04243e41092029fa9b157",
     "legacy_sha256": [
+      "7e035b583a4978079432aaf86a4c522f764e14c7c67fce1eccb5a47b56753731",
       "24ff2e0569de967ce2db5ed994205518219a9588b6e0026defc4ba11cb65749a",
       "485ce100ea0d5fd3e87fb4ed412a712b2d80f6bd112be7b5fcf06f4dbb7211c2"
     ]
@@ -2170,5 +2277,8 @@ priv fn embedded_sources() -> Vec<(i64, str)> {
         (31, migration_0031()),
         (32, migration_0032()),
         (33, migration_0033()),
+        (34, migration_0034()),
+        (35, migration_0035()),
+        (36, migration_0036()),
     ]
 }

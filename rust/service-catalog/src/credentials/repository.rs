@@ -10,6 +10,17 @@ use crate::credentials::models::{
     CredentialRecord, PutCredentialParams, ResolvedConnector, SourceBindingRecord,
 };
 
+pub(super) fn check_generation(expected: i64, current: i64) -> ServiceResult<()> {
+    if expected != current {
+        return Err(ServiceError::new(
+            "Connector binding changed.",
+            409,
+            super::CONNECTOR_BINDING_STALE,
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait]
 pub trait ConnectorCredentialRecords: Send + Sync {
     async fn put_connector_credential(
@@ -39,6 +50,7 @@ pub trait ConnectorCredentialRecords: Send + Sync {
         tenant_id: &str,
         project_id: &str,
         source_id: &str,
+        expected_generation: i64,
     ) -> ServiceResult<bool>;
 
     async fn source_bindings(
@@ -141,10 +153,12 @@ impl ConnectorCredentialRecords for InMemoryDurableBindingRecords {
             .state
             .lock()
             .map_err(|_| ServiceError::internal("durable credential lock poisoned"))?;
-        let next_gen = guard
+        let current = guard
             .bindings
             .get(&key)
-            .map_or(1, |binding| binding.generation + 1);
+            .map_or(0, |binding| binding.generation);
+        check_generation(params.expected_generation, current)?;
+        let next_gen = current + 1;
         guard.bindings.insert(
             key.clone(),
             SourceBindingRecord {
@@ -239,6 +253,7 @@ impl ConnectorCredentialRecords for InMemoryDurableBindingRecords {
         tenant_id: &str,
         project_id: &str,
         source_id: &str,
+        expected_generation: i64,
     ) -> ServiceResult<bool> {
         let mut guard = self
             .state
@@ -249,6 +264,10 @@ impl ConnectorCredentialRecords for InMemoryDurableBindingRecords {
             project_id.to_owned(),
             source_id.to_owned(),
         );
+        check_generation(
+            expected_generation,
+            guard.bindings.get(&key).map_or(0, |b| b.generation),
+        )?;
         if guard.credentials.remove(&key).is_none() {
             return Ok(false);
         }

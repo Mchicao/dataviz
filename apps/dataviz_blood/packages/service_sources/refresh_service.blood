@@ -39,8 +39,7 @@ pub fn save_refresh_schedule(principal: dv.service_core.Principal, params: SaveS
         created_at: now,
     }
     schedule.validate()?
-    TabularRefreshRepository.upsert_schedule(schedule)?
-    schedule
+    TabularRefreshRepository.upsert_schedule(schedule, params.next_due_at)?
 }
 
 pub fn get_refresh_schedule(tenant_id: str, schedule_id: str) -> Option<TabularRefreshSchedule> needs { TabularRefreshRepository } fails { dv.service_core.ServiceError } {
@@ -54,15 +53,10 @@ pub fn list_refresh_schedules(tenant_id: str, project_id: Option<str>) -> Vec<Ta
 pub fn cancel_refresh_schedule(tenant_id: str, schedule_id: str, now: Option<dv.service_core.Moment>) -> Option<TabularRefreshSchedule>
     needs { TabularRefreshRepository, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
     let moment = now ?? dv.service_core.Moment.now()
-    let current = TabularRefreshRepository.get_schedule(tenant_id, schedule_id)?
-    while true {
-        let .Some(schedule) = current else { return .None }
-        if !schedule.enabled { break }
-        if TabularRefreshRepository.disable_schedule(tenant_id, schedule_id, schedule.generation, simple_uuid()?)? { break }
-        current = TabularRefreshRepository.get_schedule(tenant_id, schedule_id)?
-    }
+    let .Some(schedule) = TabularRefreshRepository.get_schedule(tenant_id, schedule_id)? else { return .None }
+    if schedule.enabled { let _ = TabularRefreshRepository.disable_schedule(tenant_id, schedule_id, schedule.generation, simple_uuid()?)? }
     for run in TabularRefreshRepository.list_runs(tenant_id, .Some(schedule_id.clone()), 200)? {
-        if run.status == .Pending || run.status == .Running { let _ = TabularRefreshRepository.cancel_run(tenant_id, run.id, moment)? }
+        if run.generation == schedule.generation && (run.status == .Pending || run.status == .Running) { let _ = TabularRefreshRepository.cancel_run(tenant_id, run.id, moment)? }
     }
     TabularRefreshRepository.get_schedule(tenant_id, schedule_id)?
 }
@@ -70,7 +64,7 @@ pub fn cancel_refresh_schedule(tenant_id: str, schedule_id: str, now: Option<dv.
 priv fn planned_run(tenant_id: str, schedule: TabularRefreshSchedule, plan: RefreshTickPlan, now: dv.service_core.Moment) -> TabularRefreshRun {
     let run = TabularRefreshRun {
         tenant_id: tenant_id.clone(),
-        id: refresh_run_id(tenant_id, schedule.id, plan.slot),
+        id: refresh_run_id(tenant_id, "${schedule.id}:${schedule.generation}", plan.slot),
         schedule_id: schedule.id.clone(),
         project_id: schedule.project_id.clone(),
         profile_id: schedule.profile_id.clone(),

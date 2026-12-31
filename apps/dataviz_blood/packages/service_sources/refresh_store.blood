@@ -28,7 +28,7 @@ pub struct ImportBase {
 }
 
 pub shareable service TabularRefreshRepository {
-    fn upsert_schedule(schedule: TabularRefreshSchedule) fails { dv.service_core.ServiceError }
+    fn upsert_schedule(schedule: TabularRefreshSchedule, requested_due_at: Option<dv.service_core.Moment>) -> TabularRefreshSchedule fails { dv.service_core.ServiceError }
     fn get_schedule(tenant_id: str, schedule_id: str) -> Option<TabularRefreshSchedule> fails { dv.service_core.ServiceError }
     fn list_schedules(tenant_id: str, project_id: Option<str>, limit: u64) -> Vec<TabularRefreshSchedule> fails { dv.service_core.ServiceError }
     fn disable_schedule(tenant_id: str, schedule_id: str, expected_generation: str, new_generation: str) -> bool fails { dv.service_core.ServiceError }
@@ -51,8 +51,8 @@ pub shareable service TabularRefreshRepository {
 
 pub layer TabularRefreshRepository.Postgres(pool: sql.pg.Pool): TabularRefreshRepository
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    fn upsert_schedule(schedule: TabularRefreshSchedule) fails { dv.service_core.ServiceError } {
-        provide { sql.pg.Pooled(pool) } { store_schedule(schedule)? }
+    fn upsert_schedule(schedule: TabularRefreshSchedule, requested_due_at: Option<dv.service_core.Moment>) -> TabularRefreshSchedule fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { store_schedule(schedule, requested_due_at)? }
     }
     fn get_schedule(tenant_id: str, schedule_id: str) -> Option<TabularRefreshSchedule> fails { dv.service_core.ServiceError } {
         provide { sql.pg.Pooled(pool) } { read_schedule(tenant_id, schedule_id)? }
@@ -127,24 +127,29 @@ priv fn bounded_limit(limit: u64, most: u64) -> i64 fails { dv.service_core.Serv
     limit.to_i64()
 }
 
-priv fn store_schedule(schedule: TabularRefreshSchedule) needs { sql.Db } fails { dv.service_core.ServiceError } {
+priv fn store_schedule(schedule: TabularRefreshSchedule, requested_due_at: Option<dv.service_core.Moment>) -> TabularRefreshSchedule needs { sql.Db } fails { dv.service_core.ServiceError } {
     schedule.validate()?
-    let _ = dv.store.tenant(schedule.tenant_id, |mut tx: dv.store.Tenant| -> i64 {
-        tx.exec(
-            "INSERT INTO tabular_refresh_schedules (tenant_id,id,project_id,profile_id,expected_source_id,principal_id,generation,interval_seconds,missed_run_policy,max_attempts,next_due_at,enabled) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::text,$$6::text,$$7::text,$$8::bigint,$$9::text,$$10::bigint,$$11,$$12::bool) ON CONFLICT (tenant_id,id) DO UPDATE SET project_id=EXCLUDED.project_id, profile_id=EXCLUDED.profile_id, expected_source_id=EXCLUDED.expected_source_id, principal_id=EXCLUDED.principal_id, generation=EXCLUDED.generation, interval_seconds=EXCLUDED.interval_seconds, missed_run_policy=EXCLUDED.missed_run_policy, max_attempts=EXCLUDED.max_attempts, next_due_at=EXCLUDED.next_due_at, enabled=EXCLUDED.enabled",
+    dv.store.tenant(schedule.tenant_id, |mut tx: dv.store.Tenant| -> TabularRefreshSchedule {
+        let written = tx.first<TabularRefreshSchedule>(
+            "INSERT INTO tabular_refresh_schedules AS s (tenant_id,id,project_id,profile_id,expected_source_id,principal_id,generation,interval_seconds,missed_run_policy,max_attempts,next_due_at,enabled,requested_due_at) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::text,$$6::text,$$7::text,$$8::bigint,$$9::text,$$10::bigint,$$11,$$12::bool,$$13::timestamptz) ON CONFLICT (tenant_id,id) DO UPDATE SET project_id=EXCLUDED.project_id, profile_id=EXCLUDED.profile_id, expected_source_id=EXCLUDED.expected_source_id, principal_id=EXCLUDED.principal_id, generation=EXCLUDED.generation, interval_seconds=EXCLUDED.interval_seconds, missed_run_policy=EXCLUDED.missed_run_policy, max_attempts=EXCLUDED.max_attempts, next_due_at=EXCLUDED.next_due_at, enabled=EXCLUDED.enabled, requested_due_at=EXCLUDED.requested_due_at WHERE (s.project_id,s.profile_id,s.expected_source_id,s.principal_id,s.interval_seconds,s.missed_run_policy,s.max_attempts,s.enabled,s.requested_due_at) IS DISTINCT FROM (EXCLUDED.project_id,EXCLUDED.profile_id,EXCLUDED.expected_source_id,EXCLUDED.principal_id,EXCLUDED.interval_seconds,EXCLUDED.missed_run_policy,EXCLUDED.max_attempts,EXCLUDED.enabled,EXCLUDED.requested_due_at) RETURNING $SCHEDULE_COLUMNS",
             [
                 sql.text(schedule.tenant_id), sql.text(schedule.id), sql.text(schedule.project_id), sql.text(schedule.profile_id),
                 sql.text(schedule.expected_source_id), sql.text(schedule.principal_id), sql.text(schedule.generation), sql.int(schedule.interval_seconds),
                 sql.text(schedule.missed_run_policy.text()), sql.int(schedule.max_attempts), at_param(schedule.next_due_at), sql.bool(schedule.enabled),
+                optional_at_param(requested_due_at),
             ],
         )?
+        if written is .Some(stored) { return stored.clone() }
+        schedule_in(tx, schedule.tenant_id, schedule.id)? ?? fail dv.service_core.ServiceError.internal("the saved schedule was not stored")
     })?
 }
 
+priv fn schedule_in(tx: dv.store.Tenant, tenant_id: str, schedule_id: str) -> Option<TabularRefreshSchedule> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    tx.first<TabularRefreshSchedule>("SELECT $SCHEDULE_COLUMNS FROM tabular_refresh_schedules WHERE tenant_id=$$1::text AND id=$$2::text", [sql.text(tenant_id), sql.text(schedule_id)])?
+}
+
 priv fn read_schedule(tenant_id: str, schedule_id: str) -> Option<TabularRefreshSchedule> needs { sql.Db } fails { dv.service_core.ServiceError } {
-    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<TabularRefreshSchedule> {
-        tx.first<TabularRefreshSchedule>("SELECT $SCHEDULE_COLUMNS FROM tabular_refresh_schedules WHERE tenant_id=$$1::text AND id=$$2::text", [sql.text(tenant_id), sql.text(schedule_id)])?
-    })?
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<TabularRefreshSchedule> { schedule_in(tx, tenant_id, schedule_id)? })?
 }
 
 priv fn read_schedules(tenant_id: str, project_id: Option<str>, limit: u64) -> Vec<TabularRefreshSchedule> needs { sql.Db } fails { dv.service_core.ServiceError } {

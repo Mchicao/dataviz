@@ -373,6 +373,29 @@ async fn durable_bindings_advance_monotonically_and_reject_stale_or_widened_comm
         .await
         .unwrap();
     assert_eq!(invalidated, 2);
+    assert_eq!(
+        service
+            .save_if_generation(
+                "tenant-a",
+                "alice",
+                "project-a",
+                "jira-a",
+                &secret_payload("tok-1"),
+                Some(0)
+            )
+            .await
+            .unwrap_err()
+            .code,
+        CONNECTOR_BINDING_STALE
+    );
+    assert_eq!(
+        service
+            .delete_if_generation("tenant-a", "project-a", "jira-a", Some(1))
+            .await
+            .unwrap_err()
+            .code,
+        CONNECTOR_BINDING_STALE
+    );
     let stale = validate_binding_commit(1, invalidated, false, None, &[]).unwrap_err();
     assert_eq!(
         (stale.status, stale.code.as_str()),

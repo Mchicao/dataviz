@@ -37,6 +37,7 @@ const SUBMIT: &str = "/api/projects/p1/versions/v1/jobs";
 
 #[derive(Default)]
 struct Fake {
+    receipts: Mutex<std::collections::BTreeSet<(String, String, String, String)>>,
     tenant_failure: Mutex<Option<ServiceError>>,
     offline: AtomicBool,
     exhausted: AtomicBool,
@@ -127,6 +128,19 @@ fn query() -> Value {
 
 #[async_trait]
 impl RuntimeStore for Fake {
+    async fn reserve_write(
+        &self,
+        p: &Principal,
+        operation: &str,
+        key: &str,
+    ) -> ServiceResult<bool> {
+        Ok(self.receipts.lock().unwrap().insert((
+            p.tenant_id.clone(),
+            p.id.clone(),
+            operation.into(),
+            key.into(),
+        )))
+    }
     async fn tenant_active(&self, _: &str) -> ServiceResult<bool> {
         Ok(self.tenant_failure.lock().unwrap().is_none())
     }
@@ -583,6 +597,11 @@ async fn get(app: &Router, path: &str, who: &str) -> Reply {
     send(app, "GET", path, who, Body::empty(), &[]).await
 }
 async fn post(app: &Router, path: &str, who: &str, body: Value) -> Reply {
+    let key = if path.ends_with("/upload-links") {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        "once".to_owned()
+    };
     send(
         app,
         "POST",
@@ -590,7 +609,7 @@ async fn post(app: &Router, path: &str, who: &str, body: Value) -> Reply {
         who,
         body.to_string(),
         &[
-            ("idempotency-key", "once"),
+            ("idempotency-key", &key),
             ("content-type", "application/json"),
         ],
     )

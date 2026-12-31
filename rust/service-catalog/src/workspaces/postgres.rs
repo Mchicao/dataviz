@@ -214,9 +214,12 @@ impl WorkspaceRepository for PostgresWorkspaceRepository {
         email: &str,
     ) -> ServiceResult<()> {
         let tx = self.db.transaction(tenant_id).await?;
+        Self::lock(&tx, tenant_id).await?;
         tx.execute(
             "INSERT INTO principal_emails(tenant_id, principal_id, email) \
-             VALUES ($1::text, $2::text, $3::text) \
+             SELECT $1::text, $2::text, $3::text \
+             WHERE EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id=$1 AND principal_id=$2) \
+                OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id=$1 AND principal_id=$2) \
              ON CONFLICT (tenant_id, principal_id) \
              DO UPDATE SET email = EXCLUDED.email, updated_at = now()",
             &[&tenant_id, &principal_id, &email],
@@ -819,6 +822,11 @@ impl WorkspaceRepository for PostgresWorkspaceRepository {
         if accepted_at.is_some() || revoked_at.is_some() {
             return Err(invitation_used_error());
         }
+        let now = now.max(
+            tx.query_one("SELECT clock_timestamp()", &[])
+                .await?
+                .try_get(0)?,
+        );
         if expires_at <= now {
             return Err(invitation_expired_error());
         }

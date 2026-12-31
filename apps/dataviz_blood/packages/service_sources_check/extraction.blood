@@ -197,6 +197,7 @@ priv fn lagging_clock_scenario(seed: Seed) needs {
     let _ = change(seed.tenant, "UPDATE tabular_refresh_runs SET next_attempt_at=next_attempt_at - interval '3 hours' WHERE tenant_id=$$1::text AND status='pending'", [sql.text(seed.tenant)])?
     let lagging = dv.service_core.Moment { at: std.time.Timestamp { ns: dv.service_core.Moment.now().at.ns - 7200000000000 } }
     let .Some(claim) = dv.service_sources.TabularRefreshRepository.claim_run(seed.tenant, lagging, 60)? else { fail failed("the lagging worker claims the run") }
+    expect(claim.run.started_at.is_some(), "a claimed run knows when it started")?
     let lease = dv.service_sources.TabularRefreshRepository.lease_state(seed.tenant, claim.run.id, claim.token, lagging, true)?
     expect(!lease.inactive, "a lagging worker clock keeps its lease on the database clock")?
     let failure = dv.service_sources.RunFailure { code: "SOURCE_UNAVAILABLE", message: "stopped", retryable: false, now: dv.service_core.Moment.now() }
@@ -233,7 +234,8 @@ priv fn refresh_scenario(seed: Seed, other: Seed, reader: Reader) needs {
 
     let current = state_of(seed)?
     let next = save_due(seed, "author")?
-    expect(next.id == schedule.id && next.generation != schedule.generation, "saving again starts a new generation")?
+    expect(next.id == schedule.id && next.generation != schedule.generation, "a new due time starts a new generation")?
+    expect(next.created_at == schedule.created_at && next.last_success_rows.is_some(), "a replaced schedule keeps its history")?
     expect(dv.service_sources.enqueue_due_refreshes(seed.tenant, .None, 10)?.len() == 1, "the changed schedule is due")?
     let .Some(stopped) = dv.service_sources.cancel_refresh_schedule(seed.tenant, schedule.id, .None)? else { fail failed("the schedule is cancelled") }
     expect(!stopped.enabled && runner.run_once(seed.tenant)?.is_none(), "a cancelled schedule does not run")?

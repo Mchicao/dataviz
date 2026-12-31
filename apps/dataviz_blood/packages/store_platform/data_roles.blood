@@ -77,7 +77,7 @@ priv fn role_members_in(tx: dv.store.Tenant, tenant_id: str, actor_id: str, proj
     ProjectAccess.new(tenant_id, actor_id, project_id).require(tx, dv.service_core.Permission.ManageRls.text(), [])?
     let declared = texts(
         tx,
-        "SELECT DISTINCT substr(name #>> '{}', length($$3::text) + 1) AS value FROM (SELECT semantic_model FROM versions WHERE tenant_id=$$1 AND project_id=$$2 ORDER BY version_number DESC LIMIT 20) recent, jsonb_path_query(semantic_model -> 'rls_intents', 'strict $$.**.name ? (@ starts with \"data_role:\")', '{}', true) AS name",
+        "SELECT DISTINCT substr(name #>> '{}', length($$3::text) + 1) AS value FROM ((SELECT semantic_model FROM versions WHERE tenant_id=$$1 AND project_id=$$2 ORDER BY version_number DESC LIMIT 20) UNION ALL SELECT v.semantic_model FROM versions v JOIN projects p ON p.tenant_id=v.tenant_id AND p.id=v.project_id AND p.published_version=v.version_number WHERE v.tenant_id=$$1 AND v.project_id=$$2) recent, jsonb_path_query(semantic_model -> 'rls_intents', 'strict $$.**.name ? (@ starts with \"data_role:\")', '{}', true) AS name",
         [sql.text(tenant_id), sql.text(project_id), sql.text(DATA_ROLE_PREFIX)],
     )?
     let rows = tx.all<RoleMember>(
@@ -113,12 +113,20 @@ pub fn change_data_role_members(
     add: [str],
     remove: [str],
 ) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    change_data_role_members_if_current(tenant_id, actor_id, project_id, role_name, add, remove, .None)?
+}
+
+pub fn change_data_role_members_if_current(tenant_id: str, actor_id: str, project_id: str, role_name: str, add: [str], remove: [str], expected: Option<Vec<str>>) needs { sql.Db } fails { dv.service_core.ServiceError } {
     let valid = valid_member_name(role_name)
+    if expected is .Some(members) {
+        if members.len() > 1000 { valid = false }
+        for member in members { valid = valid && valid_member_name(member) }
+    }
     for member in add { valid = valid && valid_member_name(member) }
     for member in remove { valid = valid && valid_member_name(member) }
     if !valid { fail dv.service_core.ServiceError.bad_request("Invalid role members.") }
     dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| {
-        change_members_in(tx, tenant_id, actor_id, project_id, role_name, add, remove)?
+        change_members_in(tx, tenant_id, actor_id, project_id, role_name, add, remove, expected)?
     })?
 }
 
@@ -130,9 +138,14 @@ priv fn change_members_in(
     role_name: str,
     add: [str],
     remove: [str],
+    expected: Option<Vec<str>>,
 ) needs { sql.Db } fails { dv.service_core.ServiceError } {
     workspace_lock(tx, tenant_id)?
     ProjectAccess.new(tenant_id, actor_id, project_id).require(tx, dv.service_core.Permission.ManageRls.text(), [])?
+    if expected is .Some(members) {
+        let current = texts(tx, "SELECT principal_id AS value FROM data_role_members WHERE tenant_id=$$1 AND project_id=$$2 AND role_name=$$3", [sql.text(tenant_id), sql.text(project_id), sql.text(role_name)])?
+        if sorted_unique(current) != sorted_unique(members) { fail dv.service_core.ServiceError.new("Role members changed.", 409, "DATA_ROLE_STALE") }
+    }
     let _ = tx.exec(
         "DELETE FROM data_role_members WHERE tenant_id=$$1 AND project_id=$$2 AND role_name=$$3 AND principal_id=ANY($$4::text[])",
         [sql.text(tenant_id), sql.text(project_id), sql.text(role_name), text_array(sorted_unique(remove))],

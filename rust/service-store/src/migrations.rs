@@ -23,7 +23,7 @@ macro_rules! migration {
     };
 }
 
-const MIGRATIONS: [(i64, &str); 32] = [
+const MIGRATIONS: [(i64, &str); 35] = [
     migration!(1, "0001_platform.sql"),
     migration!(2, "0002_query_datasets.sql"),
     migration!(3, "0003_credential_scan.sql"),
@@ -56,6 +56,9 @@ const MIGRATIONS: [(i64, &str); 32] = [
     migration!(31, "0031_fair_usage.sql"),
     migration!(32, "0032_upload_links.sql"),
     migration!(33, "0033_principal_emails.sql"),
+    migration!(34, "0034_refresh_generations.sql"),
+    migration!(35, "0035_source_consistency.sql"),
+    migration!(36, "0036_durable_operations.sql"),
 ];
 
 fn normalized(source: &str) -> String {
@@ -142,8 +145,11 @@ async fn has_hash_column(client: &Client) -> ServiceResult<bool> {
 async fn recorded_digests(client: &Client) -> ServiceResult<BTreeMap<i64, Option<String>>> {
     let rows = client
         .query(
-            "SELECT version::bigint, sha256 FROM schema_migrations ORDER BY version",
-            &[],
+            "SELECT version::bigint, sha256 FROM schema_migrations AS m
+             WHERE version <= $1::bigint OR sha256 IS NULL
+                OR NOT COALESCE((to_jsonb(m)->>'minimum_reader')::bigint BETWEEN 36 AND $1::bigint, false)
+             ORDER BY version",
+            &[&MIGRATIONS.last().unwrap().0],
         )
         .await?;
     let mut digests = BTreeMap::new();
@@ -272,6 +278,9 @@ impl PostgresStore {
     pub async fn migrate(&self) -> ServiceResult<()> {
         let connection = self.database.dedicated().await?;
         connection
+            .batch_execute("SET lock_timeout = '5s'; SET statement_timeout = '60s'")
+            .await?;
+        connection
             .execute(
                 "SELECT pg_advisory_lock(hashtext($1::text))",
                 &[&MIGRATION_LOCK_NAME],
@@ -295,11 +304,114 @@ impl PostgresStore {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn readiness_accepts_only_explicitly_compatible_future_writers() {
+        let dsn = std::env::var("DATAVIZ_TEST_DATABASE_URL").unwrap();
+        let store = PostgresStore::new(&dsn, crate::StoreOptions::default())
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let client = store.database().dedicated().await.unwrap();
+        client
+            .batch_execute(
+                "BEGIN;
+            INSERT INTO schema_migrations(version,sha256,minimum_reader)
+            VALUES (1000000,repeat('a',64),36)",
+            )
+            .await
+            .unwrap();
+        assert!(schema_is_current(&client).await.unwrap());
+        for change in [
+            "minimum_reader=NULL",
+            "minimum_reader=1000000",
+            "minimum_reader=36,sha256=NULL",
+        ] {
+            client
+                .batch_execute(&format!(
+                    "UPDATE schema_migrations SET {change} WHERE version=1000000"
+                ))
+                .await
+                .unwrap();
+            assert!(!schema_is_current(&client).await.unwrap());
+        }
+        client.batch_execute("ROLLBACK").await.unwrap();
+        assert!(store.ready().await.unwrap());
+        store.close().await;
+    }
+
+    #[test]
+    fn deploy_contracts_match_the_other_reader_and_guard_destructive_rollbacks() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mirror = normalized(
+            &std::fs::read_to_string(
+                root.join("../../apps/dataviz_blood/packages/store/migration_sources.blood"),
+            )
+            .unwrap(),
+        );
+        assert!(mirror.contains(&normalized(SOURCE_COMPATIBILITY)));
+        for (version, source) in MIGRATIONS {
+            let sql = normalized(source);
+            let embedded = format!("priv fn migration_{version:04}() -> str {{\n    r#\"{sql}\"#");
+            assert!(
+                mirror.contains(&embedded),
+                "different embedded migration {version}"
+            );
+            if version >= 34 {
+                let upper = sql.to_uppercase();
+                assert!(
+                    upper.contains("SET LOCAL LOCK_TIMEOUT"),
+                    "unbounded lock {version}"
+                );
+                for forbidden in [
+                    "DROP TABLE ",
+                    "DROP COLUMN ",
+                    "RENAME COLUMN ",
+                    "TRUNCATE ",
+                    "CREATE INDEX ",
+                    "CREATE UNIQUE INDEX ",
+                ] {
+                    assert!(
+                        !upper.contains(forbidden),
+                        "review blocking or destructive DDL in {version}"
+                    );
+                }
+            }
+            if version >= 23 {
+                let prefix = format!("rollback_{version:04}_");
+                let rollback = std::fs::read_dir(root.join("migrations"))
+                    .unwrap()
+                    .flatten()
+                    .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+                    .unwrap();
+                let rollback = std::fs::read_to_string(rollback.path()).unwrap();
+                assert!(rollback.contains("SET LOCAL lock_timeout"));
+                assert!(rollback.contains(&format!("IS DISTINCT FROM {version} THEN")));
+                if let Some(drop) = rollback
+                    .find("DROP TABLE")
+                    .or_else(|| rollback.find("DROP COLUMN"))
+                {
+                    for guard in [
+                        "SET LOCAL row_security = off",
+                        "LOCK TABLE",
+                        "IF EXISTS (SELECT 1",
+                        "RAISE EXCEPTION",
+                    ] {
+                        assert!(
+                            rollback[..drop].contains(guard),
+                            "unguarded rollback {version}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn manifest_digests_ignore_checkout_line_endings() {
         assert_eq!(normalized("a\r\nb\rc\n"), "a\nb\nc\n");
         let manifest = LazyLock::force(&MIGRATION_MANIFEST);
-        assert_eq!(manifest.len(), 32);
+        assert_eq!(manifest.len(), 35);
         let compatibility = source_compatibility().unwrap();
         for version in [1i64, 2, 3, 4, 6, 7, 12, 18, 22] {
             assert_eq!(

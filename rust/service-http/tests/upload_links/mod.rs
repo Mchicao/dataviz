@@ -164,6 +164,30 @@ async fn unserved_worker_does_not_claim_an_existing_link() {
 }
 
 #[tokio::test]
+async fn repeated_link_issue_never_returns_a_second_secret() {
+    let site = site();
+    let create = || {
+        send(
+            &site.app,
+            "POST",
+            LINKS,
+            "admin",
+            json!({"source_name":"Sales.twb"}).to_string(),
+            &[
+                ("idempotency-key", "one-link"),
+                ("content-type", "application/json"),
+            ],
+        )
+    };
+    let (a, b) = tokio::join!(create(), create());
+    let mut statuses = [a.status, b.status];
+    statuses.sort();
+    assert_eq!(statuses, [201, 409]);
+    create().await.error(409, "DUPLICATE_WRITE");
+    assert_eq!(site.fake.links.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_link_uploads_one_file_without_a_session() {
     let site = site();
     let link = site.link("Sales.twb").await;

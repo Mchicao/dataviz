@@ -284,6 +284,45 @@ pub struct CandidateQuery<'a> {
     pub require_all: bool,
 }
 
+impl CandidateQuery<'_> {
+    pub(super) fn append_matches(
+        &self,
+        doc: &EnterpriseDocument,
+        checksum: &str,
+        chunks: &[DocumentChunk],
+        rows: &mut Vec<CandidateRow>,
+    ) {
+        let minimum_hits = if self.require_all {
+            self.terms.len()
+        } else {
+            1
+        };
+        for chunk in chunks {
+            let lexemes: BTreeSet<&str> = chunk.lexemes.iter().map(String::as_str).collect();
+            let hits = self
+                .terms
+                .iter()
+                .filter(|term| lexemes.contains(term.as_str()))
+                .count();
+            if !lexemes.contains(self.identifier) && hits < minimum_hits {
+                continue;
+            }
+            rows.push(CandidateRow {
+                source_id: doc.source_id.clone(),
+                document_id: doc.id.clone(),
+                ordinal: chunk.ordinal,
+                chunk_id: chunk.chunk_id.clone(),
+                start_char: chunk.start_char,
+                title: doc.title.clone(),
+                heading: chunk.heading.clone(),
+                body: chunk.body.clone(),
+                document_checksum: checksum.to_owned(),
+                chunk_checksum: chunk.content_checksum.clone(),
+            });
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PassageSearchParams<'a> {
     pub query: &'a str,
@@ -335,6 +374,23 @@ pub trait DocumentRepository: Send + Sync {
         project_id: &str,
         source_id: &str,
     ) -> ServiceResult<()>;
+
+    async fn revoke_source_if_generation(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        source_id: &str,
+        expected: Option<i64>,
+    ) -> ServiceResult<()> {
+        if expected.is_some_and(|value| value != 0) {
+            return Err(ServiceError::new(
+                "Connector binding changed.",
+                409,
+                "CONNECTOR_BINDING_STALE",
+            ));
+        }
+        self.revoke_source(tenant_id, project_id, source_id).await
+    }
 
     async fn get_documents(
         &self,
@@ -475,35 +531,7 @@ impl DocumentRepository for MemoryDocumentRepository {
             {
                 continue;
             }
-            for chunk in &stored.chunks {
-                let lexemes: BTreeSet<&str> = chunk.lexemes.iter().map(String::as_str).collect();
-                let id_hit = lexemes.contains(query.identifier);
-                let term_hits = query
-                    .terms
-                    .iter()
-                    .filter(|t| lexemes.contains(t.as_str()))
-                    .count();
-                let matched = if query.require_all {
-                    term_hits >= query.terms.len() || id_hit
-                } else {
-                    term_hits > 0 || id_hit
-                };
-                if !matched {
-                    continue;
-                }
-                rows.push(CandidateRow {
-                    source_id: stored.doc.source_id.clone(),
-                    document_id: stored.doc.id.clone(),
-                    ordinal: chunk.ordinal,
-                    chunk_id: chunk.chunk_id.clone(),
-                    start_char: chunk.start_char,
-                    title: stored.doc.title.clone(),
-                    heading: chunk.heading.clone(),
-                    body: chunk.body.clone(),
-                    document_checksum: stored.doc_checksum.clone(),
-                    chunk_checksum: chunk.content_checksum.clone(),
-                });
-            }
+            query.append_matches(&stored.doc, &stored.doc_checksum, &stored.chunks, &mut rows);
         }
         rows.sort_by(|a, b| {
             (&a.source_id, &a.document_id, a.ordinal, &a.chunk_id).cmp(&(
@@ -667,6 +695,17 @@ impl EnterpriseKnowledgeService {
         resource: &ResourceRef,
         source_id: &str,
     ) -> ServiceResult<()> {
+        self.revoke_source_if_generation(principal, resource, source_id, None)
+            .await
+    }
+
+    pub async fn revoke_source_if_generation(
+        &self,
+        principal: &Principal,
+        resource: &ResourceRef,
+        source_id: &str,
+        expected: Option<i64>,
+    ) -> ServiceResult<()> {
         self.authorize(principal, resource, Permission::ManageConnections)
             .await?;
         let project_id = resource
@@ -682,7 +721,7 @@ impl EnterpriseKnowledgeService {
             return Err(ServiceError::bad_request("Invalid knowledge source."));
         }
         self.repository
-            .revoke_source(&resource.tenant_id, project_id, source_id)
+            .revoke_source_if_generation(&resource.tenant_id, project_id, source_id, expected)
             .await
     }
 

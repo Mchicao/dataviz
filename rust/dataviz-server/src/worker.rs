@@ -42,6 +42,7 @@ pub(crate) fn pbip_projects() -> impl migration::ports::PbipProjectBuilder {
 }
 
 struct WorkerMaintenance {
+    freshness: SourceFreshnessAdapter,
     runtime: Arc<Runtime>,
     temp_dir: PathBuf,
     upload_staging: PathBuf,
@@ -104,6 +105,13 @@ impl MaintenanceStore for WorkerMaintenance {
     }
 
     async fn project_missing_knowledge(&self, tenant_id: &str) -> ServiceResult<u64> {
+        if let Err(error) = self
+            .freshness
+            .drain(&self.runtime.store, tenant_id, None)
+            .await
+        {
+            tracing::error!(tenant_id, code=%error.code, "source_freshness_repair_failed");
+        }
         PostgresKnowledgeRegistry::new(self.runtime.store.database().clone())
             .project_missing_versions(tenant_id)
             .await
@@ -307,11 +315,12 @@ fn build(runtime: Arc<Runtime>, objects: SharedObjects) -> ServiceResult<WorkerR
         tabular_poller,
         documents: Arc::new(ExpiredDocumentsAdapter::new(Arc::new(documents))),
         analyses: Some(Arc::new(ExpiredAnalysesAdapter::new(
-            Arc::new(ArtifactAnalysisRepository::new(objects)),
+            Arc::new(ArtifactAnalysisRepository::new(objects.clone())),
             runtime.store.clone(),
         ))),
         listener_factory: Arc::new(PostgresListenerFactory::new(config, tls)),
         maintenance_store: Arc::new(WorkerMaintenance {
+            freshness: SourceFreshnessAdapter::new(objects),
             runtime,
             temp_dir: std::env::temp_dir(),
             upload_staging,

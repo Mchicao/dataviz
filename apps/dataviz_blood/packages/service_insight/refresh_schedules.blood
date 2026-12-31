@@ -1,6 +1,7 @@
 namespace dv.service_insight
 
 pub const JOB_TYPE_ENTERPRISE_REFRESH: str = "ENTERPRISE_REFRESH"
+priv const SCHEDULE_COLUMNS: str = "tenant_id,id,project_id,version_id,source_id,principal_id,generation,interval_seconds,next_due_at,enabled"
 
 @derive(sql.Row)
 pub struct RefreshSchedule {
@@ -83,29 +84,32 @@ pub fn save_refresh_schedule(principal: dv.service_core.Principal, request: Save
         generation: random_uuid()?, interval_seconds: request.interval_seconds, next_due_at: request.next_due_at ?? Instant.now(), enabled: request.enabled,
     }
     schedule.validate()?
-    dv.store.tenant(principal.tenant_id, |mut tx: dv.store.Tenant| -> () {
-        let _ = tx.exec(
-            "INSERT INTO enterprise_refresh_schedules (tenant_id,id,project_id,version_id,source_id,principal_id,generation,interval_seconds,next_due_at,enabled) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::text,$$6::text,$$7::text,$$8::int,$$9::timestamptz,$$10::boolean) ON CONFLICT (tenant_id,id) DO UPDATE SET version_id=EXCLUDED.version_id,principal_id=EXCLUDED.principal_id,generation=EXCLUDED.generation,interval_seconds=EXCLUDED.interval_seconds,next_due_at=EXCLUDED.next_due_at,enabled=EXCLUDED.enabled",
+    dv.store.tenant(principal.tenant_id, |mut tx: dv.store.Tenant| -> RefreshSchedule {
+        let written = tx.first<RefreshSchedule>(
+            "INSERT INTO enterprise_refresh_schedules AS s (tenant_id,id,project_id,version_id,source_id,principal_id,generation,interval_seconds,next_due_at,enabled,requested_due_at) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::text,$$6::text,$$7::text,$$8::int,$$9::timestamptz,$$10::boolean,$$11::timestamptz) ON CONFLICT (tenant_id,id) DO UPDATE SET version_id=EXCLUDED.version_id,principal_id=EXCLUDED.principal_id,generation=EXCLUDED.generation,interval_seconds=EXCLUDED.interval_seconds,next_due_at=EXCLUDED.next_due_at,enabled=EXCLUDED.enabled,requested_due_at=EXCLUDED.requested_due_at WHERE (s.version_id,s.principal_id,s.interval_seconds,s.enabled,s.requested_due_at) IS DISTINCT FROM (EXCLUDED.version_id,EXCLUDED.principal_id,EXCLUDED.interval_seconds,EXCLUDED.enabled,EXCLUDED.requested_due_at) RETURNING $SCHEDULE_COLUMNS",
             [
                 sql.text(schedule.tenant_id), sql.text(schedule.id), sql.text(schedule.project_id), sql.text(schedule.version_id), sql.text(schedule.source_id),
                 sql.text(schedule.principal_id), sql.text(schedule.generation), sql.int(schedule.interval_seconds), instant_param(schedule.next_due_at),
-                sql.bool(schedule.enabled),
+                sql.bool(schedule.enabled), optional_instant_param(request.next_due_at),
             ],
         )?
+        if written is .Some(stored) { return stored.clone() }
+        schedule_in(tx, schedule.tenant_id, schedule.id)? ?? fail dv.service_core.ServiceError.internal("the saved schedule was not stored")
     })?
-    schedule
+}
+
+priv fn schedule_in(tx: dv.store.Tenant, tenant_id: str, schedule_id: str) -> Option<RefreshSchedule> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    tx.first<RefreshSchedule>("SELECT $SCHEDULE_COLUMNS FROM enterprise_refresh_schedules WHERE tenant_id=$$1::text AND id=$$2::text", [sql.text(tenant_id), sql.text(schedule_id)])?
 }
 
 pub fn get_refresh_schedule(tenant_id: str, schedule_id: str) -> Option<RefreshSchedule> needs { sql.Db } fails { dv.service_core.ServiceError } {
-    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<RefreshSchedule> {
-        tx.first<RefreshSchedule>("SELECT * FROM enterprise_refresh_schedules WHERE tenant_id=$$1::text AND id=$$2::text", [sql.text(tenant_id), sql.text(schedule_id)])?
-    })?
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<RefreshSchedule> { schedule_in(tx, tenant_id, schedule_id)? })?
 }
 
 pub fn list_refresh_schedules(tenant_id: str, project_id: str) -> Vec<RefreshSchedule> needs { sql.Db } fails { dv.service_core.ServiceError } {
     dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<RefreshSchedule> {
         tx.all<RefreshSchedule>(
-            "SELECT * FROM enterprise_refresh_schedules WHERE tenant_id=$$1::text AND project_id=$$2::text ORDER BY next_due_at,id",
+            "SELECT $SCHEDULE_COLUMNS FROM enterprise_refresh_schedules WHERE tenant_id=$$1::text AND project_id=$$2::text ORDER BY next_due_at,id",
             [sql.text(tenant_id), sql.text(project_id)],
         )?
     })?
@@ -127,7 +131,7 @@ pub fn enqueue_due_refreshes(tenant_id: str, as_of: Option<Instant>, limit: u64)
     let now = as_of ?? Instant.now()
     dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<str> {
         let due = tx.all<RefreshSchedule>(
-            "SELECT * FROM enterprise_refresh_schedules WHERE tenant_id=$$1::text AND enabled AND next_due_at<=$$2::timestamptz ORDER BY next_due_at,id LIMIT $$3::bigint FOR UPDATE SKIP LOCKED",
+            "SELECT $SCHEDULE_COLUMNS FROM enterprise_refresh_schedules WHERE tenant_id=$$1::text AND enabled AND next_due_at<=$$2::timestamptz ORDER BY next_due_at,id LIMIT $$3::bigint FOR UPDATE SKIP LOCKED",
             [sql.text(tenant_id), instant_param(now), sql.int(limit.cast_signed())],
         )?
         let jobs: Vec<str> = []

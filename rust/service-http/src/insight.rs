@@ -188,9 +188,14 @@ impl Context {
         {
             return Err(invalid(SOURCE));
         }
-        svc.revoke_source(&self.p, &self.resource(), source_id)
-            .await
-            .map_err(|e| bad_input(e, SOURCE))?;
+        svc.revoke_source_if_generation(
+            &self.p,
+            &self.resource(),
+            source_id,
+            expected_generation(&self.headers)?,
+        )
+        .await
+        .map_err(|e| bad_input(e, SOURCE))?;
         ok(json!({"revoked":true})).await
     }
 

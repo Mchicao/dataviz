@@ -758,6 +758,45 @@ impl Context {
         } else if !matches!(self.endpoint, Batch | Advanced | History | Detail) {
             self.consume(1).await?;
         }
+        if matches!(self.method, Method::POST | Method::PATCH | Method::DELETE)
+            && matches!(
+                self.endpoint,
+                Invitations
+                    | UploadLinks
+                    | Bookmarks
+                    | Bookmark
+                    | Share
+                    | Analysis
+                    | AgentAnalysis
+                    | Upload
+                    | WorkspaceUpload
+                    | CsvUpload
+                    | DataRoles
+                    | Credential
+                    | DataSourceLogin
+                    | Revoke
+                    | Role
+                    | Remove
+            )
+            && self.headers.contains_key("idempotency-key")
+        {
+            let key = checked_key(&self.headers, "INVALID_IDEMPOTENCY_KEY")?;
+            let operation = format!("{}:{:?}", self.method, self.endpoint);
+            let path = self
+                .path
+                .iter()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let identity = serde_json::to_string(&(path, key)).map_err(ServiceError::internal)?;
+            if !self
+                .app
+                .store
+                .reserve_write(&self.p, &operation, &identity)
+                .await?
+            {
+                tracing::info!(operation, "duplicate_write_refused");
+                return Err(error(409, "DUPLICATE_WRITE"));
+            }
+        }
         match self.endpoint {
             Connectors => {
                 self.scope(&[Scope::Read])?;

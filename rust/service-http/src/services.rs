@@ -62,6 +62,14 @@ pub struct PowerBiProject {
 
 #[async_trait]
 pub trait RuntimeStore: AuthorizationRepository {
+    async fn reserve_write(
+        &self,
+        _principal: &Principal,
+        _operation: &str,
+        _key: &str,
+    ) -> ServiceResult<bool> {
+        Err(unavailable("WRITE_RECEIPTS_UNAVAILABLE"))
+    }
     async fn ready(&self) -> ServiceResult<bool>;
     async fn tenant_active(&self, tenant_id: &str) -> ServiceResult<bool>;
     async fn consume_api_request(
@@ -188,6 +196,7 @@ pub trait RuntimeStore: AuthorizationRepository {
         _role: &str,
         _add: &BTreeSet<String>,
         _remove: &BTreeSet<String>,
+        _expected_members: Option<&BTreeSet<String>>,
     ) -> ServiceResult<()> {
         Err(unavailable("DATA_ROLES_UNAVAILABLE"))
     }
@@ -464,6 +473,18 @@ pub trait EnterpriseKnowledgeService: Send + Sync {
         resource: &ResourceRef,
         source_id: &str,
     ) -> ServiceResult<()>;
+    async fn revoke_source_if_generation(
+        &self,
+        principal: &Principal,
+        resource: &ResourceRef,
+        source_id: &str,
+        expected: Option<i64>,
+    ) -> ServiceResult<()> {
+        if expected.is_some() {
+            return Err(error(409, "CONNECTOR_BINDING_STALE"));
+        }
+        self.revoke_source(principal, resource, source_id).await
+    }
     async fn get_document_window(
         &self,
         principal: &Principal,
@@ -619,6 +640,32 @@ pub trait TabularRefreshService: Send + Sync {
 
 #[async_trait]
 pub trait ConnectorCredentialService: Send + Sync {
+    async fn save_if_generation(
+        &self,
+        tenant: &str,
+        principal: &str,
+        project: &str,
+        source: &str,
+        payload: Value,
+        expected: Option<i64>,
+    ) -> ServiceResult<Value> {
+        if expected.is_some() {
+            return Err(error(409, "CONNECTOR_BINDING_STALE"));
+        }
+        self.save(tenant, principal, project, source, payload).await
+    }
+    async fn delete_if_generation(
+        &self,
+        tenant: &str,
+        project: &str,
+        source: &str,
+        expected: Option<i64>,
+    ) -> ServiceResult<bool> {
+        if expected.is_some() {
+            return Err(error(409, "CONNECTOR_BINDING_STALE"));
+        }
+        self.delete(tenant, project, source).await
+    }
     async fn save(
         &self,
         tenant: &str,

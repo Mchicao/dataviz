@@ -149,31 +149,48 @@ impl PostgresRefreshScheduler {
         };
         schedule.validate()?;
         let tx = self.db.transaction(&principal.tenant_id).await?;
-        tx.execute(
-            "INSERT INTO enterprise_refresh_schedules \
-             (tenant_id,id,project_id,version_id,source_id,principal_id,generation,\
-              interval_seconds,next_due_at,enabled) \
-             VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::int,$9::timestamptz,$10::boolean) \
-             ON CONFLICT (tenant_id,id) DO UPDATE SET version_id=EXCLUDED.version_id,\
-               principal_id=EXCLUDED.principal_id,generation=EXCLUDED.generation,\
-               interval_seconds=EXCLUDED.interval_seconds,next_due_at=EXCLUDED.next_due_at,\
-               enabled=EXCLUDED.enabled",
-            &[
-                &schedule.tenant_id,
-                &schedule.id,
-                &schedule.project_id,
-                &schedule.version_id,
-                &schedule.source_id,
-                &schedule.principal_id,
-                &schedule.generation,
-                &schedule.interval_seconds,
-                &schedule.next_due_at,
-                &schedule.enabled,
-            ],
-        )
-        .await?;
+        let written = tx
+            .query_opt(
+                "INSERT INTO enterprise_refresh_schedules AS s \
+                 (tenant_id,id,project_id,version_id,source_id,principal_id,generation,\
+                  interval_seconds,next_due_at,enabled,requested_due_at) \
+                 VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::int,$9::timestamptz,$10::boolean,$11::timestamptz) \
+                 ON CONFLICT (tenant_id,id) DO UPDATE SET version_id=EXCLUDED.version_id,\
+                   principal_id=EXCLUDED.principal_id,generation=EXCLUDED.generation,\
+                   interval_seconds=EXCLUDED.interval_seconds,next_due_at=EXCLUDED.next_due_at,\
+                   enabled=EXCLUDED.enabled,requested_due_at=EXCLUDED.requested_due_at \
+                 WHERE (s.version_id,s.principal_id,s.interval_seconds,s.enabled,s.requested_due_at) \
+                   IS DISTINCT FROM (EXCLUDED.version_id,EXCLUDED.principal_id,\
+                   EXCLUDED.interval_seconds,EXCLUDED.enabled,EXCLUDED.requested_due_at) \
+                 RETURNING *",
+                &[
+                    &schedule.tenant_id,
+                    &schedule.id,
+                    &schedule.project_id,
+                    &schedule.version_id,
+                    &schedule.source_id,
+                    &schedule.principal_id,
+                    &schedule.generation,
+                    &schedule.interval_seconds,
+                    &schedule.next_due_at,
+                    &schedule.enabled,
+                    &request.next_due_at,
+                ],
+            )
+            .await?;
+        let row = match written {
+            Some(row) => row,
+            None => {
+                tx.query_one(
+                    "SELECT * FROM enterprise_refresh_schedules \
+                     WHERE tenant_id=$1::text AND id=$2::text",
+                    &[&schedule.tenant_id, &schedule.id],
+                )
+                .await?
+            }
+        };
         tx.commit().await?;
-        Ok(schedule)
+        Ok(RefreshSchedule::from_row(&row))
     }
 
     pub async fn get(

@@ -3,7 +3,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use dataviz_server::{
-    adapters::{FreshnessJobStore, ManagedTabularImportExecutor, PostgresStoreAdapter},
+    adapters::{
+        FreshnessJobStore, ManagedTabularImportExecutor, PostgresStoreAdapter,
+        SourceFreshnessAdapter,
+    },
     managed_sources::managed_service,
     runtime::build_runtime,
     settings::{S3Settings, ServiceSettings},
@@ -483,6 +486,7 @@ async fn migrated_datasets_are_observed_on_the_version_that_holds_them() -> Test
     };
     let objects = Arc::new(MemoryObjects::default());
     let runtime = build_runtime(&seed.restricted, objects.clone()).await?;
+    let repair = SourceFreshnessAdapter::new(objects.clone());
     let jobs = FreshnessJobStore::new(runtime.clone(), objects.clone());
     let observations = ArtifactSourceObservations::new(objects);
     let principal = Principal {
@@ -508,6 +512,35 @@ async fn migrated_datasets_are_observed_on_the_version_that_holds_them() -> Test
             .is_none()
     );
     assert!(jobs.complete_version_job(&job, &lease, &completion).await?);
+    let tx = runtime.store.transaction(tenant).await?;
+    let checked: DateTime<Utc> = tx
+        .query_one(
+            "INSERT INTO pending_source_observations(tenant_id,version_id,datasource,checked_at)
+         VALUES ($1,$2,'deferred',now()-interval '10 minutes') RETURNING checked_at",
+            &[&tenant, &imported],
+        )
+        .await?
+        .try_get(0)?;
+    tx.commit().await?;
+    tokio::try_join!(
+        repair.drain(&runtime.store, tenant, None),
+        repair.drain(&runtime.store, tenant, None)
+    )?;
+    let recovered = observations
+        .read(&principal, &project, &imported, "deferred")
+        .await?
+        .ok_or("missing repaired observation")?;
+    assert_eq!(recovered.checked_at, checked);
+    let tx = runtime.store.transaction(tenant).await?;
+    assert!(
+        tx.query(
+            "SELECT 1 FROM pending_source_observations WHERE tenant_id=$1",
+            &[&tenant]
+        )
+        .await?
+        .is_empty()
+    );
+    tx.commit().await?;
     let seen = observations
         .read(&principal, &project, &imported, "orders")
         .await?
@@ -865,6 +898,64 @@ impl ImportFinalizer for KeepRun {
     ) -> ServiceResult<()> {
         Ok(())
     }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn external_replay_returns_the_saved_result_without_a_live_connection() -> TestResult {
+    use dataviz_server::adapters::{ExternalSourcesAdapter, SourceNetwork};
+    use dataviz_service_http::ExternalSourceService;
+    use dataviz_service_sources::{canonical_json_bytes, sha256_hex};
+    let seed = seed().await?;
+    let principal = editor(&seed.tenant);
+    seed.owner
+        .upsert_role_assignment(&seed.tenant, "editor", "project", &seed.project, "owner")
+        .await?;
+    let objects = Arc::new(MemoryObjects::default());
+    let runtime = build_runtime(&seed.restricted, objects.clone()).await?;
+    let service = managed_service(
+        &runtime,
+        Arc::new(PostgresStoreAdapter::new(runtime.store.clone())),
+        objects,
+    );
+    let adapter = ExternalSourcesAdapter::new(
+        runtime.store.clone(),
+        None,
+        service,
+        SourceNetwork::from_environment(),
+    );
+    let digest = sha256_hex(&canonical_json_bytes(
+        &json!({"kind":"external_load_v1","entities":["Sales"],"source":"","principal":"editor","base_version":1,"base_checksum":"0".repeat(64)}),
+    )?);
+    let result = json!({"version":{"id":seed.version},"replayed":false,"rows":{"Sales":3},"skipped_columns":{"Sales":[{"name":"old","reason":"missing"}]},"source_rows":3,"target_rows":3});
+    let tx = seed.owner.transaction(&seed.tenant).await?;
+    tx.execute("INSERT INTO authoring_mutations(tenant_id,project_id,idempotency_key,request_sha256,base_version,base_checksum,result_version_id,created_by,external_load_result) VALUES ($1,$2,'offline',$3,1,repeat('0',64),$4,'editor',$5)", &[&seed.tenant,&seed.project,&digest,&seed.version,&result]).await?;
+    tx.commit().await?;
+    let load = async |entity: &str| {
+        adapter
+            .load(
+                TabularImport {
+                    principal: &principal,
+                    project_id: &seed.project,
+                    idempotency_key: "offline".into(),
+                    base_version: 1,
+                    base_checksum: "0".repeat(64),
+                    authorization: Arc::new(Allowed),
+                },
+                BTreeSet::from([entity.to_owned()]),
+            )
+            .await
+    };
+    let mut expected = result;
+    expected["replayed"] = json!(true);
+    assert_eq!(load("Sales").await?, expected);
+    assert_eq!(
+        load("Other").await.unwrap_err().code,
+        "IDEMPOTENCY_CONFLICT"
+    );
+    runtime.store.close().await;
+    seed.owner.close().await;
+    Ok(())
 }
 
 #[tokio::test]

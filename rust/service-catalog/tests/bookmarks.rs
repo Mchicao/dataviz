@@ -173,6 +173,21 @@ async fn private_sharing_redaction_revocation_and_isolation() {
         .await
         .unwrap();
     assert_eq!(version_shared.visibility, BookmarkVisibility::Version);
+    assert!(version_shared.updated_at > created.updated_at);
+    let stale = service
+        .update_bookmark(
+            &alice,
+            "ver-1",
+            &created.id,
+            BookmarkUpdateRequest {
+                expected_updated_at: Some(created.updated_at),
+                visibility: Patch::Value(BookmarkVisibility::Private),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!((stale.status, stale.code.as_str()), (409, "BOOKMARK_STALE"));
     assert!(
         service
             .get_bookmark(&carol, "ver-1", &created.id)
@@ -186,6 +201,7 @@ async fn private_sharing_redaction_revocation_and_isolation() {
             "ver-1",
             &created.id,
             BookmarkUpdateRequest {
+                expected_updated_at: Some(version_shared.updated_at),
                 description: Patch::Value(None),
                 ..BookmarkUpdateRequest::default()
             },

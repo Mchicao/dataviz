@@ -105,6 +105,9 @@ impl SourceNetwork {
 }
 
 struct LoadedMarker {
+    key: String,
+    rows: Value,
+    skipped: Value,
     tenant: String,
     project: String,
     principal: String,
@@ -116,11 +119,16 @@ impl ImportFinalizer for LoadedMarker {
     async fn finalize(
         &self,
         tx: &TenantTransaction,
-        _version: &Version,
+        version: &Version,
         source_rows: Option<usize>,
     ) -> ServiceResult<()> {
-        if source_rows.is_none() {
+        let Some(count) = source_rows else {
             return Ok(());
+        };
+        let result = json!({"version":version,"replayed":false,"source_rows":count,"target_rows":count,"rows":self.rows,"skipped_columns":self.skipped});
+        let updated = tx.execute("UPDATE authoring_mutations SET external_load_result=$5 WHERE tenant_id=$1 AND project_id=$2 AND idempotency_key=$3 AND result_version_id=$4 AND external_load_result IS NULL", &[&self.tenant,&self.project,&self.key,&version.id,&result]).await?;
+        if updated != 1 {
+            return Err(ServiceError::internal("Missing external load mutation."));
         }
         for entity in &self.entities {
             tx.execute(
@@ -375,6 +383,33 @@ impl ExternalSourceService for ExternalSourcesAdapter {
         let guard = Arc::new(ImportGuardBridge {
             inner: import.authorization,
         });
+        let key = import.idempotency_key;
+        let mut request = ImportRequest {
+            tenant_id: p.tenant_id.clone(),
+            project_id: project.to_owned(),
+            datasource: String::new(),
+            principal_id: p.id.clone(),
+            base_version: import.base_version,
+            base_checksum: import.base_checksum,
+            idempotency_key: key.clone(),
+            authorize: guard.clone(),
+            request_identity: json!({"kind":"external_load_v1","entities":entities}),
+            create_schema: None,
+            retyped: Vec::new(),
+            preparation: None,
+            finalizer: None,
+            scheduled: false,
+        };
+        let digest = request.request_sha256()?;
+        let replay = async || {
+            dataviz_service_sources::AuthorizeGuard::authorize(guard.as_ref()).await?;
+            self.store
+                .external_load_replay(&p.tenant_id, &p.id, project, &key, &digest)
+                .await
+        };
+        if let Some(result) = replay().await? {
+            return Ok(result);
+        }
         let started = Instant::now();
         let mut sources = self.ready(p, project).await?;
         let mut limits = self.limits;
@@ -426,33 +461,21 @@ impl ExternalSourceService for ExternalSourcesAdapter {
             }
             tables.push(loaded.table);
         }
-        let result = self
-            .managed
-            .bind_sources(
-                ImportRequest {
-                    tenant_id: p.tenant_id.clone(),
-                    project_id: project.to_owned(),
-                    datasource: String::new(),
-                    principal_id: p.id.clone(),
-                    base_version: import.base_version,
-                    base_checksum: import.base_checksum,
-                    idempotency_key: import.idempotency_key,
-                    authorize: guard,
-                    request_identity: json!({"kind": "external_load_v1", "entities": entities}),
-                    create_schema: None,
-                    retyped: Vec::new(),
-                    preparation: None,
-                    finalizer: Some(Arc::new(LoadedMarker {
-                        tenant: p.tenant_id.clone(),
-                        project: project.to_owned(),
-                        principal: p.id.clone(),
-                        entities,
-                    })),
-                    scheduled: false,
-                },
-                tables,
-            )
-            .await?;
+        request.finalizer = Some(Arc::new(LoadedMarker {
+            tenant: p.tenant_id.clone(),
+            project: project.to_owned(),
+            principal: p.id.clone(),
+            entities,
+            key: key.clone(),
+            rows: json!(rows),
+            skipped: json!(skipped),
+        }));
+        let result = self.managed.bind_sources(request, tables).await?;
+        if result.replayed {
+            return replay()
+                .await?
+                .ok_or_else(|| ServiceError::internal("Missing external load mutation."));
+        }
         let mut result = serde_json::to_value(result).map_err(ServiceError::internal)?;
         result["rows"] = json!(rows);
         result["skipped_columns"] = json!(skipped);

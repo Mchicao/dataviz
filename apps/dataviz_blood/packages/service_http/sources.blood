@@ -82,6 +82,16 @@ pub fn Context.is_safe_credential(context: Context, item: std.json.Value, source
     context.owned(item) && fields(item, allowed) && (source.is_empty() || same_text(item, "source_id", source))
 }
 
+priv fn expected_generation(headers: Vec<Header>) -> Option<i64> fails { dv.service_core.ServiceError } {
+    let values = header_values(headers, "if-match")
+    if values.is_empty() { return .None }
+    let .Some(tag) = values[0].clone() else { fail invalid("INVALID_IF_MATCH") }
+    if values.len() != 1 || tag.len() < 3 || !tag.starts_with("\"") || !tag.ends_with("\"") { fail invalid("INVALID_IF_MATCH") }
+    let generation = std.text.parse_i64(tag[1..tag.len()-1]) catch { _ => fail invalid("INVALID_IF_MATCH") }
+    if generation < 0 || tag != "\"$generation\"" { fail invalid("INVALID_IF_MATCH") }
+    .Some(generation)
+}
+
 pub fn Context.credentials(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
     if context.is("POST") || context.is("DELETE") { context.scope([.Write])? } else { context.scope([.Read])? }
     if !ConnectorCredentialService.wired() { fail unavailable("CONNECTOR_CREDENTIALS_UNAVAILABLE") }
@@ -95,12 +105,12 @@ pub fn Context.credentials(context: Context) -> Response needs { Backend, Reques
         return ok(single("credentials", list_value(records)))?
     }
     if context.is("DELETE") {
-        if !ConnectorCredentialService.delete(tenant, project, source)? { fail error(404, "RESOURCE_NOT_FOUND") }
+        if !ConnectorCredentialService.delete(tenant, project, source, expected_generation(context.headers)?)? { fail error(404, "RESOURCE_NOT_FOUND") }
         return ok(single("deleted", flag(true)))?
     }
     if context.is("POST") {
         let secret = validate_secret(context.json(SECRET)?)?
-        let saved = ConnectorCredentialService.save(tenant, context.p.id, project, source, secret) catch { problem => fail credential_refusal(problem, SECRET) }
+        let saved = ConnectorCredentialService.save(tenant, context.p.id, project, source, secret, expected_generation(context.headers)?) catch { problem => fail credential_refusal(problem, SECRET) }
         if !context.is_safe_credential(saved, source) { fail denied() }
         return reply(201, saved)?
     }

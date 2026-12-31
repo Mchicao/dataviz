@@ -89,6 +89,21 @@ fn parse_required_string(
         .ok_or_else(|| bad_request(code, &format!("Invalid {field}.")))
 }
 
+fn expected_bookmark_time(
+    payload: &Map<String, Value>,
+) -> ServiceResult<Option<chrono::DateTime<chrono::Utc>>> {
+    payload
+        .get("expected_updated_at")
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+                .map(|time| time.to_utc())
+                .ok_or_else(|| bad_request(INVALID_BOOKMARK, "Invalid expected_updated_at."))
+        })
+        .transpose()
+}
+
 fn parse_bookmark_update(payload: &Map<String, Value>) -> ServiceResult<BookmarkUpdateRequest> {
     let name = match payload.get("name") {
         None => Patch::Unset,
@@ -115,6 +130,7 @@ fn parse_bookmark_update(payload: &Map<String, Value>) -> ServiceResult<Bookmark
         Some(_) => return Err(bad_request(INVALID_BOOKMARK, "Invalid state.")),
     };
     Ok(BookmarkUpdateRequest {
+        expected_updated_at: expected_bookmark_time(payload)?,
         name,
         description,
         state,
@@ -233,7 +249,17 @@ impl HttpBookmarkService for BookmarkServiceAdapter {
         };
         let updated = self
             .service
-            .share_bookmark(p, version, id, visibility, shared_with)
+            .update_bookmark(
+                p,
+                version,
+                id,
+                BookmarkUpdateRequest {
+                    expected_updated_at: expected_bookmark_time(&obj)?,
+                    visibility: Patch::Value(visibility),
+                    shared_with: Patch::Value(shared_with),
+                    ..Default::default()
+                },
+            )
             .await?;
         to_json(updated)
     }
@@ -429,6 +455,17 @@ impl ConnectorCredentialServiceAdapter {
 
 #[async_trait]
 impl HttpConnectorCredentialService for ConnectorCredentialServiceAdapter {
+    async fn delete_if_generation(
+        &self,
+        tenant: &str,
+        project: &str,
+        source: &str,
+        expected: Option<i64>,
+    ) -> ServiceResult<bool> {
+        self.service
+            .delete_if_generation(tenant, project, source, expected)
+            .await
+    }
     async fn save(
         &self,
         tenant: &str,
@@ -437,11 +474,24 @@ impl HttpConnectorCredentialService for ConnectorCredentialServiceAdapter {
         source: &str,
         payload: Value,
     ) -> ServiceResult<Value> {
+        self.save_if_generation(tenant, principal, project, source, payload, None)
+            .await
+    }
+
+    async fn save_if_generation(
+        &self,
+        tenant: &str,
+        principal: &str,
+        project: &str,
+        source: &str,
+        payload: Value,
+        expected: Option<i64>,
+    ) -> ServiceResult<Value> {
         let secret = ConnectorCredentialSecret::validate(&payload)
             .map_err(|_| bad_request(INVALID_CREDENTIAL, "Invalid connector credential."))?;
         let record = self
             .service
-            .save(tenant, principal, project, source, &secret)
+            .save_if_generation(tenant, principal, project, source, &secret, expected)
             .await?;
         to_json(record)
     }

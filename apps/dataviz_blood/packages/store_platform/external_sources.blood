@@ -100,11 +100,21 @@ pub fn migration_review_count(tenant_id: str, actor_id: str, project_id: str) ->
     let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<i64> {
         ProjectAccess.new(tenant_id, actor_id, project_id).require(tx, dv.service_core.Permission.Author.text(), [])?
         tx.scalar<i64>(
-            "SELECT (SELECT count(*) FROM external_sources WHERE tenant_id=$$1 AND project_id=$$2 AND loaded_at IS NULL) + COALESCE((SELECT CASE WHEN jsonb_typeof(result->'warnings')='array' THEN jsonb_array_length(result->'warnings') END FROM jobs WHERE tenant_id=$$1 AND project_id=$$2 AND status='COMPLETED' AND job_type IN ('TABLEAU_IMPORT','POWER_BI_IMPORT') ORDER BY completed_at DESC LIMIT 1),0) AS pending",
+            "SELECT (SELECT count(*) FROM external_sources s LEFT JOIN version_dataset_bindings b ON b.tenant_id=s.tenant_id AND b.datasource=s.entity AND b.version_id=(SELECT v.id FROM versions v WHERE v.tenant_id=$$1 AND v.project_id=$$2 ORDER BY v.version_number DESC LIMIT 1) LEFT JOIN dataset_snapshots d ON d.tenant_id=b.tenant_id AND d.manifest_sha256=b.manifest_sha256 WHERE s.tenant_id=$$1 AND s.project_id=$$2 AND (s.loaded_at IS NULL OR d.total_rows IS NULL)) + COALESCE((SELECT CASE WHEN jsonb_typeof(result->'warnings')='array' THEN jsonb_array_length(result->'warnings') END FROM jobs WHERE tenant_id=$$1 AND project_id=$$2 AND status='COMPLETED' AND job_type IN ('TABLEAU_IMPORT','POWER_BI_IMPORT') ORDER BY completed_at DESC LIMIT 1),0) AS pending",
             [sql.text(tenant_id), sql.text(project_id)],
         )?
     })?
     found ?? 0
+}
+
+pub fn external_load_replay(tenant_id: str, actor_id: str, project_id: str, key: str, digest: str) -> Option<std.json.Value> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<str> {
+        require_connections(tx, tenant_id, actor_id, project_id)?
+        tx.scalar<str>("SELECT CASE WHEN request_sha256=$$4 AND created_by=$$5 THEN COALESCE(external_load_result::text,'') ELSE '' END FROM authoring_mutations WHERE tenant_id=$$1 AND project_id=$$2 AND idempotency_key=$$3", [sql.text(tenant_id),sql.text(project_id),sql.text(key),sql.text(digest),sql.text(actor_id)])?
+    })?
+    let .Some(text) = found else { return .None }
+    if text.is_empty() { fail dv.service_core.ServiceError.idempotency_conflict("Original load details are unavailable or the request changed.") }
+    .Some(stored_json(text)?)
 }
 
 pub fn external_secret(tenant_id: str, actor_id: str, project_id: str, server_key: str) -> Option<ExternalSecret> needs { sql.Db } fails { dv.service_core.ServiceError } {

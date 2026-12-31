@@ -191,6 +191,7 @@ pub struct BookmarkCreateParams {
 
 #[derive(Debug, Clone)]
 pub struct BookmarkUpdateParams {
+    pub expected_updated_at: Option<DateTime<Utc>>,
     pub version_id: String,
     pub bookmark_id: String,
     pub owner_principal_id: String,
@@ -200,4 +201,23 @@ pub struct BookmarkUpdateParams {
     pub shared_with: Patch<Vec<String>>,
     pub state: Patch<Map<String, Value>>,
     pub now: DateTime<Utc>,
+}
+
+impl BookmarkUpdateParams {
+    pub(super) fn next_timestamp(&self, existing: &BookmarkRecord) -> ServiceResult<DateTime<Utc>> {
+        if self.expected_updated_at.is_some_and(|expected| {
+            expected.timestamp_micros() != existing.updated_at.timestamp_micros()
+        }) {
+            return Err(ServiceError::new(
+                "Bookmark changed.",
+                409,
+                "BOOKMARK_STALE",
+            ));
+        }
+        let next = existing
+            .updated_at
+            .checked_add_signed(chrono::Duration::microseconds(1))
+            .ok_or_else(|| ServiceError::internal("Bookmark timestamp exhausted."))?;
+        Ok(self.now.max(existing.created_at).max(next))
+    }
 }

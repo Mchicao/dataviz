@@ -917,6 +917,8 @@ struct InMemoryRefreshRepo {
     runs: Mutex<BTreeMap<(String, String), LeasedRun>>,
     heads: Mutex<BTreeMap<(String, String), (i64, String)>>,
     refused_schedules: Mutex<BTreeSet<String>>,
+    requested: Mutex<BTreeMap<String, Option<DateTime<Utc>>>>,
+    replaced_during_cancel: Mutex<Option<(TabularRefreshSchedule, TabularRefreshRun)>>,
 }
 
 #[async_trait]
@@ -927,6 +929,38 @@ impl TabularRefreshRepository for InMemoryRefreshRepo {
             schedule.clone(),
         );
         Ok(())
+    }
+
+    async fn save_schedule(
+        &self,
+        schedule: &TabularRefreshSchedule,
+        requested_due_at: Option<DateTime<Utc>>,
+    ) -> ServiceResult<TabularRefreshSchedule> {
+        let mut saved = schedule.clone();
+        let requested = self
+            .requested
+            .lock()
+            .unwrap()
+            .insert(schedule.id.clone(), requested_due_at);
+        if let Some(stored) = self.get_schedule(&schedule.tenant_id, &schedule.id).await? {
+            let unchanged = TabularRefreshSchedule {
+                interval_seconds: schedule.interval_seconds,
+                enabled: schedule.enabled,
+                ..stored.clone()
+            } == stored;
+            if unchanged && requested == Some(requested_due_at) {
+                return Ok(stored);
+            }
+            saved = TabularRefreshSchedule {
+                generation: schedule.generation.clone(),
+                interval_seconds: schedule.interval_seconds,
+                next_due_at: schedule.next_due_at,
+                enabled: schedule.enabled,
+                ..stored
+            };
+        }
+        self.upsert_schedule(&saved).await?;
+        Ok(saved)
     }
 
     async fn get_schedule(
@@ -969,6 +1003,14 @@ impl TabularRefreshRepository for InMemoryRefreshRepo {
         new_generation: &str,
     ) -> ServiceResult<bool> {
         let mut map = self.schedules.lock().unwrap();
+        if let Some((schedule, run)) = self.replaced_during_cancel.lock().unwrap().take() {
+            map.insert((tenant_id.to_owned(), schedule.id.clone()), schedule);
+            self.runs
+                .lock()
+                .unwrap()
+                .insert((tenant_id.to_owned(), run.id.clone()), (run, None, None));
+            return Ok(false);
+        }
         let Some(sched) = map.get_mut(&(tenant_id.to_owned(), schedule_id.to_owned())) else {
             return Ok(false);
         };
@@ -1026,6 +1068,7 @@ impl TabularRefreshRepository for InMemoryRefreshRepo {
         if map.values().any(|(r, _, _)| {
             r.tenant_id == run.tenant_id
                 && r.schedule_id == run.schedule_id
+                && r.generation == run.generation
                 && r.scheduled_for == run.scheduled_for
         }) {
             return Ok(InsertRunOutcome::Exists);
@@ -1667,7 +1710,10 @@ async fn a_refused_run_is_logged_and_the_next_schedule_still_runs() {
         .await
         .unwrap();
     drop(guard);
-    assert_eq!(created, vec![refresh_run_id("tenant-a", "sched_b", t0())]);
+    assert_eq!(
+        created,
+        vec![refresh_run_id("tenant-a", "sched_b:first", t0())]
+    );
     assert_eq!(logged.load(Ordering::SeqCst), 1);
     let refused = repo
         .get_schedule("tenant-a", "sched_a")
@@ -1675,4 +1721,120 @@ async fn a_refused_run_is_logged_and_the_next_schedule_still_runs() {
         .unwrap()
         .unwrap();
     assert_eq!(refused.next_due_at, t0());
+}
+
+fn scheduled_service() -> (Arc<InMemoryRefreshRepo>, TabularRefreshService, Principal) {
+    let repo = Arc::new(InMemoryRefreshRepo::default());
+    repo.heads
+        .lock()
+        .unwrap()
+        .insert(("tenant-a".into(), "project-a".into()), (1, "a".repeat(64)));
+    let principal = Principal {
+        id: "user-a".into(),
+        tenant_id: "tenant-a".into(),
+        issuer: "issuer".into(),
+        audiences: BTreeSet::new(),
+        scopes: [Scope::Write].into(),
+        roles: BTreeSet::new(),
+        email: None,
+        expires_at: t0() + Duration::hours(1),
+    };
+    let mut service = TabularRefreshService::new(
+        repo.clone(),
+        Arc::new(FakeDir {
+            profile: Mutex::new(sample_profile()),
+        }),
+        Arc::new(ToggleAuthorizer(AtomicBool::new(false))),
+        Arc::new(StaticPrincipal(principal.clone())),
+        Arc::new(FakeImporter {
+            fail_internal: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        }),
+        false,
+    );
+    let clock = Arc::new(FixedClock(Mutex::new(t0())));
+    service.scheduler = service.scheduler.with_clock(clock.clone());
+    service.runner = service.runner.with_clock(clock);
+    (repo, service, principal)
+}
+
+fn every(interval_seconds: i64) -> SaveScheduleParams<'static> {
+    SaveScheduleParams {
+        project_id: "project-a",
+        profile_id: "sales",
+        interval_seconds,
+        next_due_at: Some(t0()),
+        enabled: true,
+        missed_run_policy: MissedRunPolicy::Coalesce,
+        max_attempts: 2,
+    }
+}
+
+#[tokio::test]
+async fn a_saved_schedule_answers_with_its_history_and_a_replacement_reuses_the_slot() {
+    let (repo, service, principal) = scheduled_service();
+    let scheduler = &service.scheduler;
+    let first = scheduler.save(&principal, every(60)).await.unwrap();
+    let earlier = t0() - Duration::days(30);
+    repo.schedules
+        .lock()
+        .unwrap()
+        .values_mut()
+        .for_each(|stored| stored.created_at = earlier);
+    let first_run = scheduler
+        .enqueue_due("tenant-a", Some(t0()), 20)
+        .await
+        .unwrap();
+    service.runner.run_once("tenant-a").await.unwrap().unwrap();
+
+    let repeated = scheduler.save(&principal, every(60)).await.unwrap();
+    assert_eq!(repeated.generation, first.generation);
+    assert_eq!(repeated.next_due_at, t0() + Duration::seconds(60));
+
+    let replaced = scheduler.save(&principal, every(120)).await.unwrap();
+    assert_ne!(replaced.generation, first.generation);
+    assert_eq!(replaced.created_at, earlier);
+    assert_eq!(replaced.last_success_rows, Some(7));
+    assert_eq!(replaced.last_success_run_id, Some(first_run[0].clone()));
+
+    let second_run = scheduler
+        .enqueue_due("tenant-a", Some(t0()), 20)
+        .await
+        .unwrap();
+    assert_eq!(second_run.len(), 1);
+    assert_ne!(second_run, first_run);
+    let runs = repo.list_runs("tenant-a", None, 10).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.scheduled_for == t0()));
+}
+
+#[tokio::test]
+async fn a_cancellation_leaves_a_schedule_replaced_meanwhile_running() {
+    let (repo, service, principal) = scheduled_service();
+    let scheduler = &service.scheduler;
+    let old = scheduler.save(&principal, every(60)).await.unwrap();
+    let old_run = scheduler
+        .enqueue_due("tenant-a", Some(t0()), 20)
+        .await
+        .unwrap()
+        .remove(0);
+    let newer = TabularRefreshSchedule {
+        generation: "newer".into(),
+        ..old.clone()
+    };
+    let newer_run = TabularRefreshRun {
+        id: "newer-run".into(),
+        generation: "newer".into(),
+        ..repo.get_run("tenant-a", &old_run).await.unwrap().unwrap()
+    };
+    *repo.replaced_during_cancel.lock().unwrap() = Some((newer.clone(), newer_run.clone()));
+
+    let answered = scheduler.cancel("tenant-a", &old.id, None).await.unwrap();
+    assert_eq!(answered, Some(newer));
+    assert_eq!(
+        repo.get_run("tenant-a", "newer-run").await.unwrap(),
+        Some(newer_run)
+    );
+    let old_run = repo.get_run("tenant-a", &old_run).await.unwrap().unwrap();
+    assert_eq!(old_run.status, TabularRefreshRunStatus::Cancelled);
 }

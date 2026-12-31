@@ -204,6 +204,23 @@ impl HttpEnterpriseKnowledgeService for EnterpriseKnowledgeServiceAdapter {
             .await
     }
 
+    async fn revoke_source_if_generation(
+        &self,
+        principal: &Principal,
+        resource: &HttpResourceRef,
+        source_id: &str,
+        expected: Option<i64>,
+    ) -> ServiceResult<()> {
+        self.service
+            .revoke_source_if_generation(
+                principal,
+                &to_insight_resource(resource),
+                source_id,
+                expected,
+            )
+            .await
+    }
+
     async fn get_document_window(
         &self,
         principal: &Principal,

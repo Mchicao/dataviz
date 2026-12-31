@@ -30,7 +30,7 @@ MIGRATED_TABLES = {
         path.read_text(encoding="utf-8"),
         re.MULTILINE,
     )
-}
+} | {"connector_credentials_legacy_0016"}
 POSTGRES_MAJORS = (17, 16)
 INITDB_VERSION = re.compile(rb"\(PostgreSQL\) (?:16|17)\.")
 
@@ -346,6 +346,17 @@ def _tenant(cursor, tenant):
 
 
 def _seed(source, options):
+    with closing(psycopg2.connect(source)) as connection, connection.cursor() as cursor:
+        connection.autocommit = True
+        for migration in MIGRATION_FILES:
+            if int(migration.name[:4]) > 16:
+                break
+            cursor.execute(migration.read_text(encoding="utf-8"))
+        cursor.execute(
+            """INSERT INTO connector_credentials(tenant_id,source_id,key_id,ciphertext,created_by)
+               VALUES ('alpha','legacy','fixture',%s,'fixture')""",
+            (bytes(32),),
+        )
     url = (
         f"postgresql://{options['user']}:{options['password']}"
         f"@{options['host']}:{options['port']}/drill_source"
@@ -461,6 +472,7 @@ def test_live_backup_restore_and_knowledge_search(cluster, tmp_path):
     assert report["leaked_rows"].keys() == MIGRATED_TABLES - {"schema_migrations"}
     assert {table: count for table, count in counts.items() if count} == {
         "schema_migrations": len(MIGRATIONS),
+        "connector_credentials_legacy_0016": 1,
         "tenants": 2,
         "role_assignments": 2,
         "permission_assignments": 2,

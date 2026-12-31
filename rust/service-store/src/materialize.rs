@@ -413,8 +413,17 @@ impl PostgresStore {
             &completion.sources,
         )
         .await?;
+        let version_id = imported.as_ref().unwrap_or(&completion.version_id);
+        if let Some(Value::Object(datasets)) = &materialization.datasets {
+            let names = datasets.keys().cloned().collect::<Vec<_>>();
+            client.execute(
+                "INSERT INTO pending_source_observations(tenant_id, version_id, datasource, checked_at)
+                 SELECT $1, $2, name, statement_timestamp() FROM unnest($3::text[]) AS name
+                 ON CONFLICT DO NOTHING",
+                &[&tenant_id, &version_id, &names],
+            ).await?;
+        }
         if let Some(prepared) = prepared {
-            let version_id = imported.as_ref().unwrap_or(&completion.version_id);
             self.bind_prepared_snapshots(client, tenant_id, version_id, prepared)
                 .await?;
         }

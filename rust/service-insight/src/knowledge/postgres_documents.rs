@@ -51,6 +51,43 @@ impl PostgresDocumentRepository {
         Self { db, credentials }
     }
 
+    async fn generation(
+        tx: &TenantTransaction,
+        tenant: &str,
+        project: &str,
+        source: &str,
+    ) -> ServiceResult<i64> {
+        let row = tx
+            .query_opt(
+                "SELECT COALESCE(b.generation,1) AS generation FROM enterprise_source_bindings b
+             FULL JOIN connector_credentials c USING (tenant_id,project_id,source_id)
+             WHERE tenant_id=$1 AND project_id=$2 AND source_id=$3",
+                &[&tenant, &project, &source],
+            )
+            .await?;
+        Ok(row
+            .map(|r| r.try_get("generation"))
+            .transpose()?
+            .unwrap_or(0))
+    }
+
+    async fn check_generation(
+        tx: &TenantTransaction,
+        tenant: &str,
+        project: &str,
+        source: &str,
+        expected: i64,
+    ) -> ServiceResult<()> {
+        if Self::generation(tx, tenant, project, source).await? != expected {
+            return Err(ServiceError::new(
+                "Connector binding changed.",
+                409,
+                CONNECTOR_BINDING_STALE,
+            ));
+        }
+        Ok(())
+    }
+
     async fn enforce_binding_commit(
         &self,
         tenant_id: &str,
@@ -71,23 +108,6 @@ impl PostgresDocumentRepository {
             return credentials
                 .validate_commit(tenant_id, project_id, source_id, expected_gen, &readers)
                 .await;
-        }
-        let Some(credentials) = &self.credentials else {
-            return Ok(());
-        };
-        let current_generation = credentials
-            .binding_generation(tenant_id, project_id, source_id)
-            .await?;
-        if current_generation > 0 {
-            credentials
-                .validate_commit(
-                    tenant_id,
-                    project_id,
-                    source_id,
-                    current_generation,
-                    &readers,
-                )
-                .await?;
         }
         Ok(())
     }
@@ -243,12 +263,12 @@ impl PostgresDocumentRepository {
                 "Proyecto de conocimiento inexistente",
             ));
         }
-        self.enforce_binding_commit(
+        Self::check_generation(
+            &tx,
             tenant_id,
             project_id,
             source_id,
-            documents,
-            expected_binding_generation,
+            expected_binding_generation.unwrap_or(0),
         )
         .await?;
         Self::write_source_in_tx(&tx, tenant_id, project_id, source_id, documents).await?;
@@ -312,6 +332,19 @@ impl PostgresDocumentRepository {
                     ],
                 )
                 .await?;
+            let legacy = tx.query(
+                "SELECT d.payload,d.readers,d.source_id,d.document_id FROM enterprise_documents d
+                 WHERE d.tenant_id=$1 AND d.project_id=$2 AND $3=ANY(d.readers)
+                   AND (d.expires_at IS NULL OR d.expires_at>$4)
+                   AND NOT (d.source_id=ANY($5::text[]))
+                   AND (NOT $7::boolean OR d.source_id=ANY($8::text[]))
+                   AND (NOT $9::boolean OR d.payload->>'kind'=ANY($10::text[]))
+                   AND NOT EXISTS (SELECT 1 FROM enterprise_document_chunks c WHERE
+                       (c.tenant_id,c.project_id,c.source_id,c.document_id)=(d.tenant_id,d.project_id,d.source_id,d.document_id))
+                 ORDER BY EXISTS (SELECT 1 FROM unnest($6::text[]) term WHERE strpos(d.search_text,term)>0) DESC,
+                          d.source_id COLLATE \"C\",d.document_id COLLATE \"C\" LIMIT 32",
+                &[&tenant_id,&project_id,&principal_id,&as_of,&blocked,&query.terms,&has_sources,&source_filter,&has_kinds,&kind_filter],
+            ).await?;
             tx.commit().await?;
             let mut sources = BTreeSet::new();
             let mut out = Vec::with_capacity(rows.len());
@@ -333,6 +366,16 @@ impl PostgresDocumentRepository {
                     chunk_checksum: row.get("chunk_checksum"),
                 });
             }
+            for row in legacy {
+                let doc = Self::decode_document_row(&row)?;
+                if doc.source_id != row.try_get::<_, String>("source_id")?
+                    || doc.id != row.try_get::<_, String>("document_id")?
+                {
+                    continue;
+                }
+                sources.insert(doc.source_id.clone());
+                query.append_matches(&doc, &doc.content_checksum()?, &doc.chunks()?, &mut out);
+            }
             let mut denied = Vec::new();
             for source in sources {
                 if !self
@@ -343,6 +386,15 @@ impl PostgresDocumentRepository {
                 }
             }
             if denied.is_empty() {
+                out.sort_by(|a, b| {
+                    (&a.source_id, &a.document_id, a.ordinal, &a.chunk_id).cmp(&(
+                        &b.source_id,
+                        &b.document_id,
+                        b.ordinal,
+                        &b.chunk_id,
+                    ))
+                });
+                out.truncate(MAX_CANDIDATES + 1);
                 return Ok(out);
             }
             disallowed.extend(denied);
@@ -420,6 +472,14 @@ impl PostgresDocumentRepository {
             .await?
             .is_some();
         if !superseded {
+            Self::check_generation(
+                &tx,
+                &job.tenant_id,
+                &job.project_id,
+                source_id,
+                completion.binding_generation.unwrap_or(0),
+            )
+            .await?;
             self.enforce_binding_commit(
                 &job.tenant_id,
                 &job.project_id,
@@ -553,12 +613,22 @@ impl DocumentRepository for PostgresDocumentRepository {
         project_id: &str,
         source_id: &str,
     ) -> ServiceResult<()> {
-        if let Some(credentials) = &self.credentials {
-            credentials
-                .invalidate_binding(tenant_id, project_id, source_id)
-                .await?;
-        }
+        self.revoke_source_if_generation(tenant_id, project_id, source_id, None)
+            .await
+    }
+
+    async fn revoke_source_if_generation(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        source_id: &str,
+        expected: Option<i64>,
+    ) -> ServiceResult<()> {
         let tx = self.db.transaction(tenant_id).await?;
+        let expected = match expected {
+            Some(value) => value,
+            None => Self::generation(&tx, tenant_id, project_id, source_id).await?,
+        };
         tx.execute(
             "UPDATE enterprise_refresh_schedules SET enabled=false \
              WHERE tenant_id=$1::text AND project_id=$2::text AND source_id=$3::text",
@@ -569,7 +639,13 @@ impl DocumentRepository for PostgresDocumentRepository {
             "SELECT id FROM projects WHERE tenant_id=$1::text AND id=$2::text FOR UPDATE",
             &[&tenant_id, &project_id],
         )
-        .await?;
+        .await?
+        .ok_or_else(|| ServiceError::not_found("project", project_id))?;
+        Self::check_generation(&tx, tenant_id, project_id, source_id, expected).await?;
+        tx.execute("INSERT INTO enterprise_source_bindings AS b (tenant_id,project_id,source_id,generation,binding_kind,active)
+            VALUES ($1,$2,$3,$4::bigint+1,CASE WHEN $4::bigint=0 THEN 'managed' ELSE 'credential' END,false)
+            ON CONFLICT (tenant_id,project_id,source_id) DO UPDATE SET generation=b.generation+1,active=false,allowed_principals=NULL,updated_at=clock_timestamp() WHERE b.active",
+            &[&tenant_id,&project_id,&source_id,&expected]).await?;
         tx.execute(
             "DELETE FROM enterprise_documents \
              WHERE tenant_id=$1::text AND project_id=$2::text AND source_id=$3::text",

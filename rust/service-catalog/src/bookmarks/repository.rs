@@ -351,6 +351,7 @@ impl BookmarkRepository for InMemoryBookmarkRepository {
         {
             return Ok(None);
         }
+        let effective_now = params.next_timestamp(&existing)?;
         let next_name = match params.name {
             Patch::Unset => existing.name.clone(),
             Patch::Value(name) => name,
@@ -386,7 +387,6 @@ impl BookmarkRepository for InMemoryBookmarkRepository {
         if (visibility_changed || shared_changed) && next_visibility == BookmarkVisibility::Shared {
             guard.require_readable_recipients(tenant_id, &params.version_id, &next_recipients)?;
         }
-        let effective_now = params.now.max(existing.created_at).max(existing.updated_at);
         let row_security = guard.version_has_row_security(tenant_id, &params.version_id);
         let updated = BookmarkRecord {
             id: existing.id,

@@ -348,6 +348,76 @@ impl PostgresStore {
         Ok(referenced)
     }
 
+    async fn collect_abandoned_staging(
+        &self,
+        lease: &crate::lifecycle::LifecycleLease,
+        cutoff: DateTime<Utc>,
+    ) -> ServiceResult<u64> {
+        let Some(storage) = &self.image_storage else {
+            return Ok(0);
+        };
+        let tenant = lease.tenant_id();
+        let mut removed = 0;
+        let mut candidates = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for (key, uploaded) in storage
+            .list_uploaded(&format!("{tenant}/projects/"))
+            .await?
+        {
+            if uploaded >= cutoff || key.contains('\\') || key.chars().any(char::is_control) {
+                continue;
+            }
+            let parts = key.split('/').collect::<Vec<_>>();
+            let [
+                owner,
+                "projects",
+                project,
+                "versions",
+                version,
+                "staging",
+                job,
+                _,
+                ..,
+            ] = parts.as_slice()
+            else {
+                continue;
+            };
+            if *owner != tenant || parts.iter().any(|part| matches!(*part, "" | "." | "..")) {
+                continue;
+            }
+            candidates
+                .entry((project.to_string(), version.to_string(), job.to_string()))
+                .or_default()
+                .push(key);
+        }
+        for ((project, version, job), keys) in candidates {
+            let tx = self.transaction(tenant).await?;
+            let expired = tx
+                .query(
+                    "SELECT key FROM jobs j CROSS JOIN unnest($5::text[]) AS key
+                 WHERE j.tenant_id=$1 AND j.project_id=$2 AND j.id=$3 AND j.completed_at < $4
+                   AND j.status IN ('COMPLETED','FAILED','CANCELLED')
+                   AND (j.version_id=$6 OR EXISTS (
+                       SELECT 1 FROM versions v WHERE v.tenant_id=j.tenant_id AND v.id=j.version_id
+                       AND v.parent_version_id=$6 AND v.project_id=j.project_id))
+                   AND (j.status<>'COMPLETED' OR jsonb_typeof(j.result->'artifact_keys')='array')
+                   AND NOT EXISTS (SELECT 1 FROM jobs ref WHERE ref.tenant_id=j.tenant_id
+                                  AND (ref.result->'artifact_keys') ? key)",
+                    &[&tenant, &project, &job, &cutoff, &keys, &version],
+                )
+                .await?;
+            tx.commit().await?;
+            for row in expired {
+                lease.confirm().await?;
+                match storage.delete(row.try_get(0)?).await {
+                    Ok(()) => removed += 1,
+                    Err(error) if error.status == 404 => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     pub async fn collect_abandoned_uploads(
         &self,
         tenant_id: &str,
@@ -368,6 +438,7 @@ impl PostgresStore {
         let Some(storage) = &self.image_storage else {
             return Ok(removed);
         };
+        removed += self.collect_abandoned_staging(&lease, cutoff).await?;
         let prefix = upload_prefix(tenant)?;
         let uploaded = storage.list_uploaded(&prefix).await?;
         if uploaded.is_empty() {

@@ -109,8 +109,9 @@ impl TabularRefreshScheduler {
             created_at: now,
         };
         schedule.validate()?;
-        self.repository.upsert_schedule(&schedule).await?;
-        Ok(schedule)
+        self.repository
+            .save_schedule(&schedule, params.next_due_at)
+            .await
     }
 
     pub async fn get(
@@ -138,32 +139,26 @@ impl TabularRefreshScheduler {
         now: Option<DateTime<Utc>>,
     ) -> ServiceResult<Option<TabularRefreshSchedule>> {
         let moment = now.unwrap_or_else(|| self.clock.now());
-        let Some(mut schedule) = self.repository.get_schedule(tenant_id, schedule_id).await? else {
+        let Some(schedule) = self.repository.get_schedule(tenant_id, schedule_id).await? else {
             return Ok(None);
         };
-        while schedule.enabled {
+        if schedule.enabled {
             let new_gen = Uuid::new_v4().simple().to_string();
-            if self
-                .repository
+            self.repository
                 .disable_schedule(tenant_id, schedule_id, &schedule.generation, &new_gen)
-                .await?
-            {
-                break;
-            }
-            match self.repository.get_schedule(tenant_id, schedule_id).await? {
-                Some(refreshed) => schedule = refreshed,
-                None => return Ok(None),
-            }
+                .await?;
         }
         let runs = self
             .repository
             .list_runs(tenant_id, Some(schedule_id), 200)
             .await?;
         for run in runs {
-            if matches!(
-                run.status,
-                TabularRefreshRunStatus::Pending | TabularRefreshRunStatus::Running
-            ) {
+            if run.generation == schedule.generation
+                && matches!(
+                    run.status,
+                    TabularRefreshRunStatus::Pending | TabularRefreshRunStatus::Running
+                )
+            {
                 let _ = self
                     .repository
                     .cancel_run(tenant_id, &run.id, moment)
@@ -188,9 +183,10 @@ impl TabularRefreshScheduler {
                 schedule.missed_run_policy,
                 now,
             )?;
+            let generation_id = format!("{}:{}", schedule.id, schedule.generation);
             let run = TabularRefreshRun {
                 tenant_id: tenant_id.to_owned(),
-                id: refresh_run_id(tenant_id, &schedule.id, plan.slot),
+                id: refresh_run_id(tenant_id, &generation_id, plan.slot),
                 schedule_id: schedule.id.clone(),
                 project_id: schedule.project_id.clone(),
                 profile_id: schedule.profile_id.clone(),

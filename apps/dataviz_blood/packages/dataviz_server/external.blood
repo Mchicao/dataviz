@@ -163,18 +163,41 @@ priv fn load_request(request: dv.service_http.TabularImport, entities: Vec<str>)
     import_target(request).request("", identity)
 }
 
+priv fn save_load(tx: dv.store.Tenant, request: dv.service_sources.ImportRequest, version: dv.service_core.Version, count: u64, counts: std.json.Value, skipped: std.json.Value) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let bound = dv.service_sources.ImportResult { version: version.clone(), replayed: false, source_rows: .Some(count), target_rows: .Some(count), logical_content_sha256: .None, checked_at: version.created_at }
+    let answer = dv.semantic_authoring.with_member(bound.to_json_value(), "rows", counts.clone())
+    let result = dv.semantic_authoring.with_member(answer, "skipped_columns", skipped.clone())
+    let saved = tx.exec("UPDATE authoring_mutations SET external_load_result=$$5 WHERE tenant_id=$$1 AND project_id=$$2 AND idempotency_key=$$3 AND result_version_id=$$4 AND external_load_result IS NULL", [sql.text(request.tenant_id),sql.text(request.project_id),sql.text(request.idempotency_key),sql.text(version.id),dv.store_platform.json_param(result)])?
+    if saved != 1 { fail dv.service_core.ServiceError.internal("Missing external load mutation.") }
+}
+
 priv fn ExternalAccess.load(access: ExternalAccess, request: dv.service_http.TabularImport, entities: Vec<str>, authorize: || -> Result<(), dv.service_core.ServiceError>) -> std.json.Value
     needs { SourceHost, sql.Db, dv.service_connectors.DnsResolver, dv.service_sources.SqlServerReader } fails { dv.service_core.ServiceError } {
     let principal = request.principal
+    let target = load_request(request, entities)
+    let digest = dv.service_sources.request_sha256(target)?
+    authorize()?
+    if dv.store_platform.external_load_replay(target.tenant_id, target.principal_id, target.project_id, target.idempotency_key, digest)? is .Some(original) {
+        return dv.semantic_authoring.with_member(original, "replayed", .Bool { value: true })
+    }
     let read = access.read_tables(principal, request.project_id, entities)?
-    let bound = managed_sources().bind_sources(load_request(request, entities), read.tables.clone(), authorize, |tx: dv.store.Tenant, version: dv.service_core.Version, counted: Option<u64>| -> Result<(), dv.service_core.ServiceError> {
-        if counted.is_none() { return .Ok(()) }
-        try mark_loaded(tx, principal, request.project_id, entities)
-    })?
     let counts = dv.service_http.Record.new()
     for (entity, count) in read.rows { counts.put(entity, std.json.Value.from_u64(count)) }
-    let answer = dv.semantic_authoring.with_member(bound.to_json_value(), "rows", counts.finish())
-    dv.semantic_authoring.with_member(answer, "skipped_columns", read.skipped.finish())
+    let rows = counts.finish()
+    let skipped = read.skipped.finish()
+    let bound = managed_sources().bind_sources(target, read.tables.clone(), authorize, |tx: dv.store.Tenant, version: dv.service_core.Version, counted: Option<u64>| -> Result<(), dv.service_core.ServiceError> {
+        let .Some(count) = counted else { return .Ok(()) }
+        let marked = try mark_loaded(tx, principal, request.project_id, entities)
+        if marked is .Err(problem) { return .Err(problem) }
+        try save_load(tx, target, version, count, rows, skipped)
+    })?
+    if bound.replayed {
+        authorize()?
+        let original = dv.store_platform.external_load_replay(target.tenant_id, target.principal_id, target.project_id, target.idempotency_key, digest)? ?? fail dv.service_core.ServiceError.internal("Missing external load mutation.")
+        return dv.semantic_authoring.with_member(original, "replayed", .Bool { value: true })
+    }
+    let answer = dv.semantic_authoring.with_member(bound.to_json_value(), "rows", rows)
+    dv.semantic_authoring.with_member(answer, "skipped_columns", skipped)
 }
 
 pub layer ExternalSourceService.Managed(pool: sql.pg.Pool, access: ExternalAccess): dv.service_http.ExternalSourceService needs { SourceHost, SqlServerHost } {

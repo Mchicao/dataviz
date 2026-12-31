@@ -318,6 +318,16 @@ pub struct RunFailure<'a> {
 #[async_trait]
 pub trait TabularRefreshRepository: Send + Sync {
     async fn upsert_schedule(&self, schedule: &TabularRefreshSchedule) -> ServiceResult<()>;
+    async fn save_schedule(
+        &self,
+        schedule: &TabularRefreshSchedule,
+        _requested_due_at: Option<DateTime<Utc>>,
+    ) -> ServiceResult<TabularRefreshSchedule> {
+        self.upsert_schedule(schedule).await?;
+        self.get_schedule(&schedule.tenant_id, &schedule.id)
+            .await?
+            .ok_or_else(|| ServiceError::internal("the saved schedule was not stored"))
+    }
     async fn get_schedule(
         &self,
         tenant_id: &str,
@@ -427,6 +437,74 @@ pub trait TabularRefreshRepository: Send + Sync {
     ) -> ServiceResult<Option<(i64, String)>>;
 }
 
+struct FinishedRun<'a> {
+    tenant_id: &'a str,
+    id: String,
+    schedule_id: String,
+    generation: String,
+    finished_at: DateTime<Utc>,
+}
+
+impl<'a> FinishedRun<'a> {
+    fn from_row(tenant_id: &'a str, row: &Row) -> ServiceResult<Self> {
+        Ok(Self {
+            tenant_id,
+            id: row.try_get("id").map_err(ServiceError::internal)?,
+            schedule_id: row.try_get("schedule_id").map_err(ServiceError::internal)?,
+            generation: row.try_get("generation").map_err(ServiceError::internal)?,
+            finished_at: row.try_get("finished_at").map_err(ServiceError::internal)?,
+        })
+    }
+
+    async fn record_success(
+        &self,
+        tx: &TenantTransaction,
+        version_id: &str,
+        source_rows: Option<i64>,
+    ) -> ServiceResult<()> {
+        tx.execute(
+            "UPDATE tabular_refresh_schedules SET last_success_at=$1, last_success_run_id=$2::text, \
+             last_success_version_id=$3::text, last_success_rows=$4::bigint, \
+             last_failure_at=NULL, last_failure_code=NULL, last_failure_message=NULL \
+             WHERE tenant_id=$5::text AND id=$6::text AND generation=$7::text",
+            &[
+                &self.finished_at,
+                &self.id,
+                &version_id,
+                &source_rows,
+                &self.tenant_id,
+                &self.schedule_id,
+                &self.generation,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn record_failure(
+        &self,
+        tx: &TenantTransaction,
+        code: &str,
+        message: &str,
+    ) -> ServiceResult<()> {
+        tx.execute(
+            "UPDATE tabular_refresh_schedules SET last_failure_at=$1, \
+             last_failure_code=$2::text, last_failure_message=$3::text \
+             WHERE tenant_id=$4::text AND id=$5::text AND generation=$6::text",
+            &[
+                &self.finished_at,
+                &code,
+                &message,
+                &self.tenant_id,
+                &self.schedule_id,
+                &self.generation,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 pub struct PgTabularRefreshRepository {
     db: Database,
 }
@@ -488,7 +566,7 @@ impl PgTabularRefreshRepository {
                  WHERE tenant_id=$3::text AND id=$4::text AND schedule_id=$5::text \
                  AND generation=$6::text AND status='running' AND lease_token=$7::text \
                  AND NOT cancel_requested AND lease_expires_at>clock_timestamp() \
-                 RETURNING finished_at",
+                 RETURNING id,schedule_id,generation,finished_at",
                 &[
                     &version.id,
                     &rows_i64,
@@ -503,39 +581,34 @@ impl PgTabularRefreshRepository {
         let Some(finished) = finished else {
             return Err(crate::types::budget_error("Source extraction cancelled."));
         };
-        let finished_at: DateTime<Utc> = finished
-            .try_get("finished_at")
-            .map_err(ServiceError::internal)?;
-        tx.execute(
-            "UPDATE tabular_refresh_schedules SET last_success_at=$1, last_success_run_id=$2::text, \
-             last_success_version_id=$3::text, last_success_rows=$4::bigint, \
-             last_failure_at=NULL, last_failure_code=NULL, last_failure_message=NULL \
-             WHERE tenant_id=$5::text AND id=$6::text",
-            &[
-                &finished_at,
-                &run.id,
-                &version.id,
-                &rows_i64,
-                &run.tenant_id,
-                &run.schedule_id,
-            ],
-        )
-        .await?;
-        Ok(())
+        FinishedRun::from_row(&run.tenant_id, &finished)?
+            .record_success(tx, &version.id, rows_i64)
+            .await
     }
 }
 
 #[async_trait]
 impl TabularRefreshRepository for PgTabularRefreshRepository {
     async fn upsert_schedule(&self, schedule: &TabularRefreshSchedule) -> ServiceResult<()> {
+        self.save_schedule(schedule, Some(schedule.next_due_at))
+            .await?;
+        Ok(())
+    }
+
+    async fn save_schedule(
+        &self,
+        schedule: &TabularRefreshSchedule,
+        requested_due_at: Option<DateTime<Utc>>,
+    ) -> ServiceResult<TabularRefreshSchedule> {
         schedule.validate()?;
         let tx = self.db.transaction(&schedule.tenant_id).await?;
         let policy = schedule.missed_run_policy.as_str();
-        tx.execute(
-            "INSERT INTO tabular_refresh_schedules \
+        let save = format!(
+            "INSERT INTO tabular_refresh_schedules AS s \
              (tenant_id,id,project_id,profile_id,expected_source_id,principal_id,\
-              generation,interval_seconds,missed_run_policy,max_attempts,next_due_at,enabled) \
-             VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::bigint,$9::text,$10::bigint,$11,$12::bool) \
+              generation,interval_seconds,missed_run_policy,max_attempts,next_due_at,enabled,\
+              requested_due_at) \
+             VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::bigint,$9::text,$10::bigint,$11,$12::bool,$13::timestamptz) \
              ON CONFLICT (tenant_id,id) DO UPDATE SET \
                project_id=EXCLUDED.project_id, profile_id=EXCLUDED.profile_id, \
                expected_source_id=EXCLUDED.expected_source_id, \
@@ -543,24 +616,49 @@ impl TabularRefreshRepository for PgTabularRefreshRepository {
                interval_seconds=EXCLUDED.interval_seconds, \
                missed_run_policy=EXCLUDED.missed_run_policy, \
                max_attempts=EXCLUDED.max_attempts, next_due_at=EXCLUDED.next_due_at, \
-               enabled=EXCLUDED.enabled",
-            &[
-                &schedule.tenant_id,
-                &schedule.id,
-                &schedule.project_id,
-                &schedule.profile_id,
-                &schedule.expected_source_id,
-                &schedule.principal_id,
-                &schedule.generation,
-                &schedule.interval_seconds,
-                &policy,
-                &schedule.max_attempts,
-                &schedule.next_due_at,
-                &schedule.enabled,
-            ],
-        )
-        .await?;
-        tx.commit().await
+               enabled=EXCLUDED.enabled, requested_due_at=EXCLUDED.requested_due_at \
+             WHERE (s.project_id,s.profile_id,s.expected_source_id,s.principal_id,\
+               s.interval_seconds,s.missed_run_policy,s.max_attempts,s.enabled,s.requested_due_at) \
+               IS DISTINCT FROM (EXCLUDED.project_id,EXCLUDED.profile_id,\
+               EXCLUDED.expected_source_id,EXCLUDED.principal_id,EXCLUDED.interval_seconds,\
+               EXCLUDED.missed_run_policy,EXCLUDED.max_attempts,EXCLUDED.enabled,\
+               EXCLUDED.requested_due_at) \
+             RETURNING {SCHEDULE_COLUMNS}"
+        );
+        let written = tx
+            .query_opt(
+                &save,
+                &[
+                    &schedule.tenant_id,
+                    &schedule.id,
+                    &schedule.project_id,
+                    &schedule.profile_id,
+                    &schedule.expected_source_id,
+                    &schedule.principal_id,
+                    &schedule.generation,
+                    &schedule.interval_seconds,
+                    &policy,
+                    &schedule.max_attempts,
+                    &schedule.next_due_at,
+                    &schedule.enabled,
+                    &requested_due_at,
+                ],
+            )
+            .await?;
+        let row = match written {
+            Some(row) => row,
+            None => {
+                let sql = format!(
+                    "SELECT {SCHEDULE_COLUMNS} FROM tabular_refresh_schedules \
+                     WHERE tenant_id=$1::text AND id=$2::text"
+                );
+                tx.query_one(&sql, &[&schedule.tenant_id, &schedule.id])
+                    .await?
+            }
+        };
+        let stored = row_to_schedule(&row)?;
+        tx.commit().await?;
+        Ok(stored)
     }
 
     async fn get_schedule(
@@ -689,7 +787,7 @@ impl TabularRefreshRepository for PgTabularRefreshRepository {
                  (tenant_id,id,schedule_id,project_id,profile_id,generation,scheduled_for,\
                   status,max_attempts,next_attempt_at,error_code,error_message,finished_at) \
                  VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7,$8::text,$9::bigint,$10,$11::text,$12::text,$13) \
-                 ON CONFLICT (tenant_id,schedule_id,scheduled_for) DO NOTHING",
+                 ON CONFLICT (tenant_id,schedule_id,generation,scheduled_for) DO NOTHING",
                 &[
                     &run.tenant_id,
                     &run.id,
@@ -729,8 +827,14 @@ impl TabularRefreshRepository for PgTabularRefreshRepository {
         let exists = check_tx
             .query_opt(
                 "SELECT 1 FROM tabular_refresh_runs \
-                 WHERE tenant_id=$1::text AND schedule_id=$2::text AND scheduled_for=$3",
-                &[&run.tenant_id, &run.schedule_id, &run.scheduled_for],
+                 WHERE tenant_id=$1::text AND schedule_id=$2::text AND scheduled_for=$3 \
+                 AND generation=$4::text",
+                &[
+                    &run.tenant_id,
+                    &run.schedule_id,
+                    &run.scheduled_for,
+                    &run.generation,
+                ],
             )
             .await?;
         check_tx.commit().await?;
@@ -814,20 +918,14 @@ impl TabularRefreshRepository for PgTabularRefreshRepository {
                  error_message='Run lease expired before completion.', finished_at=$1, \
                  lease_token=NULL, lease_expires_at=NULL \
                  WHERE tenant_id=$2::text AND status='running' AND lease_expires_at<=$1 \
-                 AND attempt>=max_attempts RETURNING schedule_id",
+                 AND attempt>=max_attempts RETURNING id,schedule_id,generation,finished_at",
                 &[&now, &tenant_id],
             )
             .await?;
         for row in &exhausted {
-            let schedule_id: String = row.try_get("schedule_id").map_err(ServiceError::internal)?;
-            tx.execute(
-                "UPDATE tabular_refresh_schedules SET last_failure_at=$1, \
-                 last_failure_code='LEASE_EXPIRED', \
-                 last_failure_message='Run lease expired before completion.' \
-                 WHERE tenant_id=$2::text AND id=$3::text",
-                &[&now, &tenant_id, &schedule_id],
-            )
-            .await?;
+            FinishedRun::from_row(tenant_id, row)?
+                .record_failure(&tx, "LEASE_EXPIRED", "Run lease expired before completion.")
+                .await?;
         }
         tx.commit().await?;
         Ok(exhausted.len())
@@ -851,34 +949,23 @@ impl TabularRefreshRepository for PgTabularRefreshRepository {
             return Ok(None);
         }
         let sql = format!(
-            "SELECT {RUN_COLUMNS} FROM tabular_refresh_runs \
-             WHERE tenant_id=$1::text AND NOT cancel_requested AND ( \
-               (status='pending' AND next_attempt_at<=$2) \
-               OR (status='running' AND lease_expires_at<=$2 AND attempt<max_attempts)) \
-             ORDER BY next_attempt_at, id LIMIT 1 FOR UPDATE SKIP LOCKED"
+            "UPDATE tabular_refresh_runs SET status='running', lease_token=$1::text, \
+             lease_expires_at=GREATEST($2, clock_timestamp()) + $3::double precision * interval '1 second', \
+             attempt=attempt+1, started_at=COALESCE(started_at,$2) \
+             WHERE tenant_id=$4::text AND id=( \
+               SELECT id FROM tabular_refresh_runs \
+               WHERE tenant_id=$4::text AND NOT cancel_requested AND ( \
+                 (status='pending' AND next_attempt_at<=$2) \
+                 OR (status='running' AND lease_expires_at<=$2 AND attempt<max_attempts)) \
+               ORDER BY next_attempt_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+             RETURNING {RUN_COLUMNS}"
         );
-        let Some(row) = tx.query_opt(&sql, &[&tenant_id, &now]).await? else {
-            tx.commit().await?;
-            return Ok(None);
-        };
-        let mut run = row_to_run(&row)?;
-        let updated = tx
-            .query_opt(
-                "UPDATE tabular_refresh_runs SET status='running', lease_token=$1::text, \
-                 lease_expires_at=GREATEST($2, clock_timestamp()) + $3::double precision * interval '1 second', \
-                 attempt=attempt+1, started_at=COALESCE(started_at,$2) \
-                 WHERE tenant_id=$4::text AND id=$5::text RETURNING id",
-                &[&token, &now, &lease_f64, &tenant_id, &run.id],
-            )
+        let row = tx
+            .query_opt(&sql, &[&token, &now, &lease_f64, &tenant_id])
             .await?;
-        if updated.is_none() {
-            tx.commit().await?;
-            return Ok(None);
-        }
+        let run = row.as_ref().map(row_to_run).transpose()?;
         tx.commit().await?;
-        run.status = TabularRefreshRunStatus::Running;
-        run.attempt += 1;
-        Ok(Some((run, token)))
+        Ok(run.map(|run| (run, token)))
     }
 
     async fn lease_state(
@@ -988,7 +1075,7 @@ impl TabularRefreshRepository for PgTabularRefreshRepository {
                  cancel_requested=false \
                  WHERE tenant_id=$4::text AND id=$5::text AND status='running' \
                  AND lease_token=$6::text AND lease_expires_at>$3 AND NOT cancel_requested \
-                 RETURNING schedule_id",
+                 RETURNING id,schedule_id,generation,finished_at",
                 &[
                     &draft_version_id,
                     &source_rows,
@@ -1003,22 +1090,9 @@ impl TabularRefreshRepository for PgTabularRefreshRepository {
             tx.commit().await?;
             return Ok(false);
         };
-        let schedule_id: String = row.try_get("schedule_id").map_err(ServiceError::internal)?;
-        tx.execute(
-            "UPDATE tabular_refresh_schedules SET last_success_at=$1, last_success_run_id=$2::text, \
-             last_success_version_id=$3::text, last_success_rows=$4::bigint, \
-             last_failure_at=NULL, last_failure_code=NULL, last_failure_message=NULL \
-             WHERE tenant_id=$5::text AND id=$6::text",
-            &[
-                &now,
-                &run_id,
-                &draft_version_id,
-                &source_rows,
-                &tenant_id,
-                &schedule_id,
-            ],
-        )
-        .await?;
+        FinishedRun::from_row(tenant_id, &row)?
+            .record_success(&tx, draft_version_id, source_rows)
+            .await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1081,7 +1155,7 @@ impl TabularRefreshRepository for PgTabularRefreshRepository {
                  lease_token=NULL, lease_expires_at=NULL, error_code=$2::text, error_message=$3::text \
                  WHERE tenant_id=$4::text AND id=$5::text AND status='running' \
                  AND lease_token=$6::text AND lease_expires_at>$1 AND NOT cancel_requested \
-                 RETURNING schedule_id",
+                 RETURNING id,schedule_id,generation,finished_at",
                 &[&now, &code, &message, &tenant_id, &run_id, &lease_token],
             )
             .await?;
@@ -1089,16 +1163,9 @@ impl TabularRefreshRepository for PgTabularRefreshRepository {
             tx.commit().await?;
             return Ok(false);
         };
-        let schedule_id: String = terminal
-            .try_get("schedule_id")
-            .map_err(ServiceError::internal)?;
-        tx.execute(
-            "UPDATE tabular_refresh_schedules SET last_failure_at=$1, \
-             last_failure_code=$2::text, last_failure_message=$3::text \
-             WHERE tenant_id=$4::text AND id=$5::text",
-            &[&now, &code, &message, &tenant_id, &schedule_id],
-        )
-        .await?;
+        FinishedRun::from_row(tenant_id, &terminal)?
+            .record_failure(&tx, &code, &message)
+            .await?;
         tx.commit().await?;
         Ok(true)
     }
