@@ -354,7 +354,10 @@ def test_dry_run_then_apply_then_no_writes(capsys: pytest.CaptureFixture[str]) -
         "redirectUris": ["http://localhost:8780/auth/callback"],
         "postLogoutRedirectUris": ["http://localhost:8780/"],
     }
-    assert app["customClientMetadata"] == {"corsAllowedOrigins": ["http://localhost:8780"]}
+    assert app["customClientMetadata"] == {
+        "corsAllowedOrigins": ["http://localhost:8780"],
+        "alwaysIssueRefreshToken": True,
+    }
     resource = db["/resources"][0]["id"]
     names = {s["id"]: s["name"] for s in db[f"/resources/{resource}/scopes"]}
     assert {

@@ -209,6 +209,7 @@ def application(api: Management, origin: str) -> str:
             "customClientMetadata": {
                 **current.get("customClientMetadata", {}),
                 "corsAllowedOrigins": [origin],
+                "alwaysIssueRefreshToken": True,
             },
         },
         APP_NAME,
