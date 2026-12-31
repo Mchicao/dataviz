@@ -65,14 +65,22 @@ export default function ClinicDashboard() {
     setView({ embedded, name: next });
     setSelected(['', '']);
   };
-  const step = (offset: number) => show(VIEW_NAMES[(VIEW_NAMES.indexOf(name) + offset + VIEW_NAMES.length) % VIEW_NAMES.length]);
   const openTab = (event: MouseEvent, next: ViewName) => {
     if (!embedded || event.ctrlKey || event.metaKey || event.shiftKey) {return;}
     event.preventDefault();
     show(next);
   };
   useEffect(() => {
-    if (embedded) {window.parent.postMessage('dataviz-dashboard-ready', '*');}
+    if (!embedded) {return;}
+    const move = ({ data, source }: MessageEvent) => {
+      const offset = data === 'dataviz-dashboard-next' ? 1 : data === 'dataviz-dashboard-previous' ? -1 : 0;
+      if (!offset || source !== window.parent) {return;}
+      setView((view) => ({ ...view, name: VIEW_NAMES[(VIEW_NAMES.indexOf(view.name) + offset + VIEW_NAMES.length) % VIEW_NAMES.length] }));
+      setSelected(['', '']);
+    };
+    window.addEventListener('message', move);
+    window.parent.postMessage('dataviz-dashboard-ready', '*');
+    return () => window.removeEventListener('message', move);
   }, [embedded]);
   const compact = useSyncExternalStore(subscribeToWidth, () => narrow.matches);
   const payload = useMemo(() => view.create(lang, selected, compact), [lang, view, selected, compact]);
@@ -85,9 +93,7 @@ export default function ClinicDashboard() {
           <div className="report-title">
             <h1>{t.clinic_title}</h1>
             <nav aria-label={t.views_label}>
-              {embedded && <button aria-label={t.previous_view} onClick={() => step(-1)} title={t.previous_view} type="button">←</button>}
               {VIEW_NAMES.map((item) => <a aria-current={item === name ? 'page' : undefined} href={`/dashboard?view=${item}`} key={item} onClick={(event) => openTab(event, item)}>{t.views[item]}</a>)}
-              {embedded && <button aria-label={t.next_view} onClick={() => step(1)} title={t.next_view} type="button">→</button>}
             </nav>
           </div>
           <p>{t.view_subtitles[name]}<span>{view.period(lang, selected)}</span></p>

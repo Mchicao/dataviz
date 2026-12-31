@@ -1,44 +1,53 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import type { ReactElement } from 'react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeAll, expect, test, vi } from 'vitest';
 
-beforeEach(() => {
+let ClinicDashboard: () => ReactElement;
+
+beforeAll(async () => {
   vi.stubGlobal('matchMedia', () => ({ addEventListener: vi.fn(), matches: false, removeEventListener: vi.fn() }));
-});
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); window.history.replaceState(null, '', '/'); });
+  ({ default: ClinicDashboard } = await import('../src/demos/ClinicDashboard'));
+}, 30_000);
 
-async function open(search: string) {
+afterEach(() => { cleanup(); vi.restoreAllMocks(); window.history.replaceState(null, '', '/'); });
+
+function open(search: string) {
   window.history.replaceState(null, '', `/dashboard${search}`);
-  const { default: ClinicDashboard } = await import('../src/demos/ClinicDashboard');
   render(<ClinicDashboard />);
 }
+const tell = (data: string, source: Window | null = window.parent) => act(() => { window.dispatchEvent(new MessageEvent('message', { data, source })); });
 const current = () => screen.getByRole('navigation', { name: 'Dashboards' }).querySelector('[aria-current]')?.textContent;
 
-test('the embedded dashboard hides the demo menu and moves through every view in a loop', async () => {
+test('the page around the embedded dashboard moves it through every view in a loop', () => {
   const ready = vi.spyOn(window.parent, 'postMessage');
-  await open('?embed&lang=en');
+  open('?embed&lang=en');
   expect(screen.queryByRole('navigation', { name: 'DataVIZ demos' })).toBeNull();
   expect(ready).toHaveBeenCalledWith('dataviz-dashboard-ready', '*');
   const seen = Array.from({ length: 5 }, () => {
     const name = current();
-    fireEvent.click(screen.getByRole('button', { name: 'Next dashboard' }));
+    tell('dataviz-dashboard-next');
     return name;
   });
   expect(seen).toEqual(['Executive', 'Finance', 'Logistics', 'Procurement', 'Executive']);
-  fireEvent.click(screen.getByRole('button', { name: 'Previous dashboard' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Previous dashboard' }));
+  tell('dataviz-dashboard-previous');
+  tell('dataviz-dashboard-previous');
+  expect(current()).toBe('Procurement');
+  tell('dataviz-dashboard-next', null);
+  tell('unknown');
   expect(current()).toBe('Procurement');
 });
 
-test('changing the embedded view clears the filters of the previous one', async () => {
-  await open('?embed&lang=en');
+test('changing the embedded view clears the filters of the previous one', () => {
+  open('?embed&lang=en');
   fireEvent.change(screen.getByRole('combobox', { name: 'Branch' }), { target: { value: '1' } });
   fireEvent.click(screen.getByRole('link', { name: 'Finance' }));
   expect(current()).toBe('Finance');
   expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Payer' }).value).toBe('');
 });
 
-test('the full demo page keeps its menu and has no arrows', async () => {
-  await open('?view=finance&lang=en');
+test('the full demo page keeps its menu and ignores messages', () => {
+  open('?view=finance&lang=en');
   expect(screen.getByRole('navigation', { name: 'DataVIZ demos' })).toBeTruthy();
-  expect(screen.queryByRole('button', { name: 'Next dashboard' })).toBeNull();
+  tell('dataviz-dashboard-next');
+  expect(current()).toBe('Finance');
 });
