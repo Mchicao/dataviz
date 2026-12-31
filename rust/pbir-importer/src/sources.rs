@@ -38,30 +38,6 @@ const NON_CONNECTION_KINDS: &[&str] = &[
     "",
 ];
 
-pub(crate) fn reject_sensitive(text: &str) -> Result<()> {
-    let low = text.to_ascii_lowercase();
-    if [
-        "password",
-        "passwd",
-        "pwd=",
-        "secret",
-        "token",
-        "api_key",
-        "apikey",
-        "authorization",
-        "credential",
-        "sig=",
-        "signature",
-        "://",
-    ]
-    .iter()
-    .any(|s| low.contains(s))
-    {
-        return Err("Potential credential or URL input rejected: sanitizer parity is outside this experimental slice".into());
-    }
-    Ok(())
-}
-
 fn text_literal(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.first() != Some(&b'"') {
@@ -234,7 +210,6 @@ fn connector(functions: &[&str], m: &str) -> Result<Option<&'static str>> {
 }
 
 pub(crate) fn classify(name: &str, table: &str, source_kind: &str, m: &str) -> Result<Value> {
-    reject_sensitive(m)?;
     let kind = source_kind.trim_matches(is_py_space);
     let lower = kind.to_lowercase();
     let mut functions: Vec<&str> = Vec::new();

@@ -525,12 +525,18 @@ const GROUPS: &[Group] = &[
         name: "migrated_connections",
         title: "Migrated database connections",
         access: Access::Write,
-        description: "List the databases a migrated Tableau or Power BI dashboard reads, test one table or load tables into a new draft. list also returns migration warnings and modeling advice. Requires manage_connections. People enter the login in the DataVIZ app. Never ask for or send passwords.",
+        description: "List the databases a migrated Tableau or Power BI dashboard reads, read the Power Query code of one table with queries, test one table or load tables into a new draft. list also returns migration warnings and modeling advice. Requires manage_connections. People enter the login in the DataVIZ app. Never ask for or send passwords.",
         actions: &[
             action(
                 "list",
                 "list_migrated",
                 &["project_id"],
+                &["limit", "offset"],
+            ),
+            action(
+                "queries",
+                "migrated_queries",
+                &["project_id", "entity"],
                 &["limit", "offset"],
             ),
             action("test", "test_migrated", &["project_id", "entity"], &[]),
@@ -1331,6 +1337,9 @@ pub(crate) async fn execute(
             validate_import_result(client, token, project, field(args, "job_id")?).await
         }
         "list_migrated" => migrated::list(client, token, project, args).await,
+        "migrated_queries" => {
+            migrated::queries(client, token, project, field(args, "entity")?, args).await
+        }
         "test_migrated" => migrated::test(client, token, project, &Value::Object(body)).await,
         "load_migrated" => {
             migrated::load(client, token, project, &Value::Object(body), request_key()?).await

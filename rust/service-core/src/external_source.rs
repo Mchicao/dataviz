@@ -204,6 +204,36 @@ pub struct EntitySource {
     pub entity: String,
     #[serde(flatten)]
     pub outcome: SourceOutcome,
+    #[serde(default, skip_serializing_if = "SourceCode::is_empty")]
+    pub code: SourceCode,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCode {
+    #[serde(default)]
+    pub origins: Vec<SourceOrigin>,
+    #[serde(default)]
+    pub queries: Vec<SourceQuery>,
+    #[serde(default)]
+    pub incomplete: bool,
+}
+
+impl SourceCode {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceOrigin {
+    pub function: String,
+    pub location: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceQuery {
+    pub name: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +292,17 @@ mod tests {
                     missing: Vec::new(),
                 },
             },
+            code: SourceCode {
+                origins: vec![SourceOrigin {
+                    function: "Sql.Database".into(),
+                    location: vec!["db.example.com".into(), "shop".into()],
+                }],
+                queries: vec![SourceQuery {
+                    name: "Sales".into(),
+                    text: "let a = 1 in a".into(),
+                }],
+                incomplete: false,
+            },
         };
         let stored = serde_json::to_value(&source).unwrap();
         assert_eq!(stored["status"], "ready");
@@ -270,5 +311,8 @@ mod tests {
             serde_json::from_value::<EntitySource>(stored).unwrap(),
             source
         );
+        let older = serde_json::json!({"entity": "Sales", "status": "unsupported", "reason": "x"});
+        let older = serde_json::from_value::<EntitySource>(older).unwrap();
+        assert!(older.code.is_empty());
     }
 }

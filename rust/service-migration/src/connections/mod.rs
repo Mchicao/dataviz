@@ -1,3 +1,4 @@
+mod code;
 mod mquery;
 pub mod powerbi;
 pub mod tableau;
@@ -9,7 +10,7 @@ use std::collections::BTreeSet;
 
 use dataviz_service_core::external_source::{
     ColumnRef, ColumnType, EntitySource, ExternalSource, MAX_CUSTOM_SQL_BYTES, MAX_SOURCE_COLUMNS,
-    Relation, RowFilter, SourceColumn, SourceConnector, SourceOutcome, SourceServer,
+    Relation, RowFilter, SourceCode, SourceColumn, SourceConnector, SourceOutcome, SourceServer,
 };
 use serde_json::{Value, json};
 
@@ -48,6 +49,7 @@ fn entity_source(entity: &str, source: Extraction<ExternalSource>) -> EntitySour
             Ok(source) => SourceOutcome::Ready { source },
             Err(reason) => SourceOutcome::Unsupported { reason },
         },
+        code: SourceCode::default(),
     }
 }
 

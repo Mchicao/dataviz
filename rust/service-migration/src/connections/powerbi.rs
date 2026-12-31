@@ -7,6 +7,7 @@ use dataviz_service_core::external_source::{
 };
 use serde_json::Value;
 
+use super::code::CodeReader;
 use super::mquery::{self, Expr};
 use super::{
     Dataset, Extraction, Located, bind_columns, custom_sql, entity_source, server, unsupported,
@@ -548,7 +549,13 @@ fn joined_text(value: &Value) -> Option<String> {
     }
 }
 
-fn partitions(table: &SourceNode) -> Vec<(String, String)> {
+struct Partition {
+    name: String,
+    kind: String,
+    expression: String,
+}
+
+fn partitions(table: &SourceNode) -> Vec<Partition> {
     let mut found: Vec<_> = table
         .children
         .iter()
@@ -561,7 +568,11 @@ fn partitions(table: &SourceNode) -> Vec<(String, String)> {
                     .unwrap_or_default()
                     .to_owned()
             };
-            (attribute("source_kind"), attribute("source_expression"))
+            Partition {
+                name: child.name.clone(),
+                kind: attribute("source_kind"),
+                expression: attribute("source_expression"),
+            }
         })
         .collect();
     if let Some(Value::Array(raw)) = table
@@ -572,10 +583,11 @@ fn partitions(table: &SourceNode) -> Vec<(String, String)> {
     {
         found.extend(raw.iter().map(|partition| {
             let source = &partition["source"];
-            (
-                text(source, "type").to_owned(),
-                joined_text(&source["expression"]).unwrap_or_default(),
-            )
+            Partition {
+                name: text(partition, "name").to_owned(),
+                kind: text(source, "type").to_owned(),
+                expression: joined_text(&source["expression"]).unwrap_or_default(),
+            }
         }));
     }
     found
@@ -604,17 +616,24 @@ fn extract(entity: &Value, expression: &str, shared: &Scope<'_>) -> Extraction<E
 
 pub fn sources(source: &SourceAst, semantic_model: &Value) -> Vec<EntitySource> {
     let nodes = source.root.walk();
+    let expressions: BTreeMap<String, String> = nodes
+        .iter()
+        .filter(|node| node.origin_tag == "expression")
+        .filter_map(|node| {
+            Some((
+                node.name.clone(),
+                joined_text(node.attribute("expression")?)?,
+            ))
+        })
+        .collect();
     let shared = Scope {
-        names: nodes
+        names: expressions
             .iter()
-            .filter(|node| node.origin_tag == "expression")
-            .filter_map(|node| {
-                let expression = joined_text(node.attribute("expression")?)?;
-                Some((node.name.clone(), mquery::parse(&expression).ok()?))
-            })
+            .filter_map(|(name, expression)| Some((name.clone(), mquery::parse(expression).ok()?)))
             .collect(),
         parent: None,
     };
+    let mut code = CodeReader::new(&expressions, &shared.names);
     let entities = items(semantic_model, "entities");
     nodes
         .iter()
@@ -626,11 +645,26 @@ pub fn sources(source: &SourceAst, semantic_model: &Value) -> Vec<EntitySource> 
             let partitions = partitions(table);
             let source = match partitions.as_slice() {
                 [] => return None,
-                [(kind, _)] if !kind.eq_ignore_ascii_case("m") => return None,
-                [(_, expression)] => extract(entity, expression, &shared),
+                [only] if !only.kind.eq_ignore_ascii_case("m") => return None,
+                [only] => extract(entity, &only.expression, &shared),
                 _ => unsupported("it is divided into several partitions"),
             };
-            Some(entity_source(&table.name, source))
+            let several = partitions.len() > 1;
+            let queries = partitions
+                .iter()
+                .filter(|partition| partition.kind.eq_ignore_ascii_case("m"))
+                .map(|partition| {
+                    let name = if several {
+                        &partition.name
+                    } else {
+                        &table.name
+                    };
+                    (name.as_str(), partition.expression.as_str())
+                });
+            Some(EntitySource {
+                code: code.read(queries),
+                ..entity_source(&table.name, source)
+            })
         })
         .collect()
 }

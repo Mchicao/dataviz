@@ -91,6 +91,7 @@ pub enum Endpoint {
     DataRoles,
     DataSources,
     DataSourceLogin,
+    DataSourceQueries,
     DataSourceTest,
     DataSourceLoad,
     Workspaces,
@@ -360,6 +361,11 @@ pub const ROUTES: &[(&str, &str, Endpoint)] = &[
         "/api/projects/{project_id}/data-sources/credentials",
         "POST, DELETE",
         DataSourceLogin,
+    ),
+    (
+        "/api/projects/{project_id}/data-sources/queries",
+        "GET",
+        DataSourceQueries,
     ),
     (
         "/api/projects/{project_id}/data-sources/test",
@@ -861,7 +867,7 @@ impl Context {
             | RevokeSource | Document | Assets | Asset | Metric => self.insight(body).await,
             Bookmarks | Bookmark | Share => self.bookmark(body).await,
             DataRoles => self.data_roles(body).await,
-            DataSources | DataSourceLogin | DataSourceTest | DataSourceLoad => {
+            DataSources | DataSourceQueries | DataSourceLogin | DataSourceTest | DataSourceLoad => {
                 self.external_sources(body).await
             }
             Workspaces | Projects | Members | Role | Remove | Invitations | Revoke | Accept => {

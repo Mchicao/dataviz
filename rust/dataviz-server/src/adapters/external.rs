@@ -156,6 +156,15 @@ struct Credentials {
 }
 
 fn describe(record: &ExternalSourceRecord) -> Value {
+    let mut described = describe_outcome(record);
+    let queries = record.source.code.queries.len();
+    if queries > 0 {
+        described["queries"] = json!(queries);
+    }
+    described
+}
+
+fn describe_outcome(record: &ExternalSourceRecord) -> Value {
     let entity = &record.source.entity;
     match &record.source.outcome {
         SourceOutcome::Unsupported { reason } => json!({
@@ -300,6 +309,35 @@ impl ExternalSourceService for ExternalSourcesAdapter {
         self.store
             .migration_warnings(&p.tenant_id, &p.id, project)
             .await
+    }
+
+    async fn queries(
+        &self,
+        p: &Principal,
+        project: &str,
+        entity: Option<&str>,
+    ) -> ServiceResult<Vec<Value>> {
+        let found: Vec<_> = self
+            .store
+            .external_sources(&p.tenant_id, &p.id, project)
+            .await?
+            .into_iter()
+            .map(|record| record.source)
+            .filter(|source| entity.is_none_or(|entity| source.entity == entity))
+            .filter(|source| !source.code.is_empty())
+            .map(|source| {
+                json!({
+                    "entity": source.entity,
+                    "origins": source.code.origins,
+                    "queries": source.code.queries,
+                    "incomplete": source.code.incomplete,
+                })
+            })
+            .collect();
+        match entity {
+            Some(entity) if found.is_empty() => Err(unknown(entity)),
+            _ => Ok(found),
+        }
     }
 
     async fn review_count(&self, p: &Principal, project: &str) -> ServiceResult<i64> {

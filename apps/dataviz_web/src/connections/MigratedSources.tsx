@@ -7,6 +7,7 @@ import { connectionCopy } from './copy';
 import type { ConnectionsLocale } from './copy';
 import { MAX_TABLES_PER_LOAD, groupByServer } from './migrated';
 import { MigrationNotes } from './MigrationNotes';
+import { SourceQueries } from './SourceQueries';
 import type { DatabaseTable, MigratedReport, ServerGroup, SkippedColumn } from './migrated';
 
 interface Props {
@@ -94,7 +95,7 @@ function Table({ table, disabled, locale, tested, skipped, onTest, onLoad }: {
 export function MigratedSources({ api, state, canImport, locale, onImported, onBaseReloaded }: Props) {
   const texts = connectionCopy(locale);
   const copy = texts.migrated;
-  const [{ sources, warnings, advice }, setReport] = useState<MigratedReport>({ sources: [], warnings: [], advice: [] });
+  const [{ sources, warnings, advice, tablesWithCode }, setReport] = useState<MigratedReport>({ sources: [], warnings: [], advice: [], tablesWithCode: 0 });
   const [work, setWork] = useState<'' | 'login' | 'test' | 'load'>('');
   const [error, setError] = useState('');
   const [tested, setTested] = useState('');
@@ -172,7 +173,7 @@ export function MigratedSources({ api, state, canImport, locale, onImported, onB
   const refused = sources.filter((source) => source.status === 'unsupported');
   return <>{notes}<section className="dv-migrated" aria-label={copy.heading} aria-busy={work !== ''}>
     <h4>{copy.heading}</h4>
-    <p>{copy.intro}</p>
+    {sources.length > refused.length && <p>{copy.intro}</p>}
     {error && <p role="alert">{error}</p>}
     <p role="status">{work === 'load' ? copy.loading : notice}</p>
     {groupByServer(sources).map((group) => {
@@ -195,5 +196,5 @@ export function MigratedSources({ api, state, canImport, locale, onImported, onB
       <ul>{refused.map((source) => <li key={source.entity}><strong>{source.entity}</strong>: {source.reason}</li>)}</ul>
     </details>}
     {!canImport && <p>{texts.noPermission}</p>}
-  </section></>;
+  </section>{tablesWithCode > 0 && <SourceQueries api={api} tables={tablesWithCode} version={state.base_version} locale={locale} />}</>;
 }

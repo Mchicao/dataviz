@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use dataviz_service_core::external_source::{
     ColumnRef, ColumnType, Comparison, EntitySource, ExternalSource, JoinKind, Relation, RowFilter,
-    SourceConnector, SourceLiteral, SourceOutcome,
+    SourceConnector, SourceLiteral, SourceOrigin, SourceOutcome,
 };
 use serde_json::{Map, Value, json};
 
@@ -478,4 +478,40 @@ fn power_query_steps_that_cannot_be_reproduced_are_refused() {
         let sources = read_powerbi(&query, &model);
         assert!(reason(&sources).contains(expected), "{query}: {sources:?}");
     }
+}
+
+#[test]
+fn a_table_keeps_its_query_code_with_everything_it_uses() {
+    let orders = r##"let
+    Source = Sql.Database(#"Server Name", "Shop"),
+    Rates = try Json.Document(Web.Contents("https://rates.example.com/v1")) otherwise null,
+    First = Source{0}?[Data]?
+in
+    Table.NestedJoin(First, {"id"}, Loop, {"id"}, "x")"##;
+    let sources = read_powerbi(orders, &model("Sales", &[("id", "integer", "id")]));
+    reason(&sources);
+    let code = &sources[0].code;
+    let origin = |function: &str, location: &[&str]| SourceOrigin {
+        function: function.into(),
+        location: location.iter().map(|part| (*part).into()).collect(),
+    };
+    assert_eq!(
+        code.origins,
+        [
+            origin("Sql.Database", &["sql.example.com", "Shop"]),
+            origin("Web.Contents", &["https://rates.example.com/v1"]),
+        ]
+    );
+    let names: Vec<_> = code.queries.iter().map(|query| &query.name).collect();
+    assert_eq!(names, ["Sales", "Server Name", "Loop"]);
+    assert_eq!(code.queries[0].text, orders);
+    assert!(!code.incomplete);
+}
+
+#[test]
+fn a_query_that_is_too_long_is_reported_instead_of_cut() {
+    let long = format!("\"{}\"", "x".repeat(300 * 1024));
+    let sources = read_powerbi(&long, &model("Sales", &[("id", "integer", "id")]));
+    assert!(sources[0].code.queries.is_empty());
+    assert!(sources[0].code.incomplete);
 }

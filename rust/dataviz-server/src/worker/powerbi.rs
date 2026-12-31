@@ -1842,6 +1842,65 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_tmdl_project_keeps_its_query_code_without_its_secrets() {
+        fn copy(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let project = workspace.path().join("project");
+        copy(&importer::fixture_path(), &project);
+        let definition = project.join("SyntheticSales.SemanticModel/definition");
+        let sales = definition.join("tables/Sales.tmdl");
+        let tmdl = std::fs::read_to_string(&sales).unwrap();
+        std::fs::write(
+            &sales,
+            tmdl.replace("\"synthetic-server.example\"", "Server").replace(
+                "Native = ",
+                "Rates = Web.Contents(\"https://example.com/rates\", [Headers=[Authorization=\"Bearer canary-7f3a-canary-7f3a\"]]), Login = \"Password=canary-7f3a\", Native = ",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            definition.join("expressions.tmdl"),
+            "expression Server = \"synthetic-server.example\" meta [IsParameterQuery=true, Type=\"Text\"]\n\tlineageTag: 1\n\nexpression Unused =\n\t\tlet\n\t\t\ta = 1\n\t\tin\n\t\t\ta\n\tlineageTag: 2\n",
+        )
+        .unwrap();
+        let ast = Native.import_project(&project, workspace.path()).unwrap();
+        let (ast, _) = migration::credentials::sanitize_source_ast(
+            ast,
+            migration::credentials::AttributeScope::All,
+        )
+        .unwrap();
+        let model = json!({"entities": [{"name": "Sales", "fields": [
+            {"name": "Amount", "data_type": "decimal", "source_column": "Amount", "expression": null}]}]});
+        let sources = migration::connections::powerbi::sources(&ast, &model);
+        let code = &sources[0].code;
+        assert!(!format!("{code:?}").contains("canary"));
+        assert_eq!(
+            code.origins[0].location,
+            ["synthetic-server.example", "SyntheticDB"]
+        );
+        assert_eq!(code.origins[1].location, ["https://example.com/rates"]);
+        let names: Vec<_> = code.queries.iter().map(|query| &query.name).collect();
+        assert_eq!(names, ["Sales", "Server"]);
+        assert!(code.queries[0].text.ends_with("\nin\n\tNative"));
+        assert!(
+            code.queries[1]
+                .text
+                .starts_with("\"synthetic-server.example\"")
+        );
+    }
+
     async fn compiled_template(layout: Value) -> PowerBiCompilation {
         let schema = json!({"model": {"tables": [
             {"name": "Sales", "columns": [{"name": "Region", "dataType": "string"}]}]}});

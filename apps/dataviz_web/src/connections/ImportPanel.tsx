@@ -36,7 +36,7 @@ export interface ImportPanelProps {
   onClose: () => void;
 }
 
-const NO_REPORT: MigratedReport = { sources: [], warnings: [], advice: [] };
+const NO_REPORT: MigratedReport = { sources: [], warnings: [], advice: [], tablesWithCode: 0 };
 
 function ImportResult({ name, ...props }: Omit<ImportPanelProps, 'onBusyChange' | 'onClose' | 'onImported' | 'pendingKey'> & { name: string }) {
   const { apiBaseUrl, projectId, fetchImpl, getAccessToken, canManageConnections, locale, onOpenDraft } = props;

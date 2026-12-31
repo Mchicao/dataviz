@@ -5,6 +5,8 @@ import { decodeRefreshRuns, decodeRefreshSchedule, decodeRefreshSchedules } from
 import type { RefreshScheduleDraft } from './refresh';
 import { decodeMigratedReport, decodeSkippedByTable, decodeSkippedColumns } from './migrated';
 import type { MigratedReport, SkippedColumn } from './migrated';
+import { decodeSourceQueries } from './sourceCode';
+import type { SourceCode } from './sourceCode';
 import { stepReason, validSample, validStep } from './preparation';
 import type { Preparation, Step } from './preparation';
 
@@ -237,6 +239,12 @@ export class ConnectionsApi {
     const report = decodeMigratedReport(await this.request('', signal, undefined, 'data-sources'));
     if (!report) { throw new Error(connectionCopy(this.config.locale).invalidSchema); }
     return report;
+  }
+
+  async sourceQueries(signal: AbortSignal): Promise<SourceCode[]> {
+    const found = decodeSourceQueries(await this.request('/queries', signal, undefined, 'data-sources'));
+    if (!found) { throw new Error(connectionCopy(this.config.locale).invalidSchema); }
+    return found;
   }
 
   async saveLogin(server: string, username: string, password: string, signal: AbortSignal): Promise<void> {

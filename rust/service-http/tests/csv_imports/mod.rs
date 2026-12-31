@@ -69,6 +69,14 @@ impl ExternalSourceService for Fake {
     async fn advice(&self, _: &Principal, _: &str) -> ServiceResult<Vec<Value>> {
         Ok(Vec::new())
     }
+    async fn queries(
+        &self,
+        _: &Principal,
+        _: &str,
+        entity: Option<&str>,
+    ) -> ServiceResult<Vec<Value>> {
+        Ok(vec![json!({"entity": entity.unwrap_or("every table")})])
+    }
     async fn review_count(&self, p: &Principal, project: &str) -> ServiceResult<i64> {
         assert_eq!((p.id.as_str(), project), ("user-1", "p1"));
         Ok(3)
@@ -111,6 +119,27 @@ async fn an_editor_learns_only_how_much_an_import_left_to_review() {
         .json();
     assert!(owner.get("migration_review").is_none());
     assert_eq!(owner["migrated_sources"], 1);
+}
+
+#[tokio::test]
+async fn source_queries_are_only_for_people_who_manage_connections() {
+    let (mut state, fake) = setup();
+    state.external_sources = Some(fake);
+    let app = build_router(state);
+    let path =
+        |project: &str, query: &str| format!("/api/projects/{project}/data-sources/queries{query}");
+    get(&app, &path("p1", ""), "admin")
+        .await
+        .error(403, "ACCESS_DENIED");
+    let every = get(&app, &path("p3", ""), "admin").await;
+    assert_eq!(every.json()["items"][0]["entity"], "every table");
+    let one = get(&app, &path("p3", "?entity=Sales%20%26%20tax"), "admin").await;
+    assert_eq!(one.json()["items"][0]["entity"], "Sales & tax");
+    for invalid in ["?entity=", "?other=1"] {
+        get(&app, &path("p3", invalid), "admin")
+            .await
+            .error(400, "INVALID_DATA_SOURCE_REQUEST");
+    }
 }
 
 async fn preview(app: &Router, who: &str, body: impl Into<Body>) -> Reply {

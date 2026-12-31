@@ -39,8 +39,6 @@ pub fn rejection_code(error: &(dyn std::error::Error + 'static)) -> &'static str
         "unsafe_entry"
     } else if message.starts_with("Invalid JSON") || message.starts_with("Invalid ") {
         "invalid_input"
-    } else if message.starts_with("Potential credential") {
-        "sensitive_input"
     } else {
         "unsupported"
     }
@@ -752,6 +750,30 @@ fn relationship(b: &Block) -> Result<Value> {
     )
 }
 
+fn expression(b: &Block, owner: &[&str; 2]) -> Result<Value> {
+    node(
+        "parameter",
+        "expression",
+        &b.name,
+        &[owner[0], owner[1], "expression", &b.name],
+        json!({"expression":b.expression,"kind":b.prop("kind")}),
+        b.payload(),
+        vec![],
+    )
+}
+
+fn shared_expressions(file: &Path, sm_name: &str, root: &Path, limits: &InputLimits) -> Vec<Value> {
+    let Ok(source) = text(file, root, limits) else {
+        return Vec::new();
+    };
+    tmdl::parse(&source)
+        .unwrap_or_default()
+        .iter()
+        .filter(|block| block.keyword == "expression")
+        .filter_map(|block| expression(block, &["semantic_model", sm_name]).ok())
+        .collect()
+}
+
 fn culture_metadata(b: &Block) -> bool {
     matches!(b.keyword.as_str(), "culture:" | "culture")
         && b.children.is_empty()
@@ -788,15 +810,7 @@ fn model_children(definition: &Path, root: &Path, limits: &InputLimits) -> Resul
         match b.keyword.as_str() {
             "relationship" if include_relationships => nodes.push(relationship(b)?),
             "relationship" | "dataAccessOptions" | "queryGroup" => {}
-            "expression" => nodes.push(node(
-                "parameter",
-                "expression",
-                &b.name,
-                &["model", &model.name, "expression", &b.name],
-                json!({"expression":b.expression,"kind":b.prop("kind")}),
-                b.payload(),
-                vec![],
-            )?),
+            "expression" => nodes.push(expression(b, &["model", &model.name])?),
             "annotation" => nodes.push(annotation(&["model", &model.name], b, "1")?),
             "role" => nodes.push(role(b)?),
             _ if culture_metadata(b) => {}
@@ -931,12 +945,16 @@ fn semantic_model(
         }
         counter += 1;
         let count = counter.to_string();
-        children.push(unknown_file(
+        let mut other = unknown_file(
             &["semantic_model", sm_name, name(&file)?, &count],
             &file,
             root,
             limits,
-        )?);
+        )?;
+        if relative == "expressions.tmdl" {
+            other["children"] = Value::Array(shared_expressions(&file, sm_name, root, limits));
+        }
+        children.push(other);
     }
     node(
         "datasource",

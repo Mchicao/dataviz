@@ -716,6 +716,12 @@ pub trait ExternalSourceService: Send + Sync {
     async fn list(&self, p: &Principal, project: &str) -> ServiceResult<Vec<Value>>;
     async fn warnings(&self, p: &Principal, project: &str) -> ServiceResult<Vec<Value>>;
     async fn advice(&self, p: &Principal, project: &str) -> ServiceResult<Vec<Value>>;
+    async fn queries(
+        &self,
+        p: &Principal,
+        project: &str,
+        entity: Option<&str>,
+    ) -> ServiceResult<Vec<Value>>;
     async fn review_count(&self, p: &Principal, project: &str) -> ServiceResult<i64>;
     async fn connect(
         &self,

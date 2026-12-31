@@ -15,7 +15,11 @@ const base = (version: number) => ({
   base_version: version, base_checksum: String(version).repeat(64), status: 'ready', max_import_bytes: 1024, sources: [], migrated_sources: 3,
 });
 
-function service(options: { signedIn?: boolean; loaded?: boolean; loads?: (() => Response)[]; logins?: (() => Response)[] } = {}) {
+const orders = 'let\n  Source = Sql.Database(Server, "Shop")\nin\n  Source';
+const queries = (entity: string) => ({ entity, incomplete: false, origins: [{ function: 'Sql.Database', location: ['db.example.com', 'Shop'] }],
+  queries: [{ name: entity, text: orders }, { name: 'Server', text: '"db.example.com"' }] });
+
+function service(options: { code?: (() => Response)[]; signedIn?: boolean; loaded?: boolean; loads?: (() => Response)[]; logins?: (() => Response)[] } = {}) {
   const state = { version: 2, status: options.signedIn ? 'connected' : 'needs_login' };
   const sent: { path: string; method: string; body: Record<string, unknown>; key: string | null }[] = [];
   const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
@@ -28,9 +32,10 @@ function service(options: { signedIn?: boolean; loaded?: boolean; loads?: (() =>
     if (path === 'tabular-sources') { return reply(base(state.version)); }
     if (path === 'data-sources') {
       return reply({ items: [table('Orders', state.status, options.loaded), table('Clients', state.status, options.loaded),
-        { entity: 'Merged', status: 'unsupported', reason: 'It combines two databases.' }],
+        { entity: 'Merged', status: 'unsupported', reason: 'It combines two databases.', ...(options.code ? { queries: 2 } : {}) }],
         warnings: Array.from({ length: 2 }, () => ({ code: 'DATA_SOURCE_FILTER_NOT_APPLIED', message: 'The filter on Day was not applied.' })) });
     }
+    if (path === 'data-sources/queries') { return options.code?.shift()?.() ?? reply({ items: [queries('Merged'), queries('Say "hi"')] }); }
     if (path === 'data-sources/credentials') {
       const planned = options.logins?.shift();
       if (planned) { return planned(); }
@@ -163,6 +168,34 @@ describe('migrated report databases', () => {
     await waitFor(() => expect(sent).toHaveLength(2));
     expect(sent[1].body.base_version).toBe(5);
     expect(sent[1].key).not.toBe(sent[0].key);
+  });
+
+  it('shows, copies and downloads the original query code only when asked', async () => {
+    const written = vi.fn<(text: string) => Promise<void>>().mockResolvedValue();
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: written } });
+    const blobs: Blob[] = [];
+    const names: string[] = [];
+    const url = vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => { blobs.push(blob as Blob); return 'blob:code'; });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function record(this: HTMLAnchorElement) { names.push(this.download); });
+    try {
+      service({ code: [() => reply({ error: 'DATA_SOURCES_UNAVAILABLE' }, 503)] });
+      const summary = await screen.findByText('Sources and Power Query code (1 table)');
+      expect(screen.queryByText('Merged', { selector: 'summary' })).toBeNull();
+      fireEvent.click(summary);
+      await screen.findByText('The report connections are not available.');
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      await screen.findByText('Merged', { selector: 'summary' });
+      expect(screen.getAllByText('SQL Server · db.example.com · Shop')).toHaveLength(2);
+      fireEvent.click(screen.getByRole('button', { name: 'Copy Merged', hidden: true }));
+      await screen.findByText('Copied.');
+      expect(written).toHaveBeenCalledWith(orders);
+      fireEvent.click(screen.getByRole('button', { name: 'Download all queries' }));
+      expect(names).toEqual(['queries.pq']);
+      const text = await blobs[0].text();
+      expect(text.startsWith('section Section1;\n')).toBe(true);
+      expect(text).toContain(`shared #"Say ""hi""" = ${orders}\n;`);
+      expect(text.match(/shared #"Server"/g)).toHaveLength(1);
+    } finally { Reflect.deleteProperty(navigator, 'clipboard'); url.mockRestore(); click.mockRestore(); }
   });
 
   it('tells what the migration could not carry over', async () => {

@@ -26,7 +26,7 @@ export type MigratedSource = DatabaseTable | { entity: string; status: 'unsuppor
 
 export interface MigrationWarning { code: string; message: string }
 
-export interface MigratedReport { sources: MigratedSource[]; warnings: MigrationWarning[]; advice: MigrationWarning[] }
+export interface MigratedReport { sources: MigratedSource[]; warnings: MigrationWarning[]; advice: MigrationWarning[]; tablesWithCode: number }
 
 export interface ServerGroup {
   server: string;
@@ -69,9 +69,10 @@ export function decodeMigratedReport(value: unknown): MigratedReport | null {
   const { advice = [] } = value;
   if (!Array.isArray(advice) || !advice.every(warning)) { return null; }
   const items = value.items.map(decodeSource);
+  const tablesWithCode = value.items.filter((item: unknown) => record(item) && count(item.queries) && item.queries > 0).length;
   const sources = items.filter((item): item is MigratedSource => item !== null);
   return sources.length === items.length && new Set(sources.map((item) => item.entity)).size === items.length
-    ? { sources, advice: uniqueWarnings(advice), warnings: uniqueWarnings(value.warnings) } : null;
+    ? { sources, tablesWithCode, advice: uniqueWarnings(advice), warnings: uniqueWarnings(value.warnings) } : null;
 }
 
 export function decodeSkippedColumns(value: unknown): SkippedColumn[] | null {

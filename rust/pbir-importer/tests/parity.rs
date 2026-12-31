@@ -2,7 +2,7 @@ mod canonical;
 mod fixtures;
 mod golden;
 
-use pbir_importer::{IMPORT_PROTOCOL, fixture_path, import_project, rejection_code};
+use pbir_importer::{IMPORT_PROTOCOL, fixture_path, import_project};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -10,8 +10,6 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-
-const CANARY: &str = "hunter2-canary-7f3a";
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -79,31 +77,10 @@ fn import_cli_emits_protocol_envelopes_without_error_text() {
     assert_eq!(envelope["protocol"], IMPORT_PROTOCOL);
     assert_eq!(envelope["status"], "ok");
     assert_eq!(envelope["source_ast"]["schema_version"], "2.0.0");
-
-    let scratch = tempfile::tempdir().unwrap();
-    let secret = scratch.path().join("SyntheticSales");
-    copy_dir(&fixture_path(), &secret);
-    let sales = secret.join("SyntheticSales.SemanticModel/definition/tables/Sales.tmdl");
-    let tmdl = fs::read_to_string(&sales).unwrap();
-    fs::write(
-        &sales,
-        tmdl.replace(
-            "\"SyntheticDB\"",
-            &format!("\"SyntheticDB;Password={CANARY}\""),
-        ),
-    )
-    .unwrap();
-    let (code, stdout) = run_import(&[&secret, &root]);
-    assert_eq!(code, Some(0));
-    let rejected: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(rejected["status"], "unsupported");
-    assert_eq!(rejected["code"], "sensitive_input");
-    assert!(!stdout.contains(CANARY));
-    assert!(!stdout.contains("Sales.tmdl"));
 }
 
 #[test]
-fn imported_projects_match_golden_asts_and_reject_secrets() {
+fn imported_projects_match_golden_asts() {
     let root = workspace();
     let synthetic = golden::load("synthetic_sales");
     let showcase_dir = root.join("Demos/migration_showcase/powerbi");
@@ -149,20 +126,32 @@ fn imported_projects_match_golden_asts_and_reject_secrets() {
     canonical::assert_ast(&roles_ast, &roles);
     assert_eq!(fixtures::contents(&roles_dir), roles["files"]);
     assert!(has_security_role(&roles_ast["root"], "Readers"));
+}
 
-    let secret = scratch.path().join("SecretProject");
-    copy_dir(&fixture_path(), &secret);
-    let sales = secret.join("SyntheticSales.SemanticModel/definition/tables/Sales.tmdl");
+#[test]
+fn queries_that_read_addresses_or_mention_credentials_are_imported() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("WebProject");
+    copy_dir(&fixture_path(), &project);
+    let sales = project.join("SyntheticSales.SemanticModel/definition/tables/Sales.tmdl");
     let tmdl = fs::read_to_string(&sales).unwrap();
     fs::write(
         &sales,
         tmdl.replace(
-            "\"SyntheticDB\"",
-            &format!("\"SyntheticDB;Password={CANARY}\""),
+            "Sql.Database(\"synthetic-server.example\", \"SyntheticDB\")",
+            "Web.Contents(\"https://example.com/token_usage.csv\")",
         ),
     )
     .unwrap();
-    let error = import_project(&secret, scratch.path()).unwrap_err();
-    assert_eq!(rejection_code(error.as_ref()), "sensitive_input");
-    assert!(!error.to_string().contains(CANARY));
+    let ast = import_project(&project, root.path()).unwrap();
+    let source = ast["metadata"]["data_sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["table"] == "Sales")
+        .unwrap();
+    assert_eq!(
+        source["connection_ref"]["url"],
+        "https://example.com/token_usage.csv"
+    );
 }

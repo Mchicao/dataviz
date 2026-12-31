@@ -222,6 +222,10 @@ const EXPOSED: &[(&str, &str)] = &[
         "migrated_connections.list",
     ),
     (
+        "GET /api/projects/{project_id}/data-sources/queries",
+        "migrated_connections.queries",
+    ),
+    (
         "POST /api/projects/{project_id}/data-sources/test",
         "migrated_connections.test",
     ),

@@ -8,7 +8,9 @@ pub(super) const MAX_TABLES: usize = 50;
 pub(crate) const MAX_LOAD: Duration = Duration::from_secs(150);
 const SQL_PREVIEW_CHARS: usize = 1_000;
 
-const PUBLIC_FIELDS: [&str; 11] = [
+const QUERY_CHARS: usize = 8_000;
+
+const PUBLIC_FIELDS: [&str; 12] = [
     "entity",
     "status",
     "reason",
@@ -20,6 +22,7 @@ const PUBLIC_FIELDS: [&str; 11] = [
     "missing_columns",
     "loaded_at",
     "loaded_rows",
+    "queries",
 ];
 
 pub(super) fn valid_tables(value: &Value) -> bool {
@@ -105,6 +108,69 @@ pub(super) async fn list(
                 listed["next"] = json!("Test and load signed-in database tables. For missing logins use Connections in the web app. For a CSV or an unlisted table, use manage_data_sources action=model_tables then bind.");
                 Ok(listed)
             },
+        )
+        .await
+}
+
+fn visible(text: &str, max: usize) -> String {
+    if contains_sensitive_text(text) {
+        crate::safety::REDACTED_DESCRIPTION.to_owned()
+    } else {
+        text.chars().take(max).collect()
+    }
+}
+
+fn query_page(value: &Value, args: &Args) -> Result<Value, ToolFailure> {
+    let table = &value["items"][0];
+    let mut result = governance::page(&table["queries"], "queries", args, |query| {
+        let (Some(name), Some(text)) = (query["name"].as_str(), query["text"].as_str()) else {
+            return Err(super::invalid_response());
+        };
+        let mut shown = json!({
+            "name": visible(name, QUERY_CHARS),
+            "text": visible(text, QUERY_CHARS),
+        });
+        if text.chars().count() > QUERY_CHARS {
+            shown["truncated"] = json!(true);
+        }
+        Ok(shown)
+    })?;
+    let origins: Vec<_> = table["origins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|origin| {
+            let location: Vec<_> = origin["location"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|part| visible(part, SQL_PREVIEW_CHARS))
+                .collect();
+            json!({"function": origin["function"], "location": location})
+        })
+        .collect();
+    result["entity"] = table["entity"].clone();
+    result["origins"] = json!(origins);
+    if table["incomplete"] == true {
+        result["incomplete"] = json!(true);
+    }
+    Ok(result)
+}
+
+pub(super) async fn queries(
+    client: &BackendClient,
+    token: &str,
+    project: &str,
+    entity: &str,
+    args: &Args,
+) -> Result<Value, ToolFailure> {
+    client
+        .get_projected(
+            token,
+            &["api", "projects", project, "data-sources", "queries"],
+            &[("entity", entity)],
+            |value| query_page(value, args),
         )
         .await
 }
@@ -237,6 +303,29 @@ mod tests {
             })
         );
         assert!(source(&json!({"entity": "", "status": "loaded"})).is_err());
+    }
+
+    #[test]
+    fn queries_are_read_by_page_without_embedded_secrets() {
+        let long = "x".repeat(QUERY_CHARS + 1);
+        let value = json!({"items":[{"entity":"Orders","incomplete":false,
+            "origins":[{"function":"Sql.Database","location":["db.example.com","shop"]}],
+            "queries":[{"name":"Orders","text":"let a = 1 in a"},{"name":"Key","text":"password=hunter2 host=x"},
+                {"name":"Long","text":long}]}]});
+        let mut args = Args::new();
+        args.insert("limit".into(), json!(2));
+        assert_eq!(
+            query_page(&value, &args).unwrap(),
+            json!({"entity":"Orders","next_offset":2,
+                "origins":[{"function":"Sql.Database","location":["db.example.com","shop"]}],
+                "queries":[{"name":"Orders","text":"let a = 1 in a"},
+                    {"name":"Key","text":crate::safety::REDACTED_DESCRIPTION}]})
+        );
+        args.insert("offset".into(), json!(2));
+        assert_eq!(
+            query_page(&value, &args).unwrap()["queries"][0]["truncated"],
+            true
+        );
     }
 
     #[test]

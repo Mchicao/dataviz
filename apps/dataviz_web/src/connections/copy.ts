@@ -31,6 +31,16 @@ export function connectionCopy(locale: ConnectionsLocale = 'en') {
     wrongProject: 'La versión guardada no corresponde al proyecto.',
     invalidCounts: 'El servicio no confirmó la integridad de las filas importadas.',
     signIn: 'Inicia sesión para acceder a las conexiones.',
+    queries: {
+      heading: (tables: number) => `Orígenes y código Power Query (${tables} ${tables === 1 ? 'tabla' : 'tablas'})`,
+      intro: 'De dónde lee cada tabla y el código M del archivo original. Las contraseñas detectadas se ocultan.',
+      loading: 'Cargando consultas…', retry: 'Reintentar', noOrigin: 'No se reconoció un origen externo en su código.',
+      copy: 'Copiar', copied: 'Copiado.', copyFailed: 'No se pudo copiar. Selecciona el código y cópialo.',
+      copyQuery: (name: string) => `Copiar ${name}`, code: (name: string) => `Código de ${name}`,
+      download: 'Descargar', downloadTable: (name: string) => `Descargar consultas de ${name}`, downloadAll: 'Descargar todas las consultas',
+      file: 'consultas', incomplete: 'Falta parte del código porque supera el tamaño máximo. Consúltalo en el archivo original.',
+      origins: { File: 'Archivo', Folder: 'Carpeta', Web: 'Web', PowerBI: 'Flujo de datos', PowerPlatform: 'Flujo de datos' } as Record<string, string>,
+    },
     migrated: {
       heading: 'Bases de datos del informe migrado',
       warnings: 'Revisa antes de compartir', advice: 'Mejoras del modelo (opcionales)',
@@ -233,6 +243,16 @@ export function connectionCopy(locale: ConnectionsLocale = 'en') {
     wrongProject: 'The saved version does not belong to this project.',
     invalidCounts: 'The service did not confirm imported row integrity.',
     signIn: 'Sign in to access connections.',
+    queries: {
+      heading: (tables: number) => `Sources and Power Query code (${tables} ${tables === 1 ? 'table' : 'tables'})`,
+      intro: 'Where each table reads from and the M code of the original file. Detected passwords are hidden.',
+      loading: 'Loading queries…', retry: 'Retry', noOrigin: 'No external source was recognized in its code.',
+      copy: 'Copy', copied: 'Copied.', copyFailed: 'Could not copy. Select the code and copy it.',
+      copyQuery: (name: string) => `Copy ${name}`, code: (name: string) => `Code of ${name}`,
+      download: 'Download', downloadTable: (name: string) => `Download queries of ${name}`, downloadAll: 'Download all queries',
+      file: 'queries', incomplete: 'Part of the code is missing because it exceeds the size limit. See it in the original file.',
+      origins: { File: 'File', Folder: 'Folder', Web: 'Web', PowerBI: 'Dataflow', PowerPlatform: 'Dataflow' } as Record<string, string>,
+    },
     migrated: {
       heading: 'Databases of the migrated report',
       warnings: 'Review before sharing', advice: 'Model improvements (optional)',

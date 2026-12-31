@@ -23,7 +23,7 @@ pub(super) enum Expr {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Token {
+pub(super) enum Token {
     Word(String),
     Quoted(String),
     Text(String),
@@ -84,6 +84,17 @@ fn unescape(source: &str) -> Extraction<String> {
 
 fn tokens(source: &str) -> Extraction<Vec<Token>> {
     let mut found = Vec::new();
+    read_tokens(source, false, &mut found)?;
+    Ok(found)
+}
+
+pub(super) fn known_tokens(source: &str) -> Vec<Token> {
+    let mut found = Vec::new();
+    let _ = read_tokens(source, true, &mut found);
+    found
+}
+
+fn read_tokens(source: &str, skip_unknown: bool, found: &mut Vec<Token>) -> Extraction<()> {
     let mut rest = source.trim_start_matches('\u{feff}').trim_start();
     while let Some(first) = rest.chars().next() {
         if found.len() >= MAX_TOKENS {
@@ -138,16 +149,18 @@ fn tokens(source: &str) -> Extraction<Vec<Token>> {
             found.push(Token::Word(rest[..used].to_owned()));
             used
         } else {
-            let mark = MARKS
-                .into_iter()
-                .find(|mark| rest.starts_with(mark))
-                .ok_or("its query uses syntax that is not supported")?;
-            found.push(Token::Mark(mark));
-            mark.len()
+            match MARKS.into_iter().find(|mark| rest.starts_with(mark)) {
+                Some(mark) => {
+                    found.push(Token::Mark(mark));
+                    mark.len()
+                }
+                None if skip_unknown => first.len_utf8(),
+                None => return unsupported("its query uses syntax that is not supported"),
+            }
         };
         rest = rest[used..].trim_start();
     }
-    Ok(found)
+    Ok(())
 }
 
 struct Parser {

@@ -28,6 +28,14 @@ impl Context {
         self.authorize(Permission::ManageConnections).await?;
         let project = self.project();
         let bad = || invalid(INVALID);
+        if read && self.endpoint == DataSourceQueries {
+            self.query_keys(&["entity"], INVALID)?;
+            let entity = self.param("entity");
+            if entity.is_some_and(|entity| !(1..=500).contains(&entity.chars().count())) {
+                return Err(bad());
+            }
+            return ok(json!({"items": service.queries(&self.p, project, entity).await?})).await;
+        }
         if read {
             self.query_keys(&[], INVALID)?;
             let mut output = json!({
