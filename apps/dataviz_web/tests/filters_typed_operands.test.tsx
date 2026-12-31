@@ -88,7 +88,7 @@ describe('FiltersPanel typed authoring', () => {
 
     expect(region.querySelector('#dv-filter-error')?.textContent).toContain('inicio del rango');
     expect(addToReport(region).disabled).toBe(true);
-    expect(headFilters('typed-range')).toEqual([]);
+    expect(loadDraft(window.localStorage, 'typed-range')).toBeNull();
 
     fireEvent.change(within(region).getByLabelText('Fin del rango'), { target: { value: '200' } });
     fireEvent.click(addToReport(region));

@@ -103,8 +103,10 @@ describe('FE-02 language toggles never restart side effects', () => {
     const pendingImport = deferred<Response>();
     const signals: (AbortSignal | null | undefined)[] = [];
     const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      signals.push(init?.signal);
-      if (signals.length === 2) { return pendingImport.promise; }
+      const url = String(_url);
+      if (url.endsWith('/tabular-sources/uploads')) { return response({ upload_key: 'project/csv/orders.csv', size_bytes: 9 }, 201); }
+      if (init?.method === 'DELETE') { return response({ deleted: true }); }
+      if (url.includes('/reimport')) { signals.push(init?.signal); return pendingImport.promise; }
       return response(connectionState);
     });
     const onImported = vi.fn();
@@ -114,11 +116,12 @@ describe('FE-02 language toggles never restart side effects', () => {
     await screen.findByRole('option', { name: 'Orders' });
     fireEvent.change(screen.getByLabelText('CSV de reemplazo'), { target: { files: [new File(['amount\n2\n'], 'orders.csv')] } });
     fireEvent.click(screen.getByRole('button', { name: 'Reimportar CSV' }));
-    await waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(signals).toHaveLength(1));
+    const before = fetchImpl.mock.calls.length;
     view.rerender(<DataConnectionsPanel {...props} locale="en" />);
     await flush();
-    expect(signals[1]?.aborted).toBe(false);
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(signals[0]?.aborted).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledTimes(before);
     pendingImport.resolve(response({ version: importedVersion, replayed: false, source_rows: 2, target_rows: 2 }, 201));
     await waitFor(() => expect(onImported).toHaveBeenCalledWith(importedVersion));
   });

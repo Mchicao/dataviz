@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AuthController } from '../src/auth/controller';
 import ProjectPage from '../src/saas/ProjectPage';
@@ -43,7 +43,7 @@ describe('Power BI download', () => {
     const calls = service();
     await open();
     await expect(screen.findByText(/press Refresh to load the data/)).resolves.toBeTruthy();
-    expect(screen.getByRole('status').textContent).toBe('Sales.zip');
+    expect(within(screen.getByRole('dialog', { name: 'Download for Power BI' })).getByRole('status').textContent).toBe('Sales.zip');
     expect(screen.getByRole('region', { name: 'Different in Power BI' }).textContent).toContain('2 filters (Sales)');
     expect(calls).not.toContain(`${POWER_BI}/file`);
     fireEvent.click(screen.getByRole('button', { name: 'Download' }));

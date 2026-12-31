@@ -214,7 +214,7 @@ describe('workspace access ownership', () => {
     fireEvent.click(remove);
     await screen.findByText('No members');
     await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText('Email or user ID for West')));
-    expect(change.mock.calls.map((call) => call[1])).toEqual([{ add: ['ana'], role: 'West' }, { remove: ['ana'], role: 'West' }]);
+    expect(change.mock.calls.map((call) => call[1])).toEqual([{ add: ['ana'], expected_members: [], role: 'West' }, { expected_members: ['ana'], remove: ['ana'], role: 'West' }]);
   });
 
   it('clears issued invitations and discards an old mutation when its project changes', async () => {

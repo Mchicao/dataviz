@@ -128,13 +128,9 @@ describe('Atajos de teclado del canvas de autoría', () => {
     fireEvent.keyDown(frame, { key: 'ArrowRight', shiftKey: true });
     fireEvent.keyDown(frame, { key: 'Delete' });
     fireEvent.keyDown(frame, { key: 'Backspace' });
-    expect(headInfo('keyboard-perms')).toEqual({
-      bar: expect.objectContaining({ geometry: DEFAULT_GEOMETRY }),
-      message: expect.any(String),
-      messages: expect.any(Array),
-      visualCount: 1,
-      versionCount: 2,
-    });
+    expect(loadDraft(window.localStorage, 'keyboard-perms')).toBeNull();
+    expect(screen.getByRole('button', { name: new RegExp(`Editar ${BAR_TITLE}`) })).toBe(frame);
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
 
     fireEvent.keyDown(frame, { key: 'Escape' });
     expect(frame.getAttribute('aria-pressed')).toBe('false');

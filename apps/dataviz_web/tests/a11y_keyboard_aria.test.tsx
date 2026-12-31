@@ -121,9 +121,10 @@ test('access errors are announced and Escape restores the opener', async () => {
   opener.focus();
   const view = render(<AccessPanel api={api} locale="en" target={{ workspaceId: 'demo' }} title="Access" onClose={() => view.unmount()} />);
   const panel = screen.getByRole('dialog', { name: 'Access' });
-  expect(document.activeElement).toBe(within(panel).getByRole('heading'));
-  const error = await within(panel).findByRole('alert');
-  const retry = within(error).getByRole('button');
+  expect(document.activeElement).toBe(within(panel).getByRole('heading', { name: 'Access' }));
+  const errors = await within(panel).findAllByRole('alert');
+  expect(errors).toHaveLength(2);
+  const retry = within(errors[0]).getByRole('button');
   retry.focus();
   fireEvent.keyDown(retry, { key: 'Escape' });
   expect(document.activeElement).toBe(opener);

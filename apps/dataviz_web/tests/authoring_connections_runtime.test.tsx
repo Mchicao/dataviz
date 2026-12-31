@@ -53,6 +53,9 @@ function service(project: string, startHead = 4, presentation = presentationIR) 
       const value = values.get(n) ?? 100 * n;
       return json(runtimeBody(auth === 'Bearer restricted' ? Math.round(value / 10) : value));
     }
+    if (url.pathname.endsWith('/tabular-sources/uploads')) {
+      return init?.method === 'DELETE' ? json({ deleted: true }) : json({ size_bytes: 9, upload_key: `${project}/csv/orders.csv` }, 201);
+    }
     if (url.pathname.endsWith('/tabular-sources')) {
       return json({ base_checksum: checksum, base_version: head, max_import_bytes: 4096, sources: [{ id: 'orders', name: 'Orders', refresh_modes: ['csv_reimport'], row_count: 2, schema: [{ name: 'amount', nullable: false, physical_type: 'decimal' }] }], status: 'ready' });
     }
@@ -70,6 +73,7 @@ function service(project: string, startHead = 4, presentation = presentationIR) 
   return {
     calls,
     impl,
+    uploads: () => calls.filter(({ init, url }) => init?.method === 'POST' && url.pathname.endsWith('/uploads')),
     reimports: () => calls.filter(({ init, url }) => init?.method === 'POST' && url.pathname.endsWith('/reimport')),
     runtimeReads: () => calls.filter(({ url }) => url.pathname.endsWith('/runtime')).map(({ init, url }) => ({ auth: new Headers(init?.headers).get('Authorization'), path: url.pathname })),
     setIntercept: (value: Intercept | undefined) => { intercept = value; },
@@ -326,7 +330,8 @@ describe('Studio remoto: conexiones de datos', () => {
     await ready();
     await waitFor(() => expect(kpiFigure()?.getAttribute('aria-label')).toMatch(/9[.,]?005/));
     expect(api.reimports()).toHaveLength(1);
-    expect(api.calls.filter(({ init }) => init?.method === 'POST')).toHaveLength(1);
+    expect(api.uploads()).toHaveLength(1);
+    expect(api.calls.filter(({ init }) => init?.method === 'POST')).toHaveLength(2);
   });
 
   it('un replay idempotente que devuelve la versión vigente vuelve a pedir el runtime de esa versión', async () => {

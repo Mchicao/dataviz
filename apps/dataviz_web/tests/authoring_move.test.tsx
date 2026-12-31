@@ -170,7 +170,7 @@ describe('Mover visuales arrastrando en el canvas', () => {
     dragBody(frame, [{ x: 90, y: 60 }]);
     fireEvent.pointerUp(window, { altKey: true, clientX: 90, clientY: 60 });
 
-    expect(headGeometry('move-unselected')).toEqual(DEFAULT_GEOMETRY);
+    expect(loadDraft(window.localStorage, 'move-unselected')).toBeNull();
     expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
@@ -191,7 +191,7 @@ describe('Mover visuales arrastrando en el canvas', () => {
     fireEvent.click(frame);
     fireEvent.keyDown(frame, { key: 'ArrowLeft' });
 
-    expect(headGeometry('move-perms')).toEqual(DEFAULT_GEOMETRY);
+    expect(loadDraft(window.localStorage, 'move-perms')).toBeNull();
     expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 });

@@ -769,12 +769,13 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {throw new Error('quota');});
     try {
       render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} storageKey="quota-draft" />);
+      fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
       expect(screen.getByText(/Borrador sin guardar/)).toBeTruthy();
       expect(screen.queryByText('Guardado local')).toBeNull();
       expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
       write.mockRestore();
       fireEvent.click(screen.getByRole('button', { name: 'Reintentar guardado' }));
-      expect(window.localStorage.getItem('quota-draft')).toBeTruthy();
+      expect(JSON.parse(window.localStorage.getItem('quota-draft')!).versions).toHaveLength(2);
       expect(screen.getByText('Guardado local')).toBeTruthy();
       expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
     } finally {write.mockRestore();}
