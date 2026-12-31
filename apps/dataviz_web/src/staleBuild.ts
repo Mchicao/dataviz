@@ -1,4 +1,4 @@
-import { hasUnsavedEdits } from './saas/unsavedEdits';
+import { hasUnsavedEdits } from './unsavedEdits';
 
 const entryOf = (page: Document): string | null | undefined => page.querySelector('script[type="module"][src]')?.getAttribute('src');
 

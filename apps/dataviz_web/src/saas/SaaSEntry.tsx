@@ -6,7 +6,7 @@ import type { AuthController } from '../auth/controller';
 import { parseAuthBootstrap } from '../auth/config';
 import { LOADING_TEXT, useDemoLang } from '../language';
 import { isSaaSPath, saaSRoute } from './routes';
-import { hasUnsavedEdits } from './unsavedEdits';
+import { hasUnsavedEdits } from '../unsavedEdits';
 import { readProjectAccess } from './projectAccess';
 import { CanConnectData } from '../connections/missingData';
 import './saas.css';

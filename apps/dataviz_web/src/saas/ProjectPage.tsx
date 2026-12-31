@@ -3,7 +3,7 @@ import type { AuthController } from '../auth/controller';
 import { findProjectName, readProjectAccess } from './projectAccess';
 import type { ProjectAccess } from './projectAccess';
 import { pendingImportKey, readPendingImport } from '../connections/pendingImport';
-import { hasUnsavedEdits } from './unsavedEdits';
+import { hasUnsavedEdits } from '../unsavedEdits';
 import type { WorkspaceApi } from '../workspaces/api';
 
 const AuthoringEntry = lazy(() => import('../authoring/AuthoringEntry'));
