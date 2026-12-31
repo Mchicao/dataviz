@@ -5,6 +5,7 @@ import { RouteErrorBoundary } from './RouteErrorBoundary';
 import { demoRoute } from './demos/routes';
 import { getDemoLang, LOADING_TEXT } from './language';
 import { isSaaSPath } from './saas/routes';
+import { reloadStaleBuild } from './staleBuild';
 import './route.css';
 
 const AuthoringEntry = React.lazy(() => import('./authoring/AuthoringEntry'));
@@ -21,6 +22,7 @@ const UploadPage = React.lazy(() => import('./connections/UploadPage'));
 
 const rootElement = document.querySelector('#root');
 if (!rootElement) {throw new Error('DataVIZ Studio requires a #root element');}
+reloadStaleBuild(() => window.location.reload());
 {
   const query = new URL(window.location.href).searchParams;
   const route = query.get('mode') === 'viewer' && query.has('localVersion') ? undefined : demoRoute(window.location.pathname);
