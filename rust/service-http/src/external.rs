@@ -45,7 +45,10 @@ impl Context {
                 .param("server")
                 .filter(|server| (1..=500).contains(&server.chars().count()))
                 .ok_or_else(bad)?;
-            if !service.disconnect(&self.p, project, server).await? {
+            if !self
+                .write_effect(service.disconnect(&self.p, project, server))
+                .await?
+            {
                 return Err(error(404, "RESOURCE_NOT_FOUND"));
             }
             return ok(json!({"deleted": true})).await;
@@ -60,8 +63,7 @@ impl Context {
                 let server = clean(&input["server"], 500).ok_or_else(bad)?;
                 let username = clean(&input["username"], 128).ok_or_else(bad)?;
                 let password = clean(&input["password"], 1_024).ok_or_else(bad)?;
-                service
-                    .connect(&self.p, project, server, username, password)
+                self.write_effect(service.connect(&self.p, project, server, username, password))
                     .await?;
                 ok(json!({"saved": true})).await
             }

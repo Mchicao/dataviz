@@ -353,9 +353,12 @@ impl Context {
                 format.extension
             )
         };
-        if !uploads
-            .objects
-            .put_file_if_absent(&key, staged.path(), size)
+        if !self
+            .write_effect(
+                uploads
+                    .objects
+                    .put_file_if_absent(&key, staged.path(), size),
+            )
             .await?
         {
             return Err(failed("generated upload key already exists"));
@@ -410,9 +413,12 @@ impl Context {
             owner_hash(&self.p.id),
             Uuid::new_v4()
         );
-        if !uploads
-            .objects
-            .put_file_if_absent(&key, staged.path(), size)
+        if !self
+            .write_effect(
+                uploads
+                    .objects
+                    .put_file_if_absent(&key, staged.path(), size),
+            )
             .await?
         {
             return Err(failed("generated upload key already exists"));
@@ -425,7 +431,7 @@ impl Context {
             return Err(denied());
         }
         let uploads = self.uploads()?;
-        delete_object(uploads, key).await
+        self.write_effect(delete_object(uploads, key)).await
     }
 
     pub(crate) async fn upload(&self, body: Body) -> ServiceResult<Response> {
@@ -449,7 +455,7 @@ impl Context {
             {
                 return Err(error(409, "UPLOAD_IN_USE"));
             }
-            return delete_object(uploads, key).await;
+            return self.write_effect(delete_object(uploads, key)).await;
         }
         if !self.worker_admission_required() {
             self.scope(&[Scope::Write, Scope::Run])?;
@@ -488,7 +494,7 @@ impl Context {
             {
                 return Err(error(409, "UPLOAD_IN_USE"));
             }
-            return delete_object(uploads, key).await;
+            return self.write_effect(delete_object(uploads, key)).await;
         }
         if !self.worker_admission_required() {
             self.scope(&[Scope::Write, Scope::Run])?;

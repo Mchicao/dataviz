@@ -271,8 +271,13 @@ impl Context {
             return ok(json!({"credentials":records})).await;
         }
         if self.method == Method::DELETE {
-            if !svc
-                .delete_if_generation(t, project, source, expected_generation(&self.headers)?)
+            if !self
+                .write_effect(svc.delete_if_generation(
+                    t,
+                    project,
+                    source,
+                    expected_generation(&self.headers)?,
+                ))
                 .await?
             {
                 return Err(missing());
@@ -282,15 +287,15 @@ impl Context {
         if self.method == Method::POST {
             let input = self.json(body, SECRET).await?;
             let secret = blocking(move || validate_secret(input)).await?;
-            let result = svc
-                .save_if_generation(
+            let result = self
+                .write_effect(svc.save_if_generation(
                     t,
                     &self.p.id,
                     project,
                     source,
                     secret,
                     expected_generation(&self.headers)?,
-                )
+                ))
                 .await
                 .map_err(|e| match e.code.as_str() {
                     credentials::MULTI_SECRET_UNSUPPORTED => {

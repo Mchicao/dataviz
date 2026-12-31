@@ -164,18 +164,33 @@ impl BackendClient {
         segments: &[&str],
         name: &str,
         bytes: Vec<u8>,
+        key: &str,
     ) -> Result<Value, ToolFailure> {
-        let response = self
-            .request_raw(
-                token,
-                Method::POST,
-                segments,
-                &[("name", name)],
-                Payload::File(bytes),
-                None,
-            )
-            .await?;
-        Self::checked(response, token)
+        self.submit_payload(
+            token,
+            segments,
+            &[("name", name)],
+            Payload::File(bytes),
+            key,
+        )
+        .await
+    }
+
+    pub(crate) async fn submit_empty(
+        &self,
+        token: &str,
+        segments: &[&str],
+        generation: Option<i64>,
+        key: &str,
+    ) -> Result<Value, ToolFailure> {
+        self.submit_payload(
+            token,
+            segments,
+            &[],
+            generation.map_or(Payload::Empty, Payload::Conditional),
+            key,
+        )
+        .await
     }
 
     pub(crate) async fn submit(
@@ -281,6 +296,9 @@ impl BackendClient {
         }
         req = match body {
             Payload::Empty => req,
+            Payload::Conditional(generation) => {
+                req.header(reqwest::header::IF_MATCH, format!("\"{generation}\""))
+            }
             Payload::Json(value) => req.json(value),
             Payload::Csv(csv) => req
                 .header(reqwest::header::CONTENT_TYPE, "text/csv")
@@ -333,6 +351,7 @@ impl BackendClient {
 
 enum Payload<'a> {
     Empty,
+    Conditional(i64),
     Json(&'a Value),
     Csv(&'a str),
     File(Vec<u8>),

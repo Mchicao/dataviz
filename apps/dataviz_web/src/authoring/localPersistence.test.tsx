@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { lockDatabase } from '../../tests/fixtures/lockDatabase';
 import { parseLocalCsv } from './csv';
 import { loadLocalDataset } from './datasetStorage';
 import { readDraft, readDraftResult } from './draftReader';
@@ -251,6 +252,7 @@ describe('local editor persistence regressions', () => {
 
   it('falls back cleanly when navigator.locks rejects with SecurityError in restricted environments', async () => {
     const key = 'restricted-locks-draft';
+    vi.stubGlobal('indexedDB', lockDatabase());
     const originalLocks = navigator.locks;
     Object.defineProperty(navigator, 'locks', {
       configurable: true,
@@ -265,6 +267,7 @@ describe('local editor persistence regressions', () => {
       await waitFor(() => expect(loadDraft(window.localStorage, key)).not.toBeNull());
       expect(getHeadVersion(loadDraft(window.localStorage, key)!).presentation.visuals).toHaveLength(1);
     } finally {
+      vi.unstubAllGlobals();
       Object.defineProperty(navigator, 'locks', { configurable: true, value: originalLocks });
     }
   });

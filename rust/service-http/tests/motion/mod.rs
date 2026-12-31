@@ -18,7 +18,8 @@ impl AnalysisService for Studio {
         Err(ServiceError::access_denied())
     }
     async fn replay(&self, _: &Principal, _: &str, _: &str) -> ServiceResult<Value> {
-        Err(ServiceError::access_denied())
+        dataviz_service_core::write_receipt::before_external_write().await?;
+        Ok(json!({"snapshot_id":"s2"}))
     }
     async fn get_snapshot(&self, _: &Principal, _: &str, _: &str) -> ServiceResult<Value> {
         Ok(snapshot())
@@ -29,6 +30,28 @@ impl AnalysisService for Studio {
     async fn validate_snapshot(&self, _: &Principal, _: &Value) -> ServiceResult<()> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn write_receipts_cover_replay_without_requiring_keys_to_read_snapshots() {
+    let (mut state, fake) = setup();
+    state.analysis = Some(Arc::new(Studio::default()));
+    let app = build_router(state);
+    let path = "/api/projects/p1/analysis/s1";
+    assert_eq!(get(&app, path, "reader").await.json(), snapshot());
+    let replay = format!("{path}/replay");
+    raw_send(&app, "POST", &replay, "reader", "", &[])
+        .await
+        .error(428, "IDEMPOTENCY_KEY_REQUIRED");
+    let headers = [("idempotency-key", "replay-1")];
+    raw_send(&app, "POST", &replay, "reader", "{}", &headers)
+        .await
+        .error(400, "INVALID_ANALYSIS_REQUEST");
+    assert!(fake.receipts.lock().unwrap().is_empty());
+    let perform = || raw_send(&app, "POST", &replay, "reader", "", &headers);
+    assert_eq!(perform().await.json()["snapshot_id"], "s2");
+    perform().await.error(409, "DUPLICATE_WRITE");
+    assert_eq!(fake.receipts.lock().unwrap().len(), 1);
 }
 
 #[async_trait]

@@ -180,9 +180,12 @@ impl Context {
         self.uploads()?;
         let token = new_token(&self.p.tenant_id);
         let link = self
-            .app
-            .store
-            .create_upload_link(&self.p, self.project(), name, &token_digest(&token))
+            .write_effect(self.app.store.create_upload_link(
+                &self.p,
+                self.project(),
+                name,
+                &token_digest(&token),
+            ))
             .await?;
         let origin = self.app.origins[0].trim_end_matches('/');
         reply(

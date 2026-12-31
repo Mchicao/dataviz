@@ -338,6 +338,7 @@ impl NativeAnalysisAgent {
                 .await?;
             let ctx_value = Value::Object(context.clone());
             validate_provider_context_size(&ctx_value)?;
+            dataviz_service_core::write_receipt::before_external_write().await?;
             let decision = self.provider.decide(&ctx_value).await?;
             decision.validate()?;
             match decision.action.as_str() {

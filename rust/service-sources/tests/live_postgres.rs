@@ -329,6 +329,19 @@ async fn live_postgres_late_results_do_not_reach_a_replaced_schedule() {
     }
 }
 
+async fn disposable_fixture_database(admin: &Client) -> bool {
+    let Ok(name) = std::env::var("DATAVIZ_TEST_DISPOSABLE_DATABASE") else {
+        return false;
+    };
+    let actual: String = admin
+        .query_one("SELECT current_database()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(name.starts_with("dv_disposable_") && name == actual);
+    true
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn live_postgres_extract_5000_rows_and_permission_denied() {
@@ -345,6 +358,7 @@ async fn live_postgres_extract_5000_rows_and_permission_denied() {
     let denied_ident = quote_column(&denied_table).expect("denied table ident");
 
     let admin = connect_admin(&admin_dsn).await;
+    let disposable = disposable_fixture_database(&admin).await;
     let setup_result: Result<(), tokio_postgres::Error> = async {
         admin
             .batch_execute(&format!(
@@ -376,14 +390,7 @@ async fn live_postgres_extract_5000_rows_and_permission_denied() {
     }
     .await;
 
-    if let Err(err) = setup_result {
-        let _ = admin
-            .batch_execute(&format!(
-                "DROP TABLE IF EXISTS public.{ok_ident}; DROP TABLE IF EXISTS public.{denied_ident};"
-            ))
-            .await;
-        panic!("setup synthetic tables failed: {err}");
-    }
+    setup_result.expect("setup synthetic tables");
     let user_dsn_owned = user_dsn.clone();
     let ok_table_owned = ok_table.clone();
     let denied_table_owned = denied_table.clone();
@@ -529,11 +536,13 @@ async fn live_postgres_extract_5000_rows_and_permission_denied() {
         assert!(!denied_err.message.contains(&user_dsn_owned));
     })
     .await;
-    let _ = admin
-        .batch_execute(&format!(
-            "DROP TABLE IF EXISTS public.{ok_ident}; DROP TABLE IF EXISTS public.{denied_ident};"
-        ))
-        .await;
+    if !disposable {
+        admin
+            .batch_execute(&format!(
+                "DROP TABLE IF EXISTS public.{ok_ident}; DROP TABLE IF EXISTS public.{denied_ident};"
+            ))
+            .await.expect("remove synthetic tables");
+    }
     outcome.expect("live postgres extract test panicked");
 }
 
@@ -549,6 +558,7 @@ async fn live_postgres_extract_reads_text_like_types() {
     let table_name = format!("dv_extract_types_{suffix}");
     let mood = format!("dv_extract_mood_{suffix}");
     let admin = connect_admin(&admin_dsn).await;
+    let disposable = disposable_fixture_database(&admin).await;
     let setup = admin
         .batch_execute(&format!(
             "CREATE EXTENSION IF NOT EXISTS citext; \
@@ -610,13 +620,15 @@ async fn live_postgres_extract_reads_text_like_types() {
             Arc::new(NeverCancelled),
         )
         .await;
-    let cleanup = admin
-        .batch_execute(&format!(
-            "DROP TABLE IF EXISTS public.{table_name}; DROP TYPE IF EXISTS public.{mood};"
-        ))
-        .await;
     setup.expect("setup typed table");
-    cleanup.expect("remove typed table");
+    if !disposable {
+        admin
+            .batch_execute(&format!(
+                "DROP TABLE IF EXISTS public.{table_name}; DROP TYPE IF EXISTS public.{mood};"
+            ))
+            .await
+            .expect("remove typed table");
+    }
     let table = outcome.expect("extract text-like types");
     assert_eq!(table.row_count, 2);
     let batch = &table.batches[0];

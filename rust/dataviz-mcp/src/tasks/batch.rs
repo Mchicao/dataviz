@@ -14,6 +14,7 @@ pub(crate) fn tool() -> Tool {
         "Use project_id and query for rows and a snapshot, or version_id and queries ([QuerySpec, ...]) for an ordered batch without snapshots. eq takes one value, in takes several. has_more means rows remain beyond limit. Use analysis_answer for questions.",
         json!({
             "project_id":{"type":"string"},
+            "idempotency_key":{"type":"string","minLength":1,"maxLength":255,"description":"Reuse only when retrying the same snapshot request."},
             "query":{"type":"object","required":["from_datasource"],"description":format!("QuerySpec: from_datasource, select, filters, group_by, sort_by, limit. Take names from analysis_context; use measure_ref for its metrics. Expression kinds: literal, field_ref, parameter_ref, measure_ref, unary, binary, func, agg, modify, conditional, lod, window, lookup_map, set_membership. Example: {QUERY_EXAMPLE}")},
             "version_id":{"anyOf":[{"type":"string"},{"type":"null"}]},
             "queries":{"type":"array","minItems":1,"maxItems":MAX_BATCH,"items":{"type":"object","description":"QuerySpec, same shape as query","required":["from_datasource"],"properties":{"from_datasource":{"type":"string","minLength":1}}}}
@@ -22,7 +23,7 @@ pub(crate) fn tool() -> Tool {
         false,
     );
     Arc::make_mut(&mut tool.input_schema).insert("oneOf".into(),json!([
-        {"required":["project_id","query"],"not":{"required":["queries"]}},
+        {"required":["project_id","query","idempotency_key"],"not":{"required":["queries"]}},
         {"required":["version_id","queries"],"properties":{"version_id":{"type":"string","minLength":1}},"not":{"anyOf":[{"required":["query"]},{"required":["project_id"]}]}}
     ]));
     tool

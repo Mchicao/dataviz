@@ -166,9 +166,10 @@ impl DataVizMcpService {
                 json!({
                     "project_id": {"type": "string", "description": "Project ID."},
                     "question": {"type": "string", "description": "Analytical question."},
+                    "idempotency_key": {"type":"string","minLength":1,"maxLength":255,"description":"Reuse this key only for retries of this request."},
                     "version_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Optional version ID."}
                 }),
-                &["project_id", "question"],
+                &["project_id", "question", "idempotency_key"],
                 false,
             ),
             make_tool(
@@ -1384,12 +1385,11 @@ impl DataVizMcpService {
             body.insert("version_id".into(), Value::String(vid));
         }
         self.client
-            .request_json(
+            .submit(
                 token,
-                Method::POST,
                 &["api", "projects", &project_id, "analysis"],
-                &[],
-                Some(&Value::Object(body)),
+                &Value::Object(body),
+                &req_nonempty_trimmed(args, "idempotency_key")?,
             )
             .await
     }
@@ -1420,9 +1420,8 @@ impl DataVizMcpService {
         let project_id = req_id(args, "project_id")?;
         let snapshot_id = req_id(args, "snapshot_id")?;
         self.client
-            .request_json(
+            .submit_empty(
                 token,
-                Method::POST,
                 &[
                     "api",
                     "projects",
@@ -1431,8 +1430,8 @@ impl DataVizMcpService {
                     &snapshot_id,
                     "replay",
                 ],
-                &[],
                 None,
+                &req_nonempty_trimmed(args, "idempotency_key")?,
             )
             .await
     }
@@ -1459,12 +1458,11 @@ impl DataVizMcpService {
             body.insert("version_id".into(), Value::String(vid));
         }
         self.client
-            .request_json(
+            .submit(
                 token,
-                Method::POST,
                 &["api", "projects", &project_id, "agent", "analysis"],
-                &[],
-                Some(&Value::Object(body)),
+                &Value::Object(body),
+                &req_nonempty_trimmed(args, "idempotency_key")?,
             )
             .await
     }
@@ -2013,9 +2011,16 @@ fn allowed_keys(name: &str) -> &'static [&'static str] {
             "limit",
             "offset",
         ],
-        "analysis_query" => &["project_id", "query", "queries", "version_id"],
-        "analysis_get_snapshot" | "analysis_replay" => &["project_id", "snapshot_id"],
-        "analysis_answer" => &["project_id", "question", "version_id"],
+        "analysis_query" => &[
+            "project_id",
+            "query",
+            "queries",
+            "version_id",
+            "idempotency_key",
+        ],
+        "analysis_get_snapshot" => &["project_id", "snapshot_id"],
+        "analysis_replay" => &["project_id", "snapshot_id", "idempotency_key"],
+        "analysis_answer" => &["project_id", "question", "version_id", "idempotency_key"],
         "validate_operations" | "preview_operations" => &[
             "project_id",
             "semantic_ops",

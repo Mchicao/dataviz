@@ -84,7 +84,7 @@ impl Context {
                 {
                     return Err(invalid(ANALYSIS));
                 }
-                svc.replay(p, project, id).await
+                self.write_effect(svc.replay(p, project, id)).await
             } else {
                 svc.get_snapshot(p, project, id).await
             };
@@ -148,23 +148,27 @@ impl Context {
         let version = data["version_id"].as_str();
         let result = if agent {
             let question = arg.as_str().ok_or_else(|| invalid(ANALYSIS))?;
-            self.app
-                .analysis_agent
-                .as_deref()
-                .ok_or_else(|| unavailable("ANALYSIS_AGENT_UNAVAILABLE"))?
-                .answer(p, project, question, version)
-                .await
+            self.write_effect(
+                self.app
+                    .analysis_agent
+                    .as_deref()
+                    .ok_or_else(|| unavailable("ANALYSIS_AGENT_UNAVAILABLE"))?
+                    .answer(p, project, question, version),
+            )
+            .await
         } else {
             let spec = self
                 .plan(arg)
                 .await
                 .map_err(|e| analysis_failure(e, false))?;
-            self.app
-                .analysis
-                .as_deref()
-                .ok_or_else(|| unavailable("ANALYSIS_UNAVAILABLE"))?
-                .run(p, project, spec, version)
-                .await
+            self.write_effect(
+                self.app
+                    .analysis
+                    .as_deref()
+                    .ok_or_else(|| unavailable("ANALYSIS_UNAVAILABLE"))?
+                    .run(p, project, spec, version),
+            )
+            .await
         };
         ok(result.map_err(|e| analysis_failure(e, false))?).await
     }
@@ -188,12 +192,12 @@ impl Context {
         {
             return Err(invalid(SOURCE));
         }
-        svc.revoke_source_if_generation(
+        self.write_effect(svc.revoke_source_if_generation(
             &self.p,
             &self.resource(),
             source_id,
             expected_generation(&self.headers)?,
-        )
+        ))
         .await
         .map_err(|e| bad_input(e, SOURCE))?;
         ok(json!({"revoked":true})).await

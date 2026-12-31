@@ -515,6 +515,7 @@ impl WorkspaceRepository for PostgresWorkspaceRepository {
             ],
         )
         .await?;
+        dataviz_service_core::write_receipt::record_write(&tx).await?;
         tx.commit().await?;
         Ok(MemberRoleResult {
             previous_role: current,
@@ -649,6 +650,7 @@ impl WorkspaceRepository for PostgresWorkspaceRepository {
             )
             .await?;
         let retains = retains_row.try_get::<_, bool>("retains")?;
+        dataviz_service_core::write_receipt::record_write(&tx).await?;
         tx.commit().await?;
         Ok(MemberRemoveResult {
             previous_role: current,
@@ -705,6 +707,7 @@ impl WorkspaceRepository for PostgresWorkspaceRepository {
             ],
         )
         .await?;
+        dataviz_service_core::write_receipt::record_write(&tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -782,6 +785,7 @@ impl WorkspaceRepository for PostgresWorkspaceRepository {
         if row.is_none() {
             return Err(invitation_invalid_error());
         }
+        dataviz_service_core::write_receipt::record_write(&tx).await?;
         tx.commit().await?;
         Ok(())
     }

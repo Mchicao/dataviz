@@ -119,7 +119,7 @@ priv fn holds(mut connection: pg.Conn, statement: str) -> bool needs { std.sys.N
 priv fn recorded(mut connection: pg.Conn, with_hash: bool) -> Vec<Applied> needs { std.sys.Net, std.sys.Poll } fails { dv.service_core.ServiceError } {
     let hash = if with_hash { "sha256" } else { "NULL::text" }
     let out: Vec<Applied> = []
-    for row in cells(mut connection, "SELECT version::bigint::text, $hash FROM schema_migrations AS m WHERE version <= 36 OR $hash IS NULL OR NOT COALESCE((to_jsonb(m)->>'minimum_reader')::bigint BETWEEN 36 AND 36, false) ORDER BY version::bigint")? {
+    for row in cells(mut connection, "SELECT version::bigint::text, $hash FROM schema_migrations AS m WHERE version <= 37 OR $hash IS NULL OR NOT COALESCE((to_jsonb(m)->>'minimum_reader')::bigint BETWEEN 36 AND 37, false) ORDER BY version::bigint")? {
         let number = row[0].clone() ?? ""
         let version = try { std.num.parse_i64(number)? } catch {
             _ => fail dv.service_core.ServiceError.internal("migration version is invalid")
@@ -159,7 +159,17 @@ priv fn run_migrations(mut connection: pg.Conn, migrations: [Migration]) needs {
             if entry.version == next.version { done = true }
         }
         if done { continue }
-        let _ = try { connection.simple_query(next.source)? } catch { e => fail refused(e) }
+        if next.version >= 37 {
+            let _ = try { connection.simple_query("SET dataviz.migration_sha256 = '${next.sha256}'")? } catch { e => fail refused(e) }
+        }
+        let source = if next.version == 34 {
+            let _ = try { connection.simple_query("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS tabular_refresh_runs_generation_slot_key ON public.tabular_refresh_runs (tenant_id, schedule_id, generation, scheduled_for)")? } catch { e => fail refused(e) }
+            if !holds(mut connection, "SELECT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid='public.tabular_refresh_runs_generation_slot_key'::regclass AND indrelid='public.tabular_refresh_runs'::regclass AND indisvalid AND indisunique AND indpred IS NULL AND indnatts=4 AND indnkeyatts=4 AND ARRAY(SELECT pg_get_indexdef(indexrelid,k,true) FROM generate_series(1,4) AS k) = ARRAY['tenant_id','schedule_id','generation','scheduled_for'])")? {
+                fail dv.service_core.ServiceError.internal("Refresh slot index is invalid or has the wrong definition")
+            }
+            std.text.replace(next.source, "UNIQUE (tenant_id, schedule_id, generation, scheduled_for)", "UNIQUE USING INDEX tabular_refresh_runs_generation_slot_key")
+        } else { next.source.clone() }
+        let _ = try { connection.simple_query(source)? } catch { e => fail refused(e) }
         if !holds(mut connection, "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version::bigint=${next.version})")? {
             fail dv.service_core.ServiceError.internal("migration ${padded(next.version)} did not record completion")
         }

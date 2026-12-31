@@ -80,8 +80,10 @@ impl PostgresStore {
             )
             .await?
             .ok_or_else(ServiceError::access_denied)?;
+        let created = link(&row)?;
+        dataviz_service_core::write_receipt::record_write(&transaction).await?;
         transaction.commit().await?;
-        link(&row)
+        Ok(created)
     }
 
     pub async fn upload_link(

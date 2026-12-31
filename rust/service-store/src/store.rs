@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use dataviz_pycompat::parse_float;
 use dataviz_semantic_authoring::value::py_str;
+use dataviz_service_core::write_receipt::{UnresolvedWrite, VerifiedWriteOutcome, WriteReceipt};
 use dataviz_service_core::{Database, ServiceResult, SharedObjects, TenantTransaction};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Row, Transaction};
@@ -180,24 +181,81 @@ const RESTRICTED_LOGIN_SQL: &str =
 const LOGIN_UNVERIFIED: &str = "PostgreSQL runtime login could not be verified";
 
 impl PostgresStore {
-    pub async fn reserve_write(
+    pub async fn check_write(&self, receipt: &WriteReceipt) -> ServiceResult<()> {
+        let tx = self.transaction(&receipt.tenant).await?;
+        let result = receipt.check(&tx).await;
+        tx.commit().await?;
+        result
+    }
+
+    pub async fn reserve_write(&self, receipt: &WriteReceipt) -> ServiceResult<i64> {
+        let tx = self.transaction(&receipt.tenant).await?;
+        let result = receipt.reserve(&tx).await;
+        tx.commit().await?;
+        result
+    }
+
+    pub async fn finish_write(
         &self,
-        tenant: &str,
-        principal: &str,
-        operation: &str,
-        key: &str,
-    ) -> ServiceResult<bool> {
-        let digest = crate::canonical::sha256_hex(key.as_bytes());
-        let tx = self.transaction(tenant).await?;
-        let claimed = tx
+        receipt: &WriteReceipt,
+        attempt: i64,
+        completed: bool,
+    ) -> ServiceResult<()> {
+        let state = if completed { "completed" } else { "uncertain" };
+        self.transition_write(receipt, attempt, "pending", state)
+            .await
+    }
+
+    pub async fn reconcile_write(
+        &self,
+        receipt: &WriteReceipt,
+        attempt: i64,
+        observed: UnresolvedWrite,
+        verified: VerifiedWriteOutcome,
+    ) -> ServiceResult<()> {
+        let expected = match observed {
+            UnresolvedWrite::Pending => "pending",
+            UnresolvedWrite::Uncertain => "uncertain",
+        };
+        let state = match verified {
+            VerifiedWriteOutcome::Applied => "completed",
+            VerifiedWriteOutcome::NoEffectAfterQuiescence => "retryable",
+        };
+        self.transition_write(receipt, attempt, expected, state)
+            .await?;
+        tracing::info!(tenant = ?receipt.tenant, principal = ?receipt.principal, operation = ?receipt.operation, key_digest = ?receipt.key_digest, attempt, ?observed, ?verified, "write_reconciled");
+        Ok(())
+    }
+
+    async fn transition_write(
+        &self,
+        receipt: &WriteReceipt,
+        attempt: i64,
+        expected: &str,
+        state: &str,
+    ) -> ServiceResult<()> {
+        let tx = self.transaction(&receipt.tenant).await?;
+        let changed = tx
             .execute(
-                "INSERT INTO write_receipts(tenant_id,principal_id,operation,key_digest)
-             VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
-                &[&tenant, &principal, &operation, &digest],
+                "UPDATE write_receipts SET state=$6,updated_at=now()
+             WHERE tenant_id=$1 AND principal_id=$2 AND operation=$3 AND key_digest=$4
+             AND attempt=$5 AND state=$7",
+                &[
+                    &receipt.tenant,
+                    &receipt.principal,
+                    &receipt.operation,
+                    &receipt.key_digest,
+                    &attempt,
+                    &state,
+                    &expected,
+                ],
             )
             .await?;
         tx.commit().await?;
-        Ok(claimed == 1)
+        if changed != 1 {
+            return Err(WriteReceipt::uncertain());
+        }
+        Ok(())
     }
 
     pub async fn new(dsn: &str, options: StoreOptions) -> Result<Self, String> {

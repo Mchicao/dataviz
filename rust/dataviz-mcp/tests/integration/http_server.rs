@@ -918,6 +918,7 @@ async fn http_transport_enforces_per_request_auth_isolation_and_precision() {
             "params": {
                 "name": "analysis_query",
                 "arguments": {
+                    "idempotency_key": "precision-1",
                     "project_id": "proj-1",
                     "query": {"from_datasource": "telemetry_events", "select": [{"alias": "c", "expression": {"kind": "literal", "value": 18446744073709551617u128}}]}
                 }

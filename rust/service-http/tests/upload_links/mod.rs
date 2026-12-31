@@ -164,6 +164,58 @@ async fn unserved_worker_does_not_claim_an_existing_link() {
 }
 
 #[tokio::test]
+async fn write_receipts_reject_missing_keys_and_allow_a_corrected_first_attempt() {
+    let site = site();
+    let body = json!({"source_name":"Sales.twb"}).to_string();
+    let content = ("content-type", "application/json");
+    raw_send(&site.app, "POST", LINKS, "admin", body.clone(), &[content])
+        .await
+        .error(428, "IDEMPOTENCY_KEY_REQUIRED");
+    let key = ("idempotency-key", "corrected");
+    raw_send(
+        &site.app,
+        "POST",
+        LINKS,
+        "admin",
+        body.clone(),
+        &[content, key, key],
+    )
+    .await
+    .error(400, "INVALID_IDEMPOTENCY_KEY");
+    raw_send(&site.app, "POST", LINKS, "admin", "{}", &[content, key])
+        .await
+        .error(400, "INVALID_UPLOAD_LINK_REQUEST");
+    assert!(site.fake.receipts.lock().unwrap().is_empty());
+    assert_eq!(
+        raw_send(&site.app, "POST", LINKS, "admin", body, &[content, key])
+            .await
+            .status,
+        201
+    );
+    assert_eq!(site.fake.links.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn write_receipts_block_a_second_upload_after_lost_settlement() {
+    let site = site();
+    let upload = || {
+        raw_send(
+            &site.app,
+            "POST",
+            "/api/projects/p1/uploads?name=Sales.twb",
+            "admin",
+            WORKBOOK,
+            &[("idempotency-key", "lost")],
+        )
+    };
+    site.fake.fail_settlement.store(true, SeqCst);
+    upload().await.error(409, "WRITE_RECONCILIATION_REQUIRED");
+    site.fake.fail_settlement.store(false, SeqCst);
+    upload().await.error(409, "WRITE_RECONCILIATION_REQUIRED");
+    assert_eq!(site.stored().await, 1);
+}
+
+#[tokio::test]
 async fn repeated_link_issue_never_returns_a_second_secret() {
     let site = site();
     let create = || {

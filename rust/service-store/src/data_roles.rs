@@ -190,6 +190,7 @@ impl PostgresStore {
         if members > MAX_ROLE_MEMBERS {
             return Err(ServiceError::bad_request("Too many role members."));
         }
+        dataviz_service_core::write_receipt::record_write(&transaction).await?;
         transaction.commit().await
     }
 }

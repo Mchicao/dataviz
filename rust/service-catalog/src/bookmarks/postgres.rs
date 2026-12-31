@@ -383,6 +383,7 @@ impl BookmarkRepository for PostgresBookmarkRepository {
                 }
             })?;
         let record = decode_bookmark_row(&inserted)?;
+        dataviz_service_core::write_receipt::record_write(&tx).await?;
         tx.commit().await?;
         Ok(record)
     }
@@ -491,6 +492,9 @@ impl BookmarkRepository for PostgresBookmarkRepository {
             )
             .await?;
         let record = updated_row.as_ref().map(decode_bookmark_row).transpose()?;
+        if record.is_some() {
+            dataviz_service_core::write_receipt::record_write(&tx).await?;
+        }
         tx.commit().await?;
         Ok(record)
     }
@@ -523,6 +527,9 @@ impl BookmarkRepository for PostgresBookmarkRepository {
                 ],
             )
             .await?;
+        if row.is_some() {
+            dataviz_service_core::write_receipt::record_write(&tx).await?;
+        }
         tx.commit().await?;
         Ok(row.is_some())
     }

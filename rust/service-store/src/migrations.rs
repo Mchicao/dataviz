@@ -23,7 +23,7 @@ macro_rules! migration {
     };
 }
 
-const MIGRATIONS: [(i64, &str); 35] = [
+const MIGRATIONS: [(i64, &str); 36] = [
     migration!(1, "0001_platform.sql"),
     migration!(2, "0002_query_datasets.sql"),
     migration!(3, "0003_credential_scan.sql"),
@@ -59,6 +59,7 @@ const MIGRATIONS: [(i64, &str); 35] = [
     migration!(34, "0034_refresh_generations.sql"),
     migration!(35, "0035_source_consistency.sql"),
     migration!(36, "0036_durable_operations.sql"),
+    migration!(37, "0037_write_outcomes.sql"),
 ];
 
 fn normalized(source: &str) -> String {
@@ -194,6 +195,32 @@ async fn verify_applied(
     Ok(())
 }
 
+const SLOT_COLUMNS: &str = "UNIQUE (tenant_id, schedule_id, generation, scheduled_for)";
+const ATTACH_SLOT_INDEX: &str = "UNIQUE USING INDEX tabular_refresh_runs_generation_slot_key";
+const BUILD_SLOT_INDEX: &str = "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS tabular_refresh_runs_generation_slot_key ON public.tabular_refresh_runs (tenant_id, schedule_id, generation, scheduled_for)";
+const VALID_SLOT_INDEX: &str = "SELECT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid='public.tabular_refresh_runs_generation_slot_key'::regclass AND indrelid='public.tabular_refresh_runs'::regclass AND indisvalid AND indisunique AND indpred IS NULL AND indnatts=4 AND indnkeyatts=4 AND ARRAY(SELECT pg_get_indexdef(indexrelid,k,true) FROM generate_series(1,4) AS k) = ARRAY['tenant_id','schedule_id','generation','scheduled_for'])";
+
+async fn migration_sql(client: &Client, version: i64, source: &str) -> ServiceResult<String> {
+    let sql = normalized(source);
+    if version != 34 {
+        return Ok(sql);
+    }
+    if sql.matches(SLOT_COLUMNS).count() != 1 {
+        return Err(drift(version));
+    }
+    client.batch_execute(BUILD_SLOT_INDEX).await?;
+    if !client
+        .query_one(VALID_SLOT_INDEX, &[])
+        .await?
+        .try_get::<_, bool>(0)?
+    {
+        return Err(ServiceError::internal(
+            "Refresh slot index is invalid or has the wrong definition",
+        ));
+    }
+    Ok(sql.replace(SLOT_COLUMNS, ATTACH_SLOT_INDEX))
+}
+
 async fn run_migrations(client: &Client) -> ServiceResult<()> {
     let expected = LazyLock::force(&MIGRATION_MANIFEST);
     let compatibility = source_compatibility()?;
@@ -208,7 +235,17 @@ async fn run_migrations(client: &Client) -> ServiceResult<()> {
         if applied.contains(&version) {
             continue;
         }
-        client.batch_execute(&normalized(source)).await?;
+        if version >= 37 {
+            client
+                .query_one(
+                    "SELECT set_config('dataviz.migration_sha256',$1,false)",
+                    &[&expected[&version]],
+                )
+                .await?;
+        }
+        client
+            .batch_execute(&migration_sql(client, version, source).await?)
+            .await?;
         let recorded = client
             .query_opt(
                 "SELECT 1 FROM schema_migrations WHERE version::bigint=$1",
@@ -358,7 +395,20 @@ mod tests {
                 "different embedded migration {version}"
             );
             if version >= 34 {
-                let upper = sql.to_uppercase();
+                let upper = sql
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_uppercase();
+                for ddl in upper.split(';').map(str::trim) {
+                    if ddl.starts_with("ALTER TABLE ") && ddl.contains(" UNIQUE") {
+                        assert!(
+                            (version == 34 && ddl.ends_with(&SLOT_COLUMNS.to_uppercase()))
+                                || ddl.contains(" UNIQUE USING INDEX "),
+                            "build the unique index concurrently before attaching it in {version}"
+                        );
+                    }
+                }
                 assert!(
                     upper.contains("SET LOCAL LOCK_TIMEOUT"),
                     "unbounded lock {version}"
@@ -411,7 +461,7 @@ mod tests {
     fn manifest_digests_ignore_checkout_line_endings() {
         assert_eq!(normalized("a\r\nb\rc\n"), "a\nb\nc\n");
         let manifest = LazyLock::force(&MIGRATION_MANIFEST);
-        assert_eq!(manifest.len(), 35);
+        assert_eq!(manifest.len(), 36);
         let compatibility = source_compatibility().unwrap();
         for version in [1i64, 2, 3, 4, 6, 7, 12, 18, 22] {
             assert_eq!(

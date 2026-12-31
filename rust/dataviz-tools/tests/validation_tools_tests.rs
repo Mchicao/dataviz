@@ -259,7 +259,8 @@ fn migration_manifest_emits_versions_and_legacy_digests() {
     assert_eq!(code, 0, "stderr: {err}");
     let parsed: Value = serde_json::from_str(&out).unwrap();
     let map = parsed.as_object().unwrap();
-    assert_eq!(map.len(), 35);
+    assert_eq!(map.len(), 36);
+    assert!(map.contains_key("37"));
     let v1 = map.get("1").unwrap();
     assert_eq!(
         v1["sha256"].as_str(),

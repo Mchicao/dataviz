@@ -5,12 +5,15 @@ import base64
 import json
 import os
 import re
+import secrets
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from datetime import UTC, datetime
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
@@ -27,6 +30,9 @@ ROLE_SCOPES = {"viewer": SCOPES[:1], "editor": SCOPES[:3], "owner": SCOPES}
 APP_NAME = "DataVIZ SPA"
 API_NAME = "DataVIZ API"
 CLAIMS_LABEL = "DataVIZ organization claims"
+POLICY_FORMAT = {"DATAVIZ_POLICY_FORMAT": "2"}
+LOCK_INDICATOR = "https://locks.dataviz.invalid/provision"
+LOCK_POLL_SECONDS = 1.0
 STRONG_ETAG = re.compile(r'"[!#-~]+"')
 OBJECT_ID = re.compile(r"(?!--)[a-zA-Z0-9_-]{1,128}")
 DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
@@ -91,6 +97,13 @@ def confirm(matches: bool, label: str) -> None:
         )
 
 
+def recovery_hint(lock_id: str) -> str:
+    return (
+        "Wait for that run to finish. If it has stopped and no request is still in transit, "
+        f"run the command again with --recover-lock {lock_id}"
+    )
+
+
 class Management:
     def __init__(
         self,
@@ -106,6 +119,9 @@ class Management:
         self.plan: list[str] = []
         self.applied = applied
         self.etags: dict[str, str] = {}
+        self.lock_id: str | None = None
+        self.last_status: int | None = None
+        self.uncertain = False
         basic = base64.b64encode(f"{machine['clientId']}:{machine['clientSecret']}".encode())
         self.authorization = "Basic " + basic.decode("ascii")
         result = self.request(
@@ -145,6 +161,9 @@ class Management:
         if method == "PUT" and etag:
             headers["If-Match"] = etag
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        self.last_status = None
+        if method != "GET":
+            self.uncertain = True
         try:
             with self.opener(request, timeout=bootstrap.DEFAULT_TIMEOUT_SECONDS) as response:
                 status = response.status
@@ -158,6 +177,9 @@ class Management:
             raw = b""
         except (OSError, HTTPException, ValueError):
             raise ProvisionError(f"{method} {path} failed. Check Logto endpoint and TLS") from None
+        self.last_status = status
+        if status < 500:
+            self.uncertain = False
         if status == 404 and method == "GET" and path == CUSTOMIZER:
             return None
         if (status == 204 and method != "GET") or (status == 201 and "/jit/" in path):
@@ -197,6 +219,78 @@ class Management:
                 return rows
         raise ProvisionError(f"Too many pages from {path}")
 
+    def held_lock(self) -> Record | None:
+        return unique(self.rows("/resources"), "indicator", LOCK_INDICATOR)
+
+    def remove_lock(self, lock_id: str) -> bool:
+        try:
+            self.request("DELETE", f"/resources/{lock_id}")
+        except ProvisionError:
+            if self.last_status != 404:
+                raise
+            return False
+        return True
+
+    def acquire(self, recover: str | None) -> str:
+        started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        name = f"DataVIZ provisioning lock {started} {secrets.token_hex(8)}"
+        deadline = time.monotonic() + bootstrap.LOCK_TIMEOUT_SECONDS
+        while True:
+            failure = None
+            holder = self.held_lock()
+            if holder and recover == object_id(holder):
+                self.remove_lock(recover)
+                holder = None
+            if holder is None:
+                try:
+                    self.request("POST", "/resources", {"name": name, "indicator": LOCK_INDICATOR})
+                except ProvisionError as error:
+                    if self.last_status in (400, 401, 403):
+                        raise
+                    failure = error
+                holder = self.held_lock()
+            if holder and holder.get("name") == name:
+                return object_id(holder)
+            if time.monotonic() >= deadline:
+                if holder is None:
+                    raise failure or ProvisionError("Could not take the Logto provisioning lock")
+                raise ProvisionError(
+                    f"Another provisioning run holds {json.dumps(holder.get('name'))[:200]}. "
+                    + recovery_hint(object_id(holder))
+                )
+            time.sleep(LOCK_POLL_SECONDS)
+
+    def release(self, lock_id: str) -> str:
+        self.lock_id = None
+        try:
+            if self.remove_lock(lock_id):
+                return ""
+        except ProvisionError:
+            return "Could not release the provisioning lock. " + recovery_hint(lock_id)
+        return "The provisioning lock was removed during this run. Run the command again"
+
+    @contextmanager
+    def exclusive(self, recover: str | None) -> Generator[None, None, None]:
+        lock_id = self.acquire(recover)
+        self.lock_id = lock_id
+        self.uncertain = False
+        try:
+            yield
+        except BaseException as error:
+            problem = (
+                "The last update may still be applied, so the provisioning lock was kept. "
+                + recovery_hint(lock_id)
+                if self.uncertain
+                else self.release(lock_id)
+            )
+            if problem and isinstance(error, Exception):
+                known = isinstance(error, (ProvisionError, bootstrap.BootstrapError))
+                detail = str(error) if known else "Invalid Logto data"
+                raise ProvisionError(f"{detail}. {problem}") from error
+            raise
+        if problem := self.release(lock_id):
+            raise ProvisionError(problem)
+
     def change(self, method: str, path: str, body: Record, label: str) -> Any:
         entry = f"{method} {path} ({label})"
         self.plan.append(entry)
@@ -222,6 +316,10 @@ class Management:
                 f"Another operation changed {label} during this run, so it was not replaced. "
                 "Run the command again"
             )
+        if not self.dry_run:
+            holder = self.held_lock()
+            if holder is None or object_id(holder) != self.lock_id:
+                raise ProvisionError(f"The provisioning lock was lost before replacing {label}")
         self.change("PUT", path, body, label)
         if not self.dry_run:
             confirm(matches(read()), label)
@@ -349,7 +447,10 @@ def configure_claims(
     policy = {"clientId": client, "resource": audience, "roles": roles, "domains": domains}
     payload = {
         "script": Path(__file__).with_name("g2a_logto_claims.js").read_text(encoding="utf-8"),
-        "environmentVariables": {"DATAVIZ_POLICY": json.dumps(policy, sort_keys=True)},
+        "environmentVariables": {
+            "DATAVIZ_POLICY": json.dumps(policy, sort_keys=True),
+            **POLICY_FORMAT,
+        },
         "blockIssuanceOnError": True,
     }
 
@@ -564,8 +665,11 @@ def provision(
     audience = bootstrap.validate_url(
         args.audience or origin + "/api", label="audience", allow_http=args.allow_http
     )
-    if audience == MANAGEMENT:
-        raise ProvisionError("The Logto Management API cannot be the DataVIZ resource")
+    if audience in (MANAGEMENT, LOCK_INDICATOR):
+        raise ProvisionError("--audience names a reserved Logto resource")
+    recover = args.recover_lock
+    if recover is not None and (args.dry_run or not OBJECT_ID.fullmatch(recover)):
+        raise ProvisionError("Use --recover-lock with a reported lock id and without --dry-run")
     machine = credentials(env, "M2M")
     if machine is None:
         raise ProvisionError("Missing Logto M2M credentials")
@@ -590,10 +694,48 @@ def provision(
         email = email.lower()
         if sso and email.split("@")[1] != sso["domain"]:
             raise ProvisionError("The owner email must match LOGTO_SSO_DOMAIN")
-    api = Management(endpoint, machine, args.dry_run, opener, applied)
+    api = Management(endpoint, machine, True, opener, applied)
+
+    def run() -> Record:
+        return reconcile(
+            api,
+            args,
+            endpoint=endpoint,
+            origin=origin,
+            audience=audience,
+            email=email,
+            social=social,
+            sso=dict(sso) if sso else None,
+        )
+
+    summary = run()
+    if args.dry_run or not (api.plan or recover):
+        return summary
+    with api.exclusive(recover):
+        api.dry_run = False
+        api.plan = []
+        return run()
+
+
+def reconcile(
+    api: Management,
+    args: argparse.Namespace,
+    *,
+    endpoint: str,
+    origin: str,
+    audience: str,
+    email: str | None,
+    social: dict[str, Record],
+    sso: Record | None,
+) -> Record:
+    name = args.organization_name
     subject = owner_subject(api, email) if email else None
     current = api.request("GET", CUSTOMIZER)
-    if current is not None and set(current.get("environmentVariables", {})) != {"DATAVIZ_POLICY"}:
+    variables = current.get("environmentVariables", {}) if current else {}
+    extra = {key: value for key, value in variables.items() if key != "DATAVIZ_POLICY"}
+    if current is not None and (
+        "DATAVIZ_POLICY" not in variables or extra not in ({}, POLICY_FORMAT)
+    ):
         raise ProvisionError("Refusing to replace an unmanaged tenant-wide JWT customizer")
     domains = (
         json.loads(current["environmentVariables"]["DATAVIZ_POLICY"]).get("domains", {})
@@ -639,7 +781,7 @@ def provision(
                 endpoint + "/oidc",
                 "--dry-run",
             ]
-    if not args.dry_run:
+    if not api.dry_run:
         confirm(claims_match(api.request("GET", CUSTOMIZER)), CLAIMS_LABEL)
     auth = bootstrap.build_spa_auth_config(
         issuer=endpoint + "/oidc",
@@ -689,6 +831,11 @@ def main(
     )
     parser.add_argument("--allow-http", action="store_true", help="Allow HTTP on loopback only")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--recover-lock",
+        metavar="LOCK_ID",
+        help="Remove the lock of a run that stopped, after confirming that it no longer runs on any computer",
+    )
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         print(

@@ -652,6 +652,7 @@ impl DocumentRepository for PostgresDocumentRepository {
             &[&tenant_id, &project_id, &source_id],
         )
         .await?;
+        dataviz_service_core::write_receipt::record_write(&tx).await?;
         tx.commit().await
     }
 

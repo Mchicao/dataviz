@@ -4,6 +4,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
+pub use dataviz_service_core::write_receipt::WriteReceipt;
 use dataviz_service_core::{Job, Principal, Project, ServiceError, ServiceResult, UploadLink};
 use futures_util::Stream;
 use serde_json::Value;
@@ -62,12 +63,18 @@ pub struct PowerBiProject {
 
 #[async_trait]
 pub trait RuntimeStore: AuthorizationRepository {
-    async fn reserve_write(
+    async fn check_scoped_write(&self, _receipt: &WriteReceipt) -> ServiceResult<bool> {
+        Ok(false)
+    }
+    async fn reserve_write(&self, _receipt: &WriteReceipt) -> ServiceResult<i64> {
+        Err(unavailable("WRITE_RECEIPTS_UNAVAILABLE"))
+    }
+    async fn finish_write(
         &self,
-        _principal: &Principal,
-        _operation: &str,
-        _key: &str,
-    ) -> ServiceResult<bool> {
+        _receipt: &WriteReceipt,
+        _attempt: i64,
+        _completed: bool,
+    ) -> ServiceResult<()> {
         Err(unavailable("WRITE_RECEIPTS_UNAVAILABLE"))
     }
     async fn ready(&self) -> ServiceResult<bool>;

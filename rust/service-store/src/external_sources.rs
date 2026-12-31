@@ -279,6 +279,7 @@ impl PostgresStore {
         if saved == 0 {
             return Err(ServiceError::not_found("Data source", new.server_key));
         }
+        dataviz_service_core::write_receipt::record_write(&transaction).await?;
         transaction.commit().await
     }
 
@@ -301,6 +302,9 @@ impl PostgresStore {
                 &[&tenant_id, &project_id, &server_key],
             )
             .await?;
+        if deleted > 0 {
+            dataviz_service_core::write_receipt::record_write(&transaction).await?;
+        }
         transaction.commit().await?;
         Ok(deleted > 0)
     }

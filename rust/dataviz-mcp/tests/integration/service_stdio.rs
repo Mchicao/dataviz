@@ -1688,6 +1688,7 @@ fn service_stdio_supports_general_tools_governance_and_security() {
         json!({
             "name": "analysis_query",
             "arguments": {
+                "idempotency_key": "snapshot-request-1",
                 "project_id": "telemetry-proj",
                 "query": {
                     "from_datasource": "telemetry_events",
@@ -1715,7 +1716,7 @@ fn service_stdio_supports_general_tools_governance_and_security() {
     let replay = client.rpc(
         10,
         "tools/call",
-        json!({"name": "analysis_replay", "arguments": {"project_id": "telemetry-proj", "snapshot_id": "snap-tele-1"}}),
+        json!({"name": "analysis_replay", "arguments": {"project_id": "telemetry-proj", "snapshot_id": "snap-tele-1","idempotency_key":"replay-1"}}),
     );
     assert_eq!(
         replay["result"]["structuredContent"]["snapshot_id"],
@@ -1725,7 +1726,7 @@ fn service_stdio_supports_general_tools_governance_and_security() {
     let ans = client.rpc(
         11,
         "tools/call",
-        json!({"name": "analysis_answer", "arguments": {"project_id": "telemetry-proj", "question": "Which tier has highest latency?"}}),
+        json!({"name": "analysis_answer", "arguments": {"project_id": "telemetry-proj", "question": "Which tier has highest latency?","idempotency_key":"question-1"}}),
     );
     assert_eq!(
         ans["result"]["structuredContent"]["citations"],

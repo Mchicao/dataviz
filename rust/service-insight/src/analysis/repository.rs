@@ -133,6 +133,7 @@ impl AnalysisRepository for ArtifactAnalysisRepository {
             &validated.snapshot.snapshot_id,
         );
         let name = Self::blob_name(&principal.id);
+        dataviz_service_core::write_receipt::before_external_write().await?;
         self.artifacts
             .put(principal, &resource, &name, &bytes)
             .await?;

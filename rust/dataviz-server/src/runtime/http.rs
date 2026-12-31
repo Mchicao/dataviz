@@ -249,15 +249,20 @@ impl Runtime {
 
 #[async_trait]
 impl api::RuntimeStore for Runtime {
-    async fn reserve_write(
+    async fn check_scoped_write(&self, receipt: &api::WriteReceipt) -> ServiceResult<bool> {
+        self.store.check_write(receipt).await?;
+        Ok(true)
+    }
+    async fn reserve_write(&self, receipt: &api::WriteReceipt) -> ServiceResult<i64> {
+        self.store.reserve_write(receipt).await
+    }
+    async fn finish_write(
         &self,
-        principal: &Principal,
-        operation: &str,
-        key: &str,
-    ) -> ServiceResult<bool> {
-        self.store
-            .reserve_write(&principal.tenant_id, &principal.id, operation, key)
-            .await
+        receipt: &api::WriteReceipt,
+        attempt: i64,
+        completed: bool,
+    ) -> ServiceResult<()> {
+        self.store.finish_write(receipt, attempt, completed).await
     }
     async fn ready(&self) -> ServiceResult<bool> {
         self.store.ready().await

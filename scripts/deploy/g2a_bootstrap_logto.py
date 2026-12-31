@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
@@ -49,6 +50,7 @@ CLIENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.~-]{1,128}$")
 APP_PATH_PATTERN = re.compile(r"^/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?$")
 ENV_KEY_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
 CONTROL_CHAR_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
+UNSAFE_ENV_PATH_PATTERN = re.compile(r"[\x00-\x1f\x7f$#:'\"`\\]")
 
 Opener = Callable[..., Any]
 
@@ -488,6 +490,20 @@ def _sync_file(path: Path, render: Callable[[str], str], *, mode: int, mutate: b
     return "created" if current is None else "updated"
 
 
+def versioned_path(path: Path, content: str) -> Path:
+    digest = hashlib.sha256(content.encode()).hexdigest()[:16]
+    return path.parent.resolve() / f"{path.stem}.{digest}{path.suffix}"
+
+
+def env_path(path: Path) -> str:
+    value = path.as_posix()
+    if UNSAFE_ENV_PATH_PATTERN.search(value.removeprefix(path.drive)):
+        raise BootstrapError(
+            f"{path} contains characters that Compose cannot read from an env file"
+        )
+    return value
+
+
 def publish(
     output: Path | None,
     jwks_env_value: str,
@@ -502,24 +518,35 @@ def publish(
         "interrupted_run": "none",
     }
     files: list[tuple[str, Path, Callable[[str], str], int]] = []
+    assignments = {"DATAVIZ_JWKS_JSON": jwks_env_value}
+    as_json = output is not None and output.suffix.lower() == ".json"
+    if output is not None and spa_output is not None and spa_snippet is not None:
+        if as_json:
+            raise BootstrapError(
+                "a JSON --output cannot be published together with --spa-config-output. "
+                "Use an env file for both or run the command once for each file"
+            )
+        version = versioned_path(spa_output, spa_snippet)
+        assignments["DATAVIZ_WEB_AUTH_FILE"] = env_path(version)
+        files.append(("spa_version_status", version, lambda _: spa_snippet, 0o644))
     if output is not None:
-        as_json = output.suffix.lower() == ".json"
 
-        def render_jwks(existing: str) -> str:
+        def render_output(existing: str) -> str:
             if as_json:
                 return f"{jwks_env_value}\n"
-            return upsert_env_assignment(existing, "DATAVIZ_JWKS_JSON", jwks_env_value)
+            for key, value in assignments.items():
+                existing = upsert_env_assignment(existing, key, value)
+            return existing
 
-        files.append(("jwks_status", output, render_jwks, 0o600))
+        files.append(("jwks_status", output, render_output, 0o600))
     if spa_output is not None and spa_snippet is not None:
         files.append(("spa_config_status", spa_output, lambda _: spa_snippet, 0o644))
 
     marker = output.with_name(output.name + ".logto-incomplete") if output is not None else None
-    companion = f"{spa_output.resolve()}\n" if spa_output is not None else ""
     recorded = _read_output(marker) if marker is not None else None
     if recorded is not None:
         status["interrupted_run"] = "detected"
-        if mutate and recorded != companion:
+        if mutate and (spa_output is None or recorded != f"{spa_output.resolve()}\n"):
             raise BootstrapError(
                 "an earlier run stopped before it wrote both files. Run it again with the same "
                 f"--output and --spa-config-output {recorded.strip()}"
@@ -529,25 +556,21 @@ def publish(
     if not mutate:
         return status
 
-    changing = any(status[key] != "unchanged" for key, *_ in files)
     written: list[str] = []
     try:
-        if marker is not None and companion and changing:
-            _sync_file(marker, lambda _: companion, mode=0o644, mutate=True)
         for key, path, render, mode in files:
             status[key] = _sync_file(path, render, mode=mode, mutate=True)
             if status[key] != "unchanged":
                 written.append(str(path))
-        if marker is not None and companion:
+        if marker is not None and recorded is not None:
             marker.unlink(missing_ok=True)
             _sync_directory(marker.parent)
+            status["interrupted_run"] = "recovered"
     except (BootstrapError, OSError) as exc:
         raise BootstrapError(
             f"{exc}. Files written by this run: {', '.join(written) or 'none'}. "
             "Run the same command again"
         ) from exc
-    if recorded is not None:
-        status["interrupted_run"] = "recovered"
     return status
 
 
@@ -593,7 +616,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--audience", default=None)
     parser.add_argument("--api-origin", action="append", default=None)
-    parser.add_argument("--spa-config-output", type=Path, default=None)
+    parser.add_argument(
+        "--spa-config-output",
+        type=Path,
+        default=None,
+        help="Web sign-in file. With an env --output, a copy named after its content is also written and DATAVIZ_WEB_AUTH_FILE selects it together with the new keys",
+    )
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--dry-run", action="store_true")

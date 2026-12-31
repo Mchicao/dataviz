@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { lockDatabase } from '../../tests/fixtures/lockDatabase';
 import { INTERACTION_IR_SCHEMA_VERSION } from '../interactions/types';
 import {
   loadScopedBookmarks,
@@ -187,6 +188,7 @@ describe('local bookmark persistence regressions', () => {
 
   it('falls back cleanly when navigator.locks rejects with SecurityError for bookmarks', async () => {
     const scope = 'dataviz.report.bookmarks.restricted-locks';
+    vi.stubGlobal('indexedDB', lockDatabase());
     const originalLocks = navigator.locks;
     Object.defineProperty(navigator, 'locks', {
       configurable: true,
@@ -204,6 +206,7 @@ describe('local bookmark persistence regressions', () => {
       await expect(done).resolves.toBe(true);
       expect(loadScopedBookmarks(scope).map((item) => item.id)).toEqual(['bm_1']);
     } finally {
+      vi.unstubAllGlobals();
       Object.defineProperty(navigator, 'locks', { configurable: true, value: originalLocks });
     }
   });

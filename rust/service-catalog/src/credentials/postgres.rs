@@ -246,6 +246,7 @@ impl ConnectorCredentialRecords for PostgresConnectorCredentialStore {
             binding_generation: generation,
             ciphertext: None,
         };
+        dataviz_service_core::write_receipt::record_write(&tx).await?;
         tx.commit().await?;
         Ok(record)
     }
@@ -337,6 +338,7 @@ impl ConnectorCredentialRecords for PostgresConnectorCredentialStore {
             None,
         )
         .await?;
+        dataviz_service_core::write_receipt::record_write(&tx).await?;
         tx.commit().await?;
         Ok(true)
     }

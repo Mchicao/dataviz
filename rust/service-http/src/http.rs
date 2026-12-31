@@ -193,7 +193,7 @@ pub(crate) fn decimal(s: &str, width: usize) -> Option<u64> {
 pub(crate) fn expected_generation(headers: &HeaderMap) -> ServiceResult<Option<i64>> {
     let mut values = headers.get_all(header::IF_MATCH).iter();
     let Some(raw) = values.next() else {
-        return Ok(None);
+        return Err(error(428, "IF_MATCH_REQUIRED"));
     };
     let malformed = || invalid("INVALID_IF_MATCH");
     let tag = raw.to_str().map_err(|_| malformed())?;
@@ -362,7 +362,7 @@ mod tests {
     #[test]
     fn expected_generation_requires_one_strong_numeric_tag() {
         let mut headers = HeaderMap::new();
-        assert_eq!(expected_generation(&headers).unwrap(), None);
+        assert_eq!(expected_generation(&headers).unwrap_err().status, 428);
         for bad in ["1", "W/\"1\"", "*", "\"-1\"", "\"01\"", "\"1\", \"2\""] {
             headers.insert(header::IF_MATCH, bad.parse().unwrap());
             assert_eq!(expected_generation(&headers).unwrap_err().status, 400);

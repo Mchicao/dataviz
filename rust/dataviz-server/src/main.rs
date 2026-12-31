@@ -1,4 +1,5 @@
 mod provision;
+mod reconcile;
 
 use dataviz_server::{
     local_migrate, runtime,
@@ -17,6 +18,7 @@ const USAGE: &str = "Usage: dataviz-server serve [--port PORT] | migrate | provi
 enum Command {
     Serve(Option<u16>),
     Migrate,
+    Reconcile(reconcile::Request),
     Provision(provision::Request),
     Worker,
     MigrateWorkbook {
@@ -43,6 +45,7 @@ fn parse(args: &[&str]) -> Result<Command, &'static str> {
             .map(|p| Command::Serve(Some(p)))
             .ok_or("Port must be between 1 and 65535"),
         ["migrate"] => Ok(Command::Migrate),
+        ["reconcile-write", args @ ..] => reconcile::parse(args).map(Command::Reconcile),
         ["worker"] => Ok(Command::Worker),
         [isolated::SUBCOMMAND, folder, worker] => Ok(Command::ImportFile {
             folder: PathBuf::from(folder),
@@ -135,7 +138,8 @@ async fn wait_for_shutdown_signal() {
 
 async fn run(command: Command) -> Result<(), String> {
     match command {
-        Command::Help | Command::ImportFile { .. } => println!("{USAGE}"),
+        Command::Help | Command::ImportFile { .. } => println!("{USAGE}\n{}", reconcile::USAGE),
+        Command::Reconcile(request) => reconcile::run(request).await?,
         Command::Provision(request) => println!("{}", provision::run(request).await?),
         Command::Migrate => {
             let url = read_secret("DATAVIZ_ADMIN_DATABASE_URL")?;

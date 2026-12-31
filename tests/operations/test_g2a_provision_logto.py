@@ -65,7 +65,12 @@ class Logto:
             JIT + "email-domains": [],
         }
         self.writes: list[tuple[str, str]] = []
+        self.locks = 0
         self.reads: list[str] = []
+
+    def lock(self) -> dict[str, Any] | None:
+        rows = self.objects["/resources"]
+        return next((row for row in rows if row["indicator"] == logto.LOCK_INDICATOR), None)
 
     def __call__(self, request: urllib.request.Request, *, timeout: float) -> Response:
         assert timeout == 10
@@ -107,9 +112,21 @@ class Logto:
                 start = (int(query["page"][0]) - 1) * 100
                 return Response(200, db[path][start : start + 100])
             return Response(200, db[path])
-        self.writes.append((method, path))
+        if method == "DELETE":
+            lock = self.lock()
+            if lock is None or path != f"/resources/{lock['id']}":
+                return Response(404)
+            db["/resources"].remove(lock)
+            return Response(204)
         assert isinstance(request.data, bytes)
         data = json.loads(request.data)
+        if path == "/resources" and data["indicator"] == logto.LOCK_INDICATOR:
+            if self.lock():
+                return Response(422)
+            self.locks += 1
+            db[path].append({"id": f"lock{self.locks}", **data})
+            return Response(201, db[path][-1])
+        self.writes.append((method, path))
         if path == MEMBERS:
             assert method == "POST" and data == {"userIds": ["owner42"]}
             db[path].append({"id": "owner42"})

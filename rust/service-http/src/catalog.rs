@@ -186,7 +186,7 @@ impl Context {
         }
         self.query_keys(&[], BOOKMARK)?;
         if self.method == Method::DELETE {
-            svc.delete_bookmark(p, v, id).await?;
+            self.write_effect(svc.delete_bookmark(p, v, id)).await?;
             return ok(json!({"deleted":true,"id":id})).await;
         }
         if self.method == Method::GET || self.method == Method::HEAD {
@@ -226,6 +226,9 @@ impl Context {
         {
             return Err(bad());
         }
+        if self.endpoint != Bookmarks && input.get("expected_updated_at").is_none() {
+            return Err(error(428, "EXPECTED_UPDATED_AT_REQUIRED"));
+        }
         if self.endpoint != Bookmark && input.get("shared_with").is_none() {
             input["shared_with"] = json!([]);
         }
@@ -240,15 +243,27 @@ impl Context {
                 if input.get("description").is_none() {
                     input["description"] = Value::Null;
                 }
-                reply(201, svc.create_bookmark(p, v, input).await?).await
+                reply(
+                    201,
+                    self.write_effect(svc.create_bookmark(p, v, input)).await?,
+                )
+                .await
             }
             Share => {
                 if input.get("visibility").is_none() {
                     return Err(bad());
                 }
-                ok(svc.share_bookmark(p, v, id, input).await?).await
+                ok(self
+                    .write_effect(svc.share_bookmark(p, v, id, input))
+                    .await?)
+                .await
             }
-            _ => ok(svc.update_bookmark(p, v, id, input).await?).await,
+            _ => {
+                ok(self
+                    .write_effect(svc.update_bookmark(p, v, id, input))
+                    .await?)
+                .await
+            }
         }
     }
 
@@ -289,20 +304,19 @@ impl Context {
                 return Err(bad());
             }
             let role = input["role"].as_str().ok_or_else(bad)?;
-            let expected = input
-                .get("expected_members")
-                .map(|_| members("expected_members"))
-                .transpose()?;
-            store
-                .change_data_role_members(
-                    &self.p,
-                    self.project(),
-                    role,
-                    &add,
-                    &remove,
-                    expected.as_ref(),
-                )
-                .await?;
+            if input.get("expected_members").is_none() {
+                return Err(error(428, "EXPECTED_MEMBERS_REQUIRED"));
+            }
+            let expected = Some(members("expected_members")?);
+            self.write_effect(store.change_data_role_members(
+                &self.p,
+                self.project(),
+                role,
+                &add,
+                &remove,
+                expected.as_ref(),
+            ))
+            .await?;
         }
         let items = store
             .data_role_members(&self.p, self.project())
@@ -362,7 +376,7 @@ impl Context {
         }
         self.query_keys(&[], WORKSPACE)?;
         if self.endpoint == Revoke {
-            svc.revoke_invitation(p, ws, project, self.id("invitation_id"))
+            self.write_effect(svc.revoke_invitation(p, ws, project, self.id("invitation_id")))
                 .await?;
             return ok(json!({"revoked":true})).await;
         }
@@ -416,19 +430,20 @@ impl Context {
                     if data.get("role").is_some() {
                         return Err(bad());
                     }
-                    svc.remove_member(p, ws, project, member, expected).await?
+                    self.write_effect(svc.remove_member(p, ws, project, member, expected))
+                        .await?
                 } else {
                     if !valid_role(&data["role"]) {
                         return Err(bad());
                     }
-                    svc.set_member_role(
+                    self.write_effect(svc.set_member_role(
                         p,
                         ws,
                         project,
                         member,
                         data["role"].as_str().ok_or_else(bad)?,
                         expected,
-                    )
+                    ))
                     .await?
                 };
                 ok(result).await
@@ -450,7 +465,12 @@ impl Context {
                 if data.get("ttl_hours").is_none() {
                     data["ttl_hours"] = json!(72);
                 }
-                reply(201, svc.create_invitation(p, ws, project, data).await?).await
+                reply(
+                    201,
+                    self.write_effect(svc.create_invitation(p, ws, project, data))
+                        .await?,
+                )
+                .await
             }
             _ => Err(bad()),
         }

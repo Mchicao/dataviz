@@ -37,7 +37,8 @@ const SUBMIT: &str = "/api/projects/p1/versions/v1/jobs";
 
 #[derive(Default)]
 struct Fake {
-    receipts: Mutex<std::collections::BTreeSet<(String, String, String, String)>>,
+    receipts: Mutex<std::collections::BTreeMap<WriteReceipt, bool>>,
+    fail_settlement: AtomicBool,
     tenant_failure: Mutex<Option<ServiceError>>,
     offline: AtomicBool,
     exhausted: AtomicBool,
@@ -128,18 +129,35 @@ fn query() -> Value {
 
 #[async_trait]
 impl RuntimeStore for Fake {
-    async fn reserve_write(
+    async fn check_scoped_write(&self, receipt: &WriteReceipt) -> ServiceResult<bool> {
+        Ok(matches!(
+            receipt.operation.as_str(),
+            "POST:AgentAnalysis" | "POST:Replay"
+        ))
+    }
+    async fn reserve_write(&self, receipt: &WriteReceipt) -> ServiceResult<i64> {
+        let mut receipts = self.receipts.lock().unwrap();
+        match receipts.get(receipt) {
+            Some(true) => Err(ServiceError::new("", 409, "DUPLICATE_WRITE")),
+            Some(false) => Err(WriteReceipt::uncertain()),
+            None => {
+                receipts.insert(receipt.clone(), false);
+                Ok(1)
+            }
+        }
+    }
+    async fn finish_write(
         &self,
-        p: &Principal,
-        operation: &str,
-        key: &str,
-    ) -> ServiceResult<bool> {
-        Ok(self.receipts.lock().unwrap().insert((
-            p.tenant_id.clone(),
-            p.id.clone(),
-            operation.into(),
-            key.into(),
-        )))
+        receipt: &WriteReceipt,
+        attempt: i64,
+        completed: bool,
+    ) -> ServiceResult<()> {
+        assert_eq!(attempt, 1);
+        if self.fail_settlement.load(SeqCst) {
+            return Err(ServiceError::database_busy());
+        }
+        *self.receipts.lock().unwrap().get_mut(receipt).unwrap() = completed;
+        Ok(())
     }
     async fn tenant_active(&self, _: &str) -> ServiceResult<bool> {
         Ok(self.tenant_failure.lock().unwrap().is_none())
@@ -570,6 +588,32 @@ async fn send(
     body: impl Into<Body>,
     headers: &[(&str, &str)],
 ) -> Reply {
+    let route = path.split('?').next().unwrap();
+    let mut headers = headers.to_vec();
+    let key = uuid::Uuid::new_v4().to_string();
+    if matches!(method, "POST" | "DELETE")
+        && (route.ends_with("/uploads") || route.ends_with("/revoke"))
+        && !headers.iter().any(|(k, _)| *k == "idempotency-key")
+    {
+        headers.push(("idempotency-key", &key));
+    }
+    if method == "POST"
+        && (route.contains("/connector-credentials/") || route.ends_with("/revoke"))
+        && !headers.iter().any(|(k, _)| *k == "if-match")
+    {
+        headers.push(("if-match", "\"0\""));
+    }
+    raw_send(app, method, path, identity, body, &headers).await
+}
+
+async fn raw_send(
+    app: &Router,
+    method: &str,
+    path: &str,
+    identity: &str,
+    body: impl Into<Body>,
+    headers: &[(&str, &str)],
+) -> Reply {
     let mut request = Request::builder().method(method).uri(path);
     if !headers.iter().any(|(k, _)| *k == "host") {
         request = request.header("host", "testserver");
@@ -614,6 +658,66 @@ async fn post(app: &Router, path: &str, who: &str, body: Value) -> Reply {
         ],
     )
     .await
+}
+
+#[async_trait]
+impl NativeAnalysisAgent for Fake {
+    async fn answer(
+        &self,
+        _: &Principal,
+        _: &str,
+        question: &str,
+        _: Option<&str>,
+    ) -> ServiceResult<Value> {
+        if question == "unauthorized" {
+            return Err(ServiceError::access_denied());
+        }
+        for _ in 0..2 {
+            dataviz_service_core::write_receipt::before_external_write().await?;
+            self.writes.fetch_add(1, SeqCst);
+        }
+        if question == "failed" {
+            return Err(ServiceError::database_busy());
+        }
+        Ok(json!({"answer":"ok"}))
+    }
+}
+
+#[tokio::test]
+async fn write_receipts_defer_analysis_until_the_first_effect_and_claim_once_per_turn() {
+    let (mut state, fake) = setup();
+    state.analysis_agent = Some(fake.clone());
+    let app = build_router(state);
+    let ask = |question: &str, key: &str| {
+        let body = json!({"question": question}).to_string();
+        let key = key.to_owned();
+        let app = app.clone();
+        async move {
+            raw_send(
+                &app,
+                "POST",
+                "/api/projects/p1/agent/analysis",
+                "reader",
+                body,
+                &[
+                    ("content-type", "application/json"),
+                    ("idempotency-key", &key),
+                ],
+            )
+            .await
+        }
+    };
+    ask("unauthorized", "first")
+        .await
+        .error(403, "ACCESS_DENIED");
+    assert!(fake.receipts.lock().unwrap().is_empty());
+    assert_eq!(ask("ready", "first").await.status, 200);
+    ask("ready", "first").await.error(409, "DUPLICATE_WRITE");
+    ask("failed", "second").await.error(503, "DATABASE_BUSY");
+    ask("ready", "second")
+        .await
+        .error(409, "WRITE_RECONCILIATION_REQUIRED");
+    assert_eq!(fake.writes.load(SeqCst), 4);
 }
 
 #[tokio::test]

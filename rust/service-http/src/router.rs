@@ -16,8 +16,10 @@ use axum::{
     routing::any,
 };
 use chrono::Utc;
+use dataviz_service_core::write_receipt::{ExternalWrite, with_external_write};
 use dataviz_service_core::{Permission, Principal, Scope, ServiceError, ServiceResult};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Semaphore;
 
@@ -560,6 +562,22 @@ impl AppState {
     }
 }
 
+struct AnalysisWrite {
+    store: Arc<dyn RuntimeStore>,
+    receipt: WriteReceipt,
+    attempt: tokio::sync::OnceCell<i64>,
+}
+
+#[async_trait::async_trait]
+impl ExternalWrite for AnalysisWrite {
+    async fn reserve(&self) -> ServiceResult<()> {
+        self.attempt
+            .get_or_try_init(|| self.store.reserve_write(&self.receipt))
+            .await?;
+        Ok(())
+    }
+}
+
 pub(crate) struct Context {
     pub app: Arc<AppState>,
     pub p: Principal,
@@ -750,6 +768,66 @@ impl Context {
         Err(unavailable("WORKER_TENANT_UNSERVED"))
     }
 
+    fn write_key(&self) -> ServiceResult<String> {
+        if !self.headers.contains_key("idempotency-key") {
+            return Err(error(428, "IDEMPOTENCY_KEY_REQUIRED"));
+        }
+        checked_key(&self.headers, "INVALID_IDEMPOTENCY_KEY")
+    }
+
+    pub(crate) async fn write_effect<T>(
+        &self,
+        action: impl Future<Output = ServiceResult<T>>,
+    ) -> ServiceResult<T> {
+        if self.endpoint == UploadLinkFile {
+            return action.await;
+        }
+        let key = self.write_key()?;
+        let path = self
+            .path
+            .iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let identity = serde_json::to_vec(&(path, key)).map_err(ServiceError::internal)?;
+        let receipt = WriteReceipt {
+            tenant: self.p.tenant_id.clone(),
+            principal: self.p.id.clone(),
+            operation: format!("{}:{:?}", self.method, self.endpoint),
+            key_digest: hex::encode(Sha256::digest(identity)),
+        };
+        let store = &self.app.store;
+        let (attempt, result) = if !matches!(self.endpoint, Upload | WorkspaceUpload | CsvUpload)
+            && store.check_scoped_write(&receipt).await?
+        {
+            if !matches!(self.endpoint, Analysis | AgentAnalysis | Replay) {
+                return receipt.atomic(action).await;
+            }
+            let write = Arc::new(AnalysisWrite {
+                store: store.clone(),
+                receipt: receipt.clone(),
+                attempt: Default::default(),
+            });
+            let result = with_external_write(write.clone(), action).await;
+            let Some(&attempt) = write.attempt.get() else {
+                return result;
+            };
+            (attempt, result)
+        } else {
+            (store.reserve_write(&receipt).await?, action.await)
+        };
+        if store
+            .finish_write(&receipt, attempt, result.is_ok())
+            .await
+            .is_err()
+        {
+            receipt.report_unresolved(attempt, "settlement_failed");
+            return Err(WriteReceipt::uncertain());
+        }
+        if result.is_err() {
+            receipt.report_unresolved(attempt, "uncertain");
+        }
+        result
+    }
+
     async fn handle(&self, body: Body) -> ServiceResult<Response> {
         if self.worker_admission_required() {
             if !matches!(self.endpoint, Schedules | DatasetSchedules) {
@@ -758,44 +836,10 @@ impl Context {
         } else if !matches!(self.endpoint, Batch | Advanced | History | Detail) {
             self.consume(1).await?;
         }
-        if matches!(self.method, Method::POST | Method::PATCH | Method::DELETE)
-            && matches!(
-                self.endpoint,
-                Invitations
-                    | UploadLinks
-                    | Bookmarks
-                    | Bookmark
-                    | Share
-                    | Analysis
-                    | AgentAnalysis
-                    | Upload
-                    | WorkspaceUpload
-                    | CsvUpload
-                    | DataRoles
-                    | Credential
-                    | DataSourceLogin
-                    | Revoke
-                    | Role
-                    | Remove
-            )
-            && self.headers.contains_key("idempotency-key")
+        if self.method == Method::POST
+            && matches!(self.endpoint, Upload | WorkspaceUpload | CsvUpload)
         {
-            let key = checked_key(&self.headers, "INVALID_IDEMPOTENCY_KEY")?;
-            let operation = format!("{}:{:?}", self.method, self.endpoint);
-            let path = self
-                .path
-                .iter()
-                .collect::<std::collections::BTreeMap<_, _>>();
-            let identity = serde_json::to_string(&(path, key)).map_err(ServiceError::internal)?;
-            if !self
-                .app
-                .store
-                .reserve_write(&self.p, &operation, &identity)
-                .await?
-            {
-                tracing::info!(operation, "duplicate_write_refused");
-                return Err(error(409, "DUPLICATE_WRITE"));
-            }
+            self.write_key()?;
         }
         match self.endpoint {
             Connectors => {

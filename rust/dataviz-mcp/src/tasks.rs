@@ -275,7 +275,7 @@ const GROUPS: &[Group] = &[
             action(
                 "replay",
                 "analysis_replay",
-                &["project_id", "snapshot_id"],
+                &["project_id", "snapshot_id", "idempotency_key"],
                 &[],
             ),
         ],
@@ -360,19 +360,25 @@ const GROUPS: &[Group] = &[
                     "member_id",
                     "access_level",
                     "current_access",
+                    "idempotency_key",
                 ],
                 &["project_id"],
             ),
             action(
                 "remove",
                 "remove_member",
-                &["workspace_id", "member_id", "current_access"],
+                &[
+                    "workspace_id",
+                    "member_id",
+                    "current_access",
+                    "idempotency_key",
+                ],
                 &["project_id"],
             ),
             action(
                 "revoke_invitation",
                 "revoke_invitation",
-                &["workspace_id", "invitation_id"],
+                &["workspace_id", "invitation_id", "idempotency_key"],
                 &["project_id"],
             ),
         ],
@@ -386,13 +392,18 @@ const GROUPS: &[Group] = &[
             action(
                 "upload",
                 "upload_source",
-                &["project_id", "source_name", "content_base64"],
+                &[
+                    "project_id",
+                    "source_name",
+                    "content_base64",
+                    "idempotency_key",
+                ],
                 &[],
             ),
             action(
                 "upload_link",
                 "create_upload_link",
-                &["project_id", "source_name"],
+                &["project_id", "source_name", "idempotency_key"],
                 &[],
             ),
             action(
@@ -640,7 +651,12 @@ const GROUPS: &[Group] = &[
             action(
                 "revoke_source",
                 "revoke_knowledge_source",
-                &["project_id", "source_id"],
+                &[
+                    "project_id",
+                    "source_id",
+                    "binding_generation",
+                    "idempotency_key",
+                ],
                 &[],
             ),
         ],
@@ -710,6 +726,9 @@ fn property(key: &str, group: &str) -> Value {
         }
         "base_checksum" | "content_checksum" => json!({"type":"string","pattern":"^[a-f0-9]{64}$"}),
         "base_version" => json!({"type":"integer","minimum":1,"maximum":999999999}),
+        "binding_generation" => {
+            json!({"type":"integer","minimum":0,"description":"Current binding generation from the connection metadata."})
+        }
         "interval_seconds" => json!({"type":"integer","minimum":60,"maximum":604800}),
         "next_due_at" => json!({"type":"string","format":"date-time"}),
         "missed_run_policy" => json!({"type":"string","enum":["coalesce","skip"]}),
@@ -1120,7 +1139,7 @@ async fn change_members(
     if op == "revoke_invitation" {
         path.extend(["invitations", field(args, "invitation_id")?, "revoke"]);
         return client
-            .request_json(token, Method::POST, &path, &[], None)
+            .submit_empty(token, &path, None, field(args, "idempotency_key")?)
             .await;
     }
     let current = Some(field(args, "current_access")?).filter(|level| *level != "none");
@@ -1137,7 +1156,7 @@ async fn change_members(
         path.extend(["members", "role"]);
     }
     client
-        .request_json(token, Method::POST, &path, &[], Some(&body))
+        .submit(token, &path, &body, field(args, "idempotency_key")?)
         .await
 }
 
@@ -1354,17 +1373,17 @@ pub(crate) async fn execute(
                     &["api", "projects", project, "uploads"],
                     field(args, "source_name")?,
                     bytes,
+                    request_key()?,
                 )
                 .await
         }
         "create_upload_link" => {
             let link = client
-                .request_json(
+                .submit(
                     token,
-                    Method::POST,
                     &["api", "projects", project, "upload-links"],
-                    &[],
-                    Some(&Value::Object(body)),
+                    &Value::Object(body),
+                    request_key()?,
                 )
                 .await?;
             with_curl(link)
@@ -1450,10 +1469,16 @@ pub(crate) async fn execute(
                 .await
         }
         "revoke_knowledge_source" => {
+            let generation = args
+                .get("binding_generation")
+                .and_then(Value::as_i64)
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| {
+                    ToolFailure::invalid_argument("Expected a nonnegative binding_generation.")
+                })?;
             client
-                .request_json(
+                .submit_empty(
                     token,
-                    Method::POST,
                     &[
                         "api",
                         "projects",
@@ -1463,8 +1488,8 @@ pub(crate) async fn execute(
                         field(args, "source_id")?,
                         "revoke",
                     ],
-                    &[],
-                    None,
+                    Some(generation),
+                    request_key()?,
                 )
                 .await
         }

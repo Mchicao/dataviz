@@ -6,6 +6,50 @@ use std::{
     time::Duration,
 };
 
+#[tokio::test]
+#[ignore = "requires an isolated loopback MinIO bucket"]
+async fn concurrent_object_creation_preserves_the_winner_across_reconnects() {
+    let port = std::env::var("DATAVIZ_TEST_MINIO_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let secret = std::env::var("DATAVIZ_TEST_MINIO_SECRET").unwrap();
+    let connect = || {
+        S3Objects::new(
+            "dv-test-receipts",
+            &endpoint,
+            "dvcheck",
+            &secret,
+            "us-east-1",
+            true,
+        )
+        .unwrap()
+    };
+    let path = format!(
+        "synthetic/{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let first = connect();
+    let second = connect();
+    let (a, b) = tokio::join!(
+        first.put_if_absent(&path, b"one"),
+        second.put_if_absent(&path, b"two")
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a, b);
+    let reopened = connect();
+    assert!(!reopened.put_if_absent(&path, b"retry").await.unwrap());
+    assert_eq!(
+        reopened.get(&path).await.unwrap(),
+        if a { b"one" } else { b"two" }
+    );
+    assert!(reopened.list("synthetic").await.unwrap().contains(&path));
+}
+
 #[test]
 fn endpoint_validation_requires_explicit_transport_and_no_url_identity() {
     for url in [

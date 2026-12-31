@@ -19,6 +19,11 @@ fn service(address: &str) -> DataVizMcpService {
 }
 
 async fn route(name: &str, args: Value, expected: &str, body: Value, reply: Value) -> Value {
+    let receipt = args
+        .get("idempotency_key")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let generation = args.get("binding_generation").map(|n| format!("\"{n}\""));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = service(&listener.local_addr().unwrap().to_string());
     let backend = async {
@@ -28,6 +33,8 @@ async fn route(name: &str, args: Value, expected: &str, body: Value, reply: Valu
         stream.read_line(&mut line).await.unwrap();
         assert_eq!(line.trim(), format!("{expected} HTTP/1.1"));
         let mut authenticated = false;
+        let mut actual_key = None;
+        let mut actual_tag = None;
         let mut size = 0;
         loop {
             line.clear();
@@ -36,6 +43,12 @@ async fn route(name: &str, args: Value, expected: &str, body: Value, reply: Valu
                 break;
             }
             let (key, value) = line.split_once(':').unwrap();
+            if key.eq_ignore_ascii_case("idempotency-key") {
+                actual_key = Some(value.trim().to_owned());
+            }
+            if key.eq_ignore_ascii_case("if-match") {
+                actual_tag = Some(value.trim().to_owned());
+            }
             if key.eq_ignore_ascii_case("authorization") {
                 authenticated = value.trim() == "Bearer test-caller";
             }
@@ -44,6 +57,8 @@ async fn route(name: &str, args: Value, expected: &str, body: Value, reply: Valu
             }
         }
         assert!(authenticated);
+        assert_eq!(actual_key, receipt);
+        assert_eq!(actual_tag, generation);
         let mut sent = vec![0; size];
         stream.read_exact(&mut sent).await.unwrap();
         if body.is_null() {
@@ -123,7 +138,7 @@ async fn read_and_analysis_tools_reach_their_routes() {
         ),
         (
             "analysis_snapshots",
-            json!({"action":"replay","project_id":"p","snapshot_id":"s"}),
+            json!({"action":"replay","project_id":"p","snapshot_id":"s","idempotency_key":"replay-1"}),
             "POST /api/projects/p/analysis/s/replay",
             Value::Null,
         ),
@@ -247,6 +262,7 @@ async fn an_agent_uploads_a_dashboard_file_as_raw_bytes() {
         "import_dashboard",
         json!({
             "action": "upload",
+            "idempotency_key": "upload-1",
             "project_id": "p1",
             "source_name": "Q1 & Q2.twb",
             "content_base64": STANDARD.encode(&workbook),
@@ -281,7 +297,7 @@ async fn an_agent_gets_a_link_for_a_large_file_and_reads_its_status() {
     });
     let result = route(
         "import_dashboard",
-        json!({"action": "upload_link", "project_id": "p1", "source_name": "Q1 & Q2.twbx"}),
+        json!({"action": "upload_link", "project_id": "p1", "source_name": "Q1 & Q2.twbx","idempotency_key":"link-1"}),
         "POST /api/projects/p1/upload-links",
         json!({"source_name": "Q1 & Q2.twbx"}),
         link.clone(),
@@ -492,7 +508,7 @@ async fn job_invitations_and_enterprise_schedules_use_distinct_routes() {
     route("manage_knowledge",json!({"action":"save_schedule","project_id":"p","version_id":"v","source_id":"s","interval_seconds":60,"enabled":false}),"POST /api/projects/p/refresh-schedules",json!({"version_id":"v","source_id":"s","interval_seconds":60,"enabled":false}),json!({"id":"r"})).await;
     route(
         "manage_knowledge",
-        json!({"action":"revoke_source","project_id":"p","source_id":"jira"}),
+        json!({"action":"revoke_source","project_id":"p","source_id":"jira","idempotency_key":"revoke-1","binding_generation":7}),
         "POST /api/projects/p/knowledge/sources/jira/revoke",
         Value::Null,
         json!({"revoked":true}),
@@ -503,7 +519,7 @@ async fn job_invitations_and_enterprise_schedules_use_distinct_routes() {
 #[tokio::test]
 async fn member_changes_carry_the_expected_role_and_stay_below_owner() {
     let done = json!({"changed":true});
-    for (args, target, body) in [
+    for (mut args, target, body) in [
         (
             json!({"action":"set_access","workspace_id":"w","project_id":"p","member_id":"ana","access_level":"viewer","current_access":"none"}),
             "POST /api/workspaces/w/projects/p/members/role",
@@ -525,6 +541,7 @@ async fn member_changes_carry_the_expected_role_and_stay_below_owner() {
             Value::Null,
         ),
     ] {
+        args["idempotency_key"] = json!("member-1");
         assert_eq!(
             route("manage_members", args, target, body, done.clone()).await,
             done

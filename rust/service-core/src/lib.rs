@@ -9,6 +9,7 @@ pub mod models;
 pub mod objects;
 pub mod secrets;
 pub mod time;
+pub mod write_receipt;
 
 pub use database::{Database, TenantTransaction};
 pub use error::{ServiceError, ServiceResult};

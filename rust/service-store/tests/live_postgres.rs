@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use dataviz_semantic_authoring::{Operation, PresentationOperation, SemanticModel};
 use dataviz_service_catalog::blank_project_triple;
+use dataviz_service_core::write_receipt::{UnresolvedWrite, VerifiedWriteOutcome, WriteReceipt};
 use dataviz_service_core::{
     Database, JobStatus, MemoryObjects, ObjectBackend, Principal, ServiceError, ServiceResult,
     UploadLinkState, Version,
@@ -439,7 +440,16 @@ async fn job_leases_fence_completion_and_enqueue_is_idempotent() {
 #[ignore = "requires PostgreSQL"]
 async fn simultaneous_write_receipts_have_one_winner_per_principal_and_operation() {
     let seed = new_project().await;
-    let claim = |actor, op| seed.store.reserve_write(&seed.tenant, actor, op, "retry");
+    let claim = async |actor: &str, op: &str| {
+        seed.store
+            .reserve_write(&WriteReceipt {
+                tenant: seed.tenant.clone(),
+                principal: actor.into(),
+                operation: op.into(),
+                key_digest: sha256_hex(b"retry"),
+            })
+            .await
+    };
     for operation in [
         "Invitations",
         "UploadLinks",
@@ -450,11 +460,148 @@ async fn simultaneous_write_receipts_have_one_winner_per_principal_and_operation
         "DataRoles",
     ] {
         let (a, b) = tokio::join!(claim("alice", operation), claim("alice", operation));
-        assert_ne!(a.unwrap(), b.unwrap());
-        assert!(!claim("alice", operation).await.unwrap());
-        assert!(claim("bob", operation).await.unwrap());
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(
+            claim("alice", operation).await.unwrap_err().code,
+            "WRITE_RECONCILIATION_REQUIRED"
+        );
+        assert_eq!(claim("bob", operation).await.unwrap(), 1);
     }
     seed.store.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn write_receipts_commit_with_links_and_roll_back_duplicate_effects() {
+    let seed = new_project().await;
+    let person = uploader(&seed.tenant);
+    let receipt = WriteReceipt {
+        tenant: seed.tenant.clone(),
+        principal: person.id.clone(),
+        operation: "POST:UploadLinks".into(),
+        key_digest: sha256_hex(b"same-key"),
+    };
+    let create = async |store: &PostgresStore, project: &str, token: &[u8]| {
+        receipt
+            .atomic(store.create_upload_link(&person, project, "Sales.twb", &sha256_hex(token)))
+            .await
+    };
+    assert_eq!(
+        create(&seed.store, "missing", b"invalid")
+            .await
+            .unwrap_err()
+            .status,
+        403
+    );
+    seed.store.check_write(&receipt).await.unwrap();
+    let (left, right) = tokio::join!(
+        create(&seed.store, &seed.project, b"left"),
+        create(&seed.store, &seed.project, b"right")
+    );
+    let failed = match (left, right) {
+        (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
+        _ => panic!("expected one committed upload link"),
+    };
+    assert_eq!(failed.code, "DUPLICATE_WRITE");
+    seed.store.close().await;
+    let fresh = open_store().await;
+    assert_eq!(
+        fresh.check_write(&receipt).await.unwrap_err().code,
+        "DUPLICATE_WRITE"
+    );
+    assert_eq!(
+        create(&fresh, &seed.project, b"again")
+            .await
+            .unwrap_err()
+            .code,
+        "DUPLICATE_WRITE"
+    );
+    let tx = fresh.transaction(&seed.tenant).await.unwrap();
+    let count: i64 = tx
+        .query_one(
+            "SELECT count(*) FROM upload_links WHERE tenant_id=$1 AND project_id=$2",
+            &[&seed.tenant, &seed.project],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
+    tx.commit().await.unwrap();
+    fresh.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn write_receipts_recover_only_verified_outcomes_and_fence_late_writers() {
+    let seed = new_project().await;
+    let receipt = WriteReceipt {
+        tenant: seed.tenant.clone(),
+        principal: "alice".into(),
+        operation: "POST:Upload".into(),
+        key_digest: sha256_hex(b"upload"),
+    };
+    let first = seed.store.reserve_write(&receipt).await.unwrap();
+    seed.store.close().await;
+    let fresh = open_store().await;
+    assert_eq!(
+        fresh.reserve_write(&receipt).await.unwrap_err().code,
+        "WRITE_RECONCILIATION_REQUIRED"
+    );
+    assert!(
+        fresh
+            .reconcile_write(
+                &receipt,
+                first,
+                UnresolvedWrite::Uncertain,
+                VerifiedWriteOutcome::Applied
+            )
+            .await
+            .is_err()
+    );
+    fresh
+        .reconcile_write(
+            &receipt,
+            first,
+            UnresolvedWrite::Pending,
+            VerifiedWriteOutcome::NoEffectAfterQuiescence,
+        )
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(fresh.reserve_write(&receipt), fresh.reserve_write(&receipt));
+    assert_ne!(a.is_ok(), b.is_ok());
+    let next = a.or(b).unwrap();
+    assert_eq!(next, first + 1);
+    assert!(fresh.finish_write(&receipt, first, true).await.is_err());
+    fresh.finish_write(&receipt, next, false).await.unwrap();
+    assert_eq!(
+        fresh.reserve_write(&receipt).await.unwrap_err().code,
+        "WRITE_RECONCILIATION_REQUIRED"
+    );
+    fresh
+        .reconcile_write(
+            &receipt,
+            next,
+            UnresolvedWrite::Uncertain,
+            VerifiedWriteOutcome::Applied,
+        )
+        .await
+        .unwrap();
+    assert!(
+        fresh
+            .reconcile_write(
+                &receipt,
+                next,
+                UnresolvedWrite::Uncertain,
+                VerifiedWriteOutcome::NoEffectAfterQuiescence
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fresh.reserve_write(&receipt).await.unwrap_err().code,
+        "DUPLICATE_WRITE"
+    );
+    fresh.close().await;
 }
 
 #[tokio::test]

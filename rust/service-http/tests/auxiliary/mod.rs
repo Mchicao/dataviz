@@ -189,6 +189,16 @@ impl EnterpriseKnowledgeService for Fake {
     ) -> ServiceResult<Value> {
         Err(ServiceError::access_denied())
     }
+    async fn revoke_source_if_generation(
+        &self,
+        p: &Principal,
+        r: &ResourceRef,
+        source_id: &str,
+        expected: Option<i64>,
+    ) -> ServiceResult<()> {
+        assert_eq!(expected, Some(0));
+        self.revoke_source(p, r, source_id).await
+    }
     async fn revoke_source(
         &self,
         p: &Principal,
@@ -227,6 +237,19 @@ async fn revoking_a_knowledge_source_needs_connection_rights_in_its_project() {
     let (mut state, fake) = setup();
     state.enterprise_knowledge = Some(fake.clone());
     let app = build_router(state);
+    raw_send(
+        &app,
+        "POST",
+        path,
+        "writer",
+        "",
+        &[("idempotency-key", "revoke")],
+    )
+    .await
+    .error(428, "IF_MATCH_REQUIRED");
+    raw_send(&app, "POST", path, "writer", "", &[("if-match", "\"0\"")])
+        .await
+        .error(428, "IDEMPOTENCY_KEY_REQUIRED");
     send(&app, "POST", path, "", "", &[])
         .await
         .error(401, "OIDC_TOKEN_INVALID");
@@ -283,6 +306,18 @@ impl RefreshScheduleDirectory for Fake {
 
 #[async_trait]
 impl ConnectorCredentialService for Fake {
+    async fn save_if_generation(
+        &self,
+        tenant: &str,
+        principal: &str,
+        project: &str,
+        source: &str,
+        payload: Value,
+        expected: Option<i64>,
+    ) -> ServiceResult<Value> {
+        assert_eq!(expected, Some(0));
+        ConnectorCredentialService::save(self, tenant, principal, project, source, payload).await
+    }
     async fn save(
         &self,
         tenant: &str,
