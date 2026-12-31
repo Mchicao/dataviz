@@ -279,6 +279,45 @@ fn aggregates(e: &Expression) -> bool {
     e.walk(&mut |e| found |= matches!(e.kind.as_str(), "agg" | "lod" | "window" | "modify"));
     found
 }
+pub(crate) fn with_derived(model: &SemanticModel) -> Option<SemanticModel> {
+    let mut derived = BTreeMap::new();
+    for entity in &model.entities {
+        for field in entity.fields.iter().filter(|f| f.expression.is_some()) {
+            let mut budget = MAX_NODES;
+            let column = Expression::field(&field.name);
+            let none = BTreeMap::new();
+            let found = resolve(&column, &entity.name, model, &none, &mut budget, (1, true));
+            let Ok(found) = found else {
+                continue;
+            };
+            let mut own = true;
+            found.walk(&mut |e| {
+                own &= match e.kind.as_str() {
+                    "field_ref" => e.entity == entity.name,
+                    "literal" | "unary" | "binary" | "func" | "conditional" => true,
+                    _ => false,
+                };
+            });
+            if own {
+                derived.insert((entity.name.clone(), field.name.clone()), found);
+            }
+        }
+    }
+    if derived.is_empty() {
+        return None;
+    }
+    let mut model = model.clone();
+    for entity in &mut model.entities {
+        for field in &mut entity.fields {
+            if derived.contains_key(&(entity.name.clone(), field.name.clone())) {
+                field.expression = None;
+                field.source_column = None;
+            }
+        }
+    }
+    model.derived = derived;
+    Some(model)
+}
 fn resolve(
     e: &Expression,
     owner: &str,
@@ -1015,6 +1054,8 @@ pub(crate) fn source(
         .flat_map(Expression::fields)
         .collect();
     let mut matches = vec![String::new(); manifests.len()];
+    let mut derived = vec![BTreeMap::<String, PhysicalField>::new(); manifests.len()];
+    let mut added = vec![String::new(); manifests.len()];
     for (i, m) in manifests.iter().enumerate() {
         let mut names = BTreeSet::new();
         for f in &m.schema {
@@ -1044,12 +1085,41 @@ pub(crate) fn source(
             if owner != &m.datasource {
                 continue;
             }
-            let f = m
-                .schema
-                .iter()
-                .find(|f| &f.name == name)
-                .ok_or_else(|| material("Relationship physical source_column is missing."))?;
-            fields.insert(alias.clone(), f.clone());
+            let f = match m.schema.iter().find(|f| &f.name == name) {
+                Some(f) => f.clone(),
+                None if derived[i].contains_key(name) => derived[i][name].clone(),
+                None => {
+                    let expression = model
+                        .derived
+                        .get(&(owner.clone(), name.clone()))
+                        .ok_or_else(|| {
+                            material("Relationship physical source_column is missing.")
+                        })?;
+                    let local = m
+                        .schema
+                        .iter()
+                        .map(|f| (f.name.clone(), f.clone()))
+                        .collect();
+                    let mut sql = Sql {
+                        fields: &local,
+                        params: b,
+                        query: &plan.query,
+                    };
+                    let field = PhysicalField {
+                        name: name.clone(),
+                        nullable: true,
+                        physical_type: sql.kind(expression).ok_or_else(unsupported)?,
+                        precision: None,
+                        scale: None,
+                        time_unit: None,
+                        timezone: None,
+                    };
+                    added[i] += &format!(",{} AS {}", sql.expr(expression)?, ident(name)?);
+                    derived[i].insert(name.clone(), field.clone());
+                    field
+                }
+            };
+            fields.insert(alias.clone(), f);
             let col = format!("t{i}.{} AS {}", ident(name)?, ident(alias)?);
             dimensions[i].push(col.clone());
             let semi = plan.steps.iter().find(|s| s.child == i && s.semi);
@@ -1212,7 +1282,8 @@ pub(crate) fn source(
     }
     for i in (0..manifests.len()).rev() {
         ctes.push(format!(
-            "secured_{i} AS (SELECT * FROM snapshot_rows_{} t{i} WHERE {})",
+            "secured_{i} AS (SELECT *{} FROM snapshot_rows_{} t{i} WHERE {})",
+            added[i],
             plan.views[i],
             conditions[i].join(" AND ")
         ));

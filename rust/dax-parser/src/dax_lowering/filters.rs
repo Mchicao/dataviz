@@ -11,6 +11,9 @@ const ASIDE: &str = "aside";
 pub(super) const LINKED: &str = "linked";
 pub(super) const CHAINED: &str = "chained";
 pub(super) const NONBLANK: &str = "nonblank";
+pub(super) const CROSSED: &str = "crossed";
+pub(super) const FRAMED: &str = "framed";
+pub(super) const RANKED: &str = "ranked";
 const SPARED: &str = "spared";
 const ORDER: [&str; 9] = [
     "kept",
@@ -135,6 +138,15 @@ pub(super) fn kept(filter: Node) -> Lowered<Node> {
 
 pub(super) fn filtered(table: &Node, predicate: Node) -> Lowered<Node> {
     let source = kind(&table.value);
+    if source == "restored" {
+        let given = children(&table.value);
+        let used = columns(&named("replacing", "", vec![predicate.clone()])?.value);
+        row_entity(&predicate, None)?;
+        if given.len() != used.len() || !given.iter().all(|field| used.contains(field)) {
+            return Err(Fail::Unsupported);
+        }
+        return named("selected_rows", "", vec![predicate]);
+    }
     if matches!(source, "cleared" | "values") {
         let entity = row_entity(&predicate, None)?;
         let replacing = named("replacing", "", vec![predicate.clone()])?;
@@ -255,12 +267,46 @@ fn clash(inner: &Value, outer: &Value) -> bool {
     )
 }
 
+fn within_dates(first: &Value, second: &Value) -> Lowered<Option<Node>> {
+    let calendar = |filter: &Value| kind(filter) == "reset_rows" && filter["op"] == "calendar";
+    let (dates, other) = match (calendar(first), calendar(second)) {
+        (true, false) => (first, second),
+        (false, true) => (second, first),
+        _ => return Ok(None),
+    };
+    if kind(other) != "replacing" || owned(other, &dates["name"]) {
+        return Ok(None);
+    }
+    let mut parts = children(dates).iter().cloned();
+    let range = node_from_value(parts.next().ok_or(Fail::Unsupported)?)?;
+    let mut args = vec![binary("and", range, child(other, 0)?)?];
+    let mut cleared: Vec<Value> = parts.collect();
+    for field in columns(other) {
+        if !cleared.contains(&field) {
+            cleared.push(field);
+        }
+    }
+    args.extend(
+        cleared
+            .into_iter()
+            .map(node_from_value)
+            .collect::<Lowered<Vec<_>>>()?,
+    );
+    let mut joined = named("reset_rows", entity_of(dates)?, args)?;
+    joined.value["op"] = json!("calendar");
+    Ok(Some(joined))
+}
+
 fn combined(dependent: Vec<Node>) -> Lowered<Option<Node>> {
     let mut dependent = dependent.into_iter();
     let Some(mut outer) = dependent.next() else {
         return Ok(None);
     };
     for filter in dependent {
+        if let Some(joined) = within_dates(&outer.value, &filter.value)? {
+            outer = joined;
+            continue;
+        }
         if kind(&outer.value) != "replacing" || kind(&filter.value) != "replacing" {
             return Err(Fail::Unsupported);
         }
@@ -285,6 +331,20 @@ fn settled(layers: &mut Vec<Node>, mut outer: Node) -> Lowered<Node> {
     {
         let test = child(&outer.value, 0)?;
         outer = named("reset_rows", entity_of(&layer.value)?, vec![test])?;
+    }
+    let spared = |layer: &Value| {
+        kind(layer) == SPARED && used.iter().all(|field| field["entity"] == layer["name"])
+    };
+    if kind(&outer.value) == "replacing"
+        && let Some(place) = layers.iter().position(|layer| spared(&layer.value))
+    {
+        let layer = layers.remove(place);
+        let mut parts = vec![child(&outer.value, 0)?];
+        for field in children(&layer.value) {
+            parts.push(node_from_value(field.clone())?);
+        }
+        outer = named("reset_rows", entity_of(&layer.value)?, parts)?;
+        outer.value["op"] = json!("except");
     }
     if kind(&outer.value) == "replacing" {
         layers.retain(|layer| {
@@ -664,13 +724,16 @@ pub(super) fn among(column: Node, table: &Value) -> Lowered<Node> {
             scalar_type(&given),
             Some(ScalarType::Integer | ScalarType::Date)
         );
-    if !exact || !is_field(&column) || scalar_type(&column.value) != scalar_type(&given) {
+    let folded = !exact && scalar_type(&given) == Some(ScalarType::Text);
+    if !(exact || folded) || !is_field(&column) || scalar_type(&column.value) != scalar_type(&given)
+    {
         return Err(Fail::Unsupported);
     }
-    modified(AMONG, "", vec![column, rows_of(table, 0)?])
+    let shape = if folded { "folded" } else { "" };
+    shaped(AMONG, "", shape, vec![column, rows_of(table, 0)?])
 }
 
-fn row_predicate(value: &Value, rows: bool) -> Lowered<Value> {
+pub(super) fn row_predicate(value: &Value, rows: bool) -> Lowered<Value> {
     match kind(value) {
         "modify" if value["name"] == AMONG => Err(Fail::Unsupported),
         "field_ref" if rows => placed("row_value", value),
@@ -743,7 +806,7 @@ fn searched_rows(given: &Value) -> Lowered<Node> {
     let column = child(given, 0)?;
     match kind(&column.value) {
         "field_ref" => named("values", "", vec![column]),
-        "cleared" => Ok(column),
+        "cleared" | "restored" => Ok(column),
         _ => Err(Fail::Unsupported),
     }
 }
@@ -900,8 +963,177 @@ pub(super) fn enclosed(body: Node, wrap: &dyn Fn(Node) -> Lowered<Node>) -> Lowe
     )?))
 }
 
-pub(super) fn calculate(body: Node, filters: Vec<Node>) -> Lowered<Node> {
+pub(super) fn framed_name(table: &Value) -> &str {
+    match kind(table) {
+        "table" | "filtered_table" | "ALL" | "ALLSELECTED" | "reset_rows" | "selected_rows"
+        | FRAMED | RANKED => table["name"].as_str().unwrap_or_default(),
+        _ => "",
+    }
+}
+
+pub(super) fn every_row(table: &Value, used: &[&Value]) -> Lowered<(Node, Vec<Node>)> {
+    fn read<'a>(table: &'a Value, fields: &mut Vec<&'a Value>) {
+        for part in children(table) {
+            if framed_name(part).is_empty() {
+                outer_free_fields(part, fields);
+            }
+        }
+        if let Some(inner) = children(table).first() {
+            read(inner, fields);
+        }
+    }
+    fn planned(table: &Value, columns: &[Node]) -> Lowered<Node> {
+        let base = |shape: &str| shaped("table_values", entity_of(table)?, shape, columns.to_vec());
+        let shape = match kind(table) {
+            "table" | "filtered_table" => "every",
+            "ALL" | "reset_rows" => "every_all",
+            "ALLSELECTED" | "selected_rows" => "every_selected",
+            RANKED => {
+                let inner = &children(table)[0];
+                if kind(inner) == RANKED {
+                    return Err(Fail::Unsupported);
+                }
+                let mut parts = vec![planned(inner, columns)?, child(table, 1)?];
+                for order in &children(table)[2..] {
+                    parts.push(node_from_value(match kind(order) {
+                        "modify" => {
+                            let key = row_predicate(&children(order)[0], true)?;
+                            placed("descending", &key)?
+                        }
+                        _ => row_predicate(order, true)?,
+                    })?);
+                }
+                return modified("top_values", "", parts);
+            }
+            _ => return Err(Fail::Unsupported),
+        };
+        let rows = base(shape)?;
+        match children(table).first() {
+            Some(test) if table["op"] == "" => {
+                let test = node_from_value(row_predicate(test, true)?)?;
+                modified("filter_values", "", vec![rows, test])
+            }
+            Some(_) => Err(Fail::Unsupported),
+            None => Ok(rows),
+        }
+    }
+    fn opened(table: &Value, filters: &mut Vec<Node>) -> Lowered<Value> {
+        let mut table = table.clone();
+        if kind(&table) == RANKED {
+            table["children"][0] = opened(&children(&table)[0], filters)?;
+        }
+        if kind(&table) == FRAMED {
+            for filter in &children(&table)[1..] {
+                filters.push(node_from_value(filter.clone())?);
+            }
+            return Ok(children(&table)[0].clone());
+        }
+        Ok(table)
+    }
+    let mut filters = Vec::new();
+    let table = opened(table, &mut filters)?;
+    let mut fields = Vec::new();
+    for value in used {
+        outer_free_fields(value, &mut fields);
+    }
+    if kind(&table) == RANKED {
+        for order in &children(&table)[2..] {
+            outer_free_fields(
+                if kind(order) == "modify" {
+                    &children(order)[0]
+                } else {
+                    order
+                },
+                &mut fields,
+            );
+        }
+    }
+    read(&table, &mut fields);
+    if fields.is_empty() {
+        return Err(Fail::Unsupported);
+    }
+    let columns = fields
+        .into_iter()
+        .map(|field| node_from_value(field.clone()))
+        .collect::<Lowered<Vec<_>>>()?;
+    Ok((planned(&table, &columns)?, filters))
+}
+
+pub(super) fn top_value(rows: Node) -> Lowered<Node> {
+    let [field]: [Value; 1] = row_columns(&rows.value)
+        .try_into()
+        .map_err(|_| Fail::Unsupported)?;
+    let shown = modified("row_value", "", vec![node_from_value(field)?])?;
+    let least = modified("min_values", "", vec![shown.clone(), rows.clone()])?;
+    let most = modified("max_values", "", vec![shown, rows])?;
+    when(binary("eq", least, most.clone())?, most, unavailable()?)
+}
+
+pub(super) fn present_in(value: &Node, table: &Value) -> Lowered<Node> {
+    let [field]: [Value; 1] = row_columns(table)
+        .try_into()
+        .map_err(|_| Fail::Unsupported)?;
+    if !measure(value) {
+        return Err(Fail::Unsupported);
+    }
+    let shown = modified("row_value", "", vec![node_from_value(field)?])?;
+    let sought = modified("outer_context", "", vec![value.clone()])?;
+    let same = equal("eq", shown, sought)?;
+    let rows = modified("filter_values", "", vec![rows_of(table, 0)?, same])?;
+    modified("sum_values", "", vec![one()?, rows])
+}
+
+fn through(body: Node, from: &Node, to: &Node) -> Lowered<Node> {
+    let simple = kind(&body.value) == "agg"
+        && children(&body.value).len() == 1
+        && matches!(body.value["name"].as_str(), Some("min" | "max"));
+    let owner = match kind(&body.value) {
+        "agg" => body.value["entity"].clone(),
+        "conditional" => children(&body.value)[1]["entity"].clone(),
+        _ => return Err(Fail::Unsupported),
+    };
+    let other = match (from.value["entity"] == owner, to.value["entity"] == owner) {
+        (true, false) => to,
+        (false, true) => from,
+        _ => return Err(Fail::Unsupported),
+    };
+    if !simple {
+        return counted_through(&body, &json!({"name":other.value["entity"]}));
+    }
+    let name = body.value["name"].as_str().ok_or(Fail::Unsupported)?;
+    let linked = binary("eq", other.clone(), other.clone())?;
+    let entity = body.value["entity"].as_str().ok_or(Fail::Unsupported)?;
+    aggregate(name, entity, vec![child(&body.value, 0)?, linked])
+}
+
+pub(super) fn calculate(mut body: Node, filters: Vec<Node>) -> Lowered<Node> {
     if !measure(&body) {
+        return Err(Fail::Unsupported);
+    }
+    let (crossed, filters): (Vec<_>, Vec<_>) = filters
+        .into_iter()
+        .partition(|filter| kind(&filter.value) == CROSSED);
+    for link in &crossed {
+        body = through(body, &child(&link.value, 0)?, &child(&link.value, 1)?)?;
+    }
+    if !crossed.is_empty() && filters.is_empty() {
+        return Ok(body);
+    }
+    let framed = |filter: &Node| kind(&filter.value) == FRAMED;
+    if let [frame] = filters.as_slice()
+        && framed(frame)
+        && kind(&children(&frame.value)[0]) == "reset_rows"
+        && !children(&frame.value)[0]["op"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    {
+        let mut parts = children(&frame.value).iter().cloned();
+        let dates = node_from_value(parts.next().ok_or(Fail::Unsupported)?)?;
+        let rest = parts.map(node_from_value).collect::<Lowered<Vec<_>>>()?;
+        return calculate(calculate(body, vec![dates])?, rest);
+    }
+    if filters.iter().any(framed) {
         return Err(Fail::Unsupported);
     }
     let (links, filters): (Vec<_>, Vec<_>) = filters

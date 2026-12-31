@@ -723,6 +723,9 @@ impl Sql<'_> {
                     format!("coalesce({x},'')=''")
                 }
                 "is_blank" => format!("({x}) IS NULL"),
+                "to_string" if e.op == "general" && self.is_number(&e.children[0]) => {
+                    format!("replace(format('{{:.15g}}',CAST(({x}) AS DOUBLE)+0.0),'e','E')")
+                }
                 "to_string" => format!("CAST({x} AS VARCHAR)"),
                 "to_integer" if self.kind(&e.children[0]) == Some(T::String) => {
                     let number = format!("TRY_CAST({x} AS DECIMAL(38,12))");

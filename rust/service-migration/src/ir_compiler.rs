@@ -67,13 +67,12 @@ pub fn compile_powerbi_ast(
 }
 
 fn model_culture(root: &SourceNode) -> Option<&str> {
-    root.children
-        .iter()
-        .find(|node| node.origin_tag == "data_model")?
-        .raw_payload
-        .as_ref()?
-        .get("culture")?
-        .as_str()
+    let part = |tag: &str| root.children.iter().find(|node| node.origin_tag == tag);
+    match part("data_model") {
+        Some(model) => model.raw_payload.as_ref()?.get("culture"),
+        None => part("semantic_model")?.attribute("culture"),
+    }?
+    .as_str()
 }
 
 fn compiler_response(response: Value) -> ServiceResult<(Value, Vec<String>)> {

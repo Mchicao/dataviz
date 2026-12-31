@@ -619,3 +619,126 @@ async fn formulas_follow_the_relationship_they_name() {
     let refused = shipped(hidden, &list).await.unwrap_err();
     assert!(refused.contains("row-level security"), "{refused}");
 }
+
+#[tokio::test]
+async fn frames_and_computed_dates_give_the_rows_they_describe() {
+    let list = [
+        (
+            "Cut",
+            "VAR d = MAX('Date'[Day]) RETURN CALCULATE([Total], DATESBETWEEN('Date'[Day], DATE(2022, 12, 1), d), Sales[Amount] <= 2 * 10)",
+        ),
+        (
+            "Open",
+            "VAR d = MAX('Date'[Day]) RETURN CALCULATE([Total], DATESBETWEEN('Date'[Day], DATE(2022, 11, 1), d), Sales[Amount] <= MIN(Sales[Amount]) * 3)",
+        ),
+        (
+            "Kept",
+            "VAR d = MAX('Date'[Day]) RETURN CALCULATE([Total], ALLEXCEPT('Date', 'Date'[Year]), 'Date'[Day] <= d)",
+        ),
+        (
+            "Before",
+            "VAR d = EDATE(MAX('Date'[Day]), -1) RETURN CALCULATE([Total], REMOVEFILTERS('Date'), TREATAS({d}, 'Date'[Day]))",
+        ),
+        (
+            "Best",
+            "SUMX(TOPN(1, Sales, Sales[Amount], DESC), Sales[Amount])",
+        ),
+        (
+            "Year",
+            "CALCULATE([Total], CALCULATETABLE(DATESYTD('Date'[Day]), 'Date'[Month Number] = 12))",
+        ),
+        ("Listed", "CONCATENATEX(Sales, Sales[Item], \"-\")"),
+        ("Low", "MIN([Total], 10)"),
+        (
+            "Rate",
+            "VAR rate = [Total] RETURN SUMX(Sales, Sales[Item] * rate)",
+        ),
+    ];
+    for correlated in [false, true] {
+        assert_eq!(
+            answered(json!([]), january(), json!([]), &list, correlated).await,
+            [json!([
+                27.0, 42.0, 37.0, 20.0, 30.0, 61.0, "1-2", 10.0, 111.0
+            ])]
+        );
+    }
+}
+
+#[tokio::test]
+async fn calculated_columns_keep_their_own_filters() {
+    let column =
+        |entity: &str, name: &str, text: &str| json!({"entity":entity,"name":name,"text":text});
+    let list = [
+        ("Total", "[Total]"),
+        ("Fixed", "CALCULATE([Total], 'Date'[Half] = 2)"),
+        ("Free", "CALCULATE([Total], REMOVEFILTERS('Date'[Half]))"),
+        ("Large", "CALCULATE([Total], Sales[Size] = \"large\")"),
+        ("Halves", "COUNTROWS(VALUES('Date'[Half]))"),
+    ];
+    let texts: Vec<_> = list
+        .iter()
+        .map(|(name, text)| column("Sales", name, text))
+        .collect();
+    let asked = json!({"protocol":"dataviz.dax_context.v1","expressions":texts,"measures":["Total"],
+        "fields":[["Sales","Day","date"],["Sales","Amount","integer"],["Date","Day","date"]],
+        "columns":[column("Date", "Half", "IF([Month] > 6, 2, 1)"),
+            column("Date", "Month", "MONTH('Date'[Day])"),
+            column("Sales", "Size", "IF(Sales[Amount] > 9, \"Large\", \"Small\")")]});
+    let answer: Value =
+        serde_json::from_slice(&respond(&serde_json::to_vec(&asked).unwrap())).unwrap();
+    let made = |place: usize| answer["columns"][place][0].clone();
+    let total = json!({"kind":"agg","name":"sum","children":[{"kind":"field_ref","entity":"Sales","name":"Amount"}]});
+    let model = json!({
+        "entities":[
+            {"name":"Sales","fields":[{"name":"Day","data_type":"date"},{"name":"Amount"},
+                {"name":"Size","expression":made(2)}]},
+            {"name":"Date","fields":[{"name":"Day","data_type":"date"},
+                {"name":"Month","expression":made(1)},{"name":"Half","expression":made(0)}]}],
+        "metrics":[{"name":"Total","entity":"Sales","expression":total}],
+        "relationships":[{"from_entity":"Sales","to_entity":"Date","from_fields":["Day"],"to_fields":["Day"]}]});
+    let typed = |rows: Vec<Value>, columns: Value| {
+        let types: serde_json::Map<String, Value> = (0..rows.len())
+            .map(|row| (row.to_string(), json!({"Day":"date"})))
+            .collect();
+        json!({"columns":columns,"rows":rows,"scalar_encoding_version":1,"scalar_types":types})
+    };
+    let sales = [("02", 10), ("02", 5), ("05", 20), ("08", 7), ("11", 30)];
+    let sales =
+        sales.map(|(month, amount)| json!({"Day":format!("2023-{month}-01"),"Amount":amount}));
+    let days = (1..13)
+        .map(|month| json!({"Day":format!("2023-{month:02}-01")}))
+        .collect();
+    let root = tempfile::tempdir().unwrap();
+    let store = storage(&root);
+    let mut snapshots = Vec::new();
+    for (name, data) in [
+        ("Sales", typed(sales.to_vec(), json!(["Day", "Amount"]))),
+        ("Date", typed(days, json!(["Day"]))),
+    ] {
+        let data = decode_dataset(&data, name).unwrap();
+        snapshots.push(store.prepare("tenant", name, data, None).await.unwrap());
+    }
+    let reads = Arc::new(Reads::new(snapshots, model, false));
+    let service = QueryService::new(reads, Some(store), engine(&root, 200), 200).unwrap();
+    let months = json!([{"op":"in","expression":date("Month"),"values":[2, 8, 11]}]);
+    let mut select = vec![json!({"alias":"Half","expression":date("Half")})];
+    for ((name, _), found) in list.iter().zip(answer["results"].as_array().unwrap()) {
+        assert!(found.is_object(), "{name}");
+        select.push(json!({"alias":name,"expression":found}));
+    }
+    let spec = query(
+        json!({"from_datasource":"Sales","group_by":[date("Half")],"filters":months,
+        "select":select,"sort_by":[{"expression":date("Half")}]}),
+    );
+    let found = service
+        .execute_query("tenant", "v1", spec, Some(&principal("u")), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        rounded_rows(&found),
+        [
+            json!([1.0, 15.0, 37.0, 52.0, 10.0, 1.0]),
+            json!([2.0, 37.0, 37.0, 52.0, 30.0, 1.0]),
+        ]
+    );
+}

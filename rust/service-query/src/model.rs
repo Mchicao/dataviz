@@ -254,6 +254,8 @@ pub struct SemanticModel {
     pub metrics: Vec<Metric>,
     pub parameters: Vec<Parameter>,
     pub rls_intents: Vec<Policy>,
+    #[serde(skip)]
+    pub(crate) derived: std::collections::BTreeMap<(String, String), Expression>,
 }
 impl SemanticModel {
     pub(crate) fn entity(&self, name: &str) -> Option<&Entity> {

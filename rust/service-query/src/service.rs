@@ -604,7 +604,15 @@ impl Request<'_> {
         relationships::ignore_one_way_filters(&self.model, &mut q);
         let model = self.model.clone();
         let candidate = q.clone();
-        let plan = blocking(move || relationships::plan(&model, candidate)).await?;
+        let (plan, model) = blocking(move || {
+            let plan = relationships::plan(&model, candidate.clone())?;
+            let split = plan.context || !plan.parts.is_empty();
+            match relationships::with_derived(&model).filter(|_| split) {
+                Some(derived) => Ok((relationships::plan(&derived, candidate)?, Arc::new(derived))),
+                None => Ok((plan, model)),
+            }
+        })
+        .await?;
         self.needs_role = self.hidden.need_a_role(&plan.owners);
         let moments = plan.compares_moments();
         let owner = q.from_datasource.clone();
@@ -630,7 +638,7 @@ impl Request<'_> {
                 .then(|| (plan.clone(), snapshots.clone()));
             let work = Work {
                 tenant: self.tenant.into(),
-                model: self.model.clone(),
+                model,
                 principal: self.principal.cloned(),
                 roles: self.roles.clone(),
                 plan,

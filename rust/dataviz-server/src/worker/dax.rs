@@ -158,6 +158,7 @@ impl DaxLowering for Native {
         notes: Vec<String>,
         culture: Option<&str>,
     ) -> ServiceResult<(Value, Vec<String>)> {
+        derive_columns(&mut semantic_model, culture);
         let lowered = lowered_measures(&semantic_model, culture);
         if lowered.is_empty() {
             return Ok((semantic_model, notes));
@@ -245,23 +246,17 @@ pub(super) fn linked_calendars(model: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn lowered_measures(model: &Value, culture: Option<&str>) -> BTreeMap<String, Value> {
-    let metrics = items(model, "metrics");
-    let pending: Vec<_> = metrics
-        .iter()
-        .filter(|metric| {
-            metric["expression"]["kind"] == "opaque" && metric["expression"]["name"] == "dax"
-        })
-        .collect();
-    if pending.is_empty() {
-        return BTreeMap::new();
-    }
-    let typed: BTreeSet<(&str, &str, &str)> = items(model, "entities")
+fn is_unread(expression: &Value) -> bool {
+    expression["kind"] == "opaque" && expression["name"] == "dax"
+}
+
+fn readable_fields(model: &Value) -> BTreeSet<(&str, &str, &str)> {
+    items(model, "entities")
         .iter()
         .flat_map(|entity| {
             items(entity, "fields")
                 .iter()
-                .filter(|field| field["expression"].is_null())
+                .filter(|field| field["expression"]["kind"] != "opaque")
                 .filter_map(|field| {
                     Some((
                         entity["name"].as_str()?,
@@ -270,7 +265,68 @@ fn lowered_measures(model: &Value, culture: Option<&str>) -> BTreeMap<String, Va
                     ))
                 })
         })
+        .collect()
+}
+
+fn derive_columns(model: &mut Value, culture: Option<&str>) {
+    let mut places = Vec::new();
+    let mut columns = Vec::new();
+    for (table, entity) in items(model, "entities").iter().enumerate() {
+        for (place, field) in items(entity, "fields").iter().enumerate() {
+            if is_unread(&field["expression"]) {
+                places.push((table, place));
+                columns.push(json!({
+                    "entity": entity["name"],
+                    "name": field["name"],
+                    "text": field["expression"]["value"],
+                }));
+            }
+        }
+    }
+    if columns.is_empty() {
+        return;
+    }
+    let mut request = json!({
+        "protocol": CONTEXT_PROTOCOL,
+        "expressions": [],
+        "measures": [],
+        "fields": readable_fields(model),
+        "columns": columns,
+    });
+    if let Some(culture) = culture {
+        request["culture"] = culture.into();
+    }
+    let Ok(mut response) = compile_json(&request) else {
+        tracing::warn!(columns = places.len(), "dax_columns_unread");
+        return;
+    };
+    let found = response["columns"].as_array_mut();
+    for ((table, place), found) in places.into_iter().zip(found.into_iter().flatten()) {
+        if found.is_null() {
+            continue;
+        }
+        let field = &mut model["entities"][table]["fields"][place];
+        field["expression"] = found[0].take();
+        if field["data_type"]
+            .as_str()
+            .is_none_or(|kind| kind == "unknown")
+            && !found[1].is_null()
+        {
+            field["data_type"] = found[1].take();
+        }
+    }
+}
+
+fn lowered_measures(model: &Value, culture: Option<&str>) -> BTreeMap<String, Value> {
+    let metrics = items(model, "metrics");
+    let pending: Vec<_> = metrics
+        .iter()
+        .filter(|metric| is_unread(&metric["expression"]))
         .collect();
+    if pending.is_empty() {
+        return BTreeMap::new();
+    }
+    let typed = readable_fields(model);
     let mut request = json!({
         "protocol": CONTEXT_PROTOCOL,
         "expressions": pending
@@ -495,8 +551,12 @@ impl<'a> ContextCheck<'a> {
     fn modifies(&self, node: &Value, name: &str, children: &[Value]) -> bool {
         match name {
             "year_to_date" | "replace_filter" | "selected_value" | "multiple_round"
-            | "add_filter" | "reset_filter" | "selected_filter" | "avg_values" | "sum_values"
-            | "min_values" | "max_values" | "filter_values" => children.len() == 2,
+            | "add_filter" | "selected_filter" | "avg_values" | "sum_values" | "min_values"
+            | "max_values" | "filter_values" => children.len() == 2,
+            "reset_filter" if children.len() == 2 => true,
+            "reset_filter" => {
+                (node["op"] == "except" || node["op"] == "calendar") && children.len() > 2
+            }
             "among_values" => matches!(children.len(), 1 | 2),
             "table_rows" => {
                 children.is_empty() && node["entity"].as_str().is_some_and(|name| self.keyed(name))
@@ -760,6 +820,30 @@ mod tests {
     }
 
     #[test]
+    fn calculated_columns_without_stored_values_are_read_by_measures() {
+        let opaque = |text: &str| json!({"kind":"opaque","name":"dax","value":text,"children":[]});
+        let model = json!({
+            "entities":[{"name":"Sales","fields":[
+                {"name":"Day","data_type":"date","expression":null},
+                {"name":"Label","data_type":"string","expression":opaque("\"H\" & [Half]")},
+                {"name":"Half","data_type":"unknown","expression":opaque("IF(MONTH([Day]) > 6, 2, 1)")},
+                {"name":"Rank","data_type":"unknown","expression":opaque("RANKX(Sales, [Day])")}]}],
+            "metrics":[
+                {"name":"Halves","entity":"Sales","expression":opaque("SUM(Sales[Half])")},
+                {"name":"Ranks","entity":"Sales","expression":opaque("SUM(Sales[Rank])")}],
+        });
+        let (lowered, _) = Native.lower_context(model, Vec::new(), None).unwrap();
+        let fields = items(&lowered["entities"][0], "fields");
+        assert_eq!(fields[1]["expression"]["op"], "concat");
+        assert_eq!(fields[2]["expression"]["kind"], "conditional");
+        assert_eq!(fields[2]["data_type"], "integer");
+        assert_eq!(fields[3]["expression"]["kind"], "opaque");
+        let metrics = items(&lowered, "metrics");
+        assert_eq!(metrics[0]["expression"]["kind"], "agg");
+        assert_eq!(metrics[1]["expression"]["kind"], "opaque");
+    }
+
+    #[test]
     fn rows_of_a_table_are_read_only_through_its_relationship_key() {
         let measure = |name: &str, text: &str| {
             json!({"name":name,"entity":"Sales",
@@ -819,7 +903,8 @@ mod tests {
         });
         for (culture, kind) in [
             (Some("en-US"), "binary"),
-            (Some("es-ES"), "opaque"),
+            (Some("es-ES"), "binary"),
+            (Some("ja-JP"), "opaque"),
             (None, "opaque"),
         ] {
             let (lowered, _) = Native

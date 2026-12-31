@@ -1,12 +1,12 @@
 use super::filters::{
-    CHAINED, LINKED, NONBLANK, among, calculate, captured, captures, carried, child, closed,
-    columns, counted, counted_through, enclosed, entity_rows, filtered, grouped, is_rows, iterated,
-    kept, looked_up, nonblank_value, pure, reads_related, rebased, row_columns, rows_of,
-    with_row_values,
+    CHAINED, CROSSED, FRAMED, LINKED, NONBLANK, RANKED, among, calculate, captured, captures,
+    carried, child, closed, columns, counted, counted_through, enclosed, entity_rows, every_row,
+    filtered, framed_name, grouped, is_rows, iterated, kept, looked_up, nonblank_value, present_in,
+    pure, reads_related, rebased, row_columns, row_predicate, rows_of, top_value, with_row_values,
 };
 use super::functions::{
-    boundary, coalesced, elapsed, extreme, func, joined, opening, period, piece,
-    scalar as scalar_function, separated, shifted, solid, statistic, unavailable, when,
+    advanced, boundary, coalesced, elapsed, extreme, func, joined, opening, period, piece,
+    scalar as scalar_function, separated, shifted, solid, statistic, timed, unavailable, when,
     whole_literal, zero_of,
 };
 use super::*;
@@ -30,6 +30,7 @@ const SEPARATED: [(char, &str); 3] = [
 pub(super) const OUTER: &str = "outer_value";
 pub(super) const RELATED: &str = "related";
 pub(super) const OVER_VALUES: &str = "FILTER VALUES";
+pub(super) const EVERY: &str = "EVERY ";
 pub(super) const AMONG: &str = "among_values";
 const MAX_ROWS: usize = 64;
 const MAX_ADDED: usize = 8;
@@ -62,7 +63,9 @@ const SCALARS: [&str; 25] = [
     "RIGHT",
     "MID",
 ];
-const TABLES: [&str; 15] = [
+const TABLES: [&str; 17] = [
+    FRAMED,
+    RANKED,
     CHAINED,
     NONBLANK,
     "table",
@@ -123,6 +126,24 @@ fn only_value(field: &Node) -> Lowered<Node> {
     when(several, unavailable()?, value)
 }
 
+fn emptied(branches: &mut [Node]) -> Lowered<()> {
+    let number = |node: &Node| {
+        matches!(
+            scalar_type(&node.value),
+            Some(ScalarType::Number | ScalarType::Integer)
+        )
+    };
+    let empty = |node: &Node| is_literal(node) && node.value["value"] == "";
+    if branches.iter().any(number) && branches.iter().all(|node| number(node) || empty(node)) {
+        for branch in branches {
+            if empty(branch) {
+                *branch = blank()?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn known_single(branch: &Node, test: &Node) -> Lowered<Node> {
     fn mapped(value: &Value, guard: &Value, shown: &Value) -> Value {
         if value == guard {
@@ -135,6 +156,10 @@ fn known_single(branch: &Node, test: &Node) -> Lowered<Node> {
             }
         }
         value
+    }
+    if test.value["op"] == "and" {
+        let first = known_single(branch, &child(&test.value, 0)?)?;
+        return known_single(&first, &child(&test.value, 1)?);
     }
     let [count, single] = children(&test.value) else {
         return Ok(branch.clone());
@@ -161,6 +186,7 @@ pub(super) fn scalared(value: Node) -> Lowered<Node> {
     match kind(&value.value) {
         "values" => only_value(&child(&value.value, 0)?),
         NONBLANK => nonblank_value(&value.value),
+        "modify" if value.value["name"] == "top_values" => top_value(value),
         _ => Ok(value),
     }
 }
@@ -250,10 +276,11 @@ fn one_column(table: &Value) -> bool {
 }
 
 fn sorting(function: &str, position: usize) -> bool {
-    match function {
+    match function.trim_start_matches(EVERY) {
         "RANKX" => position > 2,
         "CONCATENATEX" => position > 3 && position.is_multiple_of(2),
         "TOPN" => position > 2 && !position.is_multiple_of(2),
+        "ISONORAFTER" => position % 3 == 2,
         _ => false,
     }
 }
@@ -299,7 +326,7 @@ fn declared_type(data_type: &Value) -> ScalarType {
         Some("integer") => ScalarType::Integer,
         Some("decimal") => ScalarType::Number,
         Some("boolean") => ScalarType::Boolean,
-        Some("date" | "datetime") => ScalarType::Date,
+        Some("date" | "datetime" | "timestamp") => ScalarType::Date,
         _ => ScalarType::Unknown,
     }
 }
@@ -687,7 +714,10 @@ impl Parser<'_> {
             }
             let value = self.expression()?;
             let value = self.placed(value)?;
-            if !measure(&value) && !is_table(&value.value) {
+            let row = self.contextual.as_ref();
+            let row = row.and_then(|scope| scope.row.as_deref());
+            let by_row = row.is_some() && supported_scope(&value.value, row);
+            if !measure(&value) && !is_table(&value.value) && !by_row {
                 return Err(Fail::Unsupported);
             }
             let scope = self.contextual.as_mut().ok_or(Fail::Unsupported)?;
@@ -765,6 +795,7 @@ impl Parser<'_> {
             "DATEADD" | "PARALLELPERIOD" | "DATEDIFF" => position == 2,
             "DATESINPERIOD" => position == 3,
             "CONVERT" => position == 1,
+            "CROSSFILTER" => position == 2,
             _ => false,
         };
         let sorting = sorting(function, position);
@@ -781,6 +812,7 @@ impl Parser<'_> {
             (function, position),
             (
                 "CALCULATE"
+                    | "CALCULATETABLE"
                     | "TOTALYTD"
                     | "TOTALQTD"
                     | "TOTALMTD"
@@ -817,7 +849,7 @@ impl Parser<'_> {
         if body {
             scope.barrier = scope.frames.len();
         }
-        if body || matches!(function, "CALCULATE" | "KEEPFILTERS") {
+        if body || matches!(function, "CALCULATE" | "CALCULATETABLE" | "KEEPFILTERS") {
             scope.filtering = !body;
         }
         scope.shifted += usize::from(moved);
@@ -875,7 +907,9 @@ impl Parser<'_> {
             }
             return Ok(value.clone());
         }
-        if !calculated(&value.value) {
+        let mut fields = Vec::new();
+        outer_free_fields(&value.value, &mut fields);
+        if !calculated(&value.value) || !fields.is_empty() {
             return Ok(value.clone());
         }
         let value = captured(value.clone(), levels)?;
@@ -903,9 +937,15 @@ impl Parser<'_> {
                 self.pos = start;
                 cells.push(self.expression()?);
             }
+            let scope = self.contextual.as_ref().ok_or(Fail::Unsupported)?;
+            let bare = scope.filtering && scope.row.is_none();
             let cells = cells
                 .into_iter()
-                .map(|cell| self.placed(cell))
+                .map(|cell| match kind(&cell.value) {
+                    "modify" if bare && cell.value["name"] == OUTER => child(&cell.value, 0),
+                    _ => Ok(cell),
+                })
+                .map(|cell| self.placed(cell?))
                 .collect::<Lowered<Vec<_>>>()?;
             let width = rows
                 .first()
@@ -1119,6 +1159,11 @@ impl Parser<'_> {
                 let days = nullable(elapsed(start.clone(), first)?);
                 return self.accumulated(days, later.to_vec());
             }
+            if let [("add", time), later @ ..] = rest.as_slice()
+                && let Some(moment) = timed(&first, time)?
+            {
+                return self.accumulated(moment, later.to_vec());
+            }
             let days = rest.iter().try_fold(0_i64, |days, (op, term)| {
                 let count = whole_literal(term)?;
                 if *op == "add" {
@@ -1127,7 +1172,14 @@ impl Parser<'_> {
                     days.checked_sub(count)
                 }
             });
-            return shifted(first, "days", days.ok_or(Fail::Unsupported)?);
+            if let Some(days) = days {
+                return shifted(first, "days", days);
+            }
+            let mut terms = vec![first.clone()];
+            terms.extend(rest.iter().map(|(_, term)| term.clone()));
+            let start = literal(json!(0), "integer")?;
+            let days = self.accumulated(start, rest)?;
+            return advanced(first, "days", days, &terms[1..]);
         }
         let mut open = Vec::new();
         let mut dense = false;
@@ -1227,7 +1279,14 @@ impl Parser<'_> {
 
     fn membership(&mut self, operand: &Node) -> Lowered<Node> {
         if !self.take("{") {
-            return Err(Fail::Unsupported);
+            let table = self.additive()?;
+            if self.active() > 0 || !is_rows(&table.value) {
+                return Err(Fail::Unsupported);
+            }
+            if is_field(operand) {
+                return among(operand.clone(), &table.value);
+            }
+            return not(binary("eq", present_in(operand, &table.value)?, blank()?)?);
         }
         let mut tests = Vec::new();
         loop {
@@ -1376,6 +1435,102 @@ impl Parser<'_> {
         calculate(inner, vec![dates.clone()]).map(Some)
     }
 
+    fn over_frame(&self, name: &str, args: &[Node]) -> Lowered<Option<Node>> {
+        let [table, rest @ ..] = args else {
+            return Ok(None);
+        };
+        if kind(&table.value) != FRAMED {
+            return Ok(None);
+        }
+        if rest.iter().any(|arg| calculated(&arg.value)) {
+            return Err(Fail::Unsupported);
+        }
+        let mut given = children(&table.value).iter().cloned();
+        let inner = node_from_value(given.next().ok_or(Fail::Unsupported)?)?;
+        let filters = given.map(node_from_value).collect::<Lowered<Vec<_>>>()?;
+        let mut inner = vec![inner];
+        inner.extend(rest.iter().cloned());
+        if name == "FILTER" {
+            let mut parts = vec![self.evaluated(name, inner)?];
+            parts.extend(filters);
+            return named(FRAMED, framed_name(&table.value), parts).map(Some);
+        }
+        let reads = [
+            "COUNTROWS",
+            "SUMX",
+            "AVERAGEX",
+            "MINX",
+            "MAXX",
+            "COUNTX",
+            "COUNTAX",
+        ];
+        if !reads.contains(&name) {
+            return Ok(None);
+        }
+        calculate(self.evaluated(name, inner)?, filters).map(Some)
+    }
+
+    fn over_every(&self, name: &str, args: &[Node]) -> Lowered<Node> {
+        let [table, body, rest @ ..] = args else {
+            return Err(Fail::Unsupported);
+        };
+        let (separator, order) = match rest {
+            [] => (None, rest),
+            [separator, order @ ..] if name == "CONCATENATEX" => (Some(separator), order),
+            _ => return Err(Fail::Unsupported),
+        };
+        let separator = match separator.map(|given| kind(&given.value)) {
+            None | Some("omitted") => literal(json!(""), "string")?,
+            Some("literal") => separator.cloned().ok_or(Fail::Unsupported)?,
+            Some(_) => return Err(Fail::Unsupported),
+        };
+        let entity = table.value["name"].as_str().filter(|name| !name.is_empty());
+        let entity = entity.ok_or(Fail::Unsupported)?;
+        let keys: Vec<&Node> = order.iter().step_by(2).collect();
+        let by_row =
+            |node: &Node| supported_scope(&node.value, Some(entity)) && !reads_measure(&node.value);
+        if self.active() > 0 || !by_row(body) || !keys.iter().copied().all(by_row) {
+            return Err(Fail::Unsupported);
+        }
+        let mut used = vec![&body.value];
+        used.extend(keys.iter().map(|key| &key.value));
+        let (rows, filters) = every_row(&table.value, &used)?;
+        let shown = |node: &Node| node_from_value(row_predicate(&node.value, true)?);
+        let body = shown(body)?;
+        let numeric = numeric(&body);
+        let found = match name {
+            "CONCATENATEX" if separator.value["value"].is_string() => {
+                let mut sorts = Vec::new();
+                for pair in order.chunks(2) {
+                    let descending = falling(pair.get(1), false)?;
+                    let key = shown(&pair[0])?;
+                    sorts.push(if descending {
+                        modified("descending", "", vec![key])?
+                    } else {
+                        key
+                    });
+                }
+                let mut given = vec![piece(body, self.context)?, rows, separator];
+                given.extend(sorts);
+                modified("join_values", "", given)?
+            }
+            "COUNTX" => {
+                let missing = binary("eq", body, blank()?)?;
+                let body = when(missing, blank()?, one()?)?;
+                modified("sum_values", "", vec![body, rows])?
+            }
+            "MINX" => modified("min_values", "", vec![body, rows])?,
+            "MAXX" => modified("max_values", "", vec![body, rows])?,
+            "AVERAGEX" if numeric => modified("avg_values", "", vec![body, rows])?,
+            "SUMX" if numeric => modified("sum_values", "", vec![body, rows])?,
+            _ => return Err(Fail::Unsupported),
+        };
+        if filters.is_empty() {
+            return Ok(found);
+        }
+        calculate(found, filters)
+    }
+
     fn evaluated(&self, name: &str, mut args: Vec<Node>) -> Lowered<Node> {
         let active = self.active();
         if let Some(found) = self.over_entity(name, &args)? {
@@ -1385,6 +1540,14 @@ impl Parser<'_> {
             && let Some(found) = self.over_dates(name, &args)?
         {
             return Ok(found);
+        }
+        if active == 0
+            && let Some(found) = self.over_frame(name, &args)?
+        {
+            return Ok(found);
+        }
+        if let Some(name) = name.strip_prefix(EVERY) {
+            return self.over_every(name, &args);
         }
         if SCALARS.contains(&name) {
             args = args.into_iter().map(scalared).collect::<Lowered<_>>()?;
@@ -1480,7 +1643,10 @@ impl Parser<'_> {
                         return Err(Fail::Unsupported);
                     };
                     let value = node_from_value(value.clone())?;
-                    if test["value"] != true || !is_literal(&value) {
+                    let dated = scalar_type(&value.value) == Some(ScalarType::Date)
+                        && scalar_type(&column.value) == Some(ScalarType::Date)
+                        && measure(&value);
+                    if test["value"] != true || !(is_literal(&value) || dated) {
                         return Err(Fail::Unsupported);
                     }
                     tests.push(equal("eq", column.clone(), value)?);
@@ -1495,6 +1661,36 @@ impl Parser<'_> {
             }
             ("TREATAS", [table, column]) if active == 0 => {
                 named("replacing", "", vec![among(column.clone(), &table.value)?])
+            }
+            ("CALCULATETABLE", [table]) => Ok(table.clone()),
+            ("CALCULATETABLE", [table, filters @ ..]) if active == 0 && !filters.is_empty() => {
+                named(FRAMED, framed_name(&table.value), args.clone())
+            }
+            ("TOPN", [count, table, order @ ..])
+                if active == 0
+                    && !framed_name(&table.value).is_empty()
+                    && !is_rows(&table.value)
+                    && !order.is_empty()
+                    && order.iter().step_by(2).all(is_field)
+                    && whole_literal(count).is_some() =>
+            {
+                let mut given = vec![table.clone(), count.clone()];
+                for pair in order.chunks(2) {
+                    given.push(if falling(pair.get(1), true)? {
+                        modified("descending", "", vec![pair[0].clone()])?
+                    } else {
+                        pair[0].clone()
+                    });
+                }
+                named(RANKED, framed_name(&table.value), given)
+            }
+            ("COUNTROWS", [rows]) if active == 0 && kind(&rows.value) == RANKED => {
+                let (rows, filters) = every_row(&rows.value, &[])?;
+                let count = modified("sum_values", "", vec![one()?, rows])?;
+                if filters.is_empty() {
+                    return Ok(count);
+                }
+                calculate(count, filters)
             }
             ("TOPN", [count, table, order @ ..])
                 if is_rows(&table.value)
@@ -1705,6 +1901,13 @@ impl Parser<'_> {
             ("USERELATIONSHIP", [from, to]) if is_field(from) && is_field(to) => {
                 named(LINKED, "", args)
             }
+            ("CROSSFILTER", [from, to, unit])
+                if is_field(from) && is_field(to) && unit.value["name"] == "BOTH" =>
+            {
+                args.pop();
+                named(CROSSED, "", args)
+            }
+            ("EVALUATEANDLOG", [_, ..]) => Ok(args.remove(0)),
             ("ALL" | "REMOVEFILTERS", []) => named("ALL", "", args),
             ("ALLSELECTED", []) => named("ALLSELECTED", "", args),
             ("ALL" | "ALLNOBLANKROW" | "REMOVEFILTERS", [_, ..]) if args.iter().all(is_field) => {
@@ -1776,6 +1979,8 @@ impl Parser<'_> {
                                 | LINKED
                                 | NONBLANK
                                 | CHAINED
+                                | CROSSED
+                                | FRAMED
                         )
                     }) =>
             {
@@ -1839,6 +2044,37 @@ impl Parser<'_> {
             ("SELECTEDVALUE", [field, default]) if is_field(field) && is_literal(default) => {
                 modified("selected_value", "", args)
             }
+            ("SELECTEDVALUE", [field, default]) if is_field(field) && measure(default) => {
+                let single = binary("eq", distinct_values(field.clone())?, one()?)?;
+                let found = modified("selected_value", "", vec![field.clone(), blank()?])?;
+                self.evaluated("IF", vec![single, found, args.remove(1)])
+            }
+            ("ISONORAFTER", [_, _, ..]) => {
+                let mut later = literal(json!(false), "boolean")?;
+                let mut keys = Vec::new();
+                let mut given = args.into_iter().peekable();
+                while let (Some(value), Some(limit)) = (given.next(), given.next()) {
+                    let unit = given.next_if(|unit| kind(&unit.value) == "unit");
+                    keys.push((value, limit, falling(unit.as_ref(), false)?));
+                }
+                let last = keys.len().saturating_sub(1);
+                for (index, (value, limit, descending)) in keys.into_iter().enumerate().rev() {
+                    let op = match (descending, index == last) {
+                        (true, true) => "le",
+                        (true, false) => "lt",
+                        (false, true) => "ge",
+                        (false, false) => "gt",
+                    };
+                    let ahead = compared(op, value.clone(), limit.clone())?;
+                    later = if index == last {
+                        ahead
+                    } else {
+                        let same = equal("eq", value, limit)?;
+                        logical("or", ahead, logical("and", same, later)?)?
+                    };
+                }
+                Ok(later)
+            }
             ("LOOKUPVALUE", [_, _, _, ..]) => {
                 let mut given = Vec::with_capacity(args.len());
                 for (index, arg) in args.into_iter().enumerate() {
@@ -1864,6 +2100,12 @@ impl Parser<'_> {
                 }
                 joined(parts, self.context)
             }
+            ("IF", [condition, _, rest @ ..])
+                if rest.len() < 2 && !is_predicate(condition) && numeric(condition) =>
+            {
+                args[0] = compared("ne", condition.clone(), literal(json!(0), "integer")?)?;
+                self.evaluated(name, args)
+            }
             ("IF", [condition, _, rest @ ..]) if is_predicate(condition) && rest.len() < 2 => {
                 if rest.is_empty() {
                     args.push(blank()?);
@@ -1873,6 +2115,7 @@ impl Parser<'_> {
                         *branch = unavailable()?;
                     }
                 }
+                emptied(&mut args[1..])?;
                 args[1] = known_single(&args[1], &args[0])?;
                 if let [_, field, other] = args.as_slice()
                     && field.value["name"] == "selected_value"
@@ -2101,6 +2344,34 @@ fn name(value: &Value) -> Result<&str, ()> {
     Ok(name)
 }
 
+impl<'a> Parser<'a> {
+    fn within(
+        text: &str,
+        entity: &'a str,
+        regex: &Regex,
+        tables: &'a HashMap<String, String>,
+        context: &'a Context,
+    ) -> Lowered<Self> {
+        Ok(Self {
+            tokens: tokenize(text, regex, context)?,
+            pos: 0,
+            depth: 0,
+            visits: 0,
+            context,
+            contextual: Some(Scope {
+                row: None,
+                entity,
+                tables,
+                variables: HashMap::new(),
+                shifted: 0,
+                filtering: false,
+                frames: Vec::new(),
+                barrier: 0,
+            }),
+        })
+    }
+}
+
 fn formula(
     text: &str,
     entity: &str,
@@ -2108,23 +2379,7 @@ fn formula(
     tables: &HashMap<String, String>,
     context: &Context,
 ) -> Lowered<Node> {
-    let mut parser = Parser {
-        tokens: tokenize(text, regex, context)?,
-        pos: 0,
-        depth: 0,
-        visits: 0,
-        context,
-        contextual: Some(Scope {
-            row: None,
-            entity,
-            tables,
-            variables: HashMap::new(),
-            shifted: 0,
-            filtering: false,
-            frames: Vec::new(),
-            barrier: 0,
-        }),
-    };
+    let mut parser = Parser::within(text, entity, regex, tables, context)?;
     let result = scalared(parser.formula()?)?;
     if parser.pos != parser.tokens.len() || !measure(&result) || captures(&result.value) {
         return Err(Fail::Unsupported);
@@ -2152,14 +2407,20 @@ fn mentioned(text: &str, regex: &Regex, context: &Context) -> Result<HashSet<Str
         .collect())
 }
 
+fn type_name(found: ScalarType) -> Option<&'static str> {
+    Some(match found {
+        ScalarType::Number => "decimal",
+        ScalarType::Integer => "integer",
+        ScalarType::Text => "string",
+        ScalarType::Boolean => "boolean",
+        ScalarType::Date => "date",
+        ScalarType::Blank | ScalarType::Unknown => return None,
+    })
+}
+
 fn learn(context: &Context, key: &str, found: Option<ScalarType>) {
-    let name = match found {
-        Some(ScalarType::Number) => "decimal",
-        Some(ScalarType::Integer) => "integer",
-        Some(ScalarType::Text) => "string",
-        Some(ScalarType::Boolean) => "boolean",
-        Some(ScalarType::Date) => "date",
-        _ => return,
+    let Some(name) = found.and_then(type_name) else {
+        return;
     };
     context
         .types
@@ -2212,9 +2473,14 @@ fn with_types(value: &Value, owner: &str, context: &Context) -> Value {
     result
 }
 
-fn is_english(culture: &str) -> bool {
-    let language = culture.split('-').next().unwrap_or_default();
-    language.eq_ignore_ascii_case("en")
+impl Style {
+    pub(super) fn new(culture: &str) -> Self {
+        Self {
+            speech: super::functions::speech(culture),
+            american: culture.eq_ignore_ascii_case("en-US"),
+            separators: separators(culture),
+        }
+    }
 }
 
 fn separators(culture: &str) -> (char, char) {
@@ -2238,7 +2504,13 @@ fn compile_after(request: &Value, spent: usize) -> Result<Value, ()> {
         Some(calendars) => Some(calendars.as_array().ok_or(())?),
         None => None,
     };
-    let extra = usize::from(culture.is_some()) + usize::from(calendars.is_some());
+    let columns = match request.get("columns") {
+        Some(columns) => Some(columns.as_array().ok_or(())?),
+        None => None,
+    };
+    let extra = usize::from(culture.is_some())
+        + usize::from(calendars.is_some())
+        + usize::from(columns.is_some());
     if request.as_object().ok_or(())?.len() != 4 + extra {
         return Err(());
     }
@@ -2249,6 +2521,7 @@ fn compile_after(request: &Value, spent: usize) -> Result<Value, ()> {
         || measures.len() > REFERENCES
         || fields.len() > FIELDS
         || calendars.is_some_and(|items| items.len() > FIELDS)
+        || columns.is_some_and(|items| items.len() > FIELDS)
     {
         return Err(());
     }
@@ -2258,9 +2531,7 @@ fn compile_after(request: &Value, spent: usize) -> Result<Value, ()> {
         folds: HashMap::new(),
         digits: HashMap::new(),
         types: RefCell::new(HashMap::new()),
-        english: culture.is_some_and(is_english),
-        american: culture.is_some_and(|culture| culture.eq_ignore_ascii_case("en-US")),
-        separators: separators(culture.unwrap_or_default()),
+        style: Style::new(culture.unwrap_or_default()),
         calendars: HashMap::new(),
         started: Instant::now(),
         work: Cell::new(spent),
@@ -2373,6 +2644,10 @@ fn compile_after(request: &Value, spent: usize) -> Result<Value, ()> {
     let regex = Regex::new(
         r#"^(?:(?P<comment>--[^\r\n]*|//[^\r\n]*|/\*(?s:.*?)\*/)|(?P<str>"(?:[^"]|"")*")|(?P<num>\d+\.\d+|\.\d+|\d+)|(?P<ref>'(?:''|[^'])*'\s*\[[^\]]+\])|(?P<table>'(?:''|[^'])*')|(?P<col>\[[^\]]+\])|(?P<id>(?i:STDEV|VAR)\.(?i:S|P)\b|(?i:PERCENTILE\.INC)\b|[\p{L}_][\p{L}\p{N}_]*)|(?P<op>&&|\|\||==|<>|<=|>=|[+\-*/^&(),=<>{}.]))"#,
     ).map_err(|_| ())?;
+    let derived = match columns {
+        Some(columns) => Some(derive(columns, &regex, &tables, &mut context)?),
+        None => None,
+    };
     let mut lowered: Vec<Lowered<Node>> = items.iter().map(|_| Err(Fail::Unsupported)).collect();
     let mut mentions = Vec::with_capacity(items.len());
     for (_, _, text) in &items {
@@ -2433,7 +2708,88 @@ fn compile_after(request: &Value, spent: usize) -> Result<Value, ()> {
         }
         learned = Some(new);
     }
-    settled(lowered)
+    let mut answer = settled(lowered)?;
+    if let Some(derived) = derived {
+        answer["columns"] = derived;
+    }
+    Ok(answer)
+}
+
+fn derive(
+    columns: &[Value],
+    regex: &Regex,
+    tables: &HashMap<String, String>,
+    context: &mut Context,
+) -> Result<Value, ()> {
+    let mut pending = Vec::with_capacity(columns.len());
+    for (index, column) in columns.iter().enumerate() {
+        if column.as_object().ok_or(())?.len() != 3 {
+            return Err(());
+        }
+        let text = column["text"].as_str().ok_or(())?;
+        if let (Ok(entity), Ok(field)) = (name(&column["entity"]), name(&column["name"])) {
+            pending.push((index, entity, field, text));
+        }
+    }
+    let mut found = vec![Value::Null; columns.len()];
+    loop {
+        let before = pending.len();
+        let mut later = Vec::new();
+        for (index, entity, field, text) in pending {
+            let key = (context.fold(entity), context.fold(field));
+            let shape = match row_formula(text, entity, regex, tables, context) {
+                Ok(shape) if !context.references.contains_key(&key) => shape,
+                Err(Fail::Exhausted) => return Ok(found.into()),
+                _ => {
+                    later.push((index, entity, field, text));
+                    continue;
+                }
+            };
+            let kind = scalar_type(&shape.value).and_then(type_name);
+            let value = node(
+                "field_ref",
+                Value::Null,
+                kind.unwrap_or("unknown"),
+                field,
+                entity,
+                "",
+                Vec::new(),
+            )
+            .map_err(|_| ())?
+            .value;
+            context.references.insert(key, (value, ColumnType::Unknown));
+            found[index] = json!([untyped(shape.value), kind]);
+        }
+        if later.len() == before || later.is_empty() {
+            return Ok(found.into());
+        }
+        pending = later;
+    }
+}
+
+fn row_formula(
+    text: &str,
+    entity: &str,
+    regex: &Regex,
+    tables: &HashMap<String, String>,
+    context: &Context,
+) -> Lowered<Node> {
+    let mut parser = Parser::within(text, entity, regex, tables, context)?;
+    if let Some(scope) = parser.contextual.as_mut() {
+        scope.row = Some(entity.to_owned());
+    }
+    let result = scalared(parser.formula()?)?;
+    let mut fields = Vec::new();
+    outer_free_fields(&result.value, &mut fields);
+    if parser.pos != parser.tokens.len()
+        || scalar_type(&result.value).is_none()
+        || calculated(&result.value)
+        || fields.iter().any(|field| field["op"] != "")
+        || !supported_scope(&result.value, Some(entity))
+    {
+        return Err(Fail::Unsupported);
+    }
+    Ok(result)
 }
 
 fn read_measures(expression: &Value, context: &Context, found: &mut HashSet<String>) {
@@ -2839,7 +3195,6 @@ mod tests {
         opaque(&[
             "CALCULATE([Total], Sales[Kind] = \"a\" || Product[Color] = \"b\")",
             "CALCULATE([Total], FILTER(ALLSELECTED(Sales), Sales[Units] > 1), Product[Color] = \"b\")",
-            "VAR t = [Total] RETURN SUMX(Sales, Sales[Units] * t)",
         ]);
     }
 
@@ -3362,7 +3717,7 @@ mod tests {
     }
 
     #[test]
-    fn month_names_need_a_model_in_english() {
+    fn month_names_follow_the_language_of_the_model() {
         let shown_in = |culture: Option<&str>, text: &str| {
             let mut request = json!({"protocol":PROTOCOL,
                 "expressions":[{"entity":"Sales","name":"Result","text":text}],
@@ -3388,14 +3743,25 @@ mod tests {
             shown_in(Some("en-US"), long).unwrap(),
             r#"coalesce(regexp_replace(substring("January  February March    April    May      June     July     August   SeptemberOctober  November December ", mul(sub(month(max(Calendar[Day])), 1), 9), 9), " +$", ""), "")"#
         );
-        for culture in [None, Some("es-ES"), Some("enm"), Some("")] {
+        for culture in [None, Some("pl-PL"), Some("enm"), Some("")] {
             assert_eq!(shown_in(culture, short), None, "{culture:?}");
             assert_eq!(shown_in(culture, long), None, "{culture:?}");
         }
-        assert_eq!(
-            shown_in(Some("es-ES"), r#"FORMAT(MAX(Calendar[Day]), "dddd")"#),
-            None
+        for (culture, months) in [
+            ("es-ES", "enefebmarabrmayjunjulagosepoctnovdic"),
+            ("pt-BR", "janfevmarabrmaijunjulagosetoutnovdez"),
+        ] {
+            let result = shown_in(Some(culture), short).unwrap();
+            assert!(result.contains(months), "{result}");
+        }
+        assert_eq!(shown_in(Some("es-CL"), short), None);
+        let day = shown_in(Some("es-CL"), r#"FORMAT(MAX(Calendar[Day]), "dddd")"#).unwrap();
+        assert!(
+            day.contains("lunes    martes   miércolesjueves   "),
+            "{day}"
         );
+        let short_day = r#"FORMAT(MAX(Calendar[Day]), "ddd")"#;
+        assert_eq!(shown_in(Some("es-ES"), short_day), None);
     }
 
     #[test]
@@ -3655,9 +4021,12 @@ mod tests {
                 "CALCULATE([Total], TREATAS(VALUES(Product[Size]), Sales[Units]), ALL(Product))",
                 "replace_filter(remove_filter@Product/aside([Total]), among_values(Sales[Units], Product[Size]))",
             ),
+            (
+                "CALCULATE([Total], TREATAS(VALUES(Product[Color]), Sales[Kind]))",
+                "replace_filter([Total], among_values/folded(Sales[Kind], Product[Color]))",
+            ),
         ]);
         opaque(&[
-            "CALCULATE([Total], TREATAS(VALUES(Product[Color]), Sales[Kind]))",
             "CALCULATE([Total], TREATAS(VALUES(Product[Size]), Calendar[Day]))",
             "CALCULATE([Total], FILTER(ALL(Product), CONTAINS(VALUES(Product[Size]), Sales[Units], Product[Size])))",
             "SUMX(VALUES(Product[Size]), CALCULATE([Total], TREATAS(VALUES(Product[Size]), Sales[Units])))",
@@ -3715,7 +4084,7 @@ mod tests {
             ),
             (
                 "CALCULATE([Total], FILTER(ALLSELECTED(Sales[Kind]), Sales[Kind] = \"a\"))",
-                "replace_filter([Total], among_values(Sales[Kind], filter_values(table_values/selected(Sales[Kind]), eq(row_value(Sales[Kind]), \"a\"))))",
+                "selected_filter([Total], eq(Sales[Kind], \"a\"))",
             ),
             ("UPPER(\"a\")", "upper(to_string(\"a\"))"),
             (
@@ -3797,6 +4166,70 @@ mod tests {
             "CEILING(SUM(Sales[Amount]), -1)",
             "CALCULATE([Total], DATESYTD(Calendar[Day], \"02-28\"))",
             "PERCENTILE.INC(Sales[Amount], 1.5)",
+        ]);
+    }
+
+    #[test]
+    fn calculated_columns_are_derived_in_the_order_they_need() {
+        let column = |name: &str, text: &str| json!({"entity":"Sales","name":name,"text":text});
+        let request = json!({"protocol":PROTOCOL,
+            "expressions":[{"entity":"Sales","name":"Result","text":"CALCULATE([Total], Sales[Half] = 2)"}],
+            "measures":["Total","Result"],
+            "fields":[["Sales","Day","date"],["Sales","Kind","string"],["Product","Color","string"]],
+            "columns":[column("Label", "\"H\" & [Half]"), column("Half", "INT(([Month] + 5) / 6)"),
+                column("Month", "MONTH([Day])"), column("Color", "RELATED(Product[Color])"),
+                column("Whole", "SUM(Sales[Half])"), column("Loop", "[Loop] + 1"), column("Kind", "1")]});
+        let answer = compile(&request).unwrap();
+        assert!(answer["results"][0].is_object());
+        let found = answer["columns"].as_array().unwrap();
+        assert_eq!(found[0][1], "string");
+        assert_eq!(found[1][1], "integer");
+        assert_eq!(
+            shown(&found[2][0]),
+            "month(coalesce(Sales[Day], \"1899-12-30\"))"
+        );
+        assert!(found[3..].iter().all(Value::is_null), "{found:?}");
+    }
+
+    #[test]
+    fn rows_of_a_table_and_computed_dates_have_exact_shapes() {
+        check(&[
+            (
+                "VAR rate = [Total] RETURN SUMX(Sales, Sales[Units] * rate)",
+                "sum_values(mul(row_value(Sales[Units]), outer_context([Total])), table_values@Sales/every(Sales[Units]))",
+            ),
+            (
+                "SUMX(TOPN(2, Sales, Sales[Units], DESC), Sales[Units])",
+                "sum_values(row_value(Sales[Units]), top_values(table_values@Sales/every(Sales[Units]), 2, descending(row_value(Sales[Units]))))",
+            ),
+            (
+                "SUMX(CALCULATETABLE(Sales, Product[Size] = 3), Sales[Units])",
+                "replace_filter(sum(Sales[Units], true), eq(Product[Size], 3))",
+            ),
+            (
+                "IF(SELECTEDVALUE(Product[Color]) = \"x\", MIN([Total], [Result]))",
+                "if(eq(selected_value(Product[Color], blank), \"x\"), if(eq(coalesce([Total], [Result]), blank), blank, if(lt(coalesce([Total], 0), coalesce([Result], 0)), coalesce([Total], 0), coalesce([Result], 0))), blank)",
+            ),
+            (
+                "VAR d = MAX(Calendar[Day]) RETURN CALCULATE([Total], REMOVEFILTERS(Calendar), TREATAS({d}, Calendar[Day]))",
+                "reset_filter@Calendar([Total], eq(Calendar[Day], max(Calendar[Day])))",
+            ),
+            (
+                "VAR d = MAX(Calendar[Day]) RETURN CALCULATE([Total], ALLEXCEPT(Calendar, Calendar[Month]), Calendar[Day] <= d)",
+                "reset_filter@Calendar/except([Total], le(coalesce(Calendar[Day], \"1899-12-30\"), coalesce(max(Calendar[Day]), \"1899-12-30\")), Calendar[Month])",
+            ),
+            (
+                "VAR d = MAX(Calendar[Day]) RETURN CALCULATE([Total], DATESBETWEEN(Calendar[Day], DATE(2023, 1, 1), d), Product[Size] <= MAX(Product[Size]))",
+                "reset_filter@Calendar/calendar([Total], and(and(ge(Calendar[Day], \"2023-01-01\"), or(eq(max(Calendar[Day]), blank), le(Calendar[Day], max(Calendar[Day])))), le(coalesce(Product[Size], 0), coalesce(max(Product[Size]), 0))), Product[Size])",
+            ),
+            (
+                "DATE(2026, 1, 15) + TIME(6, 0, 0)",
+                "\"2026-01-15T06:00:00\"",
+            ),
+        ]);
+        opaque(&[
+            "CALCULATE([Total], TREATAS({[Total]}, Sales[Units]))",
+            "CALCULATE([Total], DATESBETWEEN(Calendar[Day], DATE(2023, 1, 1), MAX(Calendar[Day])), Calendar[Month] = MAX(Calendar[Month]))",
         ]);
     }
 }

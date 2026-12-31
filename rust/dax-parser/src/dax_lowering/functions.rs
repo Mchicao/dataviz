@@ -6,39 +6,87 @@ use super::context::{
 use super::filters::child;
 use super::*;
 use crate::calculated_columns::value::{Pattern, calendar_day, moved as moved_day};
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 
 const ORIGIN: (i32, u32, u32) = (1899, 12, 30);
+const MOMENT: &str = "%Y-%m-%dT%H:%M:%S";
 const FIRST_YEAR: i64 = 1900;
 const LAST_YEAR: i64 = 9999;
 const MAX_SHIFT: i64 = 100_000;
 const GROUPS: usize = 6;
 const MAX_DIGITS: i64 = 14;
-const ABBREVIATED: i64 = 3;
+const ABBREVIATED: usize = 3;
 const LONGEST: i64 = i32::MAX as i64;
-const DAYS: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
+const LANGUAGES: [(&str, Names); 6] = [
+    (
+        "en",
+        Names {
+            days: "Sunday Monday Tuesday Wednesday Thursday Friday Saturday",
+            months: "January February March April May June July August September October November December",
+        },
+    ),
+    (
+        "es",
+        Names {
+            days: "domingo lunes martes miércoles jueves viernes sábado",
+            months: "enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre",
+        },
+    ),
+    (
+        "pt",
+        Names {
+            days: "domingo segunda-feira terça-feira quarta-feira quinta-feira sexta-feira sábado",
+            months: "janeiro fevereiro março abril maio junho julho agosto setembro outubro novembro dezembro",
+        },
+    ),
+    (
+        "fr",
+        Names {
+            days: "dimanche lundi mardi mercredi jeudi vendredi samedi",
+            months: "janvier février mars avril mai juin juillet août septembre octobre novembre décembre",
+        },
+    ),
+    (
+        "it",
+        Names {
+            days: "domenica lunedì martedì mercoledì giovedì venerdì sabato",
+            months: "gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre",
+        },
+    ),
+    (
+        "de",
+        Names {
+            days: "Sonntag Montag Dienstag Mittwoch Donnerstag Freitag Samstag",
+            months: "Januar Februar März April Mai Juni Juli August September Oktober November Dezember",
+        },
+    ),
 ];
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
+const SHORT_MONTHS: [&str; 2] = ["es-es", "pt-br"];
+
+#[derive(Clone, Copy)]
+pub(super) struct Names {
+    days: &'static str,
+    months: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Speech {
+    names: Names,
+    english: bool,
+    short_months: bool,
+}
+
+pub(super) fn speech(culture: &str) -> Option<Speech> {
+    let culture = culture.to_ascii_lowercase();
+    let language = culture.split('-').next().unwrap_or_default();
+    let (_, names) = LANGUAGES.iter().find(|(name, _)| *name == language)?;
+    let english = language == "en";
+    Some(Speech {
+        names: *names,
+        english,
+        short_months: english || SHORT_MONTHS.contains(&culture.as_str()),
+    })
+}
 
 pub(super) fn func(name: &str, args: Vec<Node>) -> Lowered<Node> {
     named("func", name, args)
@@ -124,12 +172,28 @@ pub(super) fn piece(part: Node, context: &Context) -> Lowered<Node> {
         return Ok(shown);
     }
     let part = match scalar_type(&part.value) {
-        Some(ScalarType::Date) if context.american => general_date(&part)?,
+        Some(ScalarType::Date) if context.style.american => general_date(&part)?,
         Some(ScalarType::Blank | ScalarType::Text) => part,
         Some(ScalarType::Integer) => match whole_literal(&part) {
             Some(value) => word(&value.to_string())?,
             None => text(part)?,
         },
+        Some(ScalarType::Number) => {
+            let args = vec![part];
+            let shown = node(
+                "func",
+                Value::Null,
+                "unknown",
+                "to_string",
+                "",
+                "general",
+                args,
+            )?;
+            match context.style.separators.0 {
+                '.' => shown,
+                decimal => replaced(shown, r"\.", &decimal.to_string())?,
+            }
+        }
         _ => return Err(Fail::Unsupported),
     };
     coalesced(part, word("")?)
@@ -549,6 +613,63 @@ fn date_difference(start: Node, end: Node, unit: &str) -> Lowered<Node> {
     })
 }
 
+fn time_literal(node: &Node) -> Option<NaiveDateTime> {
+    if !is_literal(node) || node.value["data_type"] != "timestamp" {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(node.value["value"].as_str()?, MOMENT).ok()
+}
+
+fn time_of(parts: [&Node; 3]) -> Lowered<Node> {
+    let mut seconds = 0_i64;
+    for (part, size) in parts.into_iter().zip([3600, 60, 1]) {
+        let count = whole_literal(part)
+            .filter(|count| (0..=32767).contains(count))
+            .ok_or(Fail::Unsupported)?;
+        seconds += count * size;
+    }
+    let start = origin()?.and_time(chrono::NaiveTime::MIN);
+    let found = start + chrono::Duration::seconds(seconds % 86_400);
+    literal(json!(found.format(MOMENT).to_string()), "timestamp")
+}
+
+pub(super) fn timed(date: &Node, time: &Node) -> Lowered<Option<Node>> {
+    let Some(time) = time_literal(time) else {
+        return Ok(None);
+    };
+    let start = origin()?.and_time(chrono::NaiveTime::MIN);
+    let given = date.value["value"].as_str().unwrap_or_default();
+    let given = match date.value["data_type"].as_str() {
+        Some("date") if is_literal(date) => given
+            .parse::<NaiveDate>()
+            .map_err(|_| Fail::Unsupported)?
+            .and_time(chrono::NaiveTime::MIN),
+        _ => time_literal(date).ok_or(Fail::Unsupported)?,
+    };
+    let found = given
+        .checked_add_signed(time - start)
+        .ok_or(Fail::Unsupported)?;
+    literal(json!(found.format(MOMENT).to_string()), "timestamp").map(Some)
+}
+
+pub(super) fn advanced(operand: Node, unit: &str, count: Node, given: &[Node]) -> Lowered<Node> {
+    if !is_date(&operand) || !given.iter().all(is_whole) {
+        return Err(Fail::Unsupported);
+    }
+    let certain = solid(&operand.value) || given.iter().any(|part| solid(&part.value));
+    let count = func("to_integer", vec![coalesced(count, number(0)?)?])?;
+    let args = vec![dated(operand.clone())?, word(unit)?, count];
+    let found = func("date_add", args)?;
+    if certain {
+        return Ok(found);
+    }
+    let mut missing = vec![binary("eq", operand, blank()?)?];
+    for part in given {
+        missing.push(binary("eq", part.clone(), blank()?)?);
+    }
+    when(balanced("and", missing)?, blank()?, found)
+}
+
 fn padded(part: Node) -> Lowered<Node> {
     let shown = func("to_string", vec![part.clone()])?;
     when(
@@ -558,10 +679,19 @@ fn padded(part: Node) -> Lowered<Node> {
     )
 }
 
-fn named_part(names: &[&str], place: Node, first: i64, width: usize) -> Lowered<Node> {
+fn named_part(names: &str, place: Node, first: i64, short: bool) -> Lowered<Node> {
+    let lengths = names.split(' ').map(|name| name.chars().count());
+    let width = if short {
+        ABBREVIATED
+    } else {
+        lengths.max().unwrap_or_default()
+    };
     let names: String = names
-        .iter()
-        .map(|name| format!("{:<width$}", &name[..name.len().min(width)]))
+        .split(' ')
+        .map(|name| {
+            let name: String = name.chars().take(width).collect();
+            format!("{name:<width$}")
+        })
         .collect();
     let width = i64::try_from(width).map_err(|_| Fail::Unsupported)?;
     let place = if first == 0 {
@@ -571,7 +701,7 @@ fn named_part(names: &[&str], place: Node, first: i64, width: usize) -> Lowered<
     };
     let start = binary("mul", place, number(width)?)?;
     let shown = func("substring", vec![word(&names)?, start, number(width)?])?;
-    if width == ABBREVIATED {
+    if short {
         return Ok(shown);
     }
     replaced(shown, " +$", "")
@@ -621,7 +751,9 @@ fn weekday(date: Node, week: &str) -> Lowered<Node> {
     func("date_diff", args)
 }
 
-fn date_text(date: &Node, pattern: &str, english: bool) -> Lowered<Node> {
+fn date_text(date: &Node, pattern: &str, speech: Option<Speech>) -> Lowered<Node> {
+    let english = speech.is_some_and(|speech| speech.english);
+    let months = speech.filter(|speech| speech.short_months);
     let marks = date_marks(pattern)?;
     let halved = marks.iter().any(|mark| matches!(mark, Mark::Half));
     let fields: Vec<char> = marks
@@ -663,6 +795,7 @@ fn date_text(date: &Node, pattern: &str, english: bool) -> Lowered<Node> {
             'm' if timed => "minute",
             'm' | 'M' if !timed => "month",
             'H' | 'h' => "hour",
+            'n' | 'N' => "minute",
             's' => "second",
             _ => return Err(Fail::Unsupported),
         };
@@ -681,11 +814,18 @@ fn date_text(date: &Node, pattern: &str, english: bool) -> Lowered<Node> {
                 func("substring", vec![year, number(2)?, number(2)?])?
             }
             ("year" | "quarter", _) => return Err(Fail::Unsupported),
-            ("month", 3) if english => named_part(&MONTHS, value, 1, 3)?,
-            ("month", 4) if english => named_part(&MONTHS, value, 1, 9)?,
-            ("day", 3 | 4) if english => {
+            ("month", 3) => {
+                let speech = months.ok_or(Fail::Unsupported)?;
+                named_part(speech.names.months, value, 1, true)?
+            }
+            ("month", 4) => {
+                let speech = speech.ok_or(Fail::Unsupported)?;
+                named_part(speech.names.months, value, 1, false)?
+            }
+            ("day", 3 | 4) if english || count == 4 => {
+                let speech = speech.ok_or(Fail::Unsupported)?;
                 let place = weekday(date.clone(), "week_sunday")?;
-                named_part(&DAYS, place, 0, if count == 3 { 3 } else { 9 })?
+                named_part(speech.names.days, place, 0, count == 3)?
             }
             (_, 1) => func("to_string", vec![value])?,
             (_, 2) => padded(value)?,
@@ -705,8 +845,8 @@ fn date_text(date: &Node, pattern: &str, english: bool) -> Lowered<Node> {
 }
 
 fn general_date(date: &Node) -> Lowered<Node> {
-    let day = date_text(date, "m/d/yyyy", true)?;
-    let time = date_text(date, " h:mm:ss AM/PM", true)?;
+    let day = date_text(date, "m/d/yyyy", speech("en"))?;
+    let time = date_text(date, " h:mm:ss AM/PM", speech("en"))?;
     let whole = binary("eq", date.clone(), start_of(date.clone(), "day")?)?;
     when(whole, day.clone(), binary("concat", day, time)?)
 }
@@ -1004,7 +1144,23 @@ fn named_format(pattern: &str, american: bool) -> Option<&'static str> {
     })
 }
 
-fn formatted(operand: Node, pattern: &str, context: &Context) -> Lowered<Node> {
+fn patterned(operand: &Node, pattern: &Node, style: Style) -> Lowered<Node> {
+    if let ("conditional", [_, _, _]) = (kind(&pattern.value), children(&pattern.value)) {
+        let test = child(&pattern.value, 0)?;
+        let [yes, no] = [child(&pattern.value, 1)?, child(&pattern.value, 2)?];
+        let [yes, no] = [
+            patterned(operand, &yes, style)?,
+            patterned(operand, &no, style)?,
+        ];
+        return when(test, yes, no);
+    }
+    let text = pattern.value["value"]
+        .as_str()
+        .filter(|_| is_literal(pattern));
+    formatted(operand.clone(), text.ok_or(Fail::Unsupported)?, style)
+}
+
+fn formatted(operand: Node, pattern: &str, context: Style) -> Lowered<Node> {
     if pattern.eq_ignore_ascii_case("general date")
         && context.american
         && scalar_type(&operand.value) == Some(ScalarType::Date)
@@ -1033,7 +1189,7 @@ fn formatted(operand: Node, pattern: &str, context: &Context) -> Lowered<Node> {
             sectioned(&operand, pattern, context.separators)?
         }
         _ if pattern.chars().count() > 1 && is_date(&operand) => {
-            date_text(&operand, pattern, context.english)?
+            date_text(&operand, pattern, context.speech)?
         }
         _ => return Err(Fail::Unsupported),
     };
@@ -1492,9 +1648,15 @@ pub(super) fn scalar(name: &str, args: Vec<Node>, context: &Context) -> Lowered<
             let empty = binary("eq", coalesced(y.clone(), number(0)?)?, number(0)?)?;
             when(empty, other, binary("div", x, y)?)
         }
-        ("FORMAT", [Some(x), Some(pattern), None, _]) if is_literal(&pattern) => {
-            let pattern = pattern.value["value"].as_str().ok_or(Fail::Unsupported)?;
-            formatted(x, pattern, context)
+        ("FORMAT", [Some(x), Some(pattern), culture, None]) => {
+            let style = match culture.filter(|culture| kind(&culture.value) != "omitted") {
+                Some(culture) if is_literal(&culture) => {
+                    Style::new(culture.value["value"].as_str().ok_or(Fail::Unsupported)?)
+                }
+                Some(_) => return Err(Fail::Unsupported),
+                None => context.style,
+            };
+            patterned(&x, &pattern, style)
         }
         ("LEFT", [Some(x), count, None, _]) => {
             let count = coalesced(count.map_or_else(|| number(1), Ok)?, number(0)?)?;
@@ -1529,18 +1691,30 @@ pub(super) fn scalar(name: &str, args: Vec<Node>, context: &Context) -> Lowered<
             func(&name.to_ascii_lowercase(), vec![dated(x)?])
         }
         ("DATE", [Some(year), Some(month), Some(date), None]) => date_of(year, month, date),
+        ("TIME", [Some(hours), Some(minutes), Some(seconds), None]) => {
+            time_of([&hours, &minutes, &seconds])
+        }
         ("DATEVALUE", [Some(x), None, ..]) if is_literal(&x) => {
             let written = x.value["value"].as_str().and_then(written_date);
             day(written.ok_or(Fail::Unsupported)?)
         }
-        ("EOMONTH", [Some(x), Some(months), None, _]) => {
-            month_end(dated(x)?, whole_literal(&months).ok_or(Fail::Unsupported)?)
-        }
-        ("EDATE", [Some(x), Some(months), None, _]) => shifted(
-            x,
-            "months",
-            whole_literal(&months).ok_or(Fail::Unsupported)?,
-        ),
+        ("EOMONTH", [Some(x), Some(months), None, _]) => match whole_literal(&months) {
+            Some(months) => month_end(dated(x)?, months),
+            None if is_whole(&months) => {
+                let start = start_of(dated(x)?, "month")?;
+                let months = binary("add", coalesced(months, number(0)?)?, one()?)?;
+                let next = vec![start, word("months")?, func("to_integer", vec![months])?];
+                moved(func("date_add", next)?, "days", -1)
+            }
+            None => Err(Fail::Unsupported),
+        },
+        ("EDATE", [Some(x), Some(months), None, _]) => match whole_literal(&months) {
+            Some(months) => shifted(x, "months", months),
+            None => {
+                let start = dated(x)?;
+                advanced(start, "months", months.clone(), &[months])
+            }
+        },
         ("DATEDIFF", [Some(start), Some(end), Some(unit), None]) if kind(&unit.value) == "unit" => {
             let unit = unit.value["name"].as_str().unwrap_or_default();
             date_difference(start, end, &unit.to_ascii_lowercase())

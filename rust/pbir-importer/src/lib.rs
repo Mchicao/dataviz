@@ -703,15 +703,19 @@ fn shared_expressions(file: &Path, sm_name: &str, root: &Path, limits: &InputLim
         .collect()
 }
 
-fn model_children(definition: &Path, root: &Path, limits: &InputLimits) -> Result<Vec<Value>> {
+fn model_children(
+    definition: &Path,
+    root: &Path,
+    limits: &InputLimits,
+) -> Result<(Vec<Value>, Option<String>)> {
     let path = definition.join("model.tmdl");
     if !is_contained_file(&path, root)? {
-        return Ok(vec![]);
+        return Ok((vec![], None));
     }
     let include_relationships = !is_contained_file(&definition.join("relationships.tmdl"), root)?;
     let blocks = tmdl::parse(&text(&path, root, limits)?)?;
     let Some(model) = blocks.iter().find(|block| block.keyword == "model") else {
-        return Ok(vec![]);
+        return Ok((vec![], None));
     };
     let mut nodes = Vec::new();
     for b in &model.children {
@@ -723,7 +727,7 @@ fn model_children(definition: &Path, root: &Path, limits: &InputLimits) -> Resul
             _ => {}
         }
     }
-    Ok(nodes)
+    Ok((nodes, model.properties.get("culture").cloned()))
 }
 
 fn relationships_file(definition: &Path, root: &Path, limits: &InputLimits) -> Result<Vec<Value>> {
@@ -778,7 +782,7 @@ fn semantic_model(root: &Path, limits: &InputLimits) -> Result<Value> {
     if !is_contained_dir(&definition, root, false)? {
         return Err("The semantic model has no definition folder".into());
     }
-    let mut children = model_children(&definition, root, limits)?;
+    let (mut children, culture) = model_children(&definition, root, limits)?;
     children.extend(relationships_file(&definition, root, limits)?);
     let mut mapped: HashSet<String> = [
         "model.tmdl",
@@ -836,12 +840,16 @@ fn semantic_model(root: &Path, limits: &InputLimits) -> Result<Value> {
         }
         children.push(other);
     }
+    let mut attributes = json!({"format":"tmdl"});
+    if let Some(culture) = culture {
+        attributes["culture"] = culture.into();
+    }
     node(
         "datasource",
         "semantic_model",
         sm_name,
         &["semantic_model", sm_name],
-        json!({"format":"tmdl"}),
+        attributes,
         Value::Null,
         children,
     )

@@ -400,8 +400,13 @@ impl Compiler<'_, '_, '_> {
         if column.kind != "field_ref" || rows.keys.len() != 1 {
             return Err(unsupported());
         }
-        let found = self.lift(format!("(SELECT list(x0) FROM ({}))", rows.sql));
-        let x = self.sql.expr(column)?;
+        let folded = |x: &str| match e.op.as_str() {
+            "folded" => format!("lower({x})"),
+            _ => x.to_owned(),
+        };
+        let listed = folded("x0");
+        let found = self.lift(format!("(SELECT list({listed}) FROM ({}))", rows.sql));
+        let x = folded(&self.sql.expr(column)?);
         Ok(format!(
             "coalesce(CASE WHEN {x} IS NULL THEN len({found})>list_count({found}) ELSE list_contains({found},{x}) END,FALSE)"
         ))
@@ -500,6 +505,11 @@ impl Compiler<'_, '_, '_> {
                     ("", "", true) => "distinct",
                     ("", shape @ ("" | "all" | "selected"), false) => shape,
                     ("", "all", true) => "all_distinct",
+                    (entity, shape @ ("every" | "every_all" | "every_selected"), false)
+                        if plan.owners.iter().any(|owner| owner == entity) =>
+                    {
+                        return self.domain(fields, shape, entity == base, ctx);
+                    }
                     (entity, shape @ ("" | "all" | "selected"), _) if entity == base => {
                         return self.domain(fields, shape, true, ctx);
                     }
@@ -600,9 +610,9 @@ impl Compiler<'_, '_, '_> {
         }
         let keys: Vec<_> = fields.iter().map(|field| field.name.clone()).collect();
         let given = match shape {
-            "all" | "all_distinct" => Context::default(),
-            "selected" if self.frame.is_some() => return Err(unsupported()),
-            "selected" => self.filtered.clone(),
+            "all" | "all_distinct" | "every_all" => Context::default(),
+            "selected" | "every_selected" if self.frame.is_some() => return Err(unsupported()),
+            "selected" | "every_selected" => self.filtered.clone(),
             _ => ctx.clone(),
         };
         let owners = keys
@@ -611,7 +621,10 @@ impl Compiler<'_, '_, '_> {
             .collect::<ServiceResult<BTreeSet<_>>>()?;
         let joined = |owner: &usize| !plan.detached.contains(owner) && !plan.standalone(*owner);
         let within = |owner: &usize| !plan.detached.contains(owner);
-        let domain = if owners.iter().all(joined) || (base && owners.iter().all(within)) {
+        let whole = shape == "every_all" && owners.len() == 1 && !base;
+        let domain = if whole {
+            owners.first().copied()
+        } else if owners.iter().all(joined) || (base && owners.iter().all(within)) {
             None
         } else if owners.len() == 1 && !base {
             owners.first().copied()
@@ -628,6 +641,13 @@ impl Compiler<'_, '_, '_> {
         let columns = listed(&columns);
         let conditions = given.conditions(plan, domain)?;
         let sql = match domain {
+            None if shape.starts_with("every") && base => {
+                format!("SELECT {columns} FROM __secured{conditions}")
+            }
+            None if shape.starts_with("every") => return Err(unsupported()),
+            Some(owner) if shape.starts_with("every") => {
+                format!("SELECT {columns} FROM dimension_{owner}{conditions}")
+            }
             None => format!("SELECT DISTINCT {columns} FROM __secured{conditions}"),
             Some(owner)
                 if plan.detached.contains(&owner)
@@ -651,7 +671,7 @@ impl Compiler<'_, '_, '_> {
             sql,
             keys,
             table: None,
-            given: !matches!(shape, "all" | "all_distinct" | "selected"),
+            given: matches!(shape, "" | "distinct" | "every"),
         })
     }
     fn compared(&mut self, e: &Expression, ctx: &Context) -> ServiceResult<String> {
@@ -710,13 +730,11 @@ impl Compiler<'_, '_, '_> {
         })?;
         let separator = separator.replace('\'', "''");
         let mut columns = vec![format!("coalesce({text},'') AS t")];
-        let mut keys = Vec::new();
         let mut sorts = Vec::new();
         let mut others = Vec::new();
         let mut undefined = Vec::new();
         for (index, order) in orders.iter().enumerate() {
             columns.push(format!("{} AS o{index}", order.key));
-            keys.push(format!("k{index}:=o{index}"));
             sorts.push(format!("o{index}{}", order.direction));
             if let Some(other) = &order.other {
                 columns.push(format!("{other} AS u{index}"));
@@ -726,22 +744,21 @@ impl Compiler<'_, '_, '_> {
                 others.push(format!("o{index}{}", order.direction));
             }
         }
-        let combined = |sorts: &[String]| {
-            let order = if sorts.is_empty() {
-                String::new()
-            } else {
-                format!(" ORDER BY {}", listed(sorts))
-            };
-            format!("string_agg(t,'{separator}'{order})")
-        };
+        for index in 0..rows.keys.len() {
+            columns.push(format!("r{alias}.x{index} AS s{index}"));
+            sorts.push(format!("s{index}"));
+            others.push(format!("s{index}"));
+        }
+        sorts.push("t".to_owned());
+        others.push("t".to_owned());
+        let combined =
+            |sorts: &[String]| format!("string_agg(t,'{separator}' ORDER BY {})", listed(sorts));
         let whole = combined(&sorts);
-        undefined.push(if keys.is_empty() {
-            "count(*)>1".to_owned()
-        } else {
-            format!("count(*)>count(DISTINCT struct_pack({}))", listed(&keys))
-        });
         if others != sorts {
             undefined.push(format!("{whole} IS DISTINCT FROM {}", combined(&others)));
+        }
+        if undefined.is_empty() {
+            undefined.push("FALSE".to_owned());
         }
         let packed = self.lift(format!(
             "(SELECT struct_pack(t:={whole},tied:={}) FROM (SELECT {} FROM ({}) r{alias}))",
@@ -916,9 +933,38 @@ impl Compiler<'_, '_, '_> {
                 next.terms.push((target, test));
                 self.render(body, &next)?
             }
-            ("reset_filter" | "selected_filter", [body, predicate])
-                if e.name == "reset_filter" || !e.entity.is_empty() =>
+            ("reset_filter", [body, predicate, kept @ ..])
+                if e.op == "except"
+                    && !kept.is_empty()
+                    && kept.iter().all(|field| field.kind == "field_ref") =>
             {
+                let mut fields = BTreeSet::new();
+                row_fields(predicate, &mut fields);
+                let test = self.row(predicate, ctx)?;
+                let mut target = table_fields(plan, self.model, &e.entity)?;
+                for field in kept.iter().filter(|field| !fields.contains(&field.name)) {
+                    target.remove(&field.name);
+                }
+                let mut next = ctx.without(&target)?;
+                next.terms.push((fields, test));
+                self.render(body, &next)?
+            }
+            ("reset_filter", [body, predicate, cleared @ ..])
+                if e.op == "calendar"
+                    && !cleared.is_empty()
+                    && cleared.iter().all(|field| field.kind == "field_ref") =>
+            {
+                let mut fields = BTreeSet::new();
+                row_fields(predicate, &mut fields);
+                let cleared: BTreeSet<_> = cleared.iter().map(|f| f.name.clone()).collect();
+                let dates = fields.difference(&cleared).cloned().collect();
+                let test = self.row(predicate, ctx)?;
+                let test = self.period(&e.op, &dates, test, ctx)?;
+                let mut next = self.cleared(ctx, &e.entity)?.without(&cleared)?;
+                next.terms.push((fields, test));
+                self.render(body, &next)?
+            }
+            ("reset_filter" | "selected_filter", [body, predicate]) => {
                 let mut fields = BTreeSet::new();
                 row_fields(predicate, &mut fields);
                 let mut test = self.row(predicate, ctx)?;
@@ -927,6 +973,8 @@ impl Compiler<'_, '_, '_> {
                 }
                 let mut next = if e.name == "reset_filter" {
                     self.cleared(ctx, &e.entity)?
+                } else if e.entity.is_empty() {
+                    self.selected(ctx, &fields)?
                 } else {
                     self.selected(ctx, &table_fields(plan, self.model, &e.entity)?)?
                 };
@@ -1922,10 +1970,9 @@ mod tests {
             ])
         );
         let unordered = modify("join_values", "", "", json!([shown, every, separator]));
-        assert!(
-            run(json!([]), json!([]), &[("every", unordered)])
-                .await
-                .is_none()
+        assert_eq!(
+            run(json!([]), json!([]), &[("every", unordered)]).await,
+            Some(json!([{"every":"blue, red"}]))
         );
     }
 

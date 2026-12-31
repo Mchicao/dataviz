@@ -13,7 +13,7 @@ pub const INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const EXPRESSIONS: usize = 8192;
 const REFERENCES: usize = 8192;
-const FORMULA_BYTES: usize = 16384;
+const FORMULA_BYTES: usize = 1 << 18;
 const SCALAR_BYTES: usize = 4096;
 const TOKENS: usize = 2048;
 const PARSE_DEPTH: usize = 32;
@@ -250,15 +250,20 @@ struct Token {
     text: String,
 }
 
+#[derive(Clone, Copy)]
+struct Style {
+    speech: Option<functions::Speech>,
+    american: bool,
+    separators: (char, char),
+}
+
 struct Context {
     measures: HashMap<String, String>,
     references: HashMap<(String, String), (Value, ColumnType)>,
     folds: HashMap<char, String>,
     digits: HashMap<char, char>,
     types: RefCell<HashMap<String, &'static str>>,
-    english: bool,
-    american: bool,
-    separators: (char, char),
+    style: Style,
     calendars: HashMap<(String, String), String>,
     started: Instant,
     work: Cell<usize>,
@@ -320,7 +325,7 @@ fn tokenize(text: &str, regex: &Regex, context: &Context) -> Lowered<Vec<Token>>
         if name == "comment" {
             continue;
         }
-        if token.len() > SCALAR_BYTES || tokens.len() >= TOKENS {
+        if name != "str" && token.len() > SCALAR_BYTES || tokens.len() >= TOKENS {
             return Err(Fail::Unsupported);
         }
         tokens.push(Token {
@@ -535,6 +540,9 @@ impl Parser<'_> {
             return self.date_level(reference);
         }
         match token_kind {
+            "str" if self.contextual.is_none() && text.len() > SCALAR_BYTES => {
+                Err(Fail::Unsupported)
+            }
             "str" => literal(
                 json!(text[1..text.len() - 1].replace("\"\"", "\"")),
                 "string",
@@ -720,7 +728,17 @@ impl Parser<'_> {
 
     fn function(&mut self, name: &str) -> Lowered<Node> {
         let upper = name.to_ascii_uppercase();
-        if upper != "FILTER" || self.contextual.is_none() {
+        let again = match upper.as_str() {
+            "FILTER" => context::OVER_VALUES,
+            "SUMX" => "EVERY SUMX",
+            "AVERAGEX" => "EVERY AVERAGEX",
+            "MINX" => "EVERY MINX",
+            "MAXX" => "EVERY MAXX",
+            "COUNTX" => "EVERY COUNTX",
+            "CONCATENATEX" => "EVERY CONCATENATEX",
+            _ => "",
+        };
+        if again.is_empty() || self.contextual.is_none() {
             return self.called(&upper);
         }
         let (start, depth, scope) = (self.pos, self.depth, self.contextual.clone());
@@ -729,7 +747,7 @@ impl Parser<'_> {
                 self.pos = start;
                 self.depth = depth;
                 self.contextual = scope;
-                self.called(context::OVER_VALUES)
+                self.called(again)
             }
             result => result,
         }
@@ -761,10 +779,10 @@ impl Parser<'_> {
                         | "PERCENTILE.INC"
                 )
                 && let Some(token) = self.tokens.get(self.pos).filter(|t| t.kind == "col")
+                && let Ok(column) =
+                    self.resolved_reference(scope.entity, &token.text[1..token.text.len() - 1])
             {
-                args.push(
-                    self.resolved_reference(scope.entity, &token.text[1..token.text.len() - 1])?,
-                );
+                args.push(column);
                 self.pos += 1;
             } else {
                 args.push(self.argument(upper, 0, None)?);
@@ -794,7 +812,7 @@ impl Parser<'_> {
                     self.pos = start;
                 }
                 let row = self.contextual.as_ref().and_then(|scope| scope.row.clone());
-                if upper == "FILTER"
+                if (upper == "FILTER" || upper.starts_with(context::EVERY))
                     && let Some(scope) = self.contextual.as_mut()
                 {
                     scope.row = Some(
@@ -1274,9 +1292,11 @@ fn compile(request: Value) -> Result<Value, ()> {
         folds: HashMap::new(),
         digits: HashMap::new(),
         types: RefCell::new(HashMap::new()),
-        english: false,
-        american: false,
-        separators: ('.', ','),
+        style: Style {
+            speech: None,
+            american: false,
+            separators: ('.', ','),
+        },
         calendars: HashMap::new(),
         started: Instant::now(),
         work: Cell::new(0),
