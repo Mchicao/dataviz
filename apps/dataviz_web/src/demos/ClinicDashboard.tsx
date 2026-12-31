@@ -3,6 +3,8 @@ import type { MouseEvent } from 'react';
 import App from '../app';
 import renderer from '../report/renderer';
 import { ZoomableViewport } from '../runtime/ZoomableViewport';
+import { canZoom, ChartZoom } from './ChartZoom';
+import type { ZoomTarget } from './ChartZoom';
 import { createClinicShowcase } from './clinicShowcase';
 import { clinicLabels, MONTHS } from './clinicData';
 import type { ClinicLang } from './clinicData';
@@ -61,6 +63,7 @@ export default function ClinicDashboard() {
   const [{ embedded, name }, setView] = useState(requestedView);
   const view = VIEWS[name];
   const [selected, setSelected] = useState<readonly string[]>(['', '']);
+  const [zoomed, setZoomed] = useState<ZoomTarget>();
   const show = (next: ViewName) => {
     setView({ embedded, name: next });
     setSelected(['', '']);
@@ -70,6 +73,12 @@ export default function ClinicDashboard() {
     event.preventDefault();
     show(next);
   };
+  const zoomInto = ({ clientX, clientY, target }: MouseEvent) => {
+    const chart = target instanceof Element ? target.closest<HTMLElement>('article[data-visual]') : null;
+    if (!chart?.dataset.visual || !canZoom(chart.dataset.visualKind)) {return;}
+    const box = chart.getBoundingClientRect();
+    setZoomed({ across: (clientX - box.left) / box.width, down: (clientY - box.top) / box.height, name: chart.dataset.visual });
+  };
   useEffect(() => {
     if (!embedded) {return;}
     const move = ({ data, source }: MessageEvent) => {
@@ -77,6 +86,7 @@ export default function ClinicDashboard() {
       if (!offset || source !== window.parent) {return;}
       setView((view) => ({ ...view, name: VIEW_NAMES[(VIEW_NAMES.indexOf(view.name) + offset + VIEW_NAMES.length) % VIEW_NAMES.length] }));
       setSelected(['', '']);
+      setZoomed(undefined);
     };
     window.addEventListener('message', move);
     window.parent.postMessage('dataviz-dashboard-ready', '*');
@@ -110,11 +120,12 @@ export default function ClinicDashboard() {
           ))}
         </div>
       </header>
-      <main className="demo-dashboard-body">
+      <main className="demo-dashboard-body" onClick={zoomInto}>
         <ZoomableViewport {...SHOWCASE_CANVAS} locale={lang}>
           <App key={name} initialPayload={payload} locale={lang} renderer={renderer} />
         </ZoomableViewport>
       </main>
+      {zoomed && <ChartZoom lang={lang} onClose={() => setZoomed(undefined)} payload={payload} target={zoomed} />}
     </div>
   );
 }

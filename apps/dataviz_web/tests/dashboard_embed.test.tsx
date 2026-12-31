@@ -45,6 +45,21 @@ test('changing the embedded view clears the filters of the previous one', () => 
   expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Payer' }).value).toBe('');
 });
 
+test('clicking a chart enlarges that chart alone and changing the view closes it', () => {
+  open('?embed&lang=en&view=finance');
+  const zoom = () => document.querySelector<HTMLElement>('dialog.report-zoom');
+  fireEvent.click(document.querySelector('main [data-visual="kpi-0"]')!);
+  expect(zoom()).toBeNull();
+  fireEvent.click(document.querySelector('main [data-visual="curves"]')!);
+  expect(zoom()!.getAttribute('aria-label')).toBe('Collection curve by payer');
+  expect([...zoom()!.querySelectorAll<HTMLElement>('[data-visual]')].map((chart) => chart.dataset.visual)).toEqual(['curves']);
+  fireEvent.click(zoom()!.querySelector('[aria-label="Close enlarged chart"]')!);
+  expect(zoom()).toBeNull();
+  fireEvent.click(document.querySelector('main [data-visual="states"]')!);
+  tell('dataviz-dashboard-next');
+  expect(zoom()).toBeNull();
+});
+
 test('the full demo page keeps its menu and ignores messages', () => {
   open('?view=finance&lang=en');
   expect(screen.getByRole('navigation', { name: 'DataVIZ demos' })).toBeTruthy();

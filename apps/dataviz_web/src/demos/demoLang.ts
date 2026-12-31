@@ -30,7 +30,7 @@ export const DEMO_TEXTS = {
     assistant: 'Assistant',
 
     clinic_title: 'Demo Clinic',
-    views_label: 'Dashboards',
+    views_label: 'Dashboards', close_zoom: 'Close enlarged chart',
     views: { executive: 'Executive', finance: 'Finance', logistics: 'Logistics', procurement: 'Procurement' },
     view_subtitles: { executive: 'Outpatient operation', finance: 'Collections by billing month', logistics: 'Medicines and supplies', procurement: 'Suppliers and purchases' },
     finance_period: 'January 2025 to March 2026',
@@ -98,7 +98,7 @@ export const DEMO_TEXTS = {
     assistant: 'Asistente',
 
     clinic_title: 'Clínica Demo',
-    views_label: 'Dashboards',
+    views_label: 'Dashboards', close_zoom: 'Cerrar gráfico ampliado',
     views: { executive: 'Gerencia', finance: 'Finanzas', logistics: 'Logística', procurement: 'Abastecimiento' },
     view_subtitles: { executive: 'Operación ambulatoria', finance: 'Cobranza por mes de facturación', logistics: 'Medicamentos e insumos', procurement: 'Proveedores y compras' },
     finance_period: 'enero de 2025 a marzo de 2026',
