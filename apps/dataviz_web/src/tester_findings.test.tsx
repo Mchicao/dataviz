@@ -341,6 +341,29 @@ test('the editor shows the saved numeric slicer value even when its display name
   expect(select.selectedOptions[0].text).toBe('0');
 });
 
+test('the editor says why imported visuals have no data when their display names differ from their IDs', () => {
+  const { model, presentation } = getHeadVersion(createAuthoringDocument());
+  const visuals = [['joined', 'Card'], ['filtered', 'Trend']].map(([id, name]) => createVisual('column', 0, { id, name }));
+  const payload = {
+    plan: {
+      schema_version: RENDER_PLAN_SCHEMA_VERSION,
+      metadata: {
+        origin: 'power_bi',
+        diagnostics: [{ kind: 'query', name: 'joined', reason: 'visual query requires exactly one unambiguous entity' }],
+        query_issues: [{ name: 'filtered', reason: 'unsupported_visual_filter' }],
+      },
+      visuals: visuals.map(({ id, kind, data_roles }) => ({ name: id, kind, data_roles })),
+    },
+    results: { schema_version: RUNTIME_RESULTS_SCHEMA_VERSION, visuals: Object.fromEntries(visuals.map(({ id }) => [id, { status: 'data_unavailable', reason: 'query_unavailable' }])) },
+  } as unknown as Extract<Parameters<typeof remoteCanvasRender>[2], { status: 'ready' }>['payload'];
+  document.documentElement.lang = 'en';
+  render(<>{renderCanvasVisuals({ model, presentation: { ...presentation, visuals }, runtime: { status: 'ready', baseline: visuals, payload } })}</>);
+  expect(screen.getAllByRole('note').map((note) => note.querySelector('p span')?.textContent)).toEqual([
+    'The tables it uses lack a single clear relationship.',
+    'A filter on this visual could not be reproduced.',
+  ]);
+});
+
 test('a report without content is an empty state and not an error', async () => {
   const fetchImpl = vi.fn(async () => ({ json: async () => ({ error: 'RUNTIME_NOT_MATERIALIZED' }), ok: false, status: 409, statusText: 'Conflict' }));
   render(<App fetchImpl={fetchImpl} versionId="v1" persistBookmarks={false} />);

@@ -161,7 +161,11 @@ export function renderCanvasVisuals({ presentation, model, dataset, pageId, runt
   const plan = runtime.status === 'ready' ? runtime.payload.plan : undefined;
   const limited = new Set(runtime.status === 'ready' ? runtime.payload.results.row_limited : undefined);
   const row_limited = presentation.visuals.filter(({ id }) => limited.has(id)).map(({ name }) => name);
-  const { origin, diagnostics } = plan?.metadata ?? {};
+  const { origin, diagnostics, query_issues } = plan?.metadata ?? {};
+  const names = new Map(presentation.visuals.map(({ id, name }) => [id, name]));
+  const notes = ([diagnostics, query_issues].flat() as ({ name?: string } | undefined)[])
+    .map((note) => ({ ...note, name: names.get(note?.name ?? '') }))
+    .filter(({ name }) => name);
   const actions = plan && origin === 'power_bi' ? reportActionsFromPlan(plan) : undefined;
   const slicers = new Map(presentation.visuals.flatMap(({ kind, id, name }, index) =>
     kind === 'slicer' && remote.states[index] === 'ready' ? [[id, name] as const] : []));
@@ -170,7 +174,7 @@ export function renderCanvasVisuals({ presentation, model, dataset, pageId, runt
     return name === undefined ? [] : [[name, slicerShown(field, operator, values)]];
   })) : undefined;
   const elements = renderPlan(
-    { ...remote.plan, metadata: { origin, diagnostics } },
+    { ...remote.plan, metadata: { origin, diagnostics: notes } },
     { schema_version: RUNTIME_RESULTS_SCHEMA_VERSION, visuals: remote.results, row_limited },
     undefined, selections, undefined, undefined, undefined, undefined, undefined, undefined,
     runtime.status === 'ready' ? runtime.loadTotals : undefined,

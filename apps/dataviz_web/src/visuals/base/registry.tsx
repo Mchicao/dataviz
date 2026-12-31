@@ -207,7 +207,7 @@ export function renderPlan(
     const limit = spec.query?.limit;
     const first = results.visuals[v.name];
     if (v.kind !== 'text_box' && v.kind !== 'image' && v.kind !== 'shape' && hasUnavailableVisualData(results, v.name)) {
-      return <UnavailableVisualData visual={v} data={first} diagnostics={plan.metadata?.diagnostics ?? plan.metadata?.query_issues} />;
+      return <UnavailableVisualData visual={v} data={first} diagnostics={[plan.metadata?.diagnostics, plan.metadata?.query_issues].flat()} />;
     }
     if (v.kind === 'custom_visual' && !spec.custom_spec) {
       if (plan.metadata?.origin === 'power_bi' && undrawnDecoration(spec)) {return <TextVisual visual={v} />;}
