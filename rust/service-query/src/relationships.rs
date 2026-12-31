@@ -848,6 +848,29 @@ fn plan_across(
             });
         }
     }
+    if separable && !q.measures().is_empty() {
+        let owned = |read: BTreeSet<String>| -> BTreeSet<usize> {
+            aliases
+                .iter()
+                .filter(|(_, alias)| read.contains(*alias))
+                .filter_map(|((owner, _), _)| owners.iter().position(|name| name == owner))
+                .collect()
+        };
+        let shown = owned(q.group_by.iter().flat_map(Expression::fields).collect());
+        let limited = q.filters.iter().flat_map(|p| p.expression.fields());
+        let limited = model
+            .rls_intents
+            .is_empty()
+            .then(|| owned(limited.collect()));
+        spread(&mut steps, shown, limited);
+        let changes = |e: &Expression| merge::changes_filters(e);
+        if steps.iter().any(|step| step.expands)
+            && (q.select.iter().any(|item| changes(&item.expression))
+                || having.iter().any(|p| changes(&p.expression)))
+        {
+            return Err(unsupported());
+        }
+    }
     let reached = merge::reached(model, &base, false, false);
     for owner in refs.into_iter().chain(foreign.iter().cloned()) {
         let known = owners.contains(&owner);
@@ -977,6 +1000,22 @@ fn plan_across(
         aliases,
         blends,
     })
+}
+
+fn spread(steps: &mut [Step], mut shown: BTreeSet<usize>, mut limited: Option<BTreeSet<usize>>) {
+    for step in steps.iter_mut().rev() {
+        let limits = limited.as_mut().is_none_or(|owners| {
+            owners.contains(&step.child) && {
+                owners.insert(step.parent);
+                true
+            }
+        });
+        if shown.contains(&step.child) {
+            step.expands |= step.semi;
+            step.required &= limits || !(step.expands && step.child_unique);
+            shown.insert(step.parent);
+        }
+    }
 }
 
 pub(crate) struct Source {
@@ -1227,10 +1266,26 @@ pub(crate) fn source(
                     listed.insert(ident(name)?);
                 }
             }
+            for next in plan.steps.iter().filter(|s| s.expands && s.parent == c) {
+                for key in &next.parent_keys {
+                    let field = model.field(&plan.owners[c], key);
+                    listed.insert(ident(field.ok_or_else(unsupported)?.physical())?);
+                }
+            }
             let listed = listed.into_iter().collect::<Vec<_>>().join(",");
+            let join = if step.child_unique {
+                "LEFT JOIN"
+            } else {
+                "JOIN"
+            };
             joins.push(format!(
-                "JOIN (SELECT DISTINCT {listed} FROM secured_{c}) t{c} ON {on}"
+                "{join} (SELECT DISTINCT {listed} FROM secured_{c}) t{c} ON {on}"
             ));
+        }
+        if step.expands && step.parent_unique && p != 0 {
+            if plan.steps.iter().any(|s| s.child == p && s.parent != 0) {
+                return Err(unsupported());
+            }
             let unmatched = |table: usize, on: &str| {
                 format!(
                     "EXISTS (SELECT 1 FROM snapshot_rows_{} t{table} WHERE NOT EXISTS (SELECT 1 FROM snapshot_rows_{} t{p} WHERE {on}))",
@@ -1300,8 +1355,16 @@ pub(crate) fn source(
     } else {
         "__primary"
     };
+    let chained = plan.steps.iter().any(|step| {
+        step.expands
+            && plan
+                .steps
+                .iter()
+                .any(|s| s.expands && s.child == step.parent)
+    });
     ctes.push(format!(
-        "{rows} AS (SELECT {} FROM secured_0 t0 {})",
+        "{rows} AS (SELECT {}{} FROM secured_0 t0 {})",
+        if chained { "DISTINCT " } else { "" },
         projections.join(","),
         joins.join(" ")
     ));

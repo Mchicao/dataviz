@@ -453,6 +453,7 @@ pub fn filter_reach<'a>(
 }
 
 const MAX_LOOKUP_DEPTH: usize = 4;
+const MAX_SPREAD_DEPTH: usize = 8;
 const MAX_PATH_STEPS: usize = 20_000;
 
 struct FilterStep<'a> {
@@ -460,31 +461,43 @@ struct FilterStep<'a> {
     one_row: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Reached {
+    paths: usize,
+    one_row: bool,
+    near: bool,
+}
+
 struct FilterPaths<'a, 'g> {
     steps: &'g BTreeMap<&'a str, Vec<FilterStep<'a>>>,
     links: &'g BTreeMap<[&'a str; 2], usize>,
     trail: Vec<&'a str>,
-    found: BTreeMap<&'a str, (usize, bool)>,
+    found: BTreeMap<&'a str, Reached>,
     budget: usize,
 }
 
 impl FilterPaths<'_, '_> {
-    fn follow(&mut self, one_row: bool) -> Option<()> {
+    fn follow(&mut self, one_row: bool, near: bool) -> Option<()> {
         let table = *self.trail.last()?;
         for step in self.steps.get(table).into_iter().flatten() {
             self.budget = self.budget.checked_sub(1)?;
             if self.trail.contains(&step.table) {
                 continue;
             }
-            let one_row = one_row
-                && step.one_row
-                && self.trail.len() <= MAX_LOOKUP_DEPTH
+            let near = near
+                && self.trail.len() <= MAX_SPREAD_DEPTH
                 && self.links.get(&pair(table, step.table)) == Some(&1);
-            let (count, exact) = self.found.entry(step.table).or_insert((0, one_row));
-            *count += 1;
-            *exact &= one_row;
+            let one_row = one_row && near && step.one_row && self.trail.len() <= MAX_LOOKUP_DEPTH;
+            let reached = self.found.entry(step.table).or_insert(Reached {
+                paths: 0,
+                one_row,
+                near,
+            });
+            reached.paths += 1;
+            reached.one_row &= one_row;
+            reached.near &= near;
             self.trail.push(step.table);
-            self.follow(one_row)?;
+            self.follow(one_row, near)?;
             self.trail.pop();
         }
         Some(())
@@ -498,6 +511,23 @@ fn pair<'a>(left: &'a str, right: &'a str) -> [&'a str; 2] {
 pub fn related_lookups<'a>(
     lookups: &Value,
     active_relationships: impl Iterator<Item = [&'a str; 4]>,
+) -> Option<Value> {
+    lookups_over(lookups, active_relationships, |found| found.one_row)
+}
+
+pub fn spread_lookups<'a>(
+    lookups: &Value,
+    active_relationships: impl Iterator<Item = [&'a str; 4]>,
+) -> Option<Value> {
+    lookups_over(lookups, active_relationships, |found| {
+        found.near && !found.one_row
+    })
+}
+
+fn lookups_over<'a>(
+    lookups: &Value,
+    active_relationships: impl Iterator<Item = [&'a str; 4]>,
+    accepted: impl Fn(Reached) -> bool,
 ) -> Option<Value> {
     let mut steps: BTreeMap<&str, Vec<FilterStep>> = BTreeMap::new();
     let mut links: BTreeMap<[&str; 2], usize> = BTreeMap::new();
@@ -523,13 +553,15 @@ pub fn related_lookups<'a>(
             found: BTreeMap::new(),
             budget: MAX_PATH_STEPS,
         };
-        if paths.follow(true).is_none() {
+        if paths.follow(true, true).is_none() {
             continue;
         }
         let added: Vec<&str> = paths
             .found
             .into_iter()
-            .filter(|(name, found)| *found == (1, true) && !looks_up(lookups, table, name))
+            .filter(|(name, found)| {
+                found.paths == 1 && accepted(*found) && !looks_up(lookups, table, name)
+            })
             .map(|(name, _)| name)
             .collect();
         if !added.is_empty() {
@@ -780,6 +812,7 @@ pub fn related_source<'a>(
     apart: &BTreeSet<String>,
     lookups: &Value,
     related: &Value,
+    spread: &Value,
 ) -> Option<&'a str> {
     let measured: BTreeSet<&String> = read.difference(groups).collect();
     let joined: Vec<&'a String> = sources
@@ -795,6 +828,9 @@ pub fn related_source<'a>(
                     other == fact
                         || looks_up(lookups, fact, other)
                         || looks_up(related, fact, other)
+                        || (!measured.is_empty()
+                            && groups.contains(*other)
+                            && looks_up(spread, fact, other))
                 })
         })
         .collect();
@@ -1487,6 +1523,7 @@ fn validate(request: &Value) -> Result<()> {
         &[
             "lookups",
             "related_lookups",
+            "spread_lookups",
             "bridged_lookups",
             "filter_reach",
         ],

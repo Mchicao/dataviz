@@ -793,3 +793,107 @@ async fn disconnected_combinations_are_bounded_across_facts() {
     assert_eq!(refused.code, "QUERY_INPUT_TOO_LARGE");
     assert!(refused.message.contains("combinations of groups"));
 }
+
+#[tokio::test]
+async fn a_table_with_repeated_keys_groups_each_row_once_per_value() {
+    let link = |from: &str, to: &str, key: &str, cardinality: &str| {
+        json!({"from_entity":from,"to_entity":to,"from_fields":[key],"to_fields":[key],
+            "cardinality":cardinality,"cross_filter":"both"})
+    };
+    let named = |name: &str, fields: &[&str]| {
+        let fields: Vec<Value> = fields.iter().map(|field| json!({"name":field})).collect();
+        json!({"name":name,"fields":fields})
+    };
+    let model = json!({
+        "entities":[named("Orders", &["customer", "product", "amount"]),
+            named("Customers", &["customer", "region"]), named("Products", &["product", "code"]),
+            named("Category", &["code", "category"]), named("Notes", &["note"])],
+        "relationships":[link("Orders", "Customers", "customer", "many_to_many"),
+            link("Products", "Orders", "product", "many_to_many"),
+            link("Products", "Category", "code", "many_to_one")],
+        "metrics":[{"name":"Sales","entity":"Orders",
+            "expression":aggregate("sum", field("Orders", "amount"))},
+            {"name":"Everywhere","entity":"Orders","expression":{"kind":"modify",
+                "name":"remove_filter","children":[measure("Sales"), field("Customers", "region")]}}]
+    });
+    let rows = || {
+        [
+            (
+                "Orders",
+                json!(["customer", "product", "amount"]),
+                json!([{"customer":"a","product":1,"amount":10}, {"customer":"a","product":2,"amount":5},
+                    {"customer":"b","product":1,"amount":7}, {"customer":"z","product":3,"amount":100}]),
+            ),
+            (
+                "Customers",
+                json!(["customer", "region"]),
+                json!([{"customer":"a","region":"North"}, {"customer":"a","region":"North"},
+                    {"customer":"a","region":"South"}, {"customer":"b","region":"South"}]),
+            ),
+            (
+                "Products",
+                json!(["product", "code"]),
+                json!([{"product":1,"code":1}, {"product":1,"code":2}, {"product":2,"code":3},
+                    {"product":3,"code":9}]),
+            ),
+            (
+                "Category",
+                json!(["code", "category"]),
+                json!([{"code":1,"category":"X"}, {"code":2,"category":"X"}, {"code":3,"category":"Y"}]),
+            ),
+            ("Notes", json!(["note"]), json!([{"note":"n"}, {"note":"m"}])),
+        ]
+        .into_iter()
+        .map(|(name, columns, rows)| {
+            decode_dataset(&json!({"name":name,"columns":columns,"rows":rows}), name).unwrap()
+        })
+        .collect::<Vec<_>>()
+    };
+    let ask = |keys: Vec<Value>, name: &str, filters: Value| {
+        let select: Vec<Value> = keys
+            .iter()
+            .map(|key| json!({"alias":key["name"],"expression":key}))
+            .chain([json!({"alias":"sales","expression":measure(name)})])
+            .collect();
+        let raw = json!({"from_datasource":"Orders","select":select,"group_by":keys,"filters":filters,
+            "sort_by":keys.iter().map(|key| json!({"expression":key})).collect::<Vec<_>>()});
+        answer(model.clone(), rows(), raw)
+    };
+    let region = || field("Customers", "region");
+    let category = || field("Category", "category");
+    assert_eq!(
+        ask(vec![region()], "Sales", json!([])).await.unwrap(),
+        json!([{"region":"North","sales":15}, {"region":"South","sales":22}])
+    );
+    assert_eq!(
+        ask(vec![category()], "Sales", json!([])).await.unwrap(),
+        json!([{"category":"X","sales":17}, {"category":"Y","sales":5}, {"category":null,"sales":100}])
+    );
+    assert_eq!(
+        ask(vec![region(), category()], "Sales", json!([]))
+            .await
+            .unwrap(),
+        json!([{"region":"North","category":"X","sales":10}, {"region":"North","category":"Y","sales":5},
+            {"region":"South","category":"X","sales":17}, {"region":"South","category":"Y","sales":5}])
+    );
+    let south = json!([filter("eq", region(), json!("South"))]);
+    assert_eq!(
+        ask(vec![region()], "Sales", south.clone()).await.unwrap(),
+        json!([{"region":"South","sales":22}])
+    );
+    assert_eq!(
+        ask(vec![category()], "Sales", south).await.unwrap(),
+        json!([{"category":"X","sales":17}, {"category":"Y","sales":5}])
+    );
+    assert_eq!(
+        ask(vec![field("Notes", "note")], "Sales", json!([]))
+            .await
+            .unwrap(),
+        json!([{"note":"m","sales":122}, {"note":"n","sales":122}])
+    );
+    assert_eq!(
+        ask(vec![], "Sales", json!([])).await.unwrap(),
+        json!([{"sales":122}])
+    );
+    assert!(ask(vec![region()], "Everywhere", json!([])).await.is_err());
+}

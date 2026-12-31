@@ -225,14 +225,19 @@ fn reachable<'a>(fact: &'a str, lookups: &BTreeMap<&'a str, Vec<&'a str>>) -> Ve
         .collect()
 }
 
+fn links(model: &Value) -> impl Iterator<Item = [&str; 4]> {
+    active_relationships(model).map(|relationship| {
+        ["from_entity", "to_entity", "cardinality", "cross_filter"]
+            .map(|key| text(relationship, key))
+    })
+}
+
 pub fn related_lookups(model: &Value) -> Option<Value> {
-    dataviz_render_plan::related_lookups(
-        &json!(direct_lookups(model)),
-        active_relationships(model).map(|relationship| {
-            ["from_entity", "to_entity", "cardinality", "cross_filter"]
-                .map(|key| text(relationship, key))
-        }),
-    )
+    dataviz_render_plan::related_lookups(&json!(direct_lookups(model)), links(model))
+}
+
+pub fn spread_lookups(model: &Value) -> Option<Value> {
+    dataviz_render_plan::spread_lookups(&json!(direct_lookups(model)), links(model))
 }
 
 pub fn bridged_lookups(model: &Value) -> Option<Value> {
@@ -365,6 +370,9 @@ fn semantic_request(model: &Value, presentation: &Value) -> Option<Value> {
     });
     if let Some(related) = related_lookups(model) {
         request["related_lookups"] = related;
+    }
+    if let Some(spread) = spread_lookups(model) {
+        request["spread_lookups"] = spread;
     }
     if let Some(bridged) = bridged_lookups(model) {
         request["bridged_lookups"] = bridged;

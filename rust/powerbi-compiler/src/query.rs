@@ -710,9 +710,11 @@ pub fn snapshot(
             for value in visual.ranked {
                 lookup.ranked(value, &mut used, work)?;
             }
+            let measured = flags.contains(&true);
+            let used = if measured { &groups } else { &used };
             let apart =
-                dataviz_render_plan::disconnected(&groups, &used, &lookup.model.filter_reach);
-            let reason = if flags.contains(&true) {
+                dataviz_render_plan::disconnected(&groups, used, &lookup.model.filter_reach);
+            let reason = if measured {
                 match dataviz_render_plan::query_facts(
                     &read,
                     &groups,
@@ -740,6 +742,7 @@ pub fn snapshot(
                     &apart,
                     &lookup.model.lookups,
                     &lookup.model.related_lookups,
+                    &lookup.model.spread_lookups,
                 ) {
                     Some(from) => from,
                     None => {

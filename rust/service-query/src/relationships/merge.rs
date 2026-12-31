@@ -501,7 +501,7 @@ fn owned<'a>(entity: &'a str, owner: &'a str) -> &'a str {
 fn group(index: usize) -> Expression {
     Expression::field(&format!("__group_{index}"))
 }
-fn changes_filters(e: &Expression) -> bool {
+pub(super) fn changes_filters(e: &Expression) -> bool {
     let mut found = false;
     e.walk(&mut |e| {
         found |= match e.kind.as_str() {

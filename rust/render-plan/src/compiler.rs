@@ -1129,8 +1129,11 @@ fn query(
                     "",
                 )?;
             }
-            let apart = crate::disconnected(&groups, &used, &model["filter_reach"]);
-            let reason = if aggregate_flags.contains(&true) {
+            let measured = aggregate_flags.contains(&true);
+            let imported = !s(&visual["properties"], "pbir_visual_type").is_empty();
+            let used = if measured && imported { &groups } else { &used };
+            let apart = crate::disconnected(&groups, used, &model["filter_reach"]);
+            let reason = if measured {
                 match crate::query_facts(
                     &read,
                     &groups,
@@ -1157,6 +1160,7 @@ fn query(
                     &apart,
                     &model["lookups"],
                     &model["related_lookups"],
+                    &model["spread_lookups"],
                 ) {
                     Some(source) => source,
                     None => {

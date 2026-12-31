@@ -734,6 +734,30 @@ fn related_tables_need_one_path_with_one_row_at_every_step() {
 }
 
 #[test]
+fn spread_tables_need_one_path_with_repeated_rows() {
+    let spread = |links: &[[&'static str; 4]]| {
+        dataviz_render_plan::spread_lookups(&json!({}), links.iter().copied())
+    };
+    let links = [
+        ["Sales", "Bridge", "many_to_many", "both"],
+        ["Bridge", "Group", "many_to_one", "single"],
+    ];
+    assert_eq!(
+        spread(&links),
+        Some(json!({"Bridge": ["Sales"], "Sales": ["Bridge", "Group"]}))
+    );
+    assert_eq!(
+        spread(&[
+            links[0],
+            links[1],
+            ["Sales", "Group", "many_to_one", "single"]
+        ]),
+        Some(json!({"Bridge": ["Sales"], "Sales": ["Bridge"]}))
+    );
+    assert_eq!(spread(&[links[0], links[0]]), None);
+}
+
+#[test]
 fn filter_reach_follows_single_relationships_one_way() {
     for (cardinality, cross_filter, back) in [
         ("many_to_many", "single", false),
@@ -771,6 +795,7 @@ fn the_measured_table_drives_a_query_over_related_tables() {
             ),
             &lookups,
             &pair,
+            &json!({"Sales": ["Tag"]}),
         )
         .map(str::to_owned)
     };
@@ -799,6 +824,13 @@ fn the_measured_table_drives_a_query_over_related_tables() {
     assert_eq!(source(&picked, &picked, &[], none.clone()), None);
     let unread = ["Other", "Sales"];
     assert_eq!(source(&unread, &unread, &["Other"], none.clone()), None);
+    let tagged = ["Sales", "Tag"];
+    assert_eq!(
+        source(&tagged, &tagged, &["Tag"], none.clone()).as_deref(),
+        Some("Sales")
+    );
+    assert_eq!(source(&tagged, &tagged, &tagged, none.clone()), None);
+    assert_eq!(source(&tagged, &tagged, &[], none.clone()), None);
     let lone = ["Date", "Order"];
     assert_eq!(source(&lone, &lone, &["Date"], none.clone()), None);
     let dated = ["Date", "Order", "Sales"];

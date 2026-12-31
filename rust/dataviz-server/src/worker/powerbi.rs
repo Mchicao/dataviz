@@ -25,7 +25,8 @@ use dataviz_service_migration::{
     },
     pyjson::repr_character,
     render_plan::{
-        bridged_lookups, direct_lookups, filter_reach, related_lookups, row_links, unique_keys,
+        bridged_lookups, direct_lookups, filter_reach, related_lookups, row_links, spread_lookups,
+        unique_keys,
     },
     source_ast::{POWER_BI, SCHEMA_VERSION as SOURCE_AST_SCHEMA_VERSION, SourceAst, SourceNode},
 };
@@ -1187,6 +1188,9 @@ fn build_model_request(model: &Value, tables: &mut TextTables) -> ServiceResult<
     });
     if let Some(related) = related_lookups(model) {
         request["related_lookups"] = related;
+    }
+    if let Some(spread) = spread_lookups(model) {
+        request["spread_lookups"] = spread;
     }
     if let Some(bridged) = bridged_lookups(model) {
         request["bridged_lookups"] = bridged;

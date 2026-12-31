@@ -117,18 +117,23 @@ fn reachable(fact: &str, lookups: &BTreeMap<&str, Vec<&str>>) -> Vec<String> {
         .collect()
 }
 
+fn links(model: &SemanticModel) -> impl Iterator<Item = [&str; 4]> {
+    model
+        .section(Target::Relationship)
+        .iter()
+        .filter(active)
+        .map(|relationship| {
+            ["from_entity", "to_entity", "cardinality", "cross_filter"]
+                .map(|key| text(relationship, key))
+        })
+}
+
 fn related_lookups(model: &SemanticModel) -> Option<Value> {
-    dataviz_render_plan::related_lookups(
-        &json!(direct_lookups(model)),
-        model
-            .section(Target::Relationship)
-            .iter()
-            .filter(active)
-            .map(|relationship| {
-                ["from_entity", "to_entity", "cardinality", "cross_filter"]
-                    .map(|key| text(relationship, key))
-            }),
-    )
+    dataviz_render_plan::related_lookups(&json!(direct_lookups(model)), links(model))
+}
+
+fn spread_lookups(model: &SemanticModel) -> Option<Value> {
+    dataviz_render_plan::spread_lookups(&json!(direct_lookups(model)), links(model))
 }
 
 fn filter_reach(model: &SemanticModel) -> BTreeMap<&str, BTreeSet<&str>> {
@@ -253,6 +258,9 @@ fn semantic_request(ir: &CanonicalIr) -> Value {
     });
     if let Some(related) = related_lookups(model) {
         request["related_lookups"] = related;
+    }
+    if let Some(spread) = spread_lookups(model) {
+        request["spread_lookups"] = spread;
     }
     if let Some(bridged) = dataviz_render_plan::bridged_lookups(
         model.section(Target::Relationship).iter().filter(active),
