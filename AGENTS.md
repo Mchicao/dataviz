@@ -24,6 +24,7 @@
 ## Keep moving
 
 - Never leave authorized work idle while waiting for a user reply. Ask only when the rules require confirmation or the answer changes the result, then continue at once with every part that does not depend on it, and repeat the open questions at the end of the reply.
+- When the user says "continue", "continúa" or similar, check whether Battlefield 6 (`bf6.exe`) is running. If it is not, heavy work is allowed without asking: builds, full suites, WSL, and opening Docker Desktop, even if the user asked earlier to keep it closed or work light. If it is running, do only light work and leave the heavy part for later. Check again before each heavy step, because the user may start playing in the meantime.
 - Check observable state yourself instead of asking the user to report it: whether a process ended, a file is free, a service answers, a quota came back or a disk is mounted.
 - When one step is blocked, state what blocks it, move to the next pending item and retry the blocked step when its condition changes. End the turn only when everything left needs the user or a running job that will notify you.
 
@@ -33,7 +34,7 @@
 - Before sending a follow-up to a delegate, check that its last run did not end with a usage limit or an error. A message sent to an exhausted OpenCode session stays in `starting` with no start time and never fails. If a run has no `startedAt` after two minutes, or no new activity for ten, cancel it with `task_cancel`, review its diff and finish the work yourself or give it to another authorized provider with quota.
 - Only the orchestrator runs Cargo during parallel work. Collect affected packages and test filters from each agent, deduplicate them and run the smallest relevant checks once. Report skipped or interrupted checks explicitly.
 - Before parallel links on Windows, check free RAM, the gap between committed memory and the commit limit, and active Windows and WSL builds. Under pressure, avoid overlapping heavy jobs and use `-j 1`. After an allocation failure, recheck available memory before retrying.
-- Before a cold build, benchmark or other run that keeps the CPU busy for more than about a minute, check the profile, package and free memory. Run it without asking when the task needs it, unless the user said the PC is in use; then do the light work first and leave the heavy run for later. Cargo 1.100.1 can store artifacts under `target/debug/build/<package>/<hash>/out` even when `debug/deps` is absent. A different feature set can still rebuild dependencies.
+- Before a cold build, benchmark or other run that keeps the CPU busy for more than about a minute, check the profile, package and free memory. Run it without asking when the task needs it, unless `bf6.exe` is running or the user has said since their last "continue" that the PC is in use; then do the light work first and leave the heavy run for later. Cargo 1.100.1 can store artifacts under `target/debug/build/<package>/<hash>/out` even when `debug/deps` is absent. A different feature set can still rebuild dependencies.
 - Prefer native bounded file reads and searches when available. Use shell pipelines when the operation requires transformation or aggregation.
 - Use completion notifications or blocking process waits when available. Avoid fixed sleeps followed by repeated status or log reads.
 
