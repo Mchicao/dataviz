@@ -162,11 +162,25 @@ jobs:
             echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
           fi
 
-      - name: Build Rust workspace tests
+      - name: Select Rust tests for the pull request
+        if: github.event_name == 'pull_request'
+        id: selection
+        run: |
+          if ! scope=$(python3 scripts/dev/test_rust.py --ci-select) || [[ -z "$scope" ]]; then
+            echo "::warning::Package selection failed. Testing the full workspace."
+            scope=--workspace
+          fi
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          printf 'Rust test scope: `%s`\n' "$scope" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build Rust tests
         working-directory: rust
+        env:
+          TEST_SCOPE: ${{ steps.selection.outputs.scope || '--workspace' }}
         run: |
           set -euo pipefail
-          cargo test --workspace --features bundled-duckdb --locked --offline --no-run \
+          read -ra scope <<< "$TEST_SCOPE"
+          cargo test "${scope[@]}" --features bundled-duckdb --locked --offline --no-run \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/test-artifacts.json"
           test -x target/debug/dataviz-server
 
@@ -190,22 +204,14 @@ jobs:
         if: github.ref == 'refs/heads/main'
         run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
 
-      - name: Rust workspace contracts
-        id: contracts
+      - name: Rust package contracts
         working-directory: rust
+        env:
+          TEST_SCOPE: ${{ steps.selection.outputs.scope || '--workspace' }}
         run: |
           set -euo pipefail
-          cargo test --workspace --features bundled-duckdb --locked --offline 2>&1 | tee "$RUNNER_TEMP/contracts.log"
-
-      - name: Compare predicted packages with workspace tests
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        continue-on-error: true
-        run: |
-          args=()
-          if [[ "${{ steps.contracts.outcome }}" == failure && -f "$RUNNER_TEMP/contracts.log" ]]; then
-            args+=(--failure-log "$RUNNER_TEMP/contracts.log")
-          fi
-          python3 scripts/dev/test_rust.py --ci-report "${args[@]}" >> "$GITHUB_STEP_SUMMARY"
+          read -ra scope <<< "$TEST_SCOPE"
+          cargo test "${scope[@]}" --features bundled-duckdb --locked --offline
 
       - name: Native migration and embedded Hyper contracts
         working-directory: rust

@@ -39,6 +39,17 @@ def test_ci_includes_transitive_dependents_and_multiple_owners():
     assert script.ci_selection(files, PACKAGES) == ["formula", "query", "server"]
 
 
+def test_ci_keeps_live_services_and_tools_for_mixed_changes():
+    packages = [*PACKAGES, script.Package("tools", "dataviz-tools", set())]
+    files = [
+        "rust/tableau-formula/src/lib.rs",
+        "apps/dataviz_blood/packages/a.blood",
+        "apps/dataviz_web/src/a.ts",
+    ]
+    assert script.ci_selection(files, packages) == ["formula", "server", "tools"]
+    assert script.ci_selection(files[1:], packages) == sorted(p.name for p in packages)
+
+
 def test_ci_falls_back_to_all_packages_for_shared_or_uncertain_changes():
     all_packages = ["core", "formula", "query", "server"]
     assert script.ci_selection([], PACKAGES) == all_packages
@@ -50,6 +61,8 @@ def test_ci_falls_back_to_all_packages_for_shared_or_uncertain_changes():
         "rust/service-query/Cargo.toml",
         "rust/removed/src/lib.rs",
         "Demos/sample.twbx",
+        "apps/dataviz_web/public/migration-showcase.json",
+        "rust/service-query/tests/fixtures/sample.json",
         ".github/workflows/rust.yml",
     ):
         assert (
@@ -62,6 +75,19 @@ def test_ci_reports_missed_failures_and_marks_inconclusive_logs():
     assert "missed failures in service-query" in script.failure_summary(log, ["service-query"])
     assert "were in the prediction" in script.failure_summary(log, ["server"])
     assert "manually" in script.failure_summary("process terminated", ["server"])
+
+
+def test_ci_arguments_require_matching_features_and_integration_packages(monkeypatch):
+    required = sorted(script.CI_REQUIRED)
+    packages = [script.Package(name, name, set()) for name in [*required, "other"]]
+    monkeypatch.setattr(script, "cargo_features", lambda args: {"duckdb|bundled"})
+    assert script.ci_arguments(required, packages) == [
+        arg for name in required for arg in ("-p", name)
+    ]
+    assert script.ci_arguments(required[1:], packages) == ["--workspace"]
+    assert script.ci_arguments([*required, "other"], packages) == ["--workspace"]
+    monkeypatch.setattr(script, "cargo_features", lambda args: {args[0]})
+    assert script.ci_arguments(required, packages) == ["--workspace"]
 
 
 def test_low_memory_refuses_with_the_figures(monkeypatch):

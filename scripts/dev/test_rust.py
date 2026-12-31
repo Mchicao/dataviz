@@ -17,6 +17,17 @@ MEMORY_PER_JOB = 1.5 * GIB
 MEMORY_TO_START = 3
 SHARED_FILES = ("Cargo.toml", "Cargo.lock", ".cargo/", "clippy.toml", "rust-toolchain")
 SHARED_CRATES = {"service-core", "service-domain-core", "semantic-authoring", "service-store"}
+CI_REQUIRED = {
+    "dataviz-server",
+    "dataviz-tools",
+    "service-catalog",
+    "service-hydration",
+    "service-insight",
+    "service-migration",
+    "service-pbix",
+    "service-sources",
+    "service-store",
+}
 RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", re.M)
 FAILURE_LINES = 60
 
@@ -78,19 +89,27 @@ def ci_selection(files: Iterable[str], packages: list[Package]) -> list[str]:
     folders = {package.folder: package.name for package in packages}
     names = set()
     for file in files:
+        if file.startswith(
+            ("apps/dataviz_blood/packages/", "apps/dataviz_web/src/", "apps/dataviz_web/tests/")
+        ):
+            continue
         root, _, relative = file.partition("/")
         folder, _, path = relative.partition("/")
         if (
             root != "rust"
             or folder not in folders
-            or not path
+            or not path.startswith(("src/", "tests/"))
+            or not path.endswith(".rs")
             or folder in SHARED_CRATES
-            or path in {"Cargo.toml", "build.rs"}
+            or "ir" in Path(path).parts
             or "ir" in Path(path).stem.split("_")
         ):
             return sorted(folders.values())
         names.add(folders[folder])
-    return with_dependents(names, packages) if names else sorted(folders.values())
+    if not names:
+        return sorted(folders.values())
+    required = {folders[f] for f in CI_REQUIRED if f in folders}
+    return sorted(required.union(with_dependents(names, packages)))
 
 
 def failure_summary(log: str, omitted: list[str]) -> str:
@@ -103,11 +122,48 @@ def failure_summary(log: str, omitted: list[str]) -> str:
     return "All package failures identified by Cargo were in the prediction."
 
 
-def report_selection(packages: list[Package], failure_log: Path | None) -> None:
+def cargo_features(selection: list[str]) -> set[str]:
+    command = [
+        "cargo",
+        "tree",
+        *selection,
+        "--features",
+        "bundled-duckdb",
+        "--locked",
+        "--offline",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}|{f}",
+    ]
+    lines = subprocess.check_output(command, cwd=RUST, encoding="utf-8").splitlines()
+    return {line.removesuffix(" (*)") for line in lines if "|" in line}
+
+
+def ci_arguments(selected: list[str], packages: list[Package]) -> list[str]:
+    full = ["--workspace"]
+    if not selected or len(selected) >= len(packages):
+        return full
+    if not CI_REQUIRED.issubset(p.folder for p in packages if p.name in selected):
+        return full
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in selected):
+        return full
+    arguments = [arg for name in selected for arg in ("-p", name)]
+    features = cargo_features(arguments)
+    if not features or not features.issubset(cargo_features(full)):
+        return full
+    return arguments
+
+
+def pr_selection(packages: list[Package]) -> list[str]:
     diff = subprocess.check_output(
         ["git", "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD"], cwd=ROOT
     )
-    selected = ci_selection(filter(None, os.fsdecode(diff).split("\0")), packages)
+    return ci_selection(filter(None, os.fsdecode(diff).split("\0")), packages)
+
+
+def report_selection(packages: list[Package], failure_log: Path | None) -> None:
+    selected = pr_selection(packages)
     omitted = sorted({package.name for package in packages} - set(selected))
     print(f"### Rust PR prediction ({len(selected)}/{len(packages)} packages, full suite runs)")
     print("Selected packages: " + ", ".join(selected))
@@ -156,9 +212,15 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, help="replace the number chosen from free memory")
     parser.add_argument("--list", action="store_true", help="only print the packages")
     parser.add_argument("--ci-report", action="store_true", help="predict packages for a PR merge")
+    parser.add_argument(
+        "--ci-select", action="store_true", help="print Cargo test arguments for a PR merge"
+    )
     parser.add_argument("--failure-log", type=Path, help="compare the prediction with Cargo errors")
     options = parser.parse_args()
     packages = workspace()
+    if options.ci_select:
+        print(" ".join(ci_arguments(pr_selection(packages), packages)))
+        return 0
     if options.ci_report:
         report_selection(packages, options.failure_log)
         return 0
