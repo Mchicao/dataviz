@@ -277,6 +277,13 @@ pub trait PbixImporter: Send + Sync {
         model: Option<&SourceNode>,
     ) -> ServiceResult<Option<TemplateReport>>;
 
+    fn read_project_report(
+        &self,
+        folder: &Path,
+        archive: ArchiveLimits,
+        model: Option<&SourceNode>,
+    ) -> ServiceResult<Option<TemplateReport>>;
+
     async fn import_pbix_with_security(
         &self,
         source: &Path,
@@ -288,7 +295,7 @@ pub trait PbixImporter: Send + Sync {
 }
 
 pub trait PowerBiProjectReader: Send + Sync {
-    fn import_project(&self, project: &Path, workspace_root: &Path) -> ServiceResult<SourceAst>;
+    fn read_semantic_model(&self, folder: &Path) -> ServiceResult<SourceNode>;
 }
 
 pub trait PowerBiSourceDiagnosis: Send + Sync {

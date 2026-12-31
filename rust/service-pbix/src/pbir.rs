@@ -264,7 +264,6 @@ fn read_embedded_member<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     members: &HashMap<String, usize>,
     key: &str,
-    identity: Option<&str>,
 ) -> PbixResult<Value> {
     let &idx = members
         .get(key)
@@ -276,12 +275,29 @@ fn read_embedded_member<R: Read + Seek>(
     if !data.is_object() {
         return Err(PbixModelError::invalid("Invalid PBIR report member"));
     }
-    if let Some(id) = identity
-        && data.get("name").and_then(Value::as_str) != Some(id)
-    {
-        return Err(PbixModelError::invalid("Invalid PBIR report member"));
-    }
     Ok(data)
+}
+
+fn read_identified<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    members: &HashMap<String, usize>,
+    folders: &BTreeMap<String, String>,
+) -> PbixResult<Vec<(String, String, Value)>> {
+    let mut used = HashSet::new();
+    let mut found = Vec::with_capacity(folders.len());
+    for (folder, key) in folders {
+        let data = read_embedded_member(archive, members, key)?;
+        let id = data["name"]
+            .as_str()
+            .filter(|name| !name.is_empty() && !used.contains(*name))
+            .unwrap_or(folder)
+            .to_owned();
+        if !used.insert(id.clone()) {
+            return Err(PbixModelError::invalid("Duplicate PBIR report member"));
+        }
+        found.push((folder.clone(), id, data));
+    }
+    Ok(found)
 }
 
 fn is_navigator(node: &SourceNode) -> bool {
@@ -301,8 +317,7 @@ fn bookmark_tree<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     members: &HashMap<String, usize>,
 ) -> Value {
-    let Ok(listing) = read_embedded_member(archive, members, "bookmarks/bookmarks.json", None)
-    else {
+    let Ok(listing) = read_embedded_member(archive, members, "bookmarks/bookmarks.json") else {
         return Value::Null;
     };
     let mut seen = HashSet::new();
@@ -312,8 +327,7 @@ fn bookmark_tree<R: Read + Seek>(
             return json!({"name": name});
         }
         let key = format!("bookmarks/{name}.bookmark.json");
-        read_embedded_member(archive, members, &key, Some(name))
-            .unwrap_or_else(|_| json!({"name": name}))
+        read_embedded_member(archive, members, &key).unwrap_or_else(|_| json!({"name": name}))
     };
     listing["items"]
         .as_array()
@@ -383,6 +397,7 @@ fn add_actions<R: Read + Seek>(
     }
 }
 
+const DEFAULT_PAGE_SIZE: (u32, u32) = (1280, 720);
 const DEFINITION_FOLDER: &str = "report/definition/";
 
 pub(crate) fn read_embedded_report<R: Read + Seek>(
@@ -390,7 +405,7 @@ pub(crate) fn read_embedded_report<R: Read + Seek>(
     report_name: &str,
 ) -> PbixResult<(SourceNode, usize)> {
     let mut members: HashMap<String, usize> = HashMap::new();
-    let mut pages: HashMap<String, String> = HashMap::new();
+    let mut pages: BTreeMap<String, String> = BTreeMap::new();
     let mut visuals: HashMap<String, BTreeMap<String, String>> = HashMap::new();
     let mut bookmarks: HashMap<String, usize> = HashMap::new();
     let mut bookmark_size = 0u64;
@@ -441,26 +456,34 @@ pub(crate) fn read_embedded_report<R: Read + Seek>(
             .ok_or_else(|| PbixModelError::budget("output_limit"))?;
     }
 
-    let metadata = read_embedded_member(archive, &members, "pages/pages.json", None)?;
-    let order: Vec<String> = metadata
-        .get("pageOrder")
-        .and_then(Value::as_array)
-        .ok_or_else(|| PbixModelError::invalid("Missing or ambiguous PBIR pages"))?
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| PbixModelError::invalid("Missing or ambiguous PBIR pages"))
-        })
-        .collect::<PbixResult<Vec<_>>>()?;
-    let order_set: HashSet<&str> = order.iter().map(String::as_str).collect();
-    let pages_set: HashSet<&str> = pages.keys().map(String::as_str).collect();
-    if order.len() != pages.len()
-        || order_set != pages_set
-        || visuals.keys().any(|k| !pages.contains_key(k))
-    {
+    let metadata = match members.get("pages/pages.json") {
+        Some(_) => read_embedded_member(archive, &members, "pages/pages.json")?,
+        None => json!({}),
+    };
+    let undescribed: Vec<String> = visuals
+        .keys()
+        .filter(|folder| !pages.contains_key(*folder))
+        .cloned()
+        .collect();
+    let mut pages = read_identified(archive, &members, &pages)?;
+    pages.extend(undescribed.into_iter().map(|folder| {
+        let (width, height) = DEFAULT_PAGE_SIZE;
+        let page = json!({"width": width, "height": height});
+        (folder.clone(), folder, page)
+    }));
+    if pages.is_empty() {
         return Err(PbixModelError::invalid("Missing or ambiguous PBIR pages"));
     }
+    let listed: HashMap<&str, usize> = metadata["pageOrder"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .enumerate()
+        .map(|(position, id)| (id, position))
+        .collect();
+    pages.sort_by_key(|(_, id, _)| listed.get(id.as_str()).copied().unwrap_or(usize::MAX));
+    let order: Vec<&str> = pages.iter().map(|(_, id, _)| id.as_str()).collect();
 
     let mut report_children = vec![SourceNode {
         node_id: stable_node_id(POWER_BI_ORIGIN, &["report", report_name, "pages"]),
@@ -473,11 +496,10 @@ pub(crate) fn read_embedded_report<R: Read + Seek>(
         children: Vec::new(),
     }];
 
-    for page_id in &order {
+    for (folder, page_id, page_data) in &pages {
         let mut page_children = Vec::new();
-        if let Some(page_visuals) = visuals.get(page_id) {
-            for (vid, key) in page_visuals {
-                let data = read_embedded_member(archive, &members, key, Some(vid))?;
+        if let Some(page_visuals) = visuals.get(folder) {
+            for (_, vid, data) in read_identified(archive, &members, page_visuals)? {
                 if let Some(obj) = data.as_object() {
                     if obj
                         .keys()
@@ -521,7 +543,7 @@ pub(crate) fn read_embedded_report<R: Read + Seek>(
                 page_children.push(SourceNode {
                     node_id: stable_node_id(
                         POWER_BI_ORIGIN,
-                        &["report", report_name, "page", page_id, "visual", vid],
+                        &["report", report_name, "page", page_id, "visual", &vid],
                     ),
                     kind: "visual".to_owned(),
                     origin_kind: POWER_BI_ORIGIN.to_owned(),
@@ -536,7 +558,6 @@ pub(crate) fn read_embedded_report<R: Read + Seek>(
                 });
             }
         }
-        let page_data = read_embedded_member(archive, &members, &pages[page_id], Some(page_id))?;
         let display_name = match page_data.get("displayName") {
             Some(Value::String(s)) if !s.is_empty() => s.clone(),
             Some(Value::String(_)) | None => page_id.clone(),
@@ -559,14 +580,17 @@ pub(crate) fn read_embedded_report<R: Read + Seek>(
             origin_tag: "page".to_owned(),
             name: display_name,
             attributes: page_attrs,
-            raw_payload: Some(page_data),
+            raw_payload: Some(page_data.clone()),
             children: page_children,
         });
     }
 
     add_actions(archive, &bookmarks, &mut report_children);
 
-    let report_data = read_embedded_member(archive, &members, "report.json", None)?;
+    let report_data = match members.get("report.json") {
+        Some(_) => read_embedded_member(archive, &members, "report.json")?,
+        None => json!({}),
+    };
     let mut final_children = vec![SourceNode {
         node_id: stable_node_id(POWER_BI_ORIGIN, &["report", report_name, "config"]),
         kind: "unknown".to_owned(),

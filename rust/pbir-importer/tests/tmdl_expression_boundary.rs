@@ -1,12 +1,18 @@
-mod canonical;
 mod fixtures;
 mod golden;
 mod runtime;
 
 use dataviz_query_runtime::protocol::ErrorKind;
-use pbir_importer::import_source_ast;
 use serde_json::{Value, json};
 use std::fs;
+
+fn assert_model(actual: &Value, case: &Value) {
+    let mut actual = actual["root"]["children"][0].clone();
+    let mut expected = case["ast"]["root"]["children"][0].clone();
+    actual.sort_all_objects();
+    expected.sort_all_objects();
+    assert_eq!(actual, expected);
+}
 
 fn verify_dax_and_ir(name: &str, case: &Value) -> Value {
     let dax_bytes =
@@ -50,7 +56,7 @@ fn expression_metadata_ownership_and_original_bytes() {
     );
     let table_path = tables.join("Facts.tmdl");
     fs::write(&table_path, source).unwrap();
-    let ast = import_source_ast(&root, scratch.path()).unwrap();
+    let ast = fixtures::read_model(&root).unwrap();
     let column = &ast["root"]["children"][0]["children"][0]["children"][1];
     assert_eq!(column["origin_tag"], "calculated_column");
     assert_eq!(column["attributes"]["tmdl_data_type"], "string");
@@ -81,8 +87,8 @@ fn declared_expression_corpus_matches_golden_ast() {
     let cases = golden::load("expressions");
     for (name, case) in cases.as_object().unwrap() {
         let root = fixtures::write(scratch.path(), name, &case["files"]);
-        let ast = import_source_ast(&root, scratch.path()).unwrap();
-        canonical::assert_ast(&ast, case);
+        let ast = fixtures::read_model(&root).unwrap();
+        assert_model(&ast, case);
         assert_eq!(fixtures::contents(&root), case["files"], "{name}");
     }
 }
@@ -93,8 +99,8 @@ fn grouping_expression_compiles_and_executes_runtime_totals() {
     let runtime_cases = golden::load("expression_runtime");
     let case = &runtime_cases["grouping"];
     let root = fixtures::write(scratch.path(), "grouping", &case["files"]);
-    let ast = import_source_ast(&root, scratch.path()).unwrap();
-    canonical::assert_ast(&ast, case);
+    let ast = fixtures::read_model(&root).unwrap();
+    assert_model(&ast, case);
     let model = verify_dax_and_ir("grouping", case);
     let segment = model["entities"][0]["fields"]
         .as_array()
@@ -151,8 +157,8 @@ fn malformed_or_unsupported_bodies_never_execute() {
             continue;
         }
         let root = fixtures::write(scratch.path(), name, &case["files"]);
-        let ast = import_source_ast(&root, scratch.path()).unwrap();
-        canonical::assert_ast(&ast, case);
+        let ast = fixtures::read_model(&root).unwrap();
+        assert_model(&ast, case);
         let column = ast["root"]["children"][0]["children"][0]["children"]
             .as_array()
             .unwrap()
@@ -187,9 +193,7 @@ fn unterminated_fenced_tmdl_expressions_fail_closed() {
             continue;
         };
         let root = fixtures::write(scratch.path(), name, &case["files"]);
-        let error = import_source_ast(&root, scratch.path())
-            .unwrap_err()
-            .to_string();
+        let error = fixtures::read_model(&root).unwrap_err();
         assert!(error.contains(expected_error), "{name}: {error}");
         assert_eq!(fixtures::contents(&root), case["files"], "{name}");
     }
@@ -200,8 +204,8 @@ fn security_role_reader_matches_golden_ast() {
     let scratch = tempfile::tempdir().unwrap();
     let case = golden::load("role");
     let root = fixtures::write(scratch.path(), "role", &case["files"]);
-    let ast = import_source_ast(&root, scratch.path()).unwrap();
-    canonical::assert_ast(&ast, &case);
+    let ast = fixtures::read_model(&root).unwrap();
+    assert_model(&ast, &case);
     let role = &ast["root"]["children"][0]["children"][0];
     assert_eq!(role["origin_tag"], "security_role");
     assert_eq!(role["raw_payload"]["properties"]["modelPermission"], "read");

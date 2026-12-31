@@ -531,6 +531,21 @@ fn check_unique<'a>(label: &str, names: impl Iterator<Item = &'a str>, tables: &
     Ok(())
 }
 
+fn holds_dates(entities: &mut [EntityOut], table: &str, column: &str) -> bool {
+    let field = entities
+        .iter_mut()
+        .find(|entity| entity.name == table)
+        .and_then(|entity| entity.fields.iter_mut().find(|field| field.name == column))
+        .filter(|field| field.expression.is_none());
+    let Some(field) = field else {
+        return false;
+    };
+    if field.data_type == "unknown" {
+        field.data_type = "datetime".to_owned();
+    }
+    matches!(field.data_type.as_str(), "date" | "datetime")
+}
+
 pub fn compile(req: &Request, work: &mut Work) -> Res<(Value, Vec<String>)> {
     let mut notes: Vec<String> = Vec::new();
     let mut entity_names: HashSet<String> = HashSet::new();
@@ -1019,12 +1034,6 @@ pub fn compile(req: &Request, work: &mut Work) -> Res<(Value, Vec<String>)> {
             || !entity_names.contains(from_table)
             || !entity_names.contains(to_table)
         {
-            if date_part {
-                return Err(value_error(format!(
-                    "relationship {}: date_part endpoints are unresolved",
-                    req.tables.repr(&node.name)
-                )));
-            }
             notes.push(format!(
                 "relationship {}: endpoints not in known entities, skipped",
                 req.tables.repr(&node.name)
@@ -1033,12 +1042,6 @@ pub fn compile(req: &Request, work: &mut Work) -> Res<(Value, Vec<String>)> {
         }
         let Some(cardinality) = normalize_cardinality(node.attrs.get("cardinality"), &req.tables)?
         else {
-            if date_part {
-                return Err(value_error(format!(
-                    "relationship {}: date_part cardinality unsupported",
-                    req.tables.repr(&node.name)
-                )));
-            }
             notes.push(format!(
                 "relationship {}: unsupported cardinality, skipped",
                 req.tables.repr(&node.name)
@@ -1055,12 +1058,17 @@ pub fn compile(req: &Request, work: &mut Work) -> Res<(Value, Vec<String>)> {
             )));
         }
         let cross_filter_dir = cross_filter(node.attrs.get("cross_filter"), &req.tables)?;
-        let active = node.attrs.get("is_active").is_none_or(truthy);
-        if date_part && from_cols.len() != 1 {
-            return Err(value_error(format!(
-                "relationship {}: date_part requires a single key pair",
+        let mut active = node.attrs.get("is_active").is_none_or(truthy);
+        let by_day = date_part
+            && from_cols.len() == 1
+            && holds_dates(&mut entities, from_table, &from_cols[0])
+            && holds_dates(&mut entities, to_table, &to_cols[0]);
+        if date_part && !by_day {
+            active = false;
+            notes.push(format!(
+                "relationship {}: its dates cannot be matched by day, so it is not applied",
                 req.tables.repr(&node.name)
-            )));
+            ));
         }
         relationships.push(RelationshipOut {
             name: node.name.clone(),
@@ -1071,7 +1079,7 @@ pub fn compile(req: &Request, work: &mut Work) -> Res<(Value, Vec<String>)> {
             cardinality,
             cross_filter: cross_filter_dir,
             active,
-            date_part,
+            date_part: by_day,
         });
     }
 
@@ -1087,10 +1095,6 @@ pub fn compile(req: &Request, work: &mut Work) -> Res<(Value, Vec<String>)> {
             Some(v) => req.tables.lower(&py_str(v)?)?,
         };
         if !kind_token.is_empty() && kind_token != "parameter" {
-            notes.push(format!(
-                "expression {}: it is not a parameter, so it is not imported",
-                req.tables.repr(&node.name)
-            ));
             continue;
         }
         if node.name.is_empty() {

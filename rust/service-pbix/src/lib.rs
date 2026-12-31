@@ -26,7 +26,8 @@ pub use error::{
 };
 pub use import::{
     PbixImportOptions, PbixImportOutput, TemplateReport, import_pbix_report_layout_sync,
-    import_pbix_with_security, import_pbix_with_security_sync, import_template_report_sync,
+    import_pbix_with_security, import_pbix_with_security_sync, import_project_report_sync,
+    import_template_report_sync,
 };
 pub use metadata::{ExtractedMetadata, MetadataLimits, TempSqliteDb, extract_metadata};
 pub use schema::{

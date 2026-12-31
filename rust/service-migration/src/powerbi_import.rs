@@ -15,7 +15,7 @@ use crate::errors::{
     migration_input_error, pbix_extraction_failed, pbix_extraction_unavailable,
     source_security_policy_unsupported,
 };
-use crate::pbip::pbip_model_cache;
+use crate::pbip::{import_pbip, pbip_model_cache};
 use crate::pbit::import_pbit;
 use crate::ports::{
     PbixImportFailure, PbixImporter, PowerBiImport, PowerBiProjectReader, PowerBiSourceDiagnosis,
@@ -56,7 +56,14 @@ impl PowerBiImporter {
             extract_powerbi_archive(archives, source, &expanded, self.limits)?;
             let project = locate_powerbi_project(&expanded)?;
             let (document, report) = self.import_with_security(&project, |importer| {
-                importer.projects.import_project(&project, workspace)
+                import_pbip(
+                    importer.projects.as_ref(),
+                    importer.pbix.as_ref(),
+                    source,
+                    &project,
+                    workspace,
+                    importer.limits,
+                )
             })?;
             let cache = pbip_model_cache(&project)?;
             (document, report, cache)
@@ -174,6 +181,15 @@ mod tests {
             Ok(None)
         }
 
+        fn read_project_report(
+            &self,
+            _: &Path,
+            _: ArchiveLimits,
+            _: Option<&SourceNode>,
+        ) -> ServiceResult<Option<TemplateReport>> {
+            Ok(None)
+        }
+
         async fn import_pbix_with_security(
             &self,
             _: &Path,
@@ -187,7 +203,7 @@ mod tests {
     }
 
     impl PowerBiProjectReader for NoSources {
-        fn import_project(&self, _: &Path, _: &Path) -> ServiceResult<SourceAst> {
+        fn read_semantic_model(&self, _: &Path) -> ServiceResult<SourceNode> {
             Err(ServiceError::internal("not expected in this test"))
         }
     }

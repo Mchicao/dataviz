@@ -568,6 +568,18 @@ fn pbir_reference(field: &Value, tokens: &Tokens) -> Res<String> {
     ))
 }
 
+fn convertible<T>(result: Res<T>) -> Res<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(Fail::Py {
+            class: "ValueError",
+            ..
+        }) => Ok(None),
+        Err(failure) => Err(failure),
+    }
+}
+
+#[derive(Clone)]
 struct PbirBinding {
     role: String,
     reference: String,
@@ -2758,6 +2770,11 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             let pbix = raw
                 .and_then(|r| r.get("pbix_bindings"))
                 .and_then(Value::as_array);
+            let physical = if pbix.is_some() {
+                Some(None)
+            } else {
+                convertible(pbir_bindings(raw, &compiler.tokens))?
+            };
             let mut bound = if matches!(pbir_type.as_str(), "textbox" | "text") {
                 compiler.inline_bindings(&payload["pbix_style"])?
             } else if matches!(kind.as_str(), "shape" | "text_box") {
@@ -2770,9 +2787,11 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                     compiler.blocked.insert(visual_name.clone(), FIELDS_REASON);
                 }
                 bound
+            } else if let Some(physical) = &physical {
+                compiler.bindings(node, &visual_name, &kind, physical.clone())?
             } else {
-                let physical = pbir_bindings(raw, &compiler.tokens)?;
-                compiler.bindings(node, &visual_name, &kind, physical)?
+                compiler.blocked.insert(visual_name.clone(), FIELDS_REASON);
+                VisualBindings::default()
             };
             let mut broken = false;
             for target in group_ref_targets(raw)? {
@@ -2854,8 +2873,8 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                     _ => Vec::new(),
                 }
             } else {
-                compiler
-                    .sort_keys(raw, &bound, &kind, &visual_name)?
+                convertible(compiler.sort_keys(raw, &bound, &kind, &visual_name))?
+                    .flatten()
                     .unwrap_or_else(|| {
                         compiler.blocked.insert(visual_name.clone(), SORT_REASON);
                         Vec::new()
@@ -2871,12 +2890,10 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 )?;
             }
             compiler.drop_unconverted_tooltips(&mut bound, &sort_keys, &visual_name)?;
-            let physical = if pbix.is_some() {
-                None
-            } else {
-                pbir_bindings(raw, &compiler.tokens)?
-            };
-            sort_slots.insert(visual_name.clone(), SortSlots::new(&bound, physical));
+            sort_slots.insert(
+                visual_name.clone(),
+                SortSlots::new(&bound, physical.flatten()),
+            );
             let VisualBindings {
                 roles,
                 aggregates,

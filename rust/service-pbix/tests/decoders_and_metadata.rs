@@ -222,26 +222,6 @@ fn metadata_rejections_match_python_diagnostics() {
             "security_table_permission",
         ),
         (
-            "UPDATE Model SET DefaultMode = 1",
-            PbixRejectionCode::Unsupported,
-            "model_mode_direct_query",
-        ),
-        (
-            "UPDATE Partition SET Mode = 1",
-            PbixRejectionCode::Unsupported,
-            "partition_mode_direct_query",
-        ),
-        (
-            "UPDATE Partition SET Mode = 4",
-            PbixRejectionCode::Unsupported,
-            "partition_mode_dual",
-        ),
-        (
-            "UPDATE Partition SET Type = 1, State = 3",
-            PbixRejectionCode::Unsupported,
-            "partition_state_no_data",
-        ),
-        (
             "UPDATE Partition SET Type = 1, PartitionStorageID = NULL",
             PbixRejectionCode::Invalid,
             "partition_record_count",
@@ -249,12 +229,7 @@ fn metadata_rejections_match_python_diagnostics() {
         (
             "UPDATE [Column] SET ExplicitDataType = 20",
             PbixRejectionCode::Unsupported,
-            "column_data_type_variant",
-        ),
-        (
-            "UPDATE [Column] SET State = 3",
-            PbixRejectionCode::Unsupported,
-            "column_state_no_data",
+            "model_no_data_tables",
         ),
         (
             "INSERT INTO Measure VALUES (1, 999, 'Orphan', 'SUM(Sales[Amount])', '', 0, 1)",
@@ -271,18 +246,6 @@ fn metadata_rejections_match_python_diagnostics() {
             PbixRejectionCode::Invalid,
             "duplicate_name",
         ),
-        (
-            "INSERT INTO [Column] VALUES (11, 1, 'Calc', NULL, 2, 1, 6, 19, NULL, '[Broken] + 1', 0, 0, '', 2, NULL);
-             INSERT INTO Measure VALUES (1, 1, 'Broken', 'SUM(Sales[Amount])', '', 0, 5);",
-            PbixRejectionCode::Unsupported,
-            "column_state_error",
-        ),
-        (
-            "INSERT INTO [Table] VALUES (2, 'Empty', 0, 0, 0, 0);
-             INSERT INTO Partition VALUES (20, 2, 'Empty', 4, 0, 1, 'let x = 1 in x', NULL);",
-            PbixRejectionCode::Unsupported,
-            "table_no_columns",
-        ),
     ];
 
     for (sql, expected_code, expected_detail) in cases {
@@ -292,6 +255,46 @@ fn metadata_rejections_match_python_diagnostics() {
         assert_eq!(err.code, expected_code, "sql={sql}");
         assert_eq!(err.detail.as_deref(), Some(expected_detail), "sql={sql}");
     }
+}
+
+#[test]
+fn tables_without_stored_rows_wait_for_a_connection() {
+    for change in [
+        "UPDATE Model SET DefaultMode = 1; UPDATE Partition SET Mode = 2",
+        "UPDATE Partition SET Mode = 1",
+        "UPDATE Partition SET Mode = 5, Type = 5",
+        "UPDATE Partition SET State = 3; UPDATE [Column] SET State = 3",
+    ] {
+        let conn = base_metadata_conn();
+        conn.execute_batch(change).expect("mutate");
+        let extracted = extract_metadata(&conn, &default_meta_limits()).expect(change);
+        assert_eq!(extracted.counts, [0], "{change}");
+        let table = &extracted.model["tables"][0];
+        assert_eq!(table["partitions"][0]["mode"], "external", "{change}");
+        assert_eq!(table["columns"][0]["name"], "Amount", "{change}");
+    }
+    let stored = extract_metadata(&base_metadata_conn(), &default_meta_limits()).expect("extract");
+    assert_eq!(stored.model["tables"][0]["partitions"][0]["mode"], "import");
+}
+
+#[test]
+fn a_column_or_table_that_cannot_be_read_is_left_out() {
+    let conn = base_metadata_conn();
+    conn.execute_batch(
+        "INSERT INTO [Column] VALUES (11, 1, 'Calc', NULL, 2, 5, 6, 19, NULL, '1/0', 0, 0, '', 2, NULL);
+         INSERT INTO [Column] VALUES (12, 1, 'Mixed', NULL, 1, 1, 20, 19, 'Mixed', NULL, 0, 0, '', 2, NULL);
+         INSERT INTO [Table] VALUES (2, 'Empty', 0, 0, 0, 0);
+         INSERT INTO Partition VALUES (20, 2, 'Empty', 4, 0, 1, 'let x = 1 in x', NULL);",
+    )
+    .expect("mutate");
+    let extracted = extract_metadata(&conn, &default_meta_limits()).expect("extract");
+    let tables = extracted.model["tables"].as_array().unwrap();
+    assert_eq!((tables.len(), extracted.counts.len()), (1, 1));
+    assert_eq!(tables[0]["columns"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        tables[0]["omittedColumns"],
+        json!([{"name": "Calc", "dataType": "unavailable"}, {"name": "Mixed", "dataType": "mixed"}])
+    );
 }
 
 #[test]

@@ -160,6 +160,33 @@ impl PowerBiMigrationHandler {
     }
 }
 
+fn use_stored_calculations(source_ast: &mut SourceAst, datasets: &Datasets) {
+    let mut pending = vec![&mut source_ast.root];
+    while let Some(node) = pending.pop() {
+        let stored = datasets
+            .get(&node.name)
+            .filter(|_| node.origin_tag == "table");
+        if let Some(dataset) = stored {
+            for column in &mut node.children {
+                if column.origin_tag == "calculated_column"
+                    && dataset.schema.iter().any(|field| field.name == column.name)
+                {
+                    column.kind = "field".into();
+                    column.origin_tag = "column".into();
+                    let name = column.name.clone();
+                    column
+                        .attributes
+                        .insert("source_column".into(), name.into());
+                    column
+                        .attributes
+                        .insert("materialized_calculation".into(), true.into());
+                }
+            }
+        }
+        pending.extend(&mut node.children);
+    }
+}
+
 fn visual_places(presentation: &Value) -> HashMap<&str, String> {
     let mut places = HashMap::new();
     for page in items(presentation, "pages") {
@@ -297,6 +324,17 @@ impl JobHandler for PowerBiMigrationHandler {
             .is_some_and(|mode| mode == "layout_only");
         checkpoint.checkpoint(json!({"step": "source_ast"})).await?;
 
+        let hydration = match hydration {
+            None if !layout_only => {
+                let hydration = self
+                    .hydrate(&source_ast, model_cache.as_deref(), dataset_files.path())
+                    .await?;
+                use_stored_calculations(&mut source_ast, &hydration.datasets);
+                Some(hydration)
+            }
+            hydration => hydration,
+        };
+
         let dax = Arc::clone(&self.dependencies.dax);
         let archives = Arc::clone(&self.dependencies.archives);
         let (source_ast, model, notes, images) = run_blocking(move || {
@@ -325,13 +363,7 @@ impl JobHandler for PowerBiMigrationHandler {
                 Datasets::new(),
             )
         } else {
-            let hydration = match hydration {
-                Some(hydration) => hydration,
-                None => {
-                    self.hydrate(&source_ast, model_cache.as_deref(), dataset_files.path())
-                        .await?
-                }
-            };
+            let hydration = hydration.unwrap_or_default();
             let (plan, results) = if hydration.datasets.is_empty() {
                 let decoder_missing = hydration
                     .sources
@@ -460,6 +492,50 @@ impl JobHandler for PowerBiMigrationHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::{DatasetColumn, MaterializedDataset};
+    use crate::source_ast::SourceNode;
+
+    #[test]
+    fn a_calculated_column_with_stored_values_is_read_like_any_other() {
+        let mut table = SourceNode::power_bi("t".into(), "datasource", "table", "Sales");
+        for name in ["Band", "Lost"] {
+            table.children.push(SourceNode::power_bi(
+                name.into(),
+                "calculation",
+                "calculated_column",
+                name,
+            ));
+        }
+        let mut document = SourceAst {
+            origin_kind: crate::source_ast::POWER_BI.into(),
+            root: table,
+            provenance: None,
+            metadata: Map::new(),
+        };
+        let dataset = MaterializedDataset {
+            name: "Sales".into(),
+            parquet_path: "rows.parquet".into(),
+            schema: vec![DatasetColumn {
+                name: "Band".into(),
+                data_type: "string".into(),
+                nullable: true,
+            }],
+            row_count: 1,
+            aliases: Default::default(),
+            omitted_columns: Vec::new(),
+        };
+        use_stored_calculations(&mut document, &[("Sales".to_owned(), dataset)].into());
+        let tags: Vec<_> = document
+            .root
+            .children
+            .iter()
+            .map(|column| (column.kind.as_str(), column.origin_tag.as_str()))
+            .collect();
+        assert_eq!(
+            tags,
+            [("field", "column"), ("calculation", "calculated_column")]
+        );
+    }
 
     #[test]
     fn calculations_that_were_left_out_are_named() {

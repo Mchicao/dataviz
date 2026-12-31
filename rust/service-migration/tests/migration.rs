@@ -21,7 +21,7 @@ use dataviz_service_migration::ports::{
     TableauDatasetMaterializer, TableauPackage, TableauPackageReader, TemplateReport,
 };
 use dataviz_service_migration::powerbi_runtime::{hydrated_runtime_at, powerbi_serving};
-use dataviz_service_migration::source_ast::{POWER_BI, SourceAst, SourceNode};
+use dataviz_service_migration::source_ast::{SourceAst, SourceNode};
 use dataviz_service_migration::{
     CheckpointWriter, JobCompletion, JobFailure, JobHandler, PowerBiDependencies, PowerBiLimits,
     PowerBiMigrationHandler, VersionJobCompletion,
@@ -191,6 +191,15 @@ impl PbixImporter for Services {
         }))
     }
 
+    fn read_project_report(
+        &self,
+        _: &Path,
+        _: ArchiveLimits,
+        _: Option<&SourceNode>,
+    ) -> ServiceResult<Option<TemplateReport>> {
+        unreachable!("no project of this suite has a report")
+    }
+
     async fn import_pbix_with_security(
         &self,
         _: &Path,
@@ -206,13 +215,13 @@ impl PbixImporter for Services {
 }
 
 impl PowerBiProjectReader for Services {
-    fn import_project(&self, _: &Path, _: &Path) -> ServiceResult<SourceAst> {
-        Ok(SourceAst {
-            origin_kind: POWER_BI.into(),
-            root: SourceNode::power_bi("sn_project".into(), "document", "pbip", "Sales"),
-            provenance: None,
-            metadata: Map::new(),
-        })
+    fn read_semantic_model(&self, _: &Path) -> ServiceResult<SourceNode> {
+        Ok(SourceNode::power_bi(
+            "sn_model".into(),
+            "datasource",
+            "semantic_model",
+            "Sales",
+        ))
     }
 }
 
@@ -244,11 +253,11 @@ impl DaxLowering for Services {
 
     fn lower_context(
         &self,
-        _: Value,
-        _: Vec<String>,
+        model: Value,
+        notes: Vec<String>,
         _: Option<&str>,
     ) -> ServiceResult<(Value, Vec<String>)> {
-        unused()
+        Ok((model, notes))
     }
 }
 
@@ -780,6 +789,10 @@ async fn projects_offer_their_model_cache_to_hydration() {
     let archive = MemoryArchive::new(&[
         ("Sales/Sales.pbip", b"{}"),
         ("Sales/Sales.SemanticModel/.pbi/cache.abf", b"model-cache"),
+        (
+            "Sales/Sales.SemanticModel/definition/model.tmdl",
+            b"model Model",
+        ),
     ]);
     let services = unavailable_services();
     let handler = powerbi(&objects, archive, &services);

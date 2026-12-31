@@ -85,7 +85,7 @@ pub fn import_pbit(
     })
 }
 
-fn object(value: Value) -> Object {
+pub(crate) fn object(value: Value) -> Object {
     match value {
         Value::Object(fields) => fields,
         _ => Object::new(),
@@ -138,7 +138,7 @@ fn text_or_empty(value: Option<&Value>) -> AstResult<String> {
     }
 }
 
-fn schema_node(text: &str, name: &str) -> AstResult<(SourceNode, Vec<String>)> {
+pub(crate) fn schema_node(text: &str, name: &str) -> AstResult<(SourceNode, Vec<String>)> {
     let mut model = match json_document(text)? {
         Value::Object(mut document) => document
             .shift_remove("model")
@@ -542,7 +542,7 @@ fn utf16(data: &[u8], big_endian: bool, member: &str) -> AstResult<String> {
         .map_err(|_| format!("{member} is not valid UTF-16"))
 }
 
-fn decode_member(data: &[u8], member: &str) -> AstResult<(String, &'static str)> {
+pub(crate) fn decode_member(data: &[u8], member: &str) -> AstResult<(String, &'static str)> {
     if let Some(data) = data.strip_prefix(b"\xff\xfe") {
         return Ok((utf16(data, false, member)?, "utf-16-bom"));
     }

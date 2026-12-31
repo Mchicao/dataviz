@@ -1,11 +1,12 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use dataviz_service_core::ServiceResult;
 use serde_json::{Map, Value, json};
-use zip::ZipArchive;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::archive::{
     decode_layout_bytes, hash_archive, open_bounded_archive, read_archive_json, sanitize_path,
@@ -98,9 +99,77 @@ pub fn import_template_report_sync(
 ) -> PbixResult<Option<TemplateReport>> {
     let mut file = File::open(path).map_err(|_| PbixModelError::invalid("invalid_path"))?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+    read_report(&mut file, "PBIT", stem, options, model)
+}
+
+pub fn import_project_report_sync(
+    folder: &Path,
+    options: &PbixImportOptions,
+    model: Option<&SourceNode>,
+) -> PbixResult<Option<TemplateReport>> {
+    let stem = folder
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("report");
+    let mut package = Cursor::new(package_report(folder, options)?);
+    read_report(&mut package, "PBIP", stem, options, model)
+}
+
+fn package_report(folder: &Path, options: &PbixImportOptions) -> PbixResult<Vec<u8>> {
+    let unreadable = |_| PbixModelError::invalid("IOError");
+    let mut package = ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut remaining = options.max_expanded_bytes.min(MAX_ARCHIVE_EXPANDED_BYTES);
+    let mut add = |path: &Path, member: String| -> PbixResult<()> {
+        let size = std::fs::metadata(path).map_err(unreadable)?.len();
+        remaining = remaining
+            .checked_sub(size)
+            .ok_or_else(|| PbixModelError::budget("output_limit"))?;
+        let content = std::fs::read(path).map_err(unreadable)?;
+        package
+            .start_file(member, stored)
+            .map_err(|_| PbixModelError::invalid("BadZipFile"))?;
+        package.write_all(&content).map_err(unreadable)
+    };
+    let mut pending = Vec::new();
+    for part in ["definition", "StaticResources", "CustomVisuals"] {
+        let path = folder.join(part);
+        if path.is_dir() {
+            pending.push((path, format!("Report/{part}")));
+        }
+    }
+    let layout = folder.join("report.json");
+    if !folder.join("definition").is_dir() && layout.is_file() {
+        add(&layout, "Report/Layout".to_owned())?;
+    }
+    while let Some((directory, member)) = pending.pop() {
+        for entry in std::fs::read_dir(directory).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            let kind = entry.file_type().map_err(unreadable)?;
+            let member = format!("{member}/{}", entry.file_name().to_string_lossy());
+            if kind.is_dir() {
+                pending.push((entry.path(), member));
+            } else if kind.is_file() && member.to_ascii_lowercase().ends_with(".json") {
+                add(&entry.path(), member)?;
+            }
+        }
+    }
+    package
+        .finish()
+        .map(Cursor::into_inner)
+        .map_err(|_| PbixModelError::invalid("BadZipFile"))
+}
+
+fn read_report<R: Read + Seek>(
+    stream: &mut R,
+    label: &str,
+    stem: &str,
+    options: &PbixImportOptions,
+    model: Option<&SourceNode>,
+) -> PbixResult<Option<TemplateReport>> {
     let mut archive = open_bounded_archive(
-        &mut file,
-        "PBIT",
+        stream,
+        label,
         options.max_archive_files,
         options.max_expanded_bytes,
     )?;
@@ -375,11 +444,6 @@ pub async fn import_pbix_with_security(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
-    use zip::ZipWriter;
-    use zip::write::SimpleFileOptions;
-
     use super::*;
 
     const MANIFEST: &str = "Report/CustomVisuals/gantt1/resources/gantt1.pbiviz.json";
@@ -514,12 +578,12 @@ mod tests {
         let schema = [("DataModelSchema", "{}".to_owned())];
         assert!(read(&schema).unwrap().is_none());
 
-        let mut unordered = embedded_members();
-        unordered.retain(|(name, _)| *name != PAGES);
+        let mut empty = embedded_members();
+        empty.retain(|(name, _)| !name.contains("/pages/"));
         let mut ambiguous = embedded_members();
         ambiguous.extend(legacy_members());
         for members in [
-            unordered,
+            empty,
             ambiguous,
             vec![("Report/Layout", "{".to_owned())],
             vec![("Report/Layout", r#"{"sections":[]}"#.to_owned())],

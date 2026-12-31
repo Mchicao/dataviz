@@ -107,6 +107,10 @@ fn bounded_directory(
     Ok(directory)
 }
 
+const SEVERAL_PROJECTS: &str =
+    "The ZIP contains several Power BI projects. Upload one project at a time.";
+const NO_PROJECT: &str = "The ZIP does not contain a Power BI project (.pbip).";
+
 pub fn validate_pbit_archive(
     reader: &dyn ArchiveReader,
     archive: &Path,
@@ -161,12 +165,13 @@ pub fn extract_powerbi_archive(
 
 pub fn locate_powerbi_project(root: &Path) -> ServiceResult<PathBuf> {
     let mut entries = Vec::new();
-    collect_pbip_entries(root, &mut entries).map_err(ServiceError::internal)?;
+    collect_entries(root, &mut entries, &|path| {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pbip"))
+    })
+    .map_err(ServiceError::internal)?;
     if entries.len() > 1 {
-        return Err(migration_input_error(
-            "PROJECT",
-            "The Power BI archive must contain exactly one PBIP project.",
-        ));
+        return Err(migration_input_error("PROJECT", SEVERAL_PROJECTS));
     }
     if let Some(parent) = entries.first().and_then(|entry| entry.parent()) {
         return Ok(parent.to_owned());
@@ -175,26 +180,39 @@ pub fn locate_powerbi_project(root: &Path) -> ServiceResult<PathBuf> {
     for entry in fs::read_dir(root).map_err(ServiceError::internal)? {
         candidates.push(entry.map_err(ServiceError::internal)?.path());
     }
-    candidates.retain(|path| path.join("Model").is_dir() && path.join("Report").is_dir());
-    match candidates.as_slice() {
-        [project] => Ok(project.clone()),
-        _ => Err(migration_input_error(
-            "PROJECT",
-            "The ZIP does not contain a recognizable PBIP/PbixProj project.",
-        )),
+    let extracted = |path: &&PathBuf| path.join("Model").is_dir() && path.join("Report").is_dir();
+    if let Some(project) = candidates.iter().find(extracted) {
+        return Ok(project.clone());
+    }
+    let mut reports = Vec::new();
+    collect_entries(root, &mut reports, &|path| {
+        path.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("definition.pbir"))
+    })
+    .map_err(ServiceError::internal)?;
+    match reports.as_slice() {
+        [report] => report
+            .parent()
+            .and_then(Path::parent)
+            .filter(|project| project.starts_with(root))
+            .map(Path::to_owned)
+            .ok_or_else(|| migration_input_error("PROJECT", NO_PROJECT)),
+        [] => Err(migration_input_error("PROJECT", NO_PROJECT)),
+        _ => Err(migration_input_error("PROJECT", SEVERAL_PROJECTS)),
     }
 }
 
-fn collect_pbip_entries(directory: &Path, entries: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn collect_entries(
+    directory: &Path,
+    entries: &mut Vec<PathBuf>,
+    wanted: &dyn Fn(&Path) -> bool,
+) -> std::io::Result<()> {
     let mut pending = vec![directory.to_owned()];
     while let Some(current) = pending.pop() {
         for entry in fs::read_dir(current)? {
             let entry = entry?;
             let path = entry.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("pbip"))
-            {
+            if wanted(&path) {
                 entries.push(path.clone());
             }
             if entry.file_type()?.is_dir() {

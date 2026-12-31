@@ -5,7 +5,14 @@ use dataviz_pycompat::strip;
 use dataviz_service_core::{ServiceError, ServiceResult};
 use serde_json::{Value, json};
 
+use crate::analyzers::sanitize_artifact_path;
+use crate::archive::ArchiveLimits;
+use crate::dataset::file_identity;
+use crate::errors::migration_input_error;
 use crate::paths::{path_name, suffix};
+use crate::pbit::{decode_member, object, schema_node};
+use crate::ports::{PbixImporter, PowerBiProjectReader};
+use crate::source_ast::{POWER_BI, Provenance, SourceAst, SourceNode, stable_node_id};
 
 const PBIP_SUFFIX: &str = ".pbip";
 
@@ -84,7 +91,8 @@ fn read_json(path: &Path) -> ServiceResult<Value> {
     if text.is_empty() {
         return Ok(json!({}));
     }
-    serde_json::from_str(text).map_err(|_| ServiceError::internal("Invalid JSON in PBIP project"))
+    serde_json::from_str(text)
+        .map_err(|_| project_error("A file of the project is not valid JSON."))
 }
 
 pub fn looks_like_pbixproj(root: &Path) -> ServiceResult<bool> {
@@ -103,26 +111,115 @@ pub fn pbip_model_cache(project: &Path) -> ServiceResult<Option<PathBuf>> {
     Ok(is_file(project, &cache)?.then_some(cache))
 }
 
-fn resolve_pbip_entry(root: &Path) -> ServiceResult<PathBuf> {
+pub fn import_pbip(
+    projects: &dyn PowerBiProjectReader,
+    pbix: &dyn PbixImporter,
+    source: &Path,
+    project: &Path,
+    workspace_root: &Path,
+    limits: ArchiveLimits,
+) -> ServiceResult<SourceAst> {
+    if looks_like_pbixproj(project)? {
+        return Err(project_error(
+            "This is a pbi-tools project. Save the report from Power BI Desktop as .pbip or .pbix and import that file.",
+        ));
+    }
+    let name = path_name(project);
+    let mut children = Vec::new();
+    let mut metadata = object(json!({"source_name": name}));
+    if let Some(folder) = locate_semantic_model(project)? {
+        let (model, groups) = semantic_model(projects, project, &folder, &name)?;
+        if !groups.is_empty() {
+            metadata.insert("calculation_groups".into(), groups.into());
+        }
+        children.push(model);
+    }
+    if let Some(folder) = locate_report(project)? {
+        let found = pbix
+            .read_project_report(&folder, limits, children.first())?
+            .ok_or_else(|| project_error("The report folder of the project has no report."))?;
+        if !found.visual_calculations.is_empty() {
+            metadata.insert(
+                "visual_calculations".into(),
+                found.visual_calculations.into(),
+            );
+        }
+        children.push(found.report);
+    }
+    if children.is_empty() {
+        return Err(project_error(
+            "The project has no report or semantic model folder.",
+        ));
+    }
+    let artifact_path = sanitize_artifact_path(source, workspace_root)
+        .map_err(|_| ServiceError::internal("artifact path could not be sanitized"))?;
+    let (artifact_hash, _) = file_identity(source)?;
+    let mut root = SourceNode::power_bi(
+        stable_node_id(POWER_BI, &["pbip", &name]).map_err(ServiceError::internal)?,
+        "document",
+        "pbip",
+        name,
+    );
+    root.attributes = object(json!({"format": "pbip"}));
+    root.children = children;
+    let document = SourceAst {
+        origin_kind: POWER_BI.into(),
+        root,
+        provenance: Some(Provenance::new(artifact_path, artifact_hash, POWER_BI)),
+        metadata,
+    };
+    document.validate().map_err(ServiceError::internal)?;
+    Ok(document)
+}
+
+fn semantic_model(
+    projects: &dyn PowerBiProjectReader,
+    root: &Path,
+    folder: &Path,
+    name: &str,
+) -> ServiceResult<(SourceNode, Vec<String>)> {
+    if is_directory(root, &folder.join("definition"))? {
+        return Ok((projects.read_semantic_model(folder)?, Vec::new()));
+    }
+    let schema = folder.join("model.bim");
+    if !is_file(root, &schema)? {
+        return Err(project_error(format!(
+            "The semantic model folder \"{}\" has no model definition.",
+            path_name(folder)
+        )));
+    }
+    let raw = fs::read(&schema).map_err(ServiceError::internal)?;
+    decode_member(&raw, "model.bim")
+        .and_then(|(text, _)| schema_node(&text, name))
+        .map_err(|error| project_error(format!("The semantic model could not be read: {error}")))
+}
+
+fn project_error(message: impl Into<String>) -> ServiceError {
+    migration_input_error("PROJECT", message)
+}
+
+fn resolve_pbip_entry(root: &Path) -> ServiceResult<Option<PathBuf>> {
     let mut entries = sorted_entries(root)?
         .into_iter()
         .filter(|(path, kind)| *kind == EntryKind::File && suffix(&path_name(path)) == PBIP_SUFFIX)
         .map(|(path, _)| path);
     match (entries.next(), entries.next()) {
-        (Some(entry), None) => Ok(entry),
-        (Some(_), Some(_)) => Err(ServiceError::internal(
-            "Ambiguous PBIP project: multiple .pbip entry files found",
+        (Some(_), Some(_)) => Err(project_error(
+            "The project folder has several .pbip files. Upload one project at a time.",
         )),
-        _ => Err(ServiceError::internal(
-            "Directory is not a PBIP project: no .pbip entry file found",
-        )),
+        (entry, _) => Ok(entry),
     }
 }
 
 fn resolve_contained_part(root: &Path, base: &Path, reference: &str) -> ServiceResult<PathBuf> {
-    let escapes = || ServiceError::internal("PBIP reference escapes project root");
-    let unresolved = || ServiceError::internal("Unresolved PBIP reference");
     let reference = strip(reference).replace('\\', "/");
+    let escapes = || project_error("The project refers to a folder outside of it.");
+    let unresolved = || {
+        project_error(format!(
+            "The project needs the folder \"{}\", which is not in the file.",
+            path_name(Path::new(&reference))
+        ))
+    };
     if reference.is_empty() {
         return Err(unresolved());
     }
@@ -157,14 +254,15 @@ fn resolve_contained_part(root: &Path, base: &Path, reference: &str) -> ServiceR
 
 fn only_sibling(
     entries: &[(PathBuf, EntryKind)],
-    extension: &str,
+    extensions: &[&str],
     ambiguous: &'static str,
 ) -> ServiceResult<Option<PathBuf>> {
     let mut siblings = entries.iter().filter(|(path, kind)| {
-        *kind == EntryKind::Directory && path_name(path).to_lowercase().ends_with(extension)
+        let name = path_name(path).to_lowercase();
+        *kind == EntryKind::Directory && extensions.iter().any(|end| name.ends_with(end))
     });
     match (siblings.next(), siblings.next()) {
-        (_, Some(_)) => Err(ServiceError::internal(ambiguous)),
+        (_, Some(_)) => Err(project_error(ambiguous)),
         (found, None) => Ok(found.map(|(path, _)| path.clone())),
     }
 }
@@ -196,35 +294,40 @@ fn manifest_report(root: &Path, manifest: &Value) -> ServiceResult<Option<PathBu
 }
 
 pub(crate) fn locate_report(root: &Path) -> ServiceResult<Option<PathBuf>> {
-    let manifest = read_json(&resolve_pbip_entry(root)?)?;
-    match manifest_report(root, &manifest)? {
-        Some(report) => Ok(Some(report)),
-        None => only_sibling(
+    let sibling = || {
+        only_sibling(
             &sorted_entries(root)?,
-            ".report",
-            "Ambiguous PBIP project: multiple .Report directories found",
-        ),
+            &[".report"],
+            "The project folder has several reports. Upload one report at a time.",
+        )
+    };
+    let Some(entry) = resolve_pbip_entry(root)? else {
+        return sibling();
+    };
+    match manifest_report(root, &read_json(&entry)?) {
+        Ok(Some(report)) => Ok(Some(report)),
+        Ok(None) => sibling(),
+        Err(error) => sibling()?.map(Some).ok_or(error),
     }
 }
 
 fn locate_semantic_model(root: &Path) -> ServiceResult<Option<PathBuf>> {
     if let Some(report) = locate_report(root)? {
         let definition = report.join("definition.pbir");
-        if is_file(root, &definition)?
-            && let Some(path) = read_json(&definition)?.pointer("/datasetReference/byPath/path")
-        {
-            let path = path.as_str().ok_or_else(|| {
-                ServiceError::internal(
-                    "Invalid definition.pbir: datasetReference.byPath.path must be a string",
-                )
-            })?;
-            return resolve_contained_part(root, &report, path).map(Some);
+        if is_file(root, &definition)? {
+            let definition = read_json(&definition)?;
+            if let Some(path) = definition.pointer("/datasetReference/byPath/path") {
+                let path = path.as_str().ok_or_else(|| {
+                    project_error("The report does not say where its semantic model is.")
+                })?;
+                return resolve_contained_part(root, &report, path).map(Some);
+            }
         }
     }
     only_sibling(
         &sorted_entries(root)?,
-        ".semanticmodel",
-        "Ambiguous PBIP project: multiple .SemanticModel directories found",
+        &[".semanticmodel", ".dataset"],
+        "The project folder has several semantic models. Upload one project at a time.",
     )
 }
 

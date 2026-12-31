@@ -134,20 +134,23 @@ impl PbipProjectBuilder for Native {
 }
 
 impl PowerBiProjectReader for Native {
-    fn import_project(&self, project: &Path, workspace_root: &Path) -> ServiceResult<SourceAst> {
-        let value = importer::import_project(project, workspace_root).map_err(|err| {
+    fn read_semantic_model(&self, folder: &Path) -> ServiceResult<SourceNode> {
+        let model = importer::read_semantic_model(folder).map_err(|err| {
             let code = importer::rejection_code(err.as_ref());
             tracing::warn!(code, "powerbi_project_rejected");
             if code == "input_limit" {
                 migration::errors::migration_input_error(
                     "TOO_LARGE",
-                    "Power BI project exceeded input limits.",
+                    "The semantic model of the Power BI project exceeds the import limits.",
                 )
             } else {
-                migration::errors::migration_input_error("PROJECT", "Invalid Power BI project.")
+                migration::errors::migration_input_error(
+                    "PROJECT",
+                    format!("The semantic model of the Power BI project could not be read: {err}"),
+                )
             }
         })?;
-        SourceAst::from_value(value).map_err(ServiceError::internal)
+        SourceNode::from_value(model).map_err(ServiceError::internal)
     }
 }
 
@@ -179,6 +182,45 @@ fn pbix_import_failure(error: ServiceError) -> PbixImportFailure {
     }
 }
 
+type ReportReader = fn(
+    &Path,
+    &pbix::PbixImportOptions,
+    Option<&pbix::SourceNode>,
+) -> pbix::PbixResult<Option<pbix::TemplateReport>>;
+
+fn report_of(
+    source: &Path,
+    archive: ArchiveLimits,
+    model: Option<&SourceNode>,
+    read: ReportReader,
+) -> ServiceResult<Option<TemplateReport>> {
+    let options = pbix::PbixImportOptions {
+        max_archive_files: usize::try_from(archive.max_files).unwrap_or(20_000),
+        max_expanded_bytes: archive.max_expanded_bytes,
+        ..Default::default()
+    };
+    let model = model
+        .map(|node| serde_json::from_value(node.to_value()))
+        .transpose()
+        .map_err(ServiceError::internal)?;
+    let found = read(source, &options, model.as_ref()).map_err(|error| match error.code {
+        pbix::PbixRejectionCode::Budget => migration::errors::migration_input_error(
+            "TOO_LARGE",
+            "The report exceeds the import limits.",
+        ),
+        _ => migration::errors::migration_input_error("ARCHIVE", "The report could not be read."),
+    })?;
+    found
+        .map(|found| {
+            let report = serde_json::to_value(&found.report).map_err(ServiceError::internal)?;
+            Ok(TemplateReport {
+                report: SourceNode::from_value(report).map_err(ServiceError::internal)?,
+                visual_calculations: found.visual_calculations,
+            })
+        })
+        .transpose()
+}
+
 #[async_trait]
 impl PbixImporter for Native {
     fn read_template_report(
@@ -187,36 +229,16 @@ impl PbixImporter for Native {
         archive: ArchiveLimits,
         model: Option<&SourceNode>,
     ) -> ServiceResult<Option<TemplateReport>> {
-        let options = pbix::PbixImportOptions {
-            max_archive_files: usize::try_from(archive.max_files).unwrap_or(20_000),
-            max_expanded_bytes: archive.max_expanded_bytes,
-            ..Default::default()
-        };
-        let model = model
-            .map(|node| serde_json::from_value(node.to_value()))
-            .transpose()
-            .map_err(ServiceError::internal)?;
-        let found = pbix::import_template_report_sync(source, &options, model.as_ref()).map_err(
-            |error| match error.code {
-                pbix::PbixRejectionCode::Budget => migration::errors::migration_input_error(
-                    "TOO_LARGE",
-                    "The report of the Power BI template exceeds the import limits.",
-                ),
-                _ => migration::errors::migration_input_error(
-                    "ARCHIVE",
-                    "The report of the Power BI template could not be read.",
-                ),
-            },
-        )?;
-        found
-            .map(|found| {
-                let report = serde_json::to_value(&found.report).map_err(ServiceError::internal)?;
-                Ok(TemplateReport {
-                    report: SourceNode::from_value(report).map_err(ServiceError::internal)?,
-                    visual_calculations: found.visual_calculations,
-                })
-            })
-            .transpose()
+        report_of(source, archive, model, pbix::import_template_report_sync)
+    }
+
+    fn read_project_report(
+        &self,
+        folder: &Path,
+        archive: ArchiveLimits,
+        model: Option<&SourceNode>,
+    ) -> ServiceResult<Option<TemplateReport>> {
+        report_of(folder, archive, model, pbix::import_project_report_sync)
     }
 
     async fn import_pbix_with_security(
@@ -774,9 +796,14 @@ fn auto_date_expression(part: &str, source: Value) -> Value {
 fn pbix_date_levels(
     nodes: &[&SourceNode],
     semantic_model: &Value,
+    referenced: &HashSet<Vec<String>>,
 ) -> BTreeMap<Vec<String>, (String, String)> {
     let text = |value: &Value| value.as_str().map(str::to_owned);
-    let mut asked = BTreeSet::new();
+    let mut asked: BTreeSet<Vec<String>> = referenced
+        .iter()
+        .filter(|key| key.len() == 5)
+        .cloned()
+        .collect();
     for node in nodes.iter().filter(|node| node.kind == "visual") {
         let bindings = node
             .raw_payload
@@ -956,7 +983,7 @@ fn resolve_variation_levels(
             }
         }
     }
-    let mut targets = pbix_date_levels(nodes, semantic_model);
+    let mut targets = pbix_date_levels(nodes, semantic_model, &referenced);
     let mut derived: HashMap<String, Vec<Value>> = HashMap::new();
     for (key, resolved) in pbir_auto_date_levels(nodes) {
         let Some((local, target, date)) = resolved else {
@@ -1003,7 +1030,7 @@ fn resolve_variation_levels(
             "nullable": true,
             "hidden": true,
             "description": format!("Power BI auto-date level {local}.{target}"),
-            "source_column": Value::Null,
+            "source_column": "",
             "expression": auto_date_expression(
                 part,
                 expr_json("field_ref", &column, &fact, Value::Null, source_type, "", Vec::new()),
@@ -1351,11 +1378,14 @@ fn omitted_column_notes(source_ast: &SourceAst) -> Vec<String> {
         .flatten()
         .filter_map(|column| {
             let part = |key: &str| column.get(key).and_then(Value::as_str);
+            let cause = match part("data_type")? {
+                "unavailable" => "its calculation has an error in Power BI".to_owned(),
+                kind => format!("{kind} data is not supported"),
+            };
             Some(format!(
-                "column {}.{}: {} data is not supported, so visuals that use it show no data",
+                "column {}.{}: {cause}, so visuals that use it show no data",
                 part("table")?,
                 part("name")?,
-                part("data_type")?
             ))
         })
         .collect()
@@ -1842,6 +1872,137 @@ mod tests {
         )
     }
 
+    fn synthetic_project() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pbir-importer/tests/fixtures/pbi_import/synthetic_sales")
+    }
+
+    fn imported_project(project: &Path) -> ServiceResult<SourceAst> {
+        migration::pbip::import_pbip(
+            &Native,
+            &Native,
+            &project.join("SyntheticSales.pbip"),
+            project,
+            project,
+            ArchiveLimits {
+                max_files: 100,
+                max_expanded_bytes: 1 << 20,
+            },
+        )
+    }
+
+    fn written_project(files: &[(&str, Value)]) -> tempfile::TempDir {
+        let project = tempfile::tempdir().unwrap();
+        let manifest = ("SyntheticSales.pbip", json!({}));
+        for (name, content) in files.iter().chain([&manifest]) {
+            let path = project.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = match content {
+                Value::String(text) => text.clone(),
+                content => content.to_string(),
+            };
+            std::fs::write(path, text).unwrap();
+        }
+        project
+    }
+
+    #[tokio::test]
+    async fn a_project_with_the_older_files_matches_its_template() {
+        let schema = json!({"model": {"tables": [
+            {"name": "Sales", "columns": [{"name": "Region", "dataType": "string"}],
+             "measures": [{"name": "Total", "expression": "1"}]},
+            {"name": "Time", "columns": [{"name": "Item", "dataType": "string"}],
+             "calculationGroup": {"calculationItems": []}}]}});
+        let card = json!({"name": "card", "singleVisual": {"visualType": "card",
+            "projections": {"Values": [{"queryRef": "Sales.Total"}]},
+            "prototypeQuery": {"From": [{"Name": "s", "Entity": "Sales", "Type": 0}],
+                "Select": [{"Name": "Sales.Total", "Measure": {
+                    "Expression": {"SourceRef": {"Source": "s"}}, "Property": "Total"}}]}}});
+        let layout = json!({"sections": [{"name": "s1", "displayName": "Page",
+            "visualContainers": [{"x": 5, "config": card.to_string()}]}]});
+        let project = written_project(&[
+            ("Sales.Dataset/model.bim", schema.clone()),
+            ("Sales.Report/report.json", layout.clone()),
+        ]);
+        let project = imported_project(project.path()).unwrap();
+        let template =
+            imported_template(&[("DataModelSchema", schema), ("Report/Layout", layout)]).unwrap();
+        assert_eq!(project.metadata["calculation_groups"], json!(["Time"]));
+        let compiled = async |ast: &SourceAst| {
+            Native
+                .compile_native(ast, sample_model(), Vec::new())
+                .await
+                .unwrap()
+        };
+        let (project, template) = (compiled(&project).await, compiled(&template).await);
+        assert_eq!(
+            project.render_plan["visuals"][0]["query"]["select"][0]["expression"]["name"],
+            "Total"
+        );
+        assert_eq!(
+            project.render_plan["visuals"],
+            template.render_plan["visuals"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_page_list_and_an_unknown_field_only_affect_their_own_visual() {
+        let card = |name: &str, field: Value| {
+            json!({"name": name,
+            "position": {"x": 1, "y": 2, "width": 30, "height": 40},
+            "visual": {"visualType": "card", "query": {"queryState": {
+                "Values": {"projections": [{"field": field}]}}}}})
+        };
+        let owner = json!({"SourceRef": {"Entity": "Sales"}});
+        let total = json!({"Measure": {"Expression": owner, "Property": "Total"}});
+        let level = json!({"HierarchyLevel": {"Level": "Year", "Expression": {"Hierarchy": {
+            "Hierarchy": "Lost", "Expression": owner}}}});
+        let page =
+            |name: &str| json!({"name": name, "displayName": name, "width": 1280, "height": 720});
+        let project = written_project(&[
+            (
+                "Sales.SemanticModel/definition/tables/Sales.tmdl",
+                json!("table Sales\n\tcolumn Region\n\t\tdataType: string\n\tmeasure Total = 1\n"),
+            ),
+            (
+                "Sales.Report/definition/pages/pages.json",
+                json!({"pageOrder": ["second", "deleted"]}),
+            ),
+            ("Sales.Report/definition/pages/a/page.json", page("first")),
+            ("Sales.Report/definition/pages/b/page.json", page("second")),
+            (
+                "Sales.Report/definition/pages/b/visuals/x/visual.json",
+                card("good", total),
+            ),
+            (
+                "Sales.Report/definition/pages/b/visuals/y/visual.json",
+                card("bad", level),
+            ),
+        ]);
+        let compiled = Native
+            .compile_native(
+                &imported_project(project.path()).unwrap(),
+                sample_model(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let pages = compiled.presentation_ir["pages"].as_array().unwrap();
+        let ids: Vec<_> = pages.iter().map(|page| &page["page_id"]).collect();
+        assert_eq!(ids, ["second", "first"]);
+        let visuals = compiled.render_plan["visuals"].as_array().unwrap();
+        let shown: Vec<_> = visuals
+            .iter()
+            .map(|visual| {
+                (
+                    visual["name"].as_str().unwrap(),
+                    visual["query"].is_object(),
+                )
+            })
+            .collect();
+        assert_eq!(shown, [("second::good", true), ("second::bad", false)]);
+    }
+
     #[test]
     fn a_tmdl_project_keeps_its_query_code_without_its_secrets() {
         fn copy(from: &Path, to: &Path) {
@@ -1858,7 +2019,7 @@ mod tests {
         }
         let workspace = tempfile::tempdir().unwrap();
         let project = workspace.path().join("project");
-        copy(&importer::fixture_path(), &project);
+        copy(&synthetic_project(), &project);
         let definition = project.join("SyntheticSales.SemanticModel/definition");
         let sales = definition.join("tables/Sales.tmdl");
         let tmdl = std::fs::read_to_string(&sales).unwrap();
@@ -1875,7 +2036,7 @@ mod tests {
             "expression Server = \"synthetic-server.example\" meta [IsParameterQuery=true, Type=\"Text\"]\n\tlineageTag: 1\n\nexpression Unused =\n\t\tlet\n\t\t\ta = 1\n\t\tin\n\t\t\ta\n\tlineageTag: 2\n",
         )
         .unwrap();
-        let ast = Native.import_project(&project, workspace.path()).unwrap();
+        let ast = imported_project(&project).unwrap();
         let (ast, _) = migration::credentials::sanitize_source_ast(
             ast,
             migration::credentials::AttributeScope::All,
@@ -1956,7 +2117,7 @@ mod tests {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0]["expression"]["name"], "Total");
 
-        members[2].1 = json!({"pageOrder": ["other"]});
+        members.truncate(2);
         let error = imported_template(&members).unwrap_err();
         assert_eq!(error.code, "MIGRATION_INPUT_ARCHIVE");
     }
@@ -2187,16 +2348,20 @@ mod tests {
         let mut ast = sample_ast();
         ast.metadata.insert(
             "omitted_columns".to_owned(),
-            json!([{"table": "Store", "name": "Photo", "data_type": "binary"}]),
+            json!([
+                {"table": "Store", "name": "Photo", "data_type": "binary"},
+                {"table": "Store", "name": "Rate", "data_type": "unavailable"},
+            ]),
         );
         let compiled = Native
             .compile_native(&ast, sample_model(), vec!["note-1".to_owned()])
             .await
             .unwrap();
         assert_eq!(
-            compiled.notes[..2],
+            compiled.notes[..3],
             [
                 "column Store.Photo: binary data is not supported, so visuals that use it show no data",
+                "column Store.Rate: its calculation has an error in Power BI, so visuals that use it show no data",
                 "note-1"
             ]
         );

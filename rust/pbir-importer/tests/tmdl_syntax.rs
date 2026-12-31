@@ -1,6 +1,5 @@
 mod fixtures;
 
-use pbir_importer::import_source_ast;
 use serde_json::{Value, json};
 
 const SALES: &str = "table Sales\n\tcolumn Id\n\t\tdataType: int64\n";
@@ -12,7 +11,7 @@ fn import(files: &[(&str, &str)]) -> Result<Value, String> {
     }
     let scratch = tempfile::tempdir().unwrap();
     let root = fixtures::write(scratch.path(), "demo", &project);
-    let ast = import_source_ast(&root, scratch.path()).map_err(|error| error.to_string())?;
+    let ast = fixtures::read_model(&root)?;
     assert_eq!(fixtures::contents(&root), project);
     Ok(ast)
 }
@@ -269,24 +268,13 @@ fn fenced_expressions_keep_description_and_boolean_text() {
 }
 
 #[test]
-fn unsupported_syntax_still_fails_closed() {
-    for (model, message) in [
-        (
-            "model Model\n\tunknownFlag\n",
-            "Unsupported model block: unknownFlag",
-        ),
-        (
-            "model Model\n\t/// Nothing follows\n",
-            "Unsupported model block: ///",
-        ),
-        (
-            "model Model\n\n/// Nothing follows\n",
-            "Unsupported model.tmdl block: ///",
-        ),
-    ] {
-        let error = import(&[("model.tmdl", model), ("tables/Sales.tmdl", SALES)]).unwrap_err();
-        assert_eq!(error, message);
-    }
+fn unknown_model_blocks_are_tolerated_and_unknown_role_rules_need_review() {
+    let ast = import(&[
+        ("model.tmdl", "model Model\n\tunknownFlag\n"),
+        ("tables/Sales.tmdl", SALES),
+    ])
+    .unwrap();
+    assert_eq!(model_nodes(&ast, "table").len(), 1);
     for line in [
         "\tisHidden\n",
         "\t/// Unexpected\n",

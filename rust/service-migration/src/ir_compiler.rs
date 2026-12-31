@@ -61,15 +61,8 @@ pub fn compile_powerbi_ast(
     let response = serde_json::from_slice(&run(&payload)).map_err(ServiceError::internal)?;
     let (model, notes) = compiler_response(response)?;
     verify_invariants(document, &nodes, &model, &notes)?;
-    if document
-        .root
-        .attribute("mode")
-        .is_some_and(|mode| mode == "vertipaq")
-    {
-        let (mut model, notes) = dax.lower_context(model, notes, model_culture(&document.root))?;
-        model["description"] = json!(expected_description(&notes));
-        return Ok((model, notes));
-    }
+    let (mut model, notes) = dax.lower_context(model, notes, model_culture(&document.root))?;
+    model["description"] = json!(expected_description(&notes));
     Ok((model, notes))
 }
 
@@ -507,26 +500,19 @@ fn verify_relationships(
             )
         })
         .collect();
-    let mut emitted = HashSet::new();
     for relationship in items(model, "relationships") {
         let name = text(relationship, "name");
         let mode = join_key_mode(relationship.get("join_key_mode"));
         ensure(
-            declared.get(name) == Some(&mode)
+            declared
+                .get(name)
+                .is_some_and(|known| *known == mode || relationship["active"] == false)
                 && entities.contains_key(text(relationship, "from_entity"))
                 && entities.contains_key(text(relationship, "to_entity")),
             "PowerBI IR compiler relationship identity disagrees.",
         )?;
-        if mode == "date_part" {
-            emitted.insert(name);
-        }
     }
-    ensure(
-        declared
-            .iter()
-            .all(|(name, mode)| *mode != "date_part" || emitted.contains(name)),
-        "PowerBI IR compiler dropped a date_part relationship.",
-    )
+    Ok(())
 }
 
 #[cfg(test)]
@@ -643,7 +629,44 @@ mod tests {
             text(&model, "description"),
             "Compiled from Power BI Source AST (best-effort). Approximations:\n - measure 'Total': its DAX formula could not be converted, so visuals that use it show no data"
         );
-        assert!(dax.contexts.lock().unwrap().is_empty());
+        assert_eq!(*dax.contexts.lock().unwrap(), [None]);
+    }
+
+    #[test]
+    fn date_links_join_by_day_or_stay_inactive() {
+        let compiled = |day: Value| {
+            let model = json!({
+                "tables": [
+                    {"name": "Sales", "columns": [day]},
+                    {"name": "Dates", "columns": [{"name": "Date"}]},
+                ],
+                "relationships": [{
+                    "name": "r", "fromTable": "Sales", "fromColumn": "Day",
+                    "toTable": "Dates", "toColumn": "Date",
+                    "joinOnDateBehavior": "datePartOnly",
+                }],
+            });
+            let mut ast = document("1");
+            ast.root.children = vec![tom_model_node(model, "pbit", "source").unwrap()];
+            let (model, notes) = compile_powerbi_ast(&ast, &RecordingDax::default()).unwrap();
+            let kind = model["entities"][1]["fields"][0]["data_type"].clone();
+            (model["relationships"][0].clone(), kind, notes)
+        };
+        let (link, kind, notes) = compiled(json!({"name": "Day", "dataType": "dateTime"}));
+        assert_eq!(
+            (&link["active"], &link["join_key_mode"]),
+            (&json!(true), &json!("date_part"))
+        );
+        assert_eq!(kind, "datetime");
+        assert!(notes.is_empty());
+
+        let (link, _, notes) = compiled(json!({"name": "Day", "dataType": "string"}));
+        assert_eq!(link["active"], false);
+        assert!(link.get("join_key_mode").is_none());
+        assert_eq!(
+            notes,
+            ["relationship 'r': its dates cannot be matched by day, so it is not applied"]
+        );
     }
 
     #[test]

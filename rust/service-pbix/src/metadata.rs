@@ -98,14 +98,6 @@ fn map_type(code: i64) -> Option<&'static str> {
     }
 }
 
-fn unsupported_type_reason(code: i64) -> &'static str {
-    match code {
-        19 => "column_data_type_unknown",
-        20 => "column_data_type_variant",
-        _ => "column_data_type_other",
-    }
-}
-
 fn map_summary(code: i64) -> Option<&'static str> {
     match code {
         1 => Some("default"),
@@ -128,30 +120,18 @@ fn map_cardinality(code: i64) -> Option<&'static str> {
     }
 }
 
-fn model_mode_reason(mode: i64) -> &'static str {
-    match mode {
-        1 => "model_mode_direct_query",
-        2 => "model_mode_push",
-        4 => "model_mode_dual",
-        5 => "model_mode_direct_lake",
-        _ => "model_mode_other",
-    }
-}
-
-fn column_state_reason(state: i64) -> &'static str {
-    match state {
-        3 => "column_state_no_data",
-        4 => "column_state_calc_needed",
-        5 | 7 | 8 | 10 => "column_state_error",
-        _ => "column_state_other",
-    }
-}
+const IMPORT_MODE: i64 = 0;
+const DEFAULT_MODE: i64 = 2;
+const DUAL_MODE: i64 = 4;
+const ENTITY_PARTITION: i64 = 5;
+const READY: i64 = 1;
 
 fn partition_type_source(kind: i64) -> Option<&'static str> {
     match kind {
         1 => Some("query"),
         2 => Some("calculated"),
         4 => Some("m"),
+        5 => Some("entity"),
         _ => None,
     }
 }
@@ -160,28 +140,9 @@ fn partition_type_reason(kind: i64) -> &'static str {
     match kind {
         1 => "partition_type_query",
         3 => "partition_type_none",
-        5 => "partition_type_entity",
         6 => "partition_type_calc_group",
         7 => "partition_type_inferred",
         _ => "partition_type_other",
-    }
-}
-
-fn partition_mode_reason(mode: i64) -> &'static str {
-    match mode {
-        1 => "partition_mode_direct_query",
-        3 => "partition_mode_push",
-        4 => "partition_mode_dual",
-        5 => "partition_mode_direct_lake",
-        _ => "partition_mode_other",
-    }
-}
-
-fn partition_state_reason(state: i64) -> &'static str {
-    match state {
-        3 => "partition_state_no_data",
-        5 | 7 | 8 | 10 => "partition_state_error",
-        _ => "partition_state_other",
     }
 }
 
@@ -462,9 +423,7 @@ pub fn extract_metadata(
     if modes.len() != 1 {
         return Err(PbixModelError::invalid("model_row_count"));
     }
-    if modes[0] != 0 {
-        return Err(PbixModelError::unsupported(model_mode_reason(modes[0])));
-    }
+    let default_mode = modes[0];
     let culture = model_culture(conn);
     let group_ids = calculation_group_tables(conn)?;
     let mut group_names: Vec<String> = Vec::new();
@@ -512,8 +471,9 @@ pub fn extract_metadata(
         let ((columns, omitted), (partitions, count)) = if group_with_measures.is_some() {
             Default::default()
         } else {
-            let columns = extract_columns(conn, tid, &mut col_names, &mut omitted_ids)?;
-            let partitions = extract_partitions(conn, tid, !columns.0.is_empty())?;
+            let stored = has_stored_rows(conn, tid, default_mode)?;
+            let columns = extract_columns(conn, tid, stored, &mut col_names, &mut omitted_ids)?;
+            let partitions = extract_partitions(conn, tid, !columns.0.is_empty(), stored)?;
             (columns, partitions)
         };
         let has_columns = !columns.is_empty();
@@ -838,23 +798,19 @@ pub fn extract_metadata(
         }
     }
 
-    let mut has_data_table = false;
-    for tid in &table_order {
-        let cols_empty = table_map[tid]
-            .get("columns")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty);
-        let measures_empty = table_map[tid]
-            .get("measures")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty);
-        if cols_empty && measures_empty {
-            return Err(PbixModelError::unsupported("table_no_columns"));
-        }
-        if !cols_empty {
-            has_data_table = true;
-        }
-    }
+    let filled = |table: &Value, part: &str| {
+        table[part]
+            .as_array()
+            .is_some_and(|members| !members.is_empty())
+    };
+    let (table_order, counts): (Vec<i64>, Vec<usize>) = table_order
+        .into_iter()
+        .zip(counts)
+        .filter(|(id, _)| filled(&table_map[id], "columns") || filled(&table_map[id], "measures"))
+        .unzip();
+    let has_data_table = table_order
+        .iter()
+        .any(|id| filled(&table_map[id], "columns"));
     if !has_data_table {
         return Err(PbixModelError::unsupported("model_no_data_tables"));
     }
@@ -918,6 +874,7 @@ pub fn extract_metadata(
 fn extract_columns(
     conn: &Connection,
     table_id: i64,
+    stored: bool,
     names: &mut HashMap<(i64, i64), String>,
     omitted_ids: &mut HashSet<(i64, i64)>,
 ) -> PbixResult<(Vec<Value>, Vec<Value>)> {
@@ -956,21 +913,27 @@ fn extract_columns(
         let sort_by = row_opt_i64(row, 12)?;
 
         let data_type = if explicit == 1 { inferred } else { explicit };
-        if is_binary(data_type) {
+        let unusable = if is_binary(data_type) {
+            Some("binary")
+        } else if map_type(data_type).is_none() {
+            Some("mixed")
+        } else if stored && state != READY {
+            Some("unavailable")
+        } else {
+            None
+        };
+        if let Some(found) = unusable {
             let name = validate_nonempty_text(name_opt)?;
             col_names_list.push(name.clone());
             omitted_ids.insert((table_id, cid));
-            omitted.push(json!({"name": name, "dataType": "binary"}));
+            omitted.push(json!({"name": name, "dataType": found}));
             continue;
-        }
-        if state != 1 {
-            return Err(PbixModelError::unsupported(column_state_reason(state)));
         }
         if !matches!(kind, 1 | 2 | 4) {
             return Err(PbixModelError::unsupported("column_type_other"));
         }
-        let type_name = map_type(data_type)
-            .ok_or_else(|| PbixModelError::unsupported(unsupported_type_reason(data_type)))?;
+        let type_name =
+            map_type(data_type).ok_or_else(|| PbixModelError::unsupported("column_data_type"))?;
         let summary_name = map_summary(summary)
             .ok_or_else(|| PbixModelError::unsupported("column_summarize_by"))?;
         let name = validate_nonempty_text(name_opt)?;
@@ -1025,14 +988,50 @@ fn extract_columns(
     Ok((columns, omitted))
 }
 
+fn has_stored_rows(conn: &Connection, table_id: i64, default_mode: i64) -> PbixResult<bool> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.Type,p.Mode,p.State,s.RecordCount \
+             FROM Partition p LEFT JOIN PartitionStorage ps ON ps.ID=p.PartitionStorageID \
+             LEFT JOIN SegmentMapStorage s ON s.ID=ps.SegmentMapStorageID \
+             WHERE p.TableID=?1",
+        )
+        .map_err(|_| PbixModelError::invalid("SQLError"))?;
+    let mut rows = stmt
+        .query([table_id])
+        .map_err(|_| PbixModelError::invalid("SQLError"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|_| PbixModelError::invalid("SQLError"))?
+    {
+        let mode = match row_opt_i64(row, 1)?.unwrap_or(-1) {
+            DEFAULT_MODE => default_mode,
+            mode => mode,
+        };
+        let stored = match mode {
+            IMPORT_MODE | DEFAULT_MODE => true,
+            DUAL_MODE => row_opt_i64(row, 3)?.is_some_and(|count| count > 0),
+            _ => false,
+        };
+        if !stored
+            || row_opt_i64(row, 0)? == Some(ENTITY_PARTITION)
+            || row_opt_i64(row, 2)? != Some(READY)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn extract_partitions(
     conn: &Connection,
     table_id: i64,
     has_columns: bool,
+    stored: bool,
 ) -> PbixResult<(Vec<Value>, usize)> {
     let mut stmt = conn
         .prepare(
-            "SELECT p.Name,p.Type,p.Mode,p.State, \
+            "SELECT p.Name,p.Type, \
              CASE WHEN p.Type<>1 THEN p.QueryDefinition END,s.RecordCount \
              FROM Partition p LEFT JOIN PartitionStorage ps ON ps.ID=p.PartitionStorageID \
              LEFT JOIN SegmentMapStorage s ON s.ID=ps.SegmentMapStorageID \
@@ -1052,10 +1051,8 @@ fn extract_partitions(
     {
         let name = row_opt_string(row, 0)?.unwrap_or_default();
         let kind = row_opt_i64(row, 1)?.unwrap_or(-1);
-        let mode = row_opt_i64(row, 2)?.unwrap_or(-1);
-        let state = row_opt_i64(row, 3)?.unwrap_or(-1);
-        let query = row_opt_string(row, 4)?;
-        let count_opt = row_opt_i64(row, 5)?;
+        let query = row_opt_string(row, 2)?;
+        let count_opt = row_opt_i64(row, 3)?;
 
         let Some(source_type) = partition_type_source(kind) else {
             return Err(PbixModelError::unsupported(partition_type_reason(kind)));
@@ -1063,13 +1060,7 @@ fn extract_partitions(
         if kind == 1 && !has_columns {
             return Err(PbixModelError::unsupported(partition_type_reason(kind)));
         }
-        if !matches!(mode, 0 | 2) {
-            return Err(PbixModelError::unsupported(partition_mode_reason(mode)));
-        }
-        if state != 1 {
-            return Err(PbixModelError::unsupported(partition_state_reason(state)));
-        }
-        if has_columns {
+        if has_columns && stored {
             let count = count_opt
                 .filter(|&c| c >= 0)
                 .ok_or_else(|| PbixModelError::invalid("partition_record_count"))?;
@@ -1079,7 +1070,7 @@ fn extract_partitions(
                 .checked_add(count_usize)
                 .ok_or_else(|| PbixModelError::budget("max_rows"))?;
         }
-        let expression = if kind == 1 {
+        let expression = if kind == 1 || kind == ENTITY_PARTITION {
             String::new()
         } else {
             validate_nonempty_text(query)?
@@ -1087,7 +1078,7 @@ fn extract_partitions(
         names.push(name.clone());
         partitions.push(json!({
             "name": name,
-            "mode": "import",
+            "mode": if stored { "import" } else { "external" },
             "source": {"type": source_type, "expression": expression},
         }));
     }

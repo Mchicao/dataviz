@@ -121,12 +121,13 @@ pub(super) fn from_pbix_hydration(
         .sources
         .iter()
         .map(|(name, st)| {
+            let stored = st.status == "materialized";
             (
                 name.clone(),
                 SourceStatus {
                     status: st.status.clone(),
-                    reason: None,
-                    rows: Some(st.rows as u64),
+                    reason: (!stored).then(|| "connector_not_supported".to_owned()),
+                    rows: stored.then_some(st.rows as u64),
                     partitions: st.partitions as u64,
                 },
             )

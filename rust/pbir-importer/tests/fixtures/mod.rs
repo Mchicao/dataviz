@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
     path::{Component, Path, PathBuf},
@@ -40,4 +40,17 @@ pub fn write(base: &Path, name: &str, files: &Value) -> PathBuf {
         fs::write(path, text.as_str().unwrap()).unwrap();
     }
     root
+}
+
+pub fn read_model(root: &Path) -> Result<Value, String> {
+    let folder = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|kind| kind == "SemanticModel"))
+        .unwrap();
+    let model = pbir_importer::read_semantic_model(&folder).map_err(|error| error.to_string())?;
+    Ok(json!({"root": {
+        "kind": "document", "origin_tag": "pbip", "name": "demo", "attributes": {},
+        "children": [model],
+    }}))
 }

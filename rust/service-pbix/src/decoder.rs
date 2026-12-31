@@ -212,6 +212,12 @@ fn read_metadata(
     Ok((extracted, query_column_schema(db.conn())?))
 }
 
+fn needs_connection(table: &Value) -> bool {
+    table["partitions"]
+        .as_array()
+        .is_some_and(|partitions| partitions.iter().any(|part| part["mode"] == "external"))
+}
+
 fn decode_data_model(
     abf: &AbfDataModel,
     limits: &HydrationLimits,
@@ -252,11 +258,19 @@ fn decode_data_model(
             t.get("columns")
                 .and_then(Value::as_array)
                 .is_some_and(|c| !c.is_empty())
+                && !needs_connection(t)
         })
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
-    let schema_tables: HashSet<&str> = schema_by_table.keys().map(String::as_str).collect();
-    if model_data_tables != schema_tables {
+    let external: HashSet<&str> = tables_arr
+        .iter()
+        .filter(|table| needs_connection(table))
+        .filter_map(|table| table["name"].as_str())
+        .collect();
+    if model_data_tables
+        .iter()
+        .any(|table| !schema_by_table.contains_key(*table))
+    {
         return Err(PbixModelError::invalid("schema_table_mismatch"));
     }
 
@@ -308,6 +322,17 @@ fn decode_data_model(
             }
             continue;
         }
+        if external.contains(tname) {
+            sources.insert(
+                tname.to_owned(),
+                SourceStatus {
+                    status: "external_data_required".to_owned(),
+                    rows: 0,
+                    partitions: partitions_len,
+                },
+            );
+            continue;
+        }
 
         total_rows = total_rows
             .checked_add(expected_count)
@@ -339,6 +364,7 @@ fn decode_data_model(
             .ok_or_else(|| PbixModelError::invalid("schema_table_mismatch"))?;
         let entry_by_name: HashMap<&str, &ColumnSchemaEntry> = schema_entries
             .iter()
+            .filter(|entry| col_specs.iter().any(|(name, _)| *name == entry.column_name))
             .map(|e| (e.column_name.as_str(), e))
             .collect();
         if entry_by_name.len() != col_specs.len() {
@@ -488,7 +514,7 @@ fn decode_data_model(
         );
     }
 
-    if datasets.is_empty() {
+    if datasets.is_empty() && sources.is_empty() {
         return Err(PbixModelError::invalid("empty_tables"));
     }
     let _ = verify_measures(&model)?;
