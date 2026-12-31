@@ -1,4 +1,5 @@
-import { useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import type { MouseEvent } from 'react';
 import App from '../app';
 import renderer from '../report/renderer';
 import { ZoomableViewport } from '../runtime/ZoomableViewport';
@@ -50,28 +51,43 @@ const ICONS = {
 };
 
 const requestedView = () => {
-  const name = new URL(window.location.href).searchParams.get('view');
-  return VIEW_NAMES.find((view) => view === name) ?? 'executive';
+  const query = new URL(window.location.href).searchParams;
+  return { embedded: query.has('embed'), name: VIEW_NAMES.find((view) => view === query.get('view')) ?? 'executive' };
 };
 
 export default function ClinicDashboard() {
   const [lang] = useDemoLang();
   const t = DEMO_TEXTS[lang];
-  const [name] = useState(requestedView);
+  const [{ embedded, name }, setView] = useState(requestedView);
   const view = VIEWS[name];
   const [selected, setSelected] = useState<readonly string[]>(['', '']);
+  const show = (next: ViewName) => {
+    setView({ embedded, name: next });
+    setSelected(['', '']);
+  };
+  const step = (offset: number) => show(VIEW_NAMES[(VIEW_NAMES.indexOf(name) + offset + VIEW_NAMES.length) % VIEW_NAMES.length]);
+  const openTab = (event: MouseEvent, next: ViewName) => {
+    if (!embedded || event.ctrlKey || event.metaKey || event.shiftKey) {return;}
+    event.preventDefault();
+    show(next);
+  };
+  useEffect(() => {
+    if (embedded) {window.parent.postMessage('dataviz-dashboard-ready', '*');}
+  }, [embedded]);
   const compact = useSyncExternalStore(subscribeToWidth, () => narrow.matches);
   const payload = useMemo(() => view.create(lang, selected, compact), [lang, view, selected, compact]);
 
   return (
-    <div className="demo-dashboard clinic-report" data-view={name}>
-      <DemoNav current="dashboard" />
+    <div className={`demo-dashboard clinic-report${embedded ? ' report-embed' : ''}`} data-view={name}>
+      {!embedded && <DemoNav current="dashboard" />}
       <header className="demo-dashboard-heading">
         <div>
           <div className="report-title">
             <h1>{t.clinic_title}</h1>
             <nav aria-label={t.views_label}>
-              {VIEW_NAMES.map((item) => <a aria-current={item === name ? 'page' : undefined} href={`/dashboard?view=${item}`} key={item}>{t.views[item]}</a>)}
+              {embedded && <button aria-label={t.previous_view} onClick={() => step(-1)} title={t.previous_view} type="button">←</button>}
+              {VIEW_NAMES.map((item) => <a aria-current={item === name ? 'page' : undefined} href={`/dashboard?view=${item}`} key={item} onClick={(event) => openTab(event, item)}>{t.views[item]}</a>)}
+              {embedded && <button aria-label={t.next_view} onClick={() => step(1)} title={t.next_view} type="button">→</button>}
             </nav>
           </div>
           <p>{t.view_subtitles[name]}<span>{view.period(lang, selected)}</span></p>
@@ -90,7 +106,7 @@ export default function ClinicDashboard() {
       </header>
       <main className="demo-dashboard-body">
         <ZoomableViewport {...SHOWCASE_CANVAS} locale={lang}>
-          <App initialPayload={payload} locale={lang} renderer={renderer} />
+          <App key={name} initialPayload={payload} locale={lang} renderer={renderer} />
         </ZoomableViewport>
       </main>
     </div>

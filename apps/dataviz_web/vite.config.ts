@@ -42,6 +42,7 @@ const domTests = [
   'tests/data_preparation.test.tsx',
   'tests/custom_visual_render.test.tsx',
   'tests/dashboard_images.test.tsx',
+  'tests/dashboard_embed.test.tsx',
   'tests/dashboard_zoom.test.tsx',
   'tests/dataset_storage.test.ts',
   'tests/demo_preservation.test.tsx',
