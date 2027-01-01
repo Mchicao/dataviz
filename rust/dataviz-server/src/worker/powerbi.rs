@@ -1910,6 +1910,33 @@ mod tests {
         project
     }
 
+    #[test]
+    fn a_project_inlines_a_selected_tmdl_calculation_item() {
+        let project = written_project(&[
+            (
+                "Sales.SemanticModel/definition/tables/Sales.tmdl",
+                json!(
+                    "table Sales\n\tmeasure Total = 1\n\tmeasure Prior = CALCULATE([Total], 'Time'[Period] = \"Previous\")\n"
+                ),
+            ),
+            (
+                "Sales.SemanticModel/definition/tables/Time.tmdl",
+                json!(
+                    "table Time\n\tcalculationGroup\n\t\tcalculationItem Previous = SELECTEDMEASURE() - 1\n\tcolumn Period\n\t\tsourceColumn: Name\n\tpartition Time = calculationGroup\n"
+                ),
+            ),
+        ]);
+        let ast = imported_project(project.path()).unwrap();
+        assert_eq!(ast.metadata["calculation_groups"], json!(["Time"]));
+        let prior = ast
+            .root
+            .walk()
+            .into_iter()
+            .find(|node| node.name == "Prior")
+            .unwrap();
+        assert_eq!(prior.attributes["expression"], "[Total] - 1");
+    }
+
     #[tokio::test]
     async fn a_project_with_the_older_files_matches_its_template() {
         let schema = json!({"model": {"tables": [

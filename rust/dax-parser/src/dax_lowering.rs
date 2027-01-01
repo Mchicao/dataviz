@@ -22,6 +22,7 @@ const VISITS: usize = 8192;
 const MODEL_VISITS: usize = 65536;
 const REQUEST_WORK: usize = 1 << 20;
 const DEADLINE: Duration = Duration::from_secs(4);
+pub const BATCH_DEADLINE: Duration = Duration::from_secs(20);
 const WHOLE_MIN: i128 = -(1_i128 << 63) + 1;
 const WHOLE_MAX: i128 = (1_i128 << 63) - 2;
 const EXACT_DOUBLE_INTEGER: i128 = 1_i128 << 53;
@@ -265,7 +266,7 @@ struct Context {
     types: RefCell<HashMap<String, &'static str>>,
     style: Style,
     calendars: HashMap<(String, String), String>,
-    started: Instant,
+    deadline: Instant,
     work: Cell<usize>,
     output: Cell<usize>,
 }
@@ -286,7 +287,7 @@ impl Context {
     }
 
     fn expired(&self) -> bool {
-        self.started.elapsed() >= DEADLINE
+        Instant::now() >= self.deadline
     }
 
     fn spend(&self) -> Lowered<()> {
@@ -1298,7 +1299,7 @@ fn compile(request: Value) -> Result<Value, ()> {
             separators: ('.', ','),
         },
         calendars: HashMap::new(),
-        started: Instant::now(),
+        deadline: Instant::now() + DEADLINE,
         work: Cell::new(0),
         output: Cell::new(128),
     };
@@ -1392,12 +1393,29 @@ fn compile(request: Value) -> Result<Value, ()> {
     Ok(json!({"protocol":PROTOCOL,"results":results}))
 }
 
+pub fn compile_context_until(input: &[u8], deadline: Instant) -> Option<Vec<u8>> {
+    let now = Instant::now();
+    if input.len() > INPUT_BYTES || now >= deadline {
+        return None;
+    }
+    let request: Value = serde_json::from_slice(input).ok()?;
+    if request["protocol"] != context::PROTOCOL {
+        return None;
+    }
+    let response = context::compile_after(&request, 0, deadline.min(now + BATCH_DEADLINE)).ok()?;
+    encode_response(&response)
+}
+
 pub fn compile_request(input: &[u8]) -> Option<Vec<u8>> {
     if input.len() > INPUT_BYTES {
         return None;
     }
     let response = compile(serde_json::from_slice(input).ok()?).ok()?;
-    let output = serde_json::to_vec(&response).ok()?;
+    encode_response(&response)
+}
+
+fn encode_response(response: &Value) -> Option<Vec<u8>> {
+    let output = serde_json::to_vec(response).ok()?;
     (output.len() <= OUTPUT_BYTES).then_some(output)
 }
 
@@ -1408,6 +1426,19 @@ pub fn respond(input: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_batch_respects_the_callers_deadline_and_protocol() {
+        let mut request = json!({"protocol":context::PROTOCOL,"measures":["M"],"fields":[],
+            "expressions":[{"entity":"Sales","name":"M","text":"1 + 1"}]});
+        let input = serde_json::to_vec(&request).unwrap();
+        assert!(compile_context_until(&input, Instant::now()).is_none());
+        let deadline = Instant::now() + BATCH_DEADLINE;
+        let output = compile_context_until(&input, deadline).unwrap();
+        assert_eq!(Some(output), compile_request(&input));
+        request["protocol"] = json!(PROTOCOL);
+        assert!(compile_context_until(&serde_json::to_vec(&request).unwrap(), deadline).is_none());
+    }
 
     fn counts(data_type: &str) -> Value {
         let request = json!({

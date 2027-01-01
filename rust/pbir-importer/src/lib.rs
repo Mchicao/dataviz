@@ -450,6 +450,29 @@ fn annotation(owner: &[&str], b: &Block, suffix: &str) -> Result<Value> {
     )
 }
 
+fn calculation_group(table: &Block, group: &Block) -> Value {
+    let columns: Vec<_> = table
+        .children
+        .iter()
+        .filter(|column| column.keyword == "column")
+        .map(|column| (&column.name, column.get("sourceColumn").map(property_text)))
+        .collect();
+    let mut items = Vec::new();
+    let mut selections = Vec::new();
+    for child in &group.children {
+        match child.keyword.as_str() {
+            "calculationItem" if !child.name.is_empty() && !child.expression.is_empty() => {
+                items.push((&child.name, &child.expression));
+            }
+            "noSelectionExpression" | "multipleOrEmptySelectionExpression" => {
+                selections.push(&child.expression);
+            }
+            _ => {}
+        }
+    }
+    json!({"columns": columns, "items": items, "selections": selections})
+}
+
 fn table_node(path: &Path, root: &Path, limits: &InputLimits) -> Result<Value> {
     let blocks = tmdl::parse(&text(path, root, limits)?)?;
     let [b] = blocks.as_slice() else {
@@ -459,6 +482,14 @@ fn table_node(path: &Path, root: &Path, limits: &InputLimits) -> Result<Value> {
         return Err("TMDL has no table block".into());
     }
     let table = b.name.as_str();
+    if b.children
+        .iter()
+        .filter(|c| c.keyword == "calculationGroup")
+        .count()
+        > 1
+    {
+        return Err("Table TMDL has multiple calculation groups".into());
+    }
     let mut children = Vec::new();
     for (idx, child) in b.children.iter().enumerate() {
         let index = (idx + 1).to_string();
@@ -467,6 +498,15 @@ fn table_node(path: &Path, root: &Path, limits: &InputLimits) -> Result<Value> {
                 column(table, child, &index)?
             }
             "measure" => measure(table, child, &index)?,
+            "calculationGroup" => node(
+                "calculation",
+                "calculation_group",
+                table,
+                &["table", table, "calculation_group", &index],
+                calculation_group(b, child),
+                child.payload(),
+                vec![],
+            )?,
             "partition" => {
                 let m = child.child("source").map_or("", |c| c.expression.as_str());
                 node(

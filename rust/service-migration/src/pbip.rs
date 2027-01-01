@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::analyzers::sanitize_artifact_path;
 use crate::archive::ArchiveLimits;
+use crate::calculation_items::{CalculationGroup, CalculationItems};
 use crate::dataset::file_identity;
 use crate::errors::migration_input_error;
 use crate::paths::{path_name, suffix};
@@ -179,7 +180,9 @@ fn semantic_model(
     name: &str,
 ) -> ServiceResult<(SourceNode, Vec<String>)> {
     if is_directory(root, &folder.join("definition"))? {
-        return Ok((projects.read_semantic_model(folder)?, Vec::new()));
+        let mut model = projects.read_semantic_model(folder)?;
+        let groups = take_tmdl_groups(&mut model)?;
+        return Ok((model, groups));
     }
     let schema = folder.join("model.bim");
     if !is_file(root, &schema)? {
@@ -192,6 +195,78 @@ fn semantic_model(
     decode_member(&raw, "model.bim")
         .and_then(|(text, _)| schema_node(&text, name))
         .map_err(|error| project_error(format!("The semantic model could not be read: {error}")))
+}
+
+#[derive(serde::Deserialize)]
+struct TmdlGroup {
+    columns: Vec<(String, Option<String>)>,
+    items: Vec<(String, String)>,
+    selections: Vec<String>,
+}
+
+fn take_tmdl_groups(model: &mut SourceNode) -> ServiceResult<Vec<String>> {
+    let mut groups = Vec::new();
+    let mut names = Vec::new();
+    for table in model
+        .children
+        .iter_mut()
+        .filter(|node| node.origin_tag == "table")
+    {
+        let Some(group) = table
+            .children
+            .iter_mut()
+            .find(|node| node.origin_tag == "calculation_group")
+        else {
+            continue;
+        };
+        let group: TmdlGroup =
+            serde_json::from_value(Value::Object(std::mem::take(&mut group.attributes)))
+                .map_err(ServiceError::internal)?;
+        names.push(table.name.clone());
+        groups.push(CalculationGroup {
+            table: table.name.clone(),
+            columns: group.columns,
+            items: group.items,
+            selections: group.selections,
+        });
+    }
+    if groups.is_empty() {
+        return Ok(names);
+    }
+    model.children.retain_mut(|table| {
+        if table.origin_tag != "table"
+            || !table
+                .children
+                .iter()
+                .any(|node| node.origin_tag == "calculation_group")
+        {
+            return true;
+        }
+        table.children.retain(|node| node.origin_tag == "measure");
+        !table.children.is_empty()
+    });
+    let measures: Vec<_> = model
+        .children
+        .iter_mut()
+        .filter(|node| node.origin_tag == "table")
+        .flat_map(|table| &mut table.children)
+        .filter(|node| node.origin_tag == "measure")
+        .collect();
+    let measure_names: Vec<_> = measures.iter().map(|node| node.name.clone()).collect();
+    let items = CalculationItems::new(groups, &measure_names);
+    for measure in measures {
+        if let Some(expression) = measure
+            .attributes
+            .get("expression")
+            .and_then(Value::as_str)
+            .and_then(|text| items.inlined(text))
+        {
+            measure
+                .attributes
+                .insert("expression".into(), expression.into());
+        }
+    }
+    Ok(names)
 }
 
 fn project_error(message: impl Into<String>) -> ServiceError {
@@ -334,6 +409,44 @@ fn locate_semantic_model(root: &Path) -> ServiceResult<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tmdl_calculation_groups_use_only_safe_selections_and_keep_measures() {
+        let original = r#"CALCULATE([Sales], 'Time Shift'[Period] = "Prior year")"#;
+        for (selection, expected) in [("SELECTEDMEASURE()", "[Sales] - 1"), ("0", original)] {
+            let node =
+                |tag: &str, name: &str| SourceNode::power_bi(name.into(), "datasource", tag, name);
+            let mut model = node("semantic_model", "Demo");
+            let mut sales = node("table", "Facts");
+            let mut measure = node("measure", "Prior");
+            measure
+                .attributes
+                .insert("expression".into(), original.into());
+            sales.children.push(measure);
+            let mut time = node("table", "Time Shift");
+            let mut group = node("calculation_group", "Time Shift");
+            group.attributes = object(json!({
+                "columns": [["Period", "Name"], ["Order", "Ordinal"]],
+                "items": [["Prior year", "SELECTEDMEASURE() - 1"]],
+                "selections": [selection]
+            }));
+            time.children = vec![group.clone(), node("column", "Period")];
+            let mut other = node("table", "Other");
+            other.children = vec![group, node("measure", "Sales")];
+            model.children = vec![sales, time, other];
+            assert_eq!(
+                take_tmdl_groups(&mut model).unwrap(),
+                ["Time Shift", "Other"]
+            );
+            assert_eq!(model.children.len(), 2);
+            assert_eq!(
+                model.children[0].children[0].attributes["expression"],
+                expected
+            );
+            assert_eq!(model.children[1].children.len(), 1);
+            assert_eq!(model.children[1].children[0].name, "Sales");
+        }
+    }
 
     fn write(root: &Path, relative: &str, content: &str) {
         let path = root.join(relative);

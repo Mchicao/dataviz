@@ -2492,10 +2492,10 @@ fn separators(culture: &str) -> (char, char) {
 }
 
 pub(super) fn compile(request: &Value) -> Result<Value, ()> {
-    compile_after(request, 0)
+    compile_after(request, 0, Instant::now() + DEADLINE)
 }
 
-fn compile_after(request: &Value, spent: usize) -> Result<Value, ()> {
+pub(super) fn compile_after(request: &Value, spent: usize, deadline: Instant) -> Result<Value, ()> {
     let culture = match request.get("culture") {
         Some(culture) => Some(culture.as_str().ok_or(())?),
         None => None,
@@ -2533,7 +2533,7 @@ fn compile_after(request: &Value, spent: usize) -> Result<Value, ()> {
         types: RefCell::new(HashMap::new()),
         style: Style::new(culture.unwrap_or_default()),
         calendars: HashMap::new(),
-        started: Instant::now(),
+        deadline,
         work: Cell::new(spent),
         output: Cell::new(128),
     };
@@ -3853,7 +3853,9 @@ mod tests {
         }
         let mut cleared = 0;
         for room in 0..REQUEST_WORK {
-            let Ok(answer) = compile_after(&request, REQUEST_WORK - room) else {
+            let Ok(answer) =
+                compile_after(&request, REQUEST_WORK - room, Instant::now() + DEADLINE)
+            else {
                 continue;
             };
             for (index, text) in expected.iter().enumerate() {

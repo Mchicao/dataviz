@@ -54,6 +54,39 @@ fn compiled_model(ast: &Value) -> Value {
 }
 
 #[test]
+fn tmdl_calculation_groups_preserve_item_dax_and_selection_expressions() {
+    let table = "table 'Time Shift'
+    calculationGroup
+        precedence: 10
+        calculationItem 'Prior year' =
+                SELECTEDMEASURE() - 1
+            ordinal: 1
+            formatStringDefinition = SELECTEDMEASUREFORMATSTRING()
+        calculationItem 'Today''s' = SELECTEDMEASURE()
+        noSelectionExpression = SELECTEDMEASURE()
+        multipleOrEmptySelectionExpression = 0
+    column Period
+        sourceColumn: Name
+    column Order
+        sourceColumn: Ordinal
+    partition 'Time Shift' = calculationGroup";
+    let ast = import(&[("tables/Time.tmdl", table)]).unwrap();
+    let tables = model_nodes(&ast, "table");
+    let group = &tables[0]["children"][0];
+    assert_eq!(group["origin_tag"], "calculation_group");
+    assert_eq!(
+        group["attributes"],
+        json!({
+            "columns": [["Period", "Name"], ["Order", "Ordinal"]],
+            "items": [["Prior year", "SELECTEDMEASURE() - 1"], ["Today's", "SELECTEDMEASURE()"]],
+            "selections": ["SELECTEDMEASURE()", "0"]
+        })
+    );
+    let duplicate = format!("{table}\n    calculationGroup");
+    assert!(import(&[("tables/Time.tmdl", &duplicate)]).is_err());
+}
+
+#[test]
 fn quoted_measure_formats_are_read_without_their_delimiters() {
     let cases = [
         (r##""""$""#,##0""##, r##""$"#,##0"##),

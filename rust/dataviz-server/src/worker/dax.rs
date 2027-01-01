@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::Native;
-use dataviz_dax_lowering::dax_lowering as dax;
+use dataviz_dax_lowering::dax_lowering::{self as dax, BATCH_DEADLINE};
 use dataviz_service_core::{ServiceError, ServiceResult};
 use dataviz_service_migration::ports::{DaxBatch, DaxLowering};
 use dataviz_service_migration::pyjson::python_repr;
@@ -11,7 +11,6 @@ use serde_json::{Map, Value, json};
 const CONTEXT_PROTOCOL: &str = "dataviz.dax_context.v1";
 const MAX_MODEL_ENTRIES: usize = 8192;
 const MAX_BATCH_NODES: usize = 65_536;
-const BATCH_DEADLINE: Duration = Duration::from_secs(20);
 
 fn collect_tables(
     text: &str,
@@ -383,13 +382,22 @@ fn lowered_measures(model: &Value, culture: Option<&str>) -> BTreeMap<String, Va
         .collect()
 }
 
-fn lowered_expressions(mut request: Value, count: usize) -> Vec<Value> {
+fn lowered_expressions(request: Value, count: usize) -> Vec<Value> {
+    lower_context_until(request, count, Instant::now() + BATCH_DEADLINE)
+}
+
+fn lower_context_until(mut request: Value, count: usize, deadline: Instant) -> Vec<Value> {
     if items(&request, "measures").len() > MAX_MODEL_ENTRIES {
         tracing::warn!(measures = count, lowered = 0, "dax_context_split");
         return vec![Value::Null; count];
     }
     let lower = |request: &Value, count: usize| {
-        let mut response = compile_json(request).ok()?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let input = serde_json::to_vec(request).ok()?;
+        let raw = dax::compile_context_until(&input, deadline)?;
+        let mut response: Value = serde_json::from_slice(&raw).ok()?;
         match response["results"].take() {
             Value::Array(results) if results.len() == count => Some(results),
             _ => None,
@@ -403,12 +411,15 @@ fn lowered_expressions(mut request: Value, count: usize) -> Vec<Value> {
         .as_array()
         .into_iter()
         .flatten()
+        .take_while(|_| Instant::now() < deadline)
         .map(|expression| {
             request["expressions"] = json!([expression]);
             lower(&request, 1)
                 .and_then(|mut results| results.pop())
                 .unwrap_or_default()
         })
+        .chain(std::iter::repeat_n(Value::Null, count))
+        .take(count)
         .collect();
     tracing::warn!(
         measures = count,
@@ -659,6 +670,10 @@ mod tests {
                 "expressions":[{"entity":"Sales","name":"M0","text":"SUM(Sales[Amount])"}]})
         };
         assert!(lowered_expressions(request(MAX_MODEL_ENTRIES), 1)[0].is_object());
+        assert_eq!(
+            lower_context_until(request(1), 1, Instant::now()),
+            [Value::Null]
+        );
         assert_eq!(
             lowered_expressions(request(MAX_MODEL_ENTRIES + 1), 1),
             [Value::Null]
