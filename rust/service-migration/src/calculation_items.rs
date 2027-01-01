@@ -39,7 +39,7 @@ struct Group {
 #[derive(Debug)]
 pub struct CalculationItems {
     groups: HashMap<String, Group>,
-    measures: HashSet<String>,
+    measures: HashMap<String, Option<String>>,
 }
 
 fn tokenize(text: &str) -> Option<Vec<Token>> {
@@ -93,12 +93,17 @@ fn with_measure(
     item: &str,
     measure: &Token,
     shown: &str,
+    canonical: &str,
+    measures: &HashMap<String, Option<String>>,
     declared: &HashSet<&str>,
 ) -> Option<String> {
     let tokens = tokenize(item)?;
     let mut body = String::new();
     let mut copied = 0;
     for (index, token) in tokens.iter().enumerate() {
+        if token.start < copied {
+            continue;
+        }
         let is_word = token.kind == Kind::Word;
         if token.is(Kind::Text, &measure.name) || is_word && declared.contains(token.name.as_str())
         {
@@ -107,13 +112,32 @@ fn with_measure(
         if !is_word || !token.name.trim_start_matches("is").starts_with(SELECTED) {
             continue;
         }
-        let (open, close) = (tokens.get(index + 1)?, tokens.get(index + 2)?);
-        if token.name != SELECTED || !open.is(Kind::Symbol, "(") || !close.is(Kind::Symbol, ")") {
-            return None;
-        }
+        let (args, end) = arguments(&tokens, index + 1)?;
         body.push_str(&item[copied..token.start]);
-        body.push_str(shown);
-        copied = close.end;
+        match token.name.as_str() {
+            SELECTED if end == index + 2 => body.push_str(shown),
+            "selectedmeasurename" if end == index + 2 => {
+                body.push('"');
+                body.push_str(&canonical.replace('"', "\"\""));
+                body.push('"');
+            }
+            "isselectedmeasure" => {
+                let mut matched = false;
+                for arg in args {
+                    let [candidate] = &tokens[arg] else {
+                        return None;
+                    };
+                    if candidate.kind != Kind::Bracket {
+                        return None;
+                    }
+                    measures.get(&candidate.name)?.as_ref()?;
+                    matched |= candidate.name == measure.name;
+                }
+                body.push_str(if matched { "TRUE()" } else { "FALSE()" });
+            }
+            _ => return None,
+        }
+        copied = tokens[end].end;
         if body.len() > MAX_FORMULA_BYTES {
             return None;
         }
@@ -134,22 +158,55 @@ impl CalculationItems {
             let items = items.map(|(name, body)| (casefold(&name), body)).collect();
             (casefold(&group.table), Group { column, items })
         });
+        let mut names = HashMap::new();
+        for name in measures {
+            names
+                .entry(casefold(name))
+                .and_modify(|value| *value = None)
+                .or_insert_with(|| Some(name.clone()));
+        }
         Self {
             groups: groups.collect(),
-            measures: measures.iter().map(|name| casefold(name)).collect(),
+            measures: names,
         }
     }
 
     fn chosen(&self, filter: &[Token]) -> Option<&str> {
-        let [table, column, equals, item] = filter else {
-            return None;
+        let (table, column, item) = match filter {
+            [table, column, equals, item] if equals.is(Kind::Symbol, "=") => (table, column, item),
+            [table, column, op, left, item, right]
+                if op.is(Kind::Word, "in")
+                    && left.is(Kind::Symbol, "{")
+                    && right.is(Kind::Symbol, "}") =>
+            {
+                (table, column, item)
+            }
+            [
+                function,
+                open,
+                left,
+                item,
+                right,
+                comma,
+                table,
+                column,
+                close,
+            ] if function.is(Kind::Word, "treatas")
+                && open.is(Kind::Symbol, "(")
+                && left.is(Kind::Symbol, "{")
+                && right.is(Kind::Symbol, "}")
+                && comma.is(Kind::Symbol, ",")
+                && close.is(Kind::Symbol, ")") =>
+            {
+                (table, column, item)
+            }
+            _ => return None,
         };
         let group = matches!(table.kind, Kind::Table | Kind::Word)
             .then(|| self.groups.get(&table.name))
             .flatten()?;
         let is_item = column.kind == Kind::Bracket
             && group.column.as_ref() == Some(&column.name)
-            && equals.is(Kind::Symbol, "=")
             && item.kind == Kind::Text;
         is_item
             .then(|| group.items.get(&item.name).map(String::as_str))
@@ -180,15 +237,16 @@ impl CalculationItems {
         let [measure] = &tokens[first.clone()] else {
             return None;
         };
-        if measure.kind != Kind::Bracket || !self.measures.contains(&measure.name) {
+        if measure.kind != Kind::Bracket {
             return None;
         }
+        let canonical = self.measures.get(&measure.name)?.as_ref()?;
         let (place, item) = filters
             .iter()
             .enumerate()
             .find_map(|(place, filter)| Some((place, self.chosen(&tokens[filter.clone()])?)))?;
         let shown = &expression[measure.start..measure.end];
-        let body = with_measure(item, measure, shown, declared)?;
+        let body = with_measure(item, measure, shown, canonical, &self.measures, declared)?;
         let mut others = Vec::new();
         for (index, filter) in filters.iter().enumerate() {
             let filter = &tokens[filter.clone()];
@@ -266,6 +324,8 @@ mod tests {
             ),
             ("Name", "SELECTEDMEASURENAME()"),
             ("Is", "IF(ISSELECTEDMEASURE([Sales]), 1)"),
+            ("Either", "ISSELECTEDMEASURE([Sales],[A]]b])"),
+            ("Unknown", "ISSELECTEDMEASURE([Missing])"),
             (
                 "Again",
                 "CALCULATE(SELECTEDMEASURE(), 'Shift'[Item] = \"PY\")",
@@ -289,6 +349,38 @@ mod tests {
     fn inlined(expression: &str) -> Option<String> {
         let measures = ["Sales".to_owned(), "A]b".to_owned()];
         CalculationItems::new(vec![group(&["SELECTEDMEASURE( )"])], &measures).inlined(expression)
+    }
+
+    #[test]
+    fn selected_measure_identity_uses_the_model_spelling_and_escapes_quotes() {
+        assert_eq!(
+            inlined(r#"CALCULATE([sales], Shift[Item] = "Name")"#).as_deref(),
+            Some("\"Sales\"")
+        );
+        assert_eq!(
+            inlined(r#"CALCULATE([Sales], Shift[Item] = "Is")"#).as_deref(),
+            Some("IF(TRUE(), 1)")
+        );
+        assert_eq!(
+            inlined(r#"CALCULATE([A]]b], Shift[Item] = "Is")"#).as_deref(),
+            Some("IF(FALSE(), 1)")
+        );
+        assert_eq!(
+            inlined(r#"CALCULATE([A]]b], Shift[Item] = "Either")"#).as_deref(),
+            Some("TRUE()")
+        );
+        let expression = r#"CALCULATE([a"b], Shift[Item] = "Name")"#;
+        let names = [String::from("A\"B"), String::from("a\"b")];
+        assert_eq!(
+            CalculationItems::new(vec![group(&[])], &names[..1])
+                .inlined(expression)
+                .as_deref(),
+            Some("\"A\"\"B\"")
+        );
+        assert_eq!(
+            CalculationItems::new(vec![group(&[])], &names).inlined(expression),
+            None
+        );
     }
 
     #[test]
@@ -316,6 +408,41 @@ mod tests {
     }
 
     #[test]
+    fn singleton_item_filters_preserve_the_other_calculate_arguments() {
+        for selector in [
+            "'Shift'[Item] IN { \"PY\" }",
+            "TreatAs({/* only */ \"py\"}, Shift[ITEM])",
+        ] {
+            let expression =
+                format!("CALCULATE([Sales], T[a] IN {{1, 2}}, {selector}, KEEPFILTERS(T[b] = 3))");
+            assert_eq!(
+                inlined(&expression).as_deref(),
+                Some(
+                    "CALCULATE((\nCALCULATE([Sales], Dates[Year] = 1) // last\n), T[a] IN {1, 2}, KEEPFILTERS(T[b] = 3))"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_dynamic_item_filters_are_left_alone() {
+        for selector in [
+            "Shift[Item] IN {\"PY\", \"Diff\"}",
+            "Shift[Item] IN { [Sales] }",
+            "Shift[Item] IN {\"Missing\"}",
+            "KEEPFILTERS(Shift[Item] IN {\"PY\"})",
+            "TREATAS({\"PY\", \"Diff\"}, Shift[Item])",
+            "TREATAS(VALUES(T[a]), Shift[Item])",
+            "TREATAS({\"PY\"}, Shift[Order])",
+            "TREATAS({\"PY\"}, Shift[Item], T[a])",
+            "TREATAS({\"PY\"}, Shift[Item]), Shift[Item] IN {\"Diff\"}",
+        ] {
+            let expression = format!("CALCULATE([Sales], {selector})");
+            assert_eq!(inlined(&expression), None, "{expression}");
+        }
+    }
+
+    #[test]
     fn uses_without_an_exact_meaning_are_left_alone() {
         for expression in [
             "[Sales]",
@@ -326,8 +453,7 @@ mod tests {
             "CALCULATE([Unknown], Shift[Item] = \"PY\")",
             "CALCULATE(T[Sales], Shift[Item] = \"PY\")",
             "CALCULATE([Sales] + 1, Shift[Item] = \"PY\")",
-            "CALCULATE([Sales], Shift[Item] = \"Name\")",
-            "CALCULATE([Sales], Shift[Item] = \"Is\")",
+            "CALCULATE([Sales], Shift[Item] = \"Unknown\")",
             "CALCULATE([Sales], Shift[Item] = \"Again\")",
             "CALCULATE([Sales], Shift[Item] = \"Alias\")",
             "VAR x = 1 RETURN CALCULATE([Sales], Shift[Item] = \"Diff\") - x",

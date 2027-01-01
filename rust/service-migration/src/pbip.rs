@@ -105,7 +105,8 @@ pub fn pbip_model_cache(project: &Path) -> ServiceResult<Option<PathBuf>> {
     if entry_kind(project)? != EntryKind::Directory || looks_like_pbixproj(project)? {
         return Ok(None);
     }
-    let Some(semantic_model) = locate_semantic_model(project)? else {
+    let report = locate_report(project)?;
+    let Some(semantic_model) = locate_semantic_model(project, report.as_deref())? else {
         return Ok(None);
     };
     let cache = semantic_model.join(".pbi").join("cache.abf");
@@ -128,14 +129,15 @@ pub fn import_pbip(
     let name = path_name(project);
     let mut children = Vec::new();
     let mut metadata = object(json!({"source_name": name}));
-    if let Some(folder) = locate_semantic_model(project)? {
+    let report = project_report(project, source)?;
+    if let Some(folder) = locate_semantic_model(project, report.as_deref())? {
         let (model, groups) = semantic_model(projects, project, &folder, &name)?;
         if !groups.is_empty() {
             metadata.insert("calculation_groups".into(), groups.into());
         }
         children.push(model);
     }
-    if let Some(folder) = locate_report(project)? {
+    if let Some(folder) = report {
         let found = pbix
             .read_project_report(&folder, limits, children.first())?
             .ok_or_else(|| project_error("The report folder of the project has no report."))?;
@@ -361,6 +363,17 @@ fn manifest_report(root: &Path, manifest: &Value) -> ServiceResult<Option<PathBu
     }
     match references.as_slice() {
         [] => Ok(None),
+        [reference]
+            if reference.to_ascii_lowercase().ends_with(".report")
+                && !reference.contains(['/', '\\', ':'])
+                && entry_kind(&root.join(reference))? == EntryKind::Missing
+                && resolve_pbip_entry(root)?.is_some() =>
+        {
+            if let Some(folder) = sibling_report(root)? {
+                return Ok(Some(folder));
+            }
+            resolve_contained_part(root, root, reference).map(Some)
+        }
         [reference] => resolve_contained_part(root, root, reference).map(Some),
         _ => Err(ServiceError::internal(
             "Ambiguous PBIP manifest: multiple report references declared",
@@ -368,34 +381,52 @@ fn manifest_report(root: &Path, manifest: &Value) -> ServiceResult<Option<PathBu
     }
 }
 
-pub(crate) fn locate_report(root: &Path) -> ServiceResult<Option<PathBuf>> {
-    let sibling = || {
-        only_sibling(
-            &sorted_entries(root)?,
-            &[".report"],
-            "The project folder has several reports. Upload one report at a time.",
-        )
-    };
-    let Some(entry) = resolve_pbip_entry(root)? else {
-        return sibling();
-    };
-    match manifest_report(root, &read_json(&entry)?) {
-        Ok(Some(report)) => Ok(Some(report)),
-        Ok(None) => sibling(),
-        Err(error) => sibling()?.map(Some).ok_or(error),
+fn project_report(root: &Path, source: &Path) -> ServiceResult<Option<PathBuf>> {
+    if source.parent() == Some(root)
+        && suffix(&path_name(source)) == PBIP_SUFFIX
+        && is_file(root, source)?
+    {
+        return match manifest_report(root, &read_json(source)?)? {
+            Some(folder) => Ok(Some(folder)),
+            None => locate_report(root),
+        };
     }
+    locate_report(root)
 }
 
-fn locate_semantic_model(root: &Path) -> ServiceResult<Option<PathBuf>> {
-    if let Some(report) = locate_report(root)? {
+fn sibling_report(root: &Path) -> ServiceResult<Option<PathBuf>> {
+    only_sibling(
+        &sorted_entries(root)?,
+        &[".report"],
+        "The project folder has several reports. Upload one report at a time.",
+    )
+}
+
+pub(crate) fn locate_report(root: &Path) -> ServiceResult<Option<PathBuf>> {
+    if let Some(entry) = resolve_pbip_entry(root)?
+        && let Some(folder) = manifest_report(root, &read_json(&entry)?)?
+    {
+        return Ok(Some(folder));
+    }
+    sibling_report(root)
+}
+
+fn locate_semantic_model(root: &Path, report: Option<&Path>) -> ServiceResult<Option<PathBuf>> {
+    if let Some(report) = report {
         let definition = report.join("definition.pbir");
         if is_file(root, &definition)? {
             let definition = read_json(&definition)?;
+            if definition
+                .pointer("/datasetReference/byConnection")
+                .is_some_and(Value::is_object)
+            {
+                return Ok(None);
+            }
             if let Some(path) = definition.pointer("/datasetReference/byPath/path") {
                 let path = path.as_str().ok_or_else(|| {
                     project_error("The report does not say where its semantic model is.")
                 })?;
-                return resolve_contained_part(root, &report, path).map(Some);
+                return resolve_contained_part(root, report, path).map(Some);
             }
         }
     }
@@ -469,6 +500,64 @@ mod tests {
         );
         write(root, "Sales.SemanticModel/.pbi/cache.abf", "model-cache");
         directory
+    }
+
+    #[test]
+    fn explicit_manifest_selects_its_own_report_and_model() {
+        let directory = project("../Sales.SemanticModel");
+        let root = directory.path();
+        write(
+            root,
+            "Other.pbip",
+            r#"{"artifacts":[{"report":{"path":"Other.Report"}}]}"#,
+        );
+        write(root, "Other.Report/definition.pbir", "{}");
+        assert!(project_report(root, &root.join("source.zip")).is_err());
+        let report = project_report(root, &root.join("Sales.pbip")).unwrap();
+        assert_eq!(report, Some(root.join("Sales.Report")));
+        assert_eq!(
+            locate_semantic_model(root, report.as_deref()).unwrap(),
+            Some(root.join("Sales.SemanticModel"))
+        );
+        write(
+            root,
+            "Escape.pbip",
+            r#"{"artifacts":[{"report":{"path":"../outside"}}]}"#,
+        );
+        assert!(project_report(root, &root.join("Escape.pbip")).is_err());
+    }
+
+    #[test]
+    fn only_a_stale_local_report_name_can_use_the_sole_sibling() {
+        let directory = project("../Sales.SemanticModel");
+        let root = directory.path();
+        write(
+            root,
+            "Sales.pbip",
+            r#"{"artifacts":[{"report":{"path":"Old.Report"}}]}"#,
+        );
+        assert_eq!(
+            locate_report(root).unwrap(),
+            Some(root.join("Sales.Report"))
+        );
+        write(
+            root,
+            "Sales.pbip",
+            r#"{"artifacts":[{"report":{"path":"../Old.Report"}}]}"#,
+        );
+        assert!(locate_report(root).is_err());
+    }
+
+    #[test]
+    fn remote_report_never_uses_a_sibling_model_cache() {
+        let directory = project("../Sales.SemanticModel");
+        let root = directory.path();
+        write(
+            root,
+            "Sales.Report/definition.pbir",
+            r#"{"datasetReference":{"byConnection":{}}}"#,
+        );
+        assert_eq!(pbip_model_cache(root).unwrap(), None);
     }
 
     #[test]

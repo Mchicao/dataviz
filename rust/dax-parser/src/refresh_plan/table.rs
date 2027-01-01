@@ -49,6 +49,13 @@ fn constructed(expression: &str) -> bool {
         || pattern(&format!(r"^{SPACE}*(?i:GENERATESERIES){SPACE}*\(")).is_match(expression)
 }
 
+pub fn partition_dependency(expression: &str) -> Option<String> {
+    if constructed(expression) {
+        return None;
+    }
+    dependency(expression).ok()
+}
+
 fn dependency(expression: &str) -> Planned<String> {
     let reference = pattern(&format!(
         r"{BOUNDARY}(?i:MIN|VALUES|FILTER){SPACE}*\({SPACE}*(?:'((?:[^']|'')+)'|({WORD}+)){SPACE}*[\[,)]"

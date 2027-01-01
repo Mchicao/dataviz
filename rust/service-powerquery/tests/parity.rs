@@ -884,6 +884,652 @@ fn embedded_related_columns_follow_unique_keys_in_either_table_order() {
     }
 }
 
+fn relationship_node(
+    name: &str,
+    from_table: &str,
+    from_column: &str,
+    to_table: &str,
+    to_column: &str,
+) -> SourceNode {
+    let mut link = node_table(name, &[], "");
+    link.children.clear();
+    link.kind = NodeKind::Relationship;
+    link.origin_tag = "relationship".into();
+    link.attributes = json!({
+        "is_active": true,
+        "cardinality": "many_to_one",
+        "from_table": from_table,
+        "from_columns": [from_column],
+        "to_table": to_table,
+        "to_columns": [to_column],
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    link
+}
+
+fn lookup_departments() -> SourceNode {
+    calculated_table(
+        "Departments",
+        "{10,20}",
+        "Id",
+        "[Value]",
+        &[("Score", "int64", "[Id] * 3")],
+    )
+}
+
+#[test]
+fn lookup_chains_respect_budgets_and_refuse_ambiguous_or_secured_targets() {
+    let empty = BTreeMap::new();
+    let departments = lookup_departments();
+    let categories = calculated_table(
+        "Categories",
+        "{10,20}",
+        "Id",
+        "[Value]",
+        &[("DeptScore", "int64", "RELATED(Departments[Score])")],
+    );
+    let products = calculated_table(
+        "Products",
+        "{10,20}",
+        "Id",
+        "[Value]",
+        &[(
+            "CatScore",
+            "int64",
+            "LOOKUPVALUE(Categories[DeptScore], Categories[Id], Products[Id])",
+        )],
+    );
+    let sales = calculated_table(
+        "Sales",
+        "GENERATESERIES(10,30,10)",
+        "ProductId",
+        "[Value]",
+        &[
+            ("FinalScore", "int64", "RELATED(Products[CatScore])"),
+            ("Adjusted", "int64", "[FinalScore] + 1"),
+        ],
+    );
+    let link_sales_products = relationship_node("L1", "Sales", "ProductId", "Products", "Id");
+    let link_products_categories = relationship_node("L2", "Products", "Id", "Categories", "Id");
+    let link_categories_departments =
+        relationship_node("L3", "Categories", "Id", "Departments", "Id");
+
+    for order in [
+        vec![
+            sales.clone(),
+            products.clone(),
+            categories.clone(),
+            departments.clone(),
+        ],
+        vec![
+            products.clone(),
+            sales.clone(),
+            departments.clone(),
+            categories.clone(),
+        ],
+    ] {
+        let mut nodes = order;
+        nodes.extend([
+            link_sales_products.clone(),
+            link_products_categories.clone(),
+            link_categories_departments.clone(),
+        ]);
+        let dir = tempdir().unwrap();
+        let res = hydrate_powerbi_datasets(&HydrateRequest {
+            source_ast: &document(nodes, true),
+            output_dir: dir.path(),
+            decoder: None,
+            limits: HydrationLimits {
+                max_decoder_calls: 9,
+                ..HydrationLimits::default()
+            },
+            excel_inputs: Some(&empty),
+            json_inputs: None,
+            evaluation_time: None,
+        })
+        .unwrap();
+        assert_eq!(res.sources["Sales"].reason, None);
+        let batches = read_parquet_batches(&res.datasets["Sales"].parquet_path);
+        let final_scores = batches[0]
+            .column_by_name("FinalScore")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(
+            final_scores.iter().collect::<Vec<_>>(),
+            [Some(30), Some(60), None]
+        );
+        let adjusted = batches[0]
+            .column_by_name("Adjusted")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(adjusted.value(0), 31);
+        assert_eq!(adjusted.value(1), 61);
+    }
+
+    for (budget, expected_products, expected_sales) in [
+        (8, None, Some("hydration_budget")),
+        (7, None, Some("hydration_budget")),
+        (5, Some("hydration_budget"), Some("hydration_budget")),
+    ] {
+        let dir = tempdir().unwrap();
+        let res = hydrate_powerbi_datasets(&HydrateRequest {
+            source_ast: &document(
+                vec![
+                    sales.clone(),
+                    products.clone(),
+                    categories.clone(),
+                    departments.clone(),
+                    link_sales_products.clone(),
+                    link_products_categories.clone(),
+                    link_categories_departments.clone(),
+                ],
+                true,
+            ),
+            output_dir: dir.path(),
+            decoder: None,
+            limits: HydrationLimits {
+                max_decoder_calls: budget,
+                ..HydrationLimits::default()
+            },
+            excel_inputs: Some(&empty),
+            json_inputs: None,
+            evaluation_time: None,
+        })
+        .unwrap();
+        assert_eq!(res.sources["Products"].reason.as_deref(), expected_products);
+        assert_eq!(res.sources["Sales"].reason.as_deref(), expected_sales);
+        assert!(!res.datasets.contains_key("Sales"));
+    }
+
+    for case in [
+        "secured",
+        "duplicate_leaf",
+        "ambiguous_hop",
+        "duplicate_table",
+    ] {
+        let mut nodes = vec![
+            sales.clone(),
+            products.clone(),
+            categories.clone(),
+            departments.clone(),
+            link_sales_products.clone(),
+            link_products_categories.clone(),
+            link_categories_departments.clone(),
+        ];
+        match case {
+            "secured" => {
+                let mut role = link_sales_products.clone();
+                role.origin_tag = "security_role".into();
+                nodes.push(role);
+            }
+            "duplicate_leaf" => {
+                nodes[3] = calculated_table(
+                    "Departments",
+                    "{10,10}",
+                    "Id",
+                    "[Value]",
+                    &[("Score", "int64", "[Id] * 3")],
+                );
+            }
+            "ambiguous_hop" => nodes.push(link_products_categories.clone()),
+            _ => nodes.push(products.clone()),
+        }
+        let dir = tempdir().unwrap();
+        let res = hydrate_powerbi_datasets(&HydrateRequest {
+            source_ast: &document(nodes, true),
+            output_dir: dir.path(),
+            decoder: None,
+            limits: HydrationLimits::default(),
+            excel_inputs: Some(&empty),
+            json_inputs: None,
+            evaluation_time: None,
+        })
+        .unwrap();
+        match case {
+            "secured" => {
+                for table in ["Categories", "Products", "Sales"] {
+                    assert_eq!(
+                        res.sources[table].reason.as_deref(),
+                        Some("calculation_relationship_unsupported"),
+                        "{case}:{table}"
+                    );
+                    assert!(!res.datasets.contains_key(table));
+                }
+            }
+            "duplicate_leaf" => {
+                assert_eq!(
+                    res.sources["Categories"].reason.as_deref(),
+                    Some("calculation_relationship_unsupported")
+                );
+                assert_eq!(
+                    res.sources["Sales"].reason.as_deref(),
+                    Some("calculation_dependency_missing")
+                );
+                assert!(!res.datasets.contains_key("Sales"));
+            }
+            "ambiguous_hop" => {
+                assert_eq!(
+                    res.sources["Products"].reason.as_deref(),
+                    Some("calculation_relationship_unsupported")
+                );
+                assert_eq!(
+                    res.sources["Sales"].reason.as_deref(),
+                    Some("calculation_dependency_missing")
+                );
+                assert!(!res.datasets.contains_key("Sales"));
+            }
+            _ => {
+                assert_eq!(
+                    res.sources["Products"].reason.as_deref(),
+                    Some("table_identity_conflict")
+                );
+                assert_eq!(
+                    res.sources["Sales"].reason.as_deref(),
+                    Some("calculation_relationship_unsupported")
+                );
+                assert!(!res.datasets.contains_key("Products"));
+                assert!(!res.datasets.contains_key("Sales"));
+            }
+        }
+    }
+}
+
+#[test]
+fn m_lookup_chains_require_unrestricted_targets() {
+    let decoder = EmbeddedMDecoder::in_process();
+    let departments = lookup_departments();
+    let link_sales_products = relationship_node("L1", "Sales", "ProductId", "Products", "Id");
+    let mut m_categories = node_table(
+        "Categories",
+        &[
+            ("Id", "int64", "Id"),
+            ("DeptId", "int64", "DeptId"),
+            ("DeptScore", "int64", "DeptScore"),
+        ],
+        r#"Table.TransformColumnTypes(#table({"Id","DeptId"}, {{1, 10}, {2, 20}}), {{"Id", Int64.Type},{"DeptId", Int64.Type}})"#,
+    );
+    m_categories.children[2].origin_tag = "calculated_column".into();
+    m_categories.children[2].kind = NodeKind::Calculation;
+    m_categories.children[2]
+        .attributes
+        .insert("expression".into(), "RELATED(Departments[Score])".into());
+
+    let mut m_products = node_table(
+        "Products",
+        &[
+            ("Id", "int64", "Id"),
+            ("CatId", "int64", "CatId"),
+            ("CatScore", "int64", "CatScore"),
+        ],
+        r#"Table.TransformColumnTypes(#table({"Id","CatId"}, {{100, 2}, {200, 1}}), {{"Id", Int64.Type},{"CatId", Int64.Type}})"#,
+    );
+    m_products.children[2].origin_tag = "calculated_column".into();
+    m_products.children[2].kind = NodeKind::Calculation;
+    m_products.children[2].attributes.insert(
+        "expression".into(),
+        "LOOKUPVALUE(Categories[DeptScore], Categories[Id], Products[CatId])".into(),
+    );
+
+    let mut m_sales = node_table(
+        "Sales",
+        &[
+            ("ProductId", "int64", "P"),
+            ("FinalScore", "int64", "FinalScore"),
+        ],
+        r#"Table.TransformColumnTypes(#table({"P"}, {{100}, {200}, {999}}), {{"P", Int64.Type}})"#,
+    );
+    m_sales.children[1].origin_tag = "calculated_column".into();
+    m_sales.children[1].kind = NodeKind::Calculation;
+    m_sales.children[1]
+        .attributes
+        .insert("expression".into(), "RELATED(Products[CatScore])".into());
+
+    let m_links = vec![
+        relationship_node("ML1", "Sales", "ProductId", "Products", "Id"),
+        relationship_node("ML2", "Products", "CatId", "Categories", "Id"),
+        relationship_node("ML3", "Categories", "DeptId", "Departments", "Id"),
+    ];
+    let dir = tempdir().unwrap();
+    let mut non_embedded_nodes = vec![
+        m_sales.clone(),
+        m_products.clone(),
+        m_categories.clone(),
+        departments.clone(),
+    ];
+    non_embedded_nodes.extend(m_links.clone());
+    let non_embedded = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &document(non_embedded_nodes, false),
+        output_dir: dir.path(),
+        decoder: Some(&decoder),
+        limits: HydrationLimits::default(),
+        excel_inputs: None,
+        json_inputs: None,
+        evaluation_time: None,
+    })
+    .unwrap();
+    let batches = read_parquet_batches(&non_embedded.datasets["Sales"].parquet_path);
+    let derived = batches[0]
+        .column_by_name("FinalScore")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(
+        derived.iter().collect::<Vec<_>>(),
+        [Some(60), Some(30), None]
+    );
+
+    let mut secured_non_embedded = vec![m_sales, m_products, m_categories, departments.clone()];
+    secured_non_embedded.extend(m_links);
+    let mut role = link_sales_products.clone();
+    role.origin_tag = "security_role".into();
+    secured_non_embedded.push(role);
+    let dir = tempdir().unwrap();
+    let secured_res = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &document(secured_non_embedded, false),
+        output_dir: dir.path(),
+        decoder: Some(&decoder),
+        limits: HydrationLimits::default(),
+        excel_inputs: None,
+        json_inputs: None,
+        evaluation_time: None,
+    })
+    .unwrap();
+    let secured_batches = read_parquet_batches(&secured_res.datasets["Sales"].parquet_path);
+    assert!(secured_batches[0].column_by_name("FinalScore").is_none());
+}
+
+#[test]
+fn calculated_lookup_target_waits_for_its_m_source() {
+    let decoder = EmbeddedMDecoder::in_process();
+    let empty = BTreeMap::new();
+    let link_sales_products = relationship_node("L1", "Sales", "ProductId", "Products", "Id");
+    let base_m = node_table(
+        "Base",
+        &[("Id", "int64", "Id")],
+        r#"Table.TransformColumnTypes(#table({"Id"}, {{1}, {2}, {3}}), {{"Id", Int64.Type}})"#,
+    );
+    let mid_calc = calculated_table(
+        "Products",
+        r#"SELECTCOLUMNS(FILTER(VALUES(Base),[Id]=2),"Key",[Id])"#,
+        "Id",
+        "[Key]",
+        &[("Price", "int64", "[Id] * 10")],
+    );
+    let mut top_m = node_table(
+        "Sales",
+        &[
+            ("ProductId", "int64", "A"),
+            ("Price", "int64", "Price"),
+            ("Total", "int64", "Total"),
+        ],
+        r#"Table.TransformColumnTypes(#table({"A"}, {{1}, {2}}), {{"A", Int64.Type}})"#,
+    );
+    let mut top_payload = Map::new();
+    top_payload.insert(
+        "columns".to_owned(),
+        json!([
+            {"type": "calculated", "name": "Price", "dataType": "int64", "expression": "RELATED(Products[Price])"},
+            {"type": "calculated", "name": "Total", "dataType": "int64", "expression": "[Price] + 5"}
+        ]),
+    );
+    top_m.raw_payload = Some(top_payload);
+    let dir = tempdir().unwrap();
+    let mixed_chain = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &document(
+            vec![top_m, mid_calc, base_m, link_sales_products.clone()],
+            true,
+        ),
+        output_dir: dir.path(),
+        decoder: Some(&decoder),
+        limits: HydrationLimits::default(),
+        excel_inputs: Some(&empty),
+        json_inputs: None,
+        evaluation_time: None,
+    })
+    .unwrap();
+    assert_eq!(mixed_chain.sources["Sales"].reason, None);
+    let mixed_batches = read_parquet_batches(&mixed_chain.datasets["Sales"].parquet_path);
+    let mixed_prices = mixed_batches[0]
+        .column_by_name("Price")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(mixed_prices.iter().collect::<Vec<_>>(), [None, Some(20)]);
+    let mixed_totals = mixed_batches[0]
+        .column_by_name("Total")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(mixed_totals.value(1), 25);
+}
+
+#[test]
+fn lookup_chain_alternates_between_m_and_calculated_tables() {
+    let decoder = EmbeddedMDecoder::in_process();
+    let empty = BTreeMap::new();
+    let departments = lookup_departments();
+    let mut alt_categories = node_table(
+        "Categories",
+        &[
+            ("Id", "int64", "Id"),
+            ("DeptId", "int64", "DeptId"),
+            ("DeptScore", "int64", "DeptScore"),
+        ],
+        r#"Table.TransformColumnTypes(#table({"Id","DeptId"}, {{1, 10}, {2, 20}}), {{"Id", Int64.Type},{"DeptId", Int64.Type}})"#,
+    );
+    let mut alt_cat_payload = Map::new();
+    alt_cat_payload.insert(
+        "columns".to_owned(),
+        json!([
+            {"type": "calculated", "name": "DeptScore", "dataType": "int64", "expression": "RELATED(Departments[Score])"}
+        ]),
+    );
+    alt_categories.raw_payload = Some(alt_cat_payload);
+    let alt_products = calculated_table(
+        "Products",
+        "{1,2}",
+        "Id",
+        "[Value]",
+        &[(
+            "CatScore",
+            "int64",
+            "LOOKUPVALUE(Categories[DeptScore], Categories[Id], Products[Id])",
+        )],
+    );
+    let mut alt_sales = node_table(
+        "Sales",
+        &[
+            ("ProductId", "int64", "P"),
+            ("FinalScore", "int64", "FinalScore"),
+        ],
+        r#"Table.TransformColumnTypes(#table({"P"}, {{2}, {1}, {9}}), {{"P", Int64.Type}})"#,
+    );
+    let mut alt_sales_payload = Map::new();
+    alt_sales_payload.insert(
+        "columns".to_owned(),
+        json!([
+            {"type": "calculated", "name": "FinalScore", "dataType": "int64", "expression": "RELATED(Products[CatScore])"}
+        ]),
+    );
+    alt_sales.raw_payload = Some(alt_sales_payload);
+    let dir = tempdir().unwrap();
+    let alt_res = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &document(
+            vec![
+                alt_sales,
+                alt_products,
+                alt_categories,
+                departments.clone(),
+                relationship_node("AL1", "Sales", "ProductId", "Products", "Id"),
+                relationship_node("AL2", "Products", "Id", "Categories", "Id"),
+                relationship_node("AL3", "Categories", "DeptId", "Departments", "Id"),
+            ],
+            true,
+        ),
+        output_dir: dir.path(),
+        decoder: Some(&decoder),
+        limits: HydrationLimits::default(),
+        excel_inputs: Some(&empty),
+        json_inputs: None,
+        evaluation_time: None,
+    })
+    .unwrap();
+    assert_eq!(alt_res.sources["Sales"].reason, None);
+    let alt_batches = read_parquet_batches(&alt_res.datasets["Sales"].parquet_path);
+    let alt_scores = alt_batches[0]
+        .column_by_name("FinalScore")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(
+        alt_scores.iter().collect::<Vec<_>>(),
+        [Some(60), Some(30), None]
+    );
+}
+
+#[test]
+fn lookup_key_can_be_derived_by_another_lookup_in_either_order() {
+    let empty = BTreeMap::new();
+    let departments = lookup_departments();
+    let intra_products = calculated_table(
+        "Products",
+        "{1,2}",
+        "Id",
+        "[Value]",
+        &[("DeptId", "int64", "[Id] * 10")],
+    );
+    for columns in [
+        &[
+            ("DeptId", "int64", "RELATED(Products[DeptId])"),
+            (
+                "DeptScore",
+                "int64",
+                "LOOKUPVALUE(Departments[Score], Departments[Id], Sales[DeptId])",
+            ),
+            ("PlusOne", "int64", "[DeptScore] + 1"),
+        ][..],
+        &[
+            (
+                "DeptScore",
+                "int64",
+                "LOOKUPVALUE(Departments[Score], Departments[Id], Sales[DeptId])",
+            ),
+            ("DeptId", "int64", "RELATED(Products[DeptId])"),
+            ("PlusOne", "int64", "[DeptScore] + 1"),
+        ][..],
+    ] {
+        let intra_sales = calculated_table(
+            "Sales",
+            "GENERATESERIES(1,3)",
+            "ProductId",
+            "[Value]",
+            columns,
+        );
+        let dir = tempdir().unwrap();
+        let res = hydrate_powerbi_datasets(&HydrateRequest {
+            source_ast: &document(
+                vec![
+                    intra_sales,
+                    intra_products.clone(),
+                    departments.clone(),
+                    relationship_node("IL1", "Sales", "ProductId", "Products", "Id"),
+                    relationship_node("IL2", "Sales", "DeptId", "Departments", "Id"),
+                ],
+                true,
+            ),
+            output_dir: dir.path(),
+            decoder: None,
+            limits: HydrationLimits::default(),
+            excel_inputs: Some(&empty),
+            json_inputs: None,
+            evaluation_time: None,
+        })
+        .unwrap();
+        assert_eq!(res.sources["Sales"].reason, None);
+        let batches = read_parquet_batches(&res.datasets["Sales"].parquet_path);
+        let scores = batches[0]
+            .column_by_name("DeptScore")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(
+            scores.iter().collect::<Vec<_>>(),
+            [Some(30), Some(60), None]
+        );
+        let plus = batches[0]
+            .column_by_name("PlusOne")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(plus.value(0), 31);
+        assert_eq!(plus.value(1), 61);
+    }
+}
+
+#[test]
+fn lookup_cycle_preserves_independent_tables() {
+    let empty = BTreeMap::new();
+    let loop_a = calculated_table(
+        "LoopA",
+        "{1,2}",
+        "Id",
+        "[Value]",
+        &[("FromB", "int64", "RELATED(LoopB[FromA])")],
+    );
+    let loop_b = calculated_table(
+        "LoopB",
+        "{1,2}",
+        "Id",
+        "[Value]",
+        &[("FromA", "int64", "RELATED(LoopA[FromB])")],
+    );
+    let keep = calculated_table("Keep", "GENERATESERIES(1,2)", "Id", "[Value]", &[]);
+    let dir = tempdir().unwrap();
+    let cyclic = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &document(
+            vec![
+                loop_a,
+                loop_b,
+                keep,
+                relationship_node("CL1", "LoopA", "Id", "LoopB", "Id"),
+                relationship_node("CL2", "LoopB", "Id", "LoopA", "Id"),
+            ],
+            true,
+        ),
+        output_dir: dir.path(),
+        decoder: None,
+        limits: HydrationLimits::default(),
+        excel_inputs: Some(&empty),
+        json_inputs: None,
+        evaluation_time: None,
+    })
+    .unwrap();
+    assert_eq!(cyclic.sources["Keep"].reason, None);
+    assert_eq!(cyclic.datasets["Keep"].row_count, 2);
+    assert_eq!(
+        cyclic.sources["LoopA"].reason.as_deref(),
+        Some("calculation_dependency_missing")
+    );
+    assert_eq!(
+        cyclic.sources["LoopB"].reason.as_deref(),
+        Some("calculation_dependency_missing")
+    );
+    assert!(!cyclic.datasets.contains_key("LoopA"));
+    assert!(!cyclic.datasets.contains_key("LoopB"));
+}
+
 #[test]
 fn embedded_series_chaining_failure_reasons_and_event_calculations() {
     let dir = tempdir().unwrap();

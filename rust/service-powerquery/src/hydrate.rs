@@ -436,14 +436,7 @@ pub fn hydrate_powerbi_datasets(request: &HydrateRequest<'_>) -> ServiceResult<P
         })
         .collect();
     if embedded || request.decoder.is_some() {
-        items.sort_by_cached_key(|(table, parts)| {
-            (
-                parts.iter().any(|p| {
-                    p.attributes.get("source_kind").and_then(Value::as_str) == Some("calculated")
-                }),
-                lookup::needs_target(table),
-            )
-        });
+        lookup::order_tables(&mut items);
     }
 
     let mut bound_tables: BTreeMap<String, BoundTable> = BTreeMap::new();

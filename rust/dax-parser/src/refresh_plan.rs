@@ -11,6 +11,7 @@ mod text;
 pub use columns::{Request as ColumnsRequest, column_worker};
 pub use fields::{Binding, INVALID, Planned};
 pub use table::Request as TableRequest;
+pub use table::partition_dependency;
 
 pub const BYTES: usize = 64 * 1024 * 1024;
 pub const BUDGET: &str = "hydration_budget";
