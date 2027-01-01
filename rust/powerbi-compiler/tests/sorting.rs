@@ -2024,3 +2024,148 @@ fn bookmark_keeps_group_toggles_when_an_untouched_member_stays_hidden() {
             .contains(&ambiguous("show_inner"))
     );
 }
+
+const CIRCULAR_GAUGE: &str = "circularGauge1443491071739";
+const GAUGE_MANIFEST: &str = r#","dataRoles":[{"name":"Value","displayName":"Value","kind":"Measure"},{"name":"MinValue","displayName":"Min Value","kind":"Measure"},{"name":"MaxValue","displayName":"Max Value","kind":"Measure"},{"name":"TargetValue","displayName":"Target Value","kind":"Measure"},{"name":"Category","displayName":"Category","kind":"Grouping"},{"name":"Tooltips","displayName":"Tooltips","kind":"Measure"},{"name":"Reading","displayName":"Reading","kind":"Measure"},{"name":"Ceiling","displayName":"Max Value","kind":"Measure"}]"#;
+const GAUGE_NOTE: &str = "p::v: it is a third-party circular gauge drawn with the built-in gauge; its own colors and layout are not kept";
+
+fn stays_unsupported(output: &Value, native: &str) -> bool {
+    output["body"]["visuals"][0]["kind"] == "custom_visual"
+        && output["notes"].as_array().unwrap().contains(&json!(format!(
+            "p::v: visuals of type '{native}' are not supported"
+        )))
+        && !output.to_string().contains("third-party circular gauge")
+}
+
+#[test]
+fn a_third_party_circular_gauge_binds_as_the_builtin_gauge() {
+    let output = answer_with(
+        CIRCULAR_GAUGE,
+        "Value=Total TargetValue=Other",
+        "",
+        GAUGE_MANIFEST,
+    );
+    let visual = &output["body"]["visuals"][0];
+    assert_eq!(visual["kind"], "gauge");
+    assert_eq!(
+        visual["data_roles"],
+        json!({"value":"measure:Total","target_metric":"measure:Other"})
+    );
+    assert_eq!(
+        role_expressions(visual),
+        BTreeMap::from([
+            ("value".to_owned(), "Total".to_owned()),
+            ("target_metric".to_owned(), "Other".to_owned()),
+        ])
+    );
+    assert_eq!(
+        output["presentation"]["pages"][0]["visuals"][0]["intent"],
+        "gauge"
+    );
+    assert!(
+        output["notes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(GAUGE_NOTE))
+    );
+    assert!(!output.to_string().contains("are not supported"));
+    let request = REQUEST
+        .replace("NATIVE", CIRCULAR_GAUGE)
+        .replace(
+            "BINDINGS",
+            r#"{"kind":"Measure","entity":"Sales","property":"Total","aggregation":null,"role":"Value"},{"kind":"Column","entity":"Sales","property":"Day","aggregation":"min","role":"MinValue"},{"kind":"Column","entity":"Sales","property":"Amount","aggregation":"max","role":"Ceiling"}"#,
+        )
+        .replace("ORDER", GAUGE_MANIFEST);
+    let visual = &compiled(&serde_json::from_str(&request).unwrap())["body"]["visuals"][0];
+    assert_eq!(visual["kind"], "gauge");
+    assert_eq!(
+        visual["data_roles"],
+        json!({"value":"measure:Total","min":"field:Day","max":"field:Amount"})
+    );
+    let output = answer_with(CIRCULAR_GAUGE, "Value=count:Name", "", GAUGE_MANIFEST);
+    let visual = &output["body"]["visuals"][0];
+    assert_eq!(visual["kind"], "gauge");
+    assert_eq!(role_expressions(visual)["value"], "count(Name)");
+}
+
+#[test]
+fn a_circular_gauge_that_is_not_one_gauge_stays_unsupported() {
+    for (native, bindings) in [
+        (CIRCULAR_GAUGE, "Value=Total Category=Kind"),
+        (CIRCULAR_GAUGE, "Value=Total Values=Other"),
+        (CIRCULAR_GAUGE, "Value=Total Y=Other"),
+        (CIRCULAR_GAUGE, "Value=Total Tooltips=Other Tooltips=Mixed"),
+        (CIRCULAR_GAUGE, "Reading=Total"),
+        (CIRCULAR_GAUGE, "Series=Kind"),
+        (CIRCULAR_GAUGE, "Value=Kind"),
+        (CIRCULAR_GAUGE, "MinValue=Total"),
+        ("radialGauge1443491071739", "Value=Total TargetValue=Other"),
+        ("gauge1443491071739", "Value=Total"),
+    ] {
+        let output = answer_with(native, bindings, "", GAUGE_MANIFEST);
+        assert!(stays_unsupported(&output, native), "{native} {bindings}");
+    }
+    let output = compiled(
+        &serde_json::from_str(
+            &REQUEST
+                .replace("NATIVE", CIRCULAR_GAUGE)
+                .replace("BINDINGS", "")
+                .replace("ORDER", GAUGE_MANIFEST),
+        )
+        .unwrap(),
+    );
+    assert!(stays_unsupported(&output, CIRCULAR_GAUGE));
+    let field = |kind: &str, entity: &str, name: &str| json!({kind:{"Expression":{"SourceRef":{"Entity":entity}},"Property":name}});
+    for (state, gauge) in [
+        (
+            json!({"Value":{"projections":[{"field":field("Measure","Sales","Total"),"queryRef":"Sales.Total"}]},
+                "TargetValue":{"projections":[{"field":field("Measure","Sales","Other"),"queryRef":"Sales.Other"}]}}),
+            true,
+        ),
+        (
+            json!({"Value":{"projections":[{"field":field("Measure","Sales","Total"),"queryRef":"Sales.Total"}]},
+                "Category":{"projections":[{"field":field("Column","Region","Kind"),"queryRef":"Region.Kind"}]}}),
+            false,
+        ),
+    ] {
+        let mut request = template_request(CIRCULAR_GAUGE, Value::Null);
+        request["nodes"][11]["r"] = json!({
+            "visual":{"visualType":CIRCULAR_GAUGE,"query":{"queryState":state}}
+        });
+        let output = compiled(&request);
+        assert_eq!(
+            output["body"]["visuals"][0]["kind"] == "gauge",
+            gauge,
+            "{state}"
+        );
+        assert_eq!(
+            stays_unsupported(&output, CIRCULAR_GAUGE),
+            !gauge,
+            "{state}"
+        );
+    }
+    for (projections, gauge) in [
+        (
+            json!({"Value":[{"queryRef":"Sales.Total"}],
+                "TargetValue":[{"queryRef":"Sales.Other"}]}),
+            true,
+        ),
+        (
+            json!({"Value":[{"queryRef":"Sales.Total"}],"Values":[{"queryRef":"Sales.Other"}]}),
+            false,
+        ),
+        (json!({"Value":[{"queryRef":"Region.Kind"}]}), false),
+    ] {
+        let output = compiled(&template_request(CIRCULAR_GAUGE, projections.clone()));
+        assert_eq!(
+            output["body"]["visuals"][0]["kind"] == "gauge",
+            gauge,
+            "{projections}"
+        );
+        assert_eq!(
+            stays_unsupported(&output, CIRCULAR_GAUGE),
+            !gauge,
+            "{projections}"
+        );
+    }
+}

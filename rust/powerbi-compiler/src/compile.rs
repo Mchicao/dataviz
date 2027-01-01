@@ -27,7 +27,10 @@ use saved_filters::{SECURED, SavedAction, is_secured, saved_filters, slicer_targ
 use saved_sorts::{SavedSortAction, SortSlots, saved_sorts};
 use visibility::{Toggles, Trigger, actions, authored_hidden, is_hidden_page, page_id, toggles};
 pub use visuals::readable_title;
-use visuals::{deneb, shape, source_role};
+use visuals::{deneb, gauge_role, shape, source_role};
+
+const CIRCULAR_GAUGE: &str = "circulargauge";
+const THIRD_PARTY_GAUGE: &str = "it is a third-party circular gauge drawn with the built-in gauge; its own colors and layout are not kept";
 
 pub struct Output {
     pub presentation: Value,
@@ -290,6 +293,18 @@ fn visual_kind(visual_type: &str) -> String {
         None if token.is_empty() => "custom_visual".to_owned(),
         None => token.to_owned(),
     }
+}
+
+fn fits_gauge(seen: &mut Vec<&'static str>, role: &str, quantity: bool, raw: &Value) -> bool {
+    let Some(found) = quantity
+        .then(|| gauge_role(role, raw))
+        .flatten()
+        .filter(|found| !seen.contains(found))
+    else {
+        return false;
+    };
+    seen.push(found);
+    true
 }
 
 fn field_tokens(identities: &[(String, String)]) -> HashMap<String, Vec<(String, String)>> {
@@ -1823,6 +1838,60 @@ impl<'a> Compiler<'a> {
             .map(|(entity, column)| (entity.as_str(), column.as_str()))
     }
 
+    fn is_quantity(&self, binding: &PbirBinding) -> Res<bool> {
+        if binding.reference.starts_with("measure:") {
+            return Ok(true);
+        }
+        if binding.reference.starts_with("field:") {
+            return Ok(binding.aggregate.is_some());
+        }
+        Ok(self
+            .aggregated_projection(&binding.reference, binding.aggregate)?
+            .is_some()
+            || self
+                .resolve_projection_ref(&normalize_queryref(&binding.reference, self.tables)?)
+                .is_some_and(|resolved| resolved.starts_with("measure:")))
+    }
+
+    fn single_gauge(
+        &self,
+        native: &str,
+        pbix: Option<&[Value]>,
+        node: &Node,
+        physical: Option<&[PbirBinding]>,
+        raw: &Value,
+    ) -> Res<bool> {
+        if !native.to_ascii_lowercase().starts_with(CIRCULAR_GAUGE) {
+            return Ok(false);
+        }
+        if let Some(items) = pbix {
+            let mut seen: Vec<&'static str> = Vec::new();
+            let bound = items.iter().all(|item| {
+                fits_gauge(
+                    &mut seen,
+                    item["role"].as_str().unwrap_or_default(),
+                    item["kind"] == "Measure" || item["aggregation"].is_string(),
+                    raw,
+                )
+            });
+            return Ok(bound && seen.contains(&"value"));
+        }
+        if let Some(pairs) = physical {
+            return self.gauge_pairs(pairs, raw);
+        }
+        self.gauge_pairs(&self.legacy_projections(node), raw)
+    }
+
+    fn gauge_pairs(&self, pairs: &[PbirBinding], raw: &Value) -> Res<bool> {
+        let mut seen: Vec<&'static str> = Vec::new();
+        for pair in pairs {
+            if !fits_gauge(&mut seen, &pair.role, self.is_quantity(pair)?, raw) {
+                return Ok(false);
+            }
+        }
+        Ok(seen.contains(&"value"))
+    }
+
     fn pbix_bindings(&self, items: &[Value], kind: &str, raw: &Value) -> Option<VisualBindings> {
         let mut output = VisualBindings::default();
         for item in items {
@@ -2752,8 +2821,31 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             let mut kind = visual_kind(&pbir_type);
             let raw = node.raw.as_ref();
             let payload = raw.unwrap_or(&NULL);
-            let unknown = lookup_pair(&PBIR_VISUAL_KIND, &pbir_type).is_none()
+            let pbix = raw
+                .and_then(|r| r.get("pbix_bindings"))
+                .and_then(Value::as_array);
+            let physical = if pbix.is_some() {
+                Some(None)
+            } else {
+                convertible(pbir_bindings(raw, &compiler.tokens))?
+            };
+            let gauge = physical.is_some()
+                && compiler.single_gauge(
+                    &pbir_type,
+                    pbix.map(Vec::as_slice),
+                    node,
+                    physical.as_ref().and_then(|pairs| pairs.as_deref()),
+                    payload,
+                )?;
+            let unknown = !gauge
+                && lookup_pair(&PBIR_VISUAL_KIND, &pbir_type).is_none()
                 && family(&pbir_type).is_none();
+            if gauge {
+                kind = "gauge".into();
+                compiler
+                    .notes
+                    .push(format!("{visual_name}: {THIRD_PARTY_GAUGE}"));
+            }
             if unknown
                 && (payload["pbix_bindings"].is_array()
                     || visual_query(raw).is_some()
@@ -2767,14 +2859,6 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                     tables.repr(&pbir_type)
                 ));
             }
-            let pbix = raw
-                .and_then(|r| r.get("pbix_bindings"))
-                .and_then(Value::as_array);
-            let physical = if pbix.is_some() {
-                Some(None)
-            } else {
-                convertible(pbir_bindings(raw, &compiler.tokens))?
-            };
             let mut bound = if matches!(pbir_type.as_str(), "textbox" | "text") {
                 compiler.inline_bindings(&payload["pbix_style"])?
             } else if matches!(kind.as_str(), "shape" | "text_box") {

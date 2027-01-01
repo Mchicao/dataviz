@@ -1,45 +1,60 @@
 use super::projection_role;
 use serde_json::{Value, json};
 
-pub(super) fn source_role(role: &str, kind: &str, raw: &Value) -> Option<&'static str> {
-    if let Some(descriptor) = raw["dataRoles"].as_array().and_then(|items| {
-        items.iter().take(256).find(|item| {
-            item["name"]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case(role))
-        })
-    }) {
-        let label = descriptor["displayName"]
+const GAUGE_ROLES: [&str; 5] = ["value", "target_metric", "min", "max", "tooltip"];
+
+fn descriptor<'a>(role: &str, raw: &'a Value) -> Option<&'a Value> {
+    raw["dataRoles"].as_array()?.iter().take(256).find(|item| {
+        item["name"]
             .as_str()
-            .unwrap_or_default()
-            .replace(' ', "")
-            .to_ascii_lowercase();
-        if let Some(mapped) = projection_role(&label, kind).or_else(|| projection_role(role, kind))
-        {
-            return Some(mapped);
-        }
+            .is_some_and(|s| s.eq_ignore_ascii_case(role))
+    })
+}
+
+fn explicit_role(role: &str, kind: &str, raw: &Value) -> Option<&'static str> {
+    if let Some(found) = descriptor(role, raw)
+        .and_then(|item| item["displayName"].as_str())
+        .map(|label| label.replace(' ', "").to_ascii_lowercase())
+        .and_then(|label| projection_role(&label, kind))
+    {
+        return Some(found);
+    }
+    projection_role(role, kind)
+}
+
+pub(super) fn source_role(role: &str, kind: &str, raw: &Value) -> Option<&'static str> {
+    if let Some(found) = explicit_role(role, kind, raw) {
+        return Some(found);
+    }
+    if let Some(descriptor) = descriptor(role, raw) {
         let measure = descriptor["kind"] == 1 || descriptor["kind"] == "Measure";
         return projection_role(if measure { "values" } else { "category" }, kind);
     }
-    projection_role(role, kind).or_else(|| {
-        matches!(
-            kind,
-            "table"
-                | "custom_visual"
-                | "gantt"
-                | "sankey"
-                | "sunburst"
-                | "radar"
-                | "word_cloud"
-                | "heatmap"
-                | "multi_row_card"
-                | "bullet"
-                | "histogram"
-                | "box_plot"
-                | "lollipop"
-        )
-        .then_some("value")
-    })
+    matches!(
+        kind,
+        "table"
+            | "custom_visual"
+            | "gantt"
+            | "sankey"
+            | "sunburst"
+            | "radar"
+            | "word_cloud"
+            | "heatmap"
+            | "multi_row_card"
+            | "bullet"
+            | "histogram"
+            | "box_plot"
+            | "lollipop"
+    )
+    .then_some("value")
+}
+
+pub(super) fn gauge_role(role: &str, raw: &Value) -> Option<&'static str> {
+    if descriptor(role, raw).is_some_and(|d| d["kind"] == 0 || d["kind"] == "Grouping") {
+        return None;
+    }
+    explicit_role(&role.to_ascii_lowercase(), "gauge", raw)
+        .filter(|found| GAUGE_ROLES.contains(found))
 }
 
 pub fn readable_title(native: &str) -> String {
@@ -322,4 +337,60 @@ fn extension_roles_shapes_and_layers_are_data_only() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn a_third_party_gauge_recognizes_only_the_measure_wells_it_names() {
+    let manifest = json!({"dataRoles": [
+        {"name": "Value", "displayName": "Value", "kind": "Measure"},
+        {"name": "MinValue", "displayName": "Min Value", "kind": "Measure"},
+        {"name": "MaxValue", "displayName": "Max Value", "kind": "Measure"},
+        {"name": "TargetValue", "displayName": "Target Value", "kind": "Measure"},
+        {"name": "Category", "displayName": "Category", "kind": "Grouping"},
+        {"name": "Tooltips", "displayName": "Tooltips", "kind": "Measure"},
+        {"name": "Reading", "displayName": "Reading", "kind": "Measure"},
+        {"name": "Ceiling", "displayName": "Max Value", "kind": "Measure"},
+    ]});
+    for (role, expected) in [
+        ("Value", Some("value")),
+        ("minvalue", Some("min")),
+        ("MAXVALUE", Some("max")),
+        ("targetValue", Some("target_metric")),
+        ("Tooltips", Some("tooltip")),
+        ("Y", None),
+        ("Ceiling", Some("max")),
+        ("Category", None),
+        ("Reading", None),
+        ("Series", None),
+    ] {
+        assert_eq!(gauge_role(role, &manifest), expected, "{role}");
+    }
+    assert_eq!(gauge_role("Value", &Value::Null), Some("value"));
+    assert_eq!(
+        gauge_role(
+            "Value",
+            &json!({"dataRoles":[{"name":"Value","kind":"Grouping"}]})
+        ),
+        None
+    );
+    assert_eq!(gauge_role("Category", &Value::Null), None);
+    assert_eq!(
+        gauge_role("Value", &json!({"dataRoles": "x"})),
+        Some("value")
+    );
+    assert_eq!(source_role("reading", "gauge", &manifest), Some("value"));
+    assert_eq!(source_role("category", "gauge", &manifest), Some("x_axis"));
+    assert_eq!(
+        source_role("reading", "custom_visual", &manifest),
+        Some("value")
+    );
+    assert_eq!(
+        source_role("category", "custom_visual", &manifest),
+        Some("x_axis")
+    );
+    assert_eq!(
+        source_role("anything", "custom_visual", &Value::Null),
+        Some("value")
+    );
+    assert_eq!(source_role("anything", "gauge", &Value::Null), None);
 }
