@@ -433,6 +433,43 @@ async fn a_disconnected_axis_chooses_between_measures_of_several_facts() {
 }
 
 #[tokio::test]
+async fn two_independent_axes_keep_replacement_filters_local_to_the_measure() {
+    let axis = field("Axis", "label");
+    let product = field("Sales", "item");
+    let year = field("Sales", "year");
+    let prior = json!({"kind":"modify","name":"replace_filter","children":[
+        aggregate("sum",field("Sales","amount")),binary("eq",year.clone(),text("Prior"))
+    ]});
+    let value = binary("add", prior, aggregate("max", field("Axis", "bonus")));
+    let model = json!({"entities":[
+        {"name":"Axis","fields":[{"name":"label"},{"name":"bonus"}]},
+        {"name":"Sales","fields":[{"name":"item"},{"name":"year"},{"name":"amount"}]}
+    ],"metrics":[{"name":"Adjusted","entity":"Sales","expression":value}]});
+    let tables=vec![
+        decode_dataset(&json!({"columns":["label","bonus"],"rows":[{"label":"A","bonus":1},{"label":"B","bonus":2}]}),"Axis").unwrap(),
+        decode_dataset(&json!({"columns":["item","year","amount"],"rows":[
+            {"item":"X","year":"Prior","amount":3},{"item":"X","year":"Prior","amount":7},
+            {"item":"X","year":"Now","amount":99},{"item":"Y","year":"Prior","amount":20},{"item":"Y","year":"Now","amount":90}
+        ]}),"Sales").unwrap()
+    ];
+    for source in ["Axis", "Sales"] {
+        let raw = json!({"from_datasource":source,"group_by":[axis,product],
+            "filters":[filter("eq",year.clone(),json!("Now"))],
+            "sort_by":[{"expression":axis},{"expression":product}],
+            "select":[{"alias":"label","expression":axis},{"alias":"item","expression":product},
+                {"alias":"adjusted","expression":measure("Adjusted")}]});
+        assert_eq!(
+            answer(model.clone(), tables.clone(), raw).await.unwrap(),
+            json!([
+                {"label":"A","item":"X","adjusted":11},{"label":"A","item":"Y","adjusted":21},
+                {"label":"B","item":"X","adjusted":12},{"label":"B","item":"Y","adjusted":22}
+            ]),
+            "{source}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_combinations_of_disconnected_tables_are_bounded() {
     let names = ["Fact", "Left", "Right"];
     let entities: Vec<_> = names

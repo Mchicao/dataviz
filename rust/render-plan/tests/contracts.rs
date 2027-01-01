@@ -781,6 +781,21 @@ fn filter_reach_follows_single_relationships_one_way() {
 }
 
 #[test]
+fn independent_axes_require_both_groups_to_be_isolated_and_measured() {
+    let both = names(&["Axis", "Sales"]);
+    let sales = names(&["Sales"]);
+    let choose = dataviz_render_plan::independent_axes;
+    assert_eq!(choose(&both, &both, &both, &both), Some("Axis"));
+    assert_eq!(choose(&both, &both, &sales, &both), None);
+    assert_eq!(choose(&both, &both, &both, &sales), None);
+    assert_eq!(choose(&both, &sales, &both, &both), None);
+    assert_eq!(
+        choose(&names(&["Axis", "Sales", "Filter"]), &both, &both, &both),
+        None
+    );
+}
+
+#[test]
 fn the_measured_table_drives_a_query_over_related_tables() {
     let pair = json!({"Order": ["Sales"], "Sales": ["Order"]});
     let source = |sources: &[&str], read: &[&str], groups: &[&str], lookups: Value| {

@@ -805,6 +805,18 @@ pub fn needs_a_measure(filters: &[Value]) -> bool {
     })
 }
 
+pub fn independent_axes<'a>(
+    sources: &'a BTreeSet<String>,
+    groups: &BTreeSet<String>,
+    apart: &BTreeSet<String>,
+    measure_inputs: &BTreeSet<String>,
+) -> Option<&'a str> {
+    if sources.len() == 2 && sources == groups && groups == apart && measure_inputs == groups {
+        return sources.first().map(String::as_str);
+    }
+    None
+}
+
 pub fn related_source<'a>(
     sources: &'a BTreeSet<String>,
     read: &BTreeSet<String>,

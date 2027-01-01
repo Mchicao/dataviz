@@ -711,9 +711,9 @@ pub fn snapshot(
                 lookup.ranked(value, &mut used, work)?;
             }
             let measured = flags.contains(&true);
-            let used = if measured { &groups } else { &used };
+            let axes = if measured { &groups } else { &used };
             let apart =
-                dataviz_render_plan::disconnected(&groups, used, &lookup.model.filter_reach);
+                dataviz_render_plan::disconnected(&groups, axes, &lookup.model.filter_reach);
             let reason = if measured {
                 match dataviz_render_plan::query_facts(
                     &read,
@@ -743,7 +743,14 @@ pub fn snapshot(
                     &lookup.model.lookups,
                     &lookup.model.related_lookups,
                     &lookup.model.spread_lookups,
-                ) {
+                )
+                .or_else(|| {
+                    if measured {
+                        dataviz_render_plan::independent_axes(&sources, &groups, &apart, &used)
+                    } else {
+                        None
+                    }
+                }) {
                     Some(from) => from,
                     None => {
                         constant = read.is_empty()

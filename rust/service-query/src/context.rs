@@ -141,6 +141,12 @@ fn table_fields(
         .cloned()
         .collect())
 }
+fn has_active_link(model: &SemanticModel, name: &str) -> bool {
+    model
+        .relationships
+        .iter()
+        .any(|r| r.active && (r.from_entity == name || r.to_entity == name))
+}
 fn row_fields(e: &Expression, found: &mut BTreeSet<String>) {
     match e.kind.as_str() {
         "modify" if e.name == "among_values" && !e.children.is_empty() => {
@@ -865,10 +871,9 @@ impl Compiler<'_, '_, '_> {
                 .copied();
             let repeats = |owner: &usize| {
                 let name = &plan.owners[*owner];
-                let mut links = self.model.relationships.iter().filter(|link| link.active);
                 plan.detached.contains(owner)
                     && !q.group_by.is_empty()
-                    && links.any(|link| link.from_entity == *name || link.to_entity == *name)
+                    && has_active_link(self.model, name)
             };
             if domain.is_some_and(|owner| owners.len() != 1 || repeats(&owner)) {
                 return Err(unsupported());
@@ -1161,12 +1166,16 @@ impl Compiler<'_, '_, '_> {
             ("replace_filter", [body, predicate]) => {
                 let mut target = BTreeSet::new();
                 row_fields(predicate, &mut target);
-                if target.is_empty()
-                    || target
-                        .iter()
-                        .any(|a| plan.owner(a).is_none_or(|i| plan.detached.contains(&i)))
-                {
+                if target.is_empty() {
                     return Err(unsupported());
+                }
+                for key in &target {
+                    let owner = plan.owner(key).ok_or_else(unsupported)?;
+                    if plan.detached.contains(&owner)
+                        && (target.len() != 1 || has_active_link(self.model, &plan.owners[owner]))
+                    {
+                        return Err(unsupported());
+                    }
                 }
                 let test = self.row(predicate, ctx)?;
                 let mut cleared = target.clone();
