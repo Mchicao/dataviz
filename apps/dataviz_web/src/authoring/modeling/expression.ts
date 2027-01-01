@@ -5,7 +5,8 @@ import { tr } from '../../uiText';
 
 
 const EXPRESSION_CONTRACT = CANONICAL_CONTRACT.semantic.expression;
-const AGG_FUNCS: readonly string[] = EXPRESSION_CONTRACT.agg_funcs;
+export const AGG_FUNCS: readonly string[] = EXPRESSION_CONTRACT.agg_funcs.filter((name) => name !== 'percentile');
+const NUMERIC_AGG_FUNCS = new Set(['sum', 'avg', 'median', 'stddev_samp', 'stddev_pop', 'var_samp', 'var_pop', 'percentile']);
 const SCALAR_FUNCS: readonly string[] = EXPRESSION_CONTRACT.scalar_funcs;
 
 const KEYWORDS = new Set(['AND', 'OR', 'NOT', 'IF', 'NULL', 'TRUE', 'FALSE', 'DISTINCT', 'FILTER']);
@@ -520,7 +521,8 @@ const EDITABLE_KINDS = new Set([
 ]);
 
 function render(node: Expression): string | null {
-  if (!EDITABLE_KINDS.has(node.kind)) {return null;}
+  if (!EDITABLE_KINDS.has(node.kind) || node.data_type === 'timestamp'
+    || (node.op && node.kind !== 'unary' && node.kind !== 'binary')) {return null;}
   switch (node.kind) {
     case 'literal': {
       if (node.value === null || node.value === undefined) {return 'NULL';}
@@ -874,7 +876,7 @@ export function retypeCalculatedColumns(model: SemanticModel, entity: Entity, na
       const referencesAffected = node.kind === 'field_ref' && Boolean(node.name && affected.has(node.name))
         && (node.entity ?? metric.entity ?? entity.name) === entity.name;
       const childrenAffected = (node.children ?? []).map(check).some(Boolean);
-      if (node.kind === 'agg' && childrenAffected && ['sum', 'avg', 'median', 'stddev', 'variance'].includes(node.name ?? '')) {
+      if (node.kind === 'agg' && childrenAffected && NUMERIC_AGG_FUNCS.has(node.name ?? '')) {
         const input = node.children?.[0];
         if (input && isEditableRowFormula(input, entity.name)) {
           const dataType = inferRowFormulaType(input, model, entity.name, fields);

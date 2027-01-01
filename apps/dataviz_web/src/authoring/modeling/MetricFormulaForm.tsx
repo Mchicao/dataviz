@@ -3,7 +3,7 @@ import type { Metric, Operation, SemanticModel } from '../types';
 import { addMetric, updateMetric } from '../operations';
 import { jsonEqual } from '../jsonEqual';
 import { CANONICAL_CONTRACT } from '../types';
-import { formulaText, parseFormula, preflightModelOperations, scopeFromModel } from './expression';
+import { AGG_FUNCS, formulaText, parseFormula, preflightModelOperations, scopeFromModel } from './expression';
 import { tr } from '../../uiText';
 
 export interface MetricFormulaDraft {
@@ -150,7 +150,7 @@ export const MetricFormulaForm: React.FC<MetricFormulaFormProps> = ({
           <ul>
             <li>{tr('Campos [tabla.campo], métricas', 'Fields [table.field], metrics')} {tr('{Nombre}', '{Name}')}{tr(', parámetros @Nombre; califica el campo cuando exista en varias tablas.', ', parameters @Name; qualify the field when it exists in several tables.')}</li>
             <li>{tr('Comparaciones, + − × ÷, ||, AND, OR, NOT; condicional IF(condición, valor, alternativa).', 'Comparisons, + − × ÷, ||, AND, OR, NOT; conditional IF(condition, value, alternative).')}</li>
-            <li>{tr('Agregaciones:', 'Aggregations:')} {[...CANONICAL_CONTRACT.semantic.expression.agg_funcs].join(', ')}.</li>
+            <li>{tr('Agregaciones:', 'Aggregations:')} {AGG_FUNCS.join(', ')}.</li>
             <li>{tr('Funciones:', 'Functions:')} {[...CANONICAL_CONTRACT.semantic.expression.scalar_funcs].join(', ')}.</li>
           </ul>
         </details>

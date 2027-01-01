@@ -1332,3 +1332,34 @@ pub fn opaque_dax_body(item: Option<&Value>) -> Option<&str> {
     }
     expression.get("value")?.as_str()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_shared_expression_contract_matches_the_server() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/expression_contract.json"))
+                .unwrap();
+        for (key, names) in [
+            ("agg_funcs", AGG_FUNCS),
+            ("binary_ops", BINARY_OPS),
+            ("data_types", DATA_TYPES),
+            ("kinds", EXPRESSION_KINDS),
+            ("lod_names", LOD_NAMES),
+            ("scalar_funcs", SCALAR_FUNCS),
+            ("unary_ops", UNARY_OPS),
+            ("window_funcs", WINDOW_FUNCS),
+        ] {
+            assert_eq!(contract[key], json!(names), "{key}");
+        }
+        for example in contract["accepted"].as_array().unwrap() {
+            assert!(parse_expression(example).is_ok(), "{example}");
+        }
+        for example in contract["rejected"].as_array().unwrap() {
+            assert!(parse_expression(example).is_err(), "{example}");
+        }
+    }
+}

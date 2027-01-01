@@ -33,7 +33,7 @@ const ALL_MARKS: readonly CustomLayerMark[] = ['bar', 'line', 'area', 'point', '
 const PALETTES: readonly PaletteKind[] = ['categorical', 'sequential', 'diverging'];
 const AXIS_FORMATS: readonly AxisFormat[] = ['number', 'currency', 'percent', 'compact'];
 const POSITIONS = ['group', 'stack', 'overlay'] as const;
-const MEASURE_ROLES = new Set<CanonicalLayerRole>(['y_axis', 'value', 'comparison_metric', 'target_metric', 'size']);
+const MEASURE_ROLES = new Set<CanonicalLayerRole>(['y_axis', 'value', 'comparison_metric', 'target_metric', 'size', 'min', 'max']);
 
 function canonicalRoleOf(role: string): CanonicalLayerRole | null {
   const mapped = role === 'category' ? 'x_axis' : role;

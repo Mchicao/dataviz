@@ -275,7 +275,12 @@ export const CANONICAL_CONTRACT = {
         "max",
         "median",
         "min",
-        "sum"
+        "percentile",
+        "stddev_pop",
+        "stddev_samp",
+        "sum",
+        "var_pop",
+        "var_samp"
       ],
       "binary_ops": [
         "add",
@@ -287,6 +292,7 @@ export const CANONICAL_CONTRACT = {
         "gt",
         "le",
         "lt",
+        "mod",
         "mul",
         "ne",
         "or",
@@ -422,21 +428,33 @@ export const CANONICAL_CONTRACT = {
         "contains",
         "date_add",
         "date_diff",
+        "date_span",
         "date_trunc",
         "day",
+        "exp",
         "floor",
+        "hour",
         "is_blank",
         "length",
+        "ln",
+        "log10",
         "lower",
+        "minute",
         "month",
         "now",
         "parse_date",
         "parse_datetime",
+        "position",
+        "power",
         "quarter",
         "regexp_extract",
         "regexp_replace",
+        "repeat",
         "round",
+        "second",
         "split",
+        "sqrt",
+        "steady",
         "substring",
         "to_integer",
         "to_string",
@@ -662,7 +680,7 @@ type VisualOperationKind = (typeof CANONICAL_CONTRACT.operations.presentation.ki
 export interface Expression {
   kind: ExpressionKind;
   value?: unknown;
-  data_type?: DataType;
+  data_type?: DataType | 'timestamp';
   name?: string;
   entity?: string;
   op?: string;
@@ -1069,7 +1087,8 @@ export function validateCanonicalExpression(payload: unknown): Expression {
   const rule = CONTRACT.semantic.expression.constraints[kind];
   const children = payload.children ?? [];
   if (!Array.isArray(children)) {throw new Error('Expression.children must be an array');}
-  const childrenOk = CHILD_COUNT_RULES[rule.children]?.(children.length) ?? false;
+  const childrenOk = (kind === 'modify' && payload.name === 'table_rows')
+    || (CHILD_COUNT_RULES[rule.children]?.(children.length) ?? false);
   if (!childrenOk) {
     throw new Error(
       `Expression kind "${kind}" violates children rule "${rule.children}" (got ${children.length})`,
@@ -1156,7 +1175,7 @@ export function validateCanonicalExpression(payload: unknown): Expression {
       `Expression(${kind}).name`,
     );
   }
-  if (payload.data_type !== undefined) {
+  if (payload.data_type !== undefined && payload.data_type !== 'timestamp') {
     requireEnum(payload.data_type, CONTRACT.semantic.data_types, 'Expression.data_type');
   }
   optionalString(payload.name, 'Expression.name');

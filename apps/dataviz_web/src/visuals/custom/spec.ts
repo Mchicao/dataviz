@@ -9,8 +9,8 @@ export const CUSTOM_RENDER_BUDGET_UNITS = 5000;
 export const CUSTOM_QUERY_CELL_BUDGET = 20_000;
 
 export const CANONICAL_LAYER_ROLES = [
-  'color', 'column', 'comparison_metric', 'filter_target', 'label', 'row', 'series',
-  'size', 'target_metric', 'tooltip', 'value', 'x_axis', 'y_axis',
+  'color', 'column', 'comparison_metric', 'detail', 'filter_target', 'label', 'max', 'min', 'path', 'play',
+  'row', 'series', 'size', 'small_multiple', 'target_metric', 'tooltip', 'value', 'x_axis', 'y_axis',
 ] as const;
 export type CanonicalLayerRole = (typeof CANONICAL_LAYER_ROLES)[number];
 const CUSTOM_LAYER_MARKS = ['bar', 'line', 'area', 'point'] as const;
