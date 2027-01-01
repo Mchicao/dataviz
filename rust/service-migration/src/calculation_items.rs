@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use dataviz_pbip_dax::tokens::{self, Kind, Token};
@@ -33,7 +33,7 @@ impl CalculationGroup {
 #[derive(Debug)]
 struct Group {
     column: Option<String>,
-    items: HashMap<String, String>,
+    items: BTreeMap<String, (String, String)>,
 }
 
 #[derive(Debug)]
@@ -154,8 +154,15 @@ impl CalculationItems {
             .all(|selection| is_unchanged(selection));
         let groups = groups.into_iter().map(|group| {
             let column = group.item_column();
-            let items = group.items.into_iter().filter(|_| is_neutral);
-            let items = items.map(|(name, body)| (casefold(&name), body)).collect();
+            let mut items = BTreeMap::new();
+            if is_neutral {
+                for (name, body) in group.items {
+                    if items.insert(casefold(&name), (name, body)).is_some() {
+                        items.clear();
+                        break;
+                    }
+                }
+            }
             (casefold(&group.table), Group { column, items })
         });
         let mut names = HashMap::new();
@@ -209,7 +216,7 @@ impl CalculationItems {
             && group.column.as_ref() == Some(&column.name)
             && item.kind == Kind::Text;
         is_item
-            .then(|| group.items.get(&item.name).map(String::as_str))
+            .then(|| group.items.get(&item.name).map(|(_, body)| body.as_str()))
             .flatten()
     }
 
@@ -224,6 +231,72 @@ impl CalculationItems {
             };
             is_table && self.groups.contains_key(&token.name)
         })
+    }
+
+    fn selected_by_column(&self, expression: &str, tokens: &[Token]) -> Option<String> {
+        let [
+            calc,
+            open,
+            measure,
+            sep,
+            treat,
+            left,
+            distinct,
+            start,
+            source,
+            field,
+            end,
+            comma,
+            table,
+            column,
+            right,
+            close,
+        ] = tokens
+        else {
+            return None;
+        };
+        if !calc.is(Kind::Word, "calculate")
+            || !treat.is(Kind::Word, "treatas")
+            || !distinct.is(Kind::Word, "distinct")
+            || ![open, left, start].iter().all(|t| t.is(Kind::Symbol, "("))
+            || ![end, right, close].iter().all(|t| t.is(Kind::Symbol, ")"))
+            || ![sep, comma].iter().all(|t| t.is(Kind::Symbol, ","))
+            || ![source, table]
+                .iter()
+                .all(|t| matches!(t.kind, Kind::Word | Kind::Table))
+            || ![measure, field, column]
+                .iter()
+                .all(|t| t.kind == Kind::Bracket)
+            || self.groups.contains_key(&source.name)
+        {
+            return None;
+        }
+        let group = self.groups.get(&table.name)?;
+        if group.column.as_ref()? != &column.name || !(1..=12).contains(&group.items.len()) {
+            return None;
+        }
+        let canonical = self.measures.get(&measure.name)?.as_ref()?;
+        let shown = &expression[measure.start..measure.end];
+        let key = &expression[source.start..field.end];
+        let mut cases = Vec::new();
+        let mut hits = Vec::new();
+        let declared = HashSet::new();
+        for (name, item) in group.items.values() {
+            if name.trim().is_empty() || name.len() > MAX_FORMULA_BYTES {
+                return None;
+            }
+            let body = with_measure(item, measure, shown, canonical, &self.measures, &declared)?;
+            let label = name.replace('"', "\"\"");
+            let test = format!("COUNTROWS(FILTER(DISTINCT({key}), {key} = \"{label}\")) > 0");
+            hits.push(format!("IF({test}, 1, 0)"));
+            cases.push(format!("{test}, (\n{body}\n)"));
+        }
+        let result = format!(
+            "IF({} = 1, SWITCH(TRUE(), {}, {shown}), {shown})",
+            hits.join(" + "),
+            cases.join(", ")
+        );
+        (!self.names_group(&tokenize(&result)?)).then_some(result)
     }
 
     fn applied(
@@ -262,6 +335,9 @@ impl CalculationItems {
             return None;
         }
         let tokens = tokenize(expression)?;
+        if let Some(body) = self.selected_by_column(expression, &tokens) {
+            return Some(body);
+        }
         let declared: HashSet<&str> = tokens
             .windows(2)
             .filter(|pair| pair[0].is(Kind::Word, "var"))
@@ -422,6 +498,22 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn column_selection_requires_unique_items_and_a_neutral_fallback() {
+        let expression = "CALCULATE([Sales], TREATAS(DISTINCT('Choices'[Key]), Shift[Item]))";
+        let expand =
+            |group| CalculationItems::new(vec![group], &["Sales".into()]).inlined(expression);
+        let mut shift = group(&[]);
+        shift.items = vec![("A\"B".into(), "SELECTEDMEASURE() + 1".into())];
+        assert!(expand(shift).unwrap().contains("\"A\"\"B\""));
+        let mut shift = group(&[]);
+        shift.items = vec![("Now".into(), "1".into()), ("NOW".into(), "2".into())];
+        assert_eq!(expand(shift), None);
+        let mut shift = group(&["BLANK()"]);
+        shift.items.truncate(1);
+        assert_eq!(expand(shift), None);
     }
 
     #[test]

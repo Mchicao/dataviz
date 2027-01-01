@@ -1938,6 +1938,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_column_selects_only_one_matching_calculation_item() {
+        use dataviz_service_migration::ports::{HydrationLimits, PowerBiDatasetHydrator};
+        let project = written_project(&[(
+            "Sales.Dataset/model.bim",
+            json!({"model":{"tables":[
+                {"name":"Choices","columns":[{"name":"Label","type":"calculatedTableColumn","dataType":"string","sourceColumn":"[Value]"}],
+                 "partitions":[{"mode":"import","source":{"type":"calculated","expression":"{\"Prior\",\"Now\",\"Other\"}"}}],
+                 "measures":[{"name":"Base","expression":"10"},{"name":"Result","expression":"CALCULATE([Base], TREATAS(DISTINCT(Choices[Label]), Shift[Item]))"}]},
+                {"name":"Shift","columns":[{"name":"Item","sourceColumn":"Name","dataType":"string"}],
+                 "calculationGroup":{"calculationItems":[{"name":"Prior","expression":"SELECTEDMEASURE() - 1"},{"name":"Now","expression":"20"}]}}
+            ]}}),
+        )]);
+        let mut ast = imported_project(project.path()).unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let hydrated = super::super::hydration::PowerQuery::new()
+            .hydrate_powerbi_datasets(&ast, &HydrationLimits::default(), output.path())
+            .await
+            .unwrap();
+        migration::powerbi_job::use_stored_calculations(&mut ast, &hydrated.datasets);
+        let (model, _) = migration::ir_compiler::compile_powerbi_ast(&ast, &Native).unwrap();
+        let tables = crate::local_tables::job_tables(
+            &dataviz_service_query::DuckDBLimits::default(),
+            &hydrated.datasets,
+            None,
+        )
+        .unwrap();
+        for (choices, expected) in [
+            (vec!["Prior"], 9),
+            (vec!["Now"], 20),
+            (vec!["Other"], 10),
+            (vec!["Prior", "Other"], 9),
+            (vec!["Prior", "Now"], 10),
+        ] {
+            let query = json!({"from_datasource":"Choices","select":[{"expression":{"kind":"measure_ref","name":"Result"}}],
+                "filters":[{"op":"in","expression":{"kind":"field_ref","entity":"Choices","name":"Label"},"values":choices}]});
+            let data = tables
+                .query(&model, &hydrated.datasets, &query)
+                .await
+                .unwrap();
+            assert_eq!(
+                data.rows[0][0].value().unwrap().as_f64(),
+                Some(f64::from(expected)),
+                "{choices:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn project_calculated_tables_hydrate_without_a_desktop_cache() {
         use dataviz_service_migration::ports::{HydrationLimits, PowerBiDatasetHydrator};
         let project = written_project(&[(
@@ -1954,7 +2002,7 @@ mod tests {
             }]}}),
         )]);
         for fixture in [project, tom] {
-            let ast = imported_project(fixture.path()).unwrap();
+            let mut ast = imported_project(fixture.path()).unwrap();
             let output = tempfile::tempdir().unwrap();
             let Ok(hydrated) = super::super::hydration::PowerQuery::new()
                 .hydrate_powerbi_datasets(&ast, &HydrationLimits::default(), output.path())
@@ -1968,6 +2016,9 @@ mod tests {
                 hydrated.sources
             );
             assert_eq!(hydrated.datasets["Scale"].schema[0].name, "Id");
+            migration::powerbi_job::use_stored_calculations(&mut ast, &hydrated.datasets);
+            let (model, _) = migration::ir_compiler::compile_powerbi_ast(&ast, &Native).unwrap();
+            assert_eq!(model["entities"][0]["fields"][0]["source_column"], "Id");
         }
     }
 

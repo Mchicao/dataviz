@@ -160,23 +160,37 @@ impl PowerBiMigrationHandler {
     }
 }
 
-fn use_stored_calculations(source_ast: &mut SourceAst, datasets: &Datasets) {
+pub fn use_stored_calculations(source_ast: &mut SourceAst, datasets: &Datasets) {
     let mut pending = vec![&mut source_ast.root];
     while let Some(node) = pending.pop() {
         let stored = datasets
             .get(&node.name)
             .filter(|_| node.origin_tag == "table");
         if let Some(dataset) = stored {
+            let calculated_table = node.children.iter().any(|child| {
+                child.origin_tag == "partition"
+                    && child.attribute("source_kind").and_then(Value::as_str) == Some("calculated")
+            }) || node
+                .raw_payload
+                .as_ref()
+                .and_then(|payload| payload.get("partitions"))
+                .and_then(Value::as_array)
+                .is_some_and(
+                    |parts| matches!(parts.as_slice(),[p] if p["source"]["type"]=="calculated"),
+                );
             for column in &mut node.children {
-                if column.origin_tag == "calculated_column"
-                    && dataset.schema.iter().any(|field| field.name == column.name)
+                let derived = column.origin_tag == "calculated_column";
+                if !(derived || calculated_table && column.origin_tag == "column")
+                    || !dataset.schema.iter().any(|field| field.name == column.name)
                 {
+                    continue;
+                }
+                column
+                    .attributes
+                    .insert("source_column".into(), column.name.clone().into());
+                if derived {
                     column.kind = "field".into();
                     column.origin_tag = "column".into();
-                    let name = column.name.clone();
-                    column
-                        .attributes
-                        .insert("source_column".into(), name.into());
                     column
                         .attributes
                         .insert("materialized_calculation".into(), true.into());
