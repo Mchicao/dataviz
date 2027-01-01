@@ -23,6 +23,47 @@ const QUOTA_SQL: &str = "SELECT COALESCE(q.concurrent_jobs, 3)::bigint AS job_li
                     LEFT JOIN jobs j ON j.tenant_id=t.id AND j.status IN ('PENDING','RUNNING')
                     WHERE t.id=$1 GROUP BY q.concurrent_jobs, q.queued_jobs";
 
+const WORKER_ACTIVITY_SQL: &str = "WITH moment AS MATERIALIZED (SELECT clock_timestamp() AS now),
+    work(since) AS (
+        SELECT greatest(created_at, lease_expires_at) FROM jobs, moment
+         WHERE tenant_id=$1
+           AND (status='RUNNING' OR (status='PENDING' AND attempt < max_attempts))
+           AND (lease_expires_at IS NULL OR lease_expires_at <= now)
+        UNION ALL
+        SELECT greatest(next_attempt_at, lease_expires_at) FROM tabular_refresh_runs, moment
+         WHERE tenant_id=$1 AND status IN ('pending','running') AND next_attempt_at <= now
+           AND (lease_expires_at IS NULL OR lease_expires_at <= now)
+        UNION ALL
+        SELECT next_due_at FROM tabular_refresh_schedules s, moment
+         WHERE tenant_id=$1 AND enabled AND next_due_at <= now AND NOT EXISTS (
+             SELECT 1 FROM tabular_refresh_runs r WHERE r.tenant_id=s.tenant_id
+              AND r.schedule_id=s.id AND r.status IN ('pending','running'))
+        UNION ALL
+        SELECT next_due_at FROM enterprise_refresh_schedules, moment
+         WHERE tenant_id=$1 AND enabled AND next_due_at <= now
+    ),
+    finished(at) AS (
+        SELECT completed_at FROM jobs WHERE tenant_id=$1 AND status IN ('COMPLETED','FAILED')
+        UNION ALL
+        SELECT finished_at FROM tabular_refresh_runs
+         WHERE tenant_id=$1 AND status IN ('succeeded','failed')
+    )
+    SELECT
+        (SELECT extract(epoch FROM max(now - since))::float8 FROM work, moment
+          WHERE EXISTS (SELECT 1 FROM tenants WHERE id=$1 AND status='active')),
+        EXISTS (SELECT 1 FROM jobs, moment
+                 WHERE tenant_id=$1 AND status='RUNNING' AND lease_expires_at > now)
+        OR EXISTS (SELECT 1 FROM tabular_refresh_runs, moment
+                 WHERE tenant_id=$1 AND status='running' AND lease_expires_at > now),
+        (SELECT extract(epoch FROM min(now - at))::float8 FROM finished, moment)";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkerActivity {
+    pub waiting_seconds: Option<f64>,
+    pub busy: bool,
+    pub finished_seconds: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct JobRequest {
     pub tenant_id: String,
@@ -530,6 +571,19 @@ impl PostgresStore {
             .await?;
         transaction.commit().await?;
         Ok(cancelled == 1)
+    }
+
+    pub async fn worker_activity(&self, tenant_id: &str) -> ServiceResult<WorkerActivity> {
+        let transaction = self.transaction(tenant_id).await?;
+        let row = transaction
+            .query_one(WORKER_ACTIVITY_SQL, &[&tenant_id])
+            .await?;
+        transaction.commit().await?;
+        Ok(WorkerActivity {
+            waiting_seconds: row.try_get(0)?,
+            busy: row.try_get(1)?,
+            finished_seconds: row.try_get(2)?,
+        })
     }
 
     pub async fn recover_expired_jobs(&self, tenant_id: &str) -> ServiceResult<(u64, u64)> {

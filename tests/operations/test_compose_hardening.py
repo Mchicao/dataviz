@@ -51,14 +51,39 @@ STACKS = {
         env_example=Path("deploy/g2a/.env.example"),
         dockerfile=Path("deploy/g2a/Dockerfile.server"),
         services=frozenset(
-            {"api", "db", "db-grants", "logto", "mcp", "migrate", "minio", "minio-init", "web", "worker"}
+            {
+                "api",
+                "db",
+                "db-grants",
+                "logto",
+                "mcp",
+                "migrate",
+                "minio",
+                "minio-init",
+                "monitor",
+                "web",
+                "worker",
+            }
         ),
         one_shot=frozenset({"db-grants", "migrate", "minio-init"}),
         no_new_privileges=frozenset(
-            {"api", "db", "db-grants", "mcp", "migrate", "minio", "minio-init", "web", "worker"}
+            {
+                "api",
+                "db",
+                "db-grants",
+                "mcp",
+                "migrate",
+                "minio",
+                "minio-init",
+                "monitor",
+                "web",
+                "worker",
+            }
         ),
-        cap_drop_all=frozenset({"api", "db", "db-grants", "mcp", "migrate", "minio", "web", "worker"}),
-        read_only=frozenset({"api", "mcp", "migrate", "web", "worker"}),
+        cap_drop_all=frozenset(
+            {"api", "db", "db-grants", "mcp", "migrate", "minio", "monitor", "web", "worker"}
+        ),
+        read_only=frozenset({"api", "mcp", "migrate", "monitor", "web", "worker"}),
     ),
     "compose": Stack(
         compose=Path("deploy/compose/compose.yaml"),
@@ -66,16 +91,42 @@ STACKS = {
         env_example=Path("deploy/compose/.env.example"),
         dockerfile=Path("deploy/g2a/Dockerfile.server"),
         services=frozenset(
-            {"dataviz-service", "dataviz-worker", "db-grants", "migrate", "minio", "minio-init", "postgres"}
+            {
+                "dataviz-service",
+                "dataviz-worker",
+                "db-grants",
+                "migrate",
+                "minio",
+                "minio-init",
+                "monitor",
+                "postgres",
+            }
         ),
         one_shot=frozenset({"db-grants", "migrate", "minio-init"}),
         no_new_privileges=frozenset(
-            {"dataviz-service", "dataviz-worker", "db-grants", "migrate", "minio", "minio-init", "postgres"}
+            {
+                "dataviz-service",
+                "dataviz-worker",
+                "db-grants",
+                "migrate",
+                "minio",
+                "minio-init",
+                "monitor",
+                "postgres",
+            }
         ),
         cap_drop_all=frozenset(
-            {"dataviz-service", "dataviz-worker", "db-grants", "migrate", "minio", "postgres"}
+            {
+                "dataviz-service",
+                "dataviz-worker",
+                "db-grants",
+                "migrate",
+                "minio",
+                "monitor",
+                "postgres",
+            }
         ),
-        read_only=frozenset({"dataviz-service", "dataviz-worker", "migrate"}),
+        read_only=frozenset({"dataviz-service", "dataviz-worker", "migrate", "monitor"}),
     ),
 }
 
@@ -320,7 +371,7 @@ def test_compose_runs_with_a_restricted_runtime_role() -> None:
     assert "./db-init:/docker-entrypoint-initdb.d:ro" in services["postgres"]["volumes"]
     finished = {"condition": "service_completed_successfully"}
     assert services["db-grants"]["depends_on"]["migrate"] == finished
-    for name in ("dataviz-service", "dataviz-worker"):
+    for name in ("dataviz-service", "dataviz-worker", "monitor"):
         assert services[name]["depends_on"]["db-grants"] == finished
         assert "database_url" in services[name]["secrets"]
         assert "admin_database_url" not in services[name]["secrets"]
@@ -398,26 +449,58 @@ def test_g2a_web_is_non_root_hardened_and_aligned_on_port_8080() -> None:
 def test_g2a_csv_uploads_stream_past_the_web_tmpfs() -> None:
     nginx_conf = (ROOT / "deploy/g2a/nginx.conf").read_text(encoding="utf-8")
     assert "limit_conn_zone $binary_remote_addr zone=uploads:10m;" in nginx_conf
-    blocks = re.findall(r'location ~ "([^"]*tabular-sources[^"]*)" \{([^{}]*)\}', nginx_conf)
-    assert len(blocks) == 1
-    pattern, body = blocks[0]
-    base = "/api/projects/p1/tabular-sources"
-    for path in ("preview", "create", "reimport", "bind", "source-1/reimport"):
-        assert re.search(pattern, f"{base}/{path}")
-    for path in ("", "/", "/postgres", "/prepare", "/source-1/other", "/preview/extra"):
-        assert not re.search(pattern, f"{base}{path}")
-    directives = [line.strip() for line in body.splitlines() if line.strip()]
-    assert sorted(directives) == sorted(
-        [
-            "limit_req zone=requests burst=120 nodelay;",
-            "limit_conn connections 100;",
-            "limit_conn uploads 4;",
-            "client_max_body_size 65m;",
-            "proxy_http_version 1.1;",
-            "proxy_request_buffering off;",
-            "proxy_pass http://api:8000;",
-        ]
-    )
+    blocks = re.findall(r'location ~ "([^"]*)" \{([^{}]*)\}', nginx_conf)
+    expected = {
+        "/api/projects/p1/uploads": "1g",
+        "/api/workspaces/w1/uploads": "1g",
+        "/api/projects/p1/uploads/extra": None,
+        "/api/workspaces/w1/projects/p1/uploads": None,
+        "/api/projects/p1/tabular-sources": None,
+        "/api/projects/p1/tabular-sources/": None,
+        "/api/projects/p1/tabular-sources/uploads": "65m",
+        "/api/projects/p1/tabular-sources/preview": "65m",
+        "/api/projects/p1/tabular-sources/create": "65m",
+        "/api/projects/p1/tabular-sources/reimport": "65m",
+        "/api/projects/p1/tabular-sources/bind": "65m",
+        "/api/projects/p1/tabular-sources/source-1/reimport": "65m",
+        "/api/projects/p1/tabular-sources/prepare": "16640k",
+        "/api/projects/p1/tabular-sources/postgres": None,
+        "/api/projects/p1/tabular-sources/source-1/other": None,
+        "/api/projects/p1/tabular-sources/preview/extra": None,
+    }
+    for path, limit in expected.items():
+        bodies = [body for pattern, body in blocks if re.search(pattern, path)]
+        if limit is None:
+            assert not bodies, path
+            continue
+        assert len(bodies) == 1, path
+        directives = [line.strip() for line in bodies[0].splitlines() if line.strip()]
+        assert sorted(directives) == sorted(
+            [
+                "limit_req zone=requests burst=120 nodelay;",
+                "limit_conn connections 100;",
+                "limit_conn uploads 4;",
+                f"client_max_body_size {limit};",
+                "proxy_http_version 1.1;",
+                "proxy_request_buffering off;",
+                "proxy_pass http://api:8000;",
+            ]
+        ), path
+
+
+def test_both_stacks_grant_the_runtime_role_the_same_access() -> None:
+    policies = []
+    for stack in ("g2a", "compose"):
+        text = (ROOT / "deploy" / stack / "compose.yaml").read_text(encoding="utf-8")
+        found = re.findall(r"<<-'SQL'\n(.*?)\n\s+SQL\n", text, re.DOTALL)
+        assert len(found) == 1, stack
+        policies.append([line.strip() for line in found[0].splitlines()])
+    assert policies[0] == policies[1]
+    for statement in (
+        "REVOKE INSERT, UPDATE, DELETE ON public.schema_migrations FROM dataviz_runtime;",
+        "REVOKE UPDATE, DELETE ON public.write_receipts FROM dataviz_runtime;",
+    ):
+        assert statement in policies[0]
 
 
 def test_g2a_logto_has_healthcheck_and_api_depends_on_healthy_logto() -> None:
@@ -426,10 +509,7 @@ def test_g2a_logto_has_healthcheck_and_api_depends_on_healthy_logto() -> None:
     assert isinstance(logto_healthcheck, dict)
     probe = str(logto_healthcheck.get("test", ""))
     assert "127.0.0.1:3001/" in probe
-    assert (
-        "/oidc/.well-known/openid-configuration" in probe
-        or "/api/status" in probe
-    )
+    assert "/oidc/.well-known/openid-configuration" in probe or "/api/status" in probe
     api_depends = services["api"].get("depends_on")
     assert isinstance(api_depends, dict)
     assert api_depends.get("logto") == {"condition": "service_healthy"}
@@ -471,10 +551,20 @@ def test_api_and_worker_share_the_same_required_tenant_list() -> None:
         ("compose", "dataviz-service", "dataviz-worker"),
     ]:
         services = _document(STACKS[stack].compose)
-        for name in (api, worker):
+        for name in (api, worker, "monitor"):
             assert services[name]["environment"]["DATAVIZ_WORKER_TENANTS"] == (
                 "${DATAVIZ_WORKER_TENANTS:?required}"
             )
+
+
+@pytest.mark.parametrize("stack", sorted(STACKS))
+def test_the_monitor_watches_services_that_exist_and_can_reach_them(stack: str) -> None:
+    services = _document(STACKS[stack].compose)
+    monitor = services["monitor"]
+    assert monitor["networks"] == ["frontend", "backend"]
+    targets = monitor["environment"]["DATAVIZ_MONITOR_TARGETS"].split(",")
+    hosts = {re.fullmatch(r"[a-z:]+=http://([a-z-]+):\d+/\S*", target)[1] for target in targets}
+    assert hosts and hosts <= services.keys()
 
 
 def test_logto_web_loads_only_the_public_snippet_before_studio(tmp_path: Path) -> None:

@@ -45,7 +45,7 @@ pub use ir::{
     CanonicalIr, IrSnapshot, canonical_ir_snapshot, materialize_authoring_candidate,
     validate_cross_ir_consistency,
 };
-pub use jobs::{DEFAULT_LEASE_SECONDS, DEFAULT_MAX_ATTEMPTS, JobRequest};
+pub use jobs::{DEFAULT_LEASE_SECONDS, DEFAULT_MAX_ATTEMPTS, JobRequest, WorkerActivity};
 pub use lifecycle::{LifecycleLease, safe_segment};
 pub use materialize::{Materialization, VersionJobCompletion};
 pub use migrations::{MigrationManifestEntry, migration_manifest_entries};

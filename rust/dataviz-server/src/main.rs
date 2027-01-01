@@ -2,7 +2,7 @@ mod provision;
 mod reconcile;
 
 use dataviz_server::{
-    local_migrate, runtime,
+    local_migrate, monitor, runtime,
     settings::{S3Settings, ServiceSettings},
     web,
     worker::{self, isolated},
@@ -12,7 +12,7 @@ use dataviz_service_query::S3Objects;
 use dataviz_service_store::PostgresStore;
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
-const USAGE: &str = "Usage: dataviz-server serve [--port PORT] | migrate | provision-tenant --tenant-id ID --name NAME --owner-subject SUBJECT [--owner-issuer ISSUER] [--dry-run] | worker | migrate-workbook --source PATH --output DIR [--name NAME] [--page NAME]... [--json]\nProvisioning uses DATAVIZ_ADMIN_DATABASE_URL and DATAVIZ_JWKS_JSON (or their _FILE variants). Supply the Logto user ID and, for multiple issuers, its exact issuer.";
+const USAGE: &str = "Usage: dataviz-server serve [--port PORT] | migrate | provision-tenant --tenant-id ID --name NAME --owner-subject SUBJECT [--owner-issuer ISSUER] [--dry-run] | worker | monitor [--test] | migrate-workbook --source PATH --output DIR [--name NAME] [--page NAME]... [--json]\nProvisioning uses DATAVIZ_ADMIN_DATABASE_URL and DATAVIZ_JWKS_JSON (or their _FILE variants). Supply the Logto user ID and, for multiple issuers, its exact issuer.";
 
 #[derive(Debug, PartialEq)]
 enum Command {
@@ -21,6 +21,9 @@ enum Command {
     Reconcile(reconcile::Request),
     Provision(provision::Request),
     Worker,
+    Monitor {
+        test: bool,
+    },
     MigrateWorkbook {
         source: PathBuf,
         output: PathBuf,
@@ -47,13 +50,15 @@ fn parse(args: &[&str]) -> Result<Command, &'static str> {
         ["migrate"] => Ok(Command::Migrate),
         ["reconcile-write", args @ ..] => reconcile::parse(args).map(Command::Reconcile),
         ["worker"] => Ok(Command::Worker),
+        ["monitor"] => Ok(Command::Monitor { test: false }),
+        ["monitor", "--test"] => Ok(Command::Monitor { test: true }),
         [isolated::SUBCOMMAND, folder, worker] => Ok(Command::ImportFile {
             folder: PathBuf::from(folder),
             worker: worker.parse().map_err(|_| USAGE)?,
         }),
         ["--help" | "-h"]
         | [
-            "serve" | "worker" | "migrate" | "migrate-workbook" | "provision-tenant",
+            "serve" | "worker" | "monitor" | "migrate" | "migrate-workbook" | "provision-tenant",
             "--help" | "-h",
         ] => Ok(Command::Help),
         ["provision-tenant", rest @ ..] => provision::parse(rest).map(Command::Provision),
@@ -189,6 +194,19 @@ async fn run(command: Command) -> Result<(), String> {
             runtime.store.close().await;
             result?;
         }
+        Command::Monitor { test } => {
+            let settings = monitor::MonitorSettings::from_environment()?;
+            if test {
+                return monitor::send_test(settings).await;
+            }
+            let url = read_secret("DATAVIZ_DATABASE_URL")?;
+            let store = PostgresStore::new(&url, Default::default())
+                .await
+                .map_err(|error| format!("Could not initialize monitor store: {error}"))?;
+            let result = monitor::run(settings, &store, wait_for_shutdown_signal()).await;
+            store.close().await;
+            result?;
+        }
         Command::MigrateWorkbook {
             source,
             output,
@@ -255,6 +273,10 @@ fn commands_are_explicit_and_ports_are_bounded() {
     assert_eq!(parse(&["migrate", "--help"]), Ok(Command::Help));
     assert!(parse(&[]).is_err());
     assert!(parse(&["migrate", "worker"]).is_err());
+    assert_eq!(
+        parse(&["monitor", "--test"]),
+        Ok(Command::Monitor { test: true })
+    );
     for port in ["0", "65536", "abc"] {
         assert!(parse(&["serve", "--port", port]).is_err());
     }

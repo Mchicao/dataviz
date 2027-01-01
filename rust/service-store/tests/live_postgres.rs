@@ -709,6 +709,61 @@ async fn delayed_jobs_do_not_block_a_ready_job_or_leak_errors_after_cancel() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
+async fn worker_activity_separates_waiting_running_and_finished_work() {
+    let seed = new_project().await;
+    let store = &seed.store;
+    let tenant = seed.tenant.as_str();
+    let run = async |statement: &str| {
+        let transaction = store.transaction(tenant).await.unwrap();
+        transaction.execute(statement, &[&tenant]).await.unwrap();
+        transaction.commit().await.unwrap();
+    };
+    let idle = store.worker_activity(tenant).await.unwrap();
+    assert!(idle.waiting_seconds.is_none() && !idle.busy && idle.finished_seconds.is_none());
+
+    store
+        .enqueue_job(&seed.job("watched", &seed.version))
+        .await
+        .unwrap();
+    run("UPDATE jobs SET created_at=now() - interval '20 minutes' WHERE tenant_id=$1").await;
+    let waiting = store.worker_activity(tenant).await.unwrap();
+    assert!(waiting.waiting_seconds.unwrap() >= 1200.0 && !waiting.busy);
+
+    let (job, token) = store.claim_job(tenant, 60).await.unwrap().unwrap();
+    let running = store.worker_activity(tenant).await.unwrap();
+    assert!(running.waiting_seconds.is_none() && running.busy);
+
+    run("UPDATE jobs SET lease_expires_at=now() - interval '5 minutes' WHERE tenant_id=$1").await;
+    let abandoned = store.worker_activity(tenant).await.unwrap();
+    let since = abandoned.waiting_seconds.unwrap();
+    assert!((300.0..1200.0).contains(&since) && !abandoned.busy);
+
+    run("UPDATE jobs SET lease_expires_at=now() + interval '5 minutes' WHERE tenant_id=$1").await;
+    assert!(
+        store
+            .fail_job(tenant, &job.id, &token, "TEMPORARY", "try again", false)
+            .await
+            .unwrap()
+    );
+    let finished = store.worker_activity(tenant).await.unwrap();
+    assert!(finished.waiting_seconds.is_none() && !finished.busy);
+    assert!(finished.finished_seconds.unwrap() < 60.0);
+
+    run("INSERT INTO tabular_refresh_schedules(tenant_id,id,project_id,profile_id,expected_source_id,
+             principal_id,generation,interval_seconds,next_due_at)
+         SELECT tenant_id,'watched',id,'profile','pgsrc_' || repeat('0',64),'editor','one',3600,
+             now() - interval '30 minutes' FROM projects WHERE tenant_id=$1")
+    .await;
+    let overdue = store.worker_activity(tenant).await.unwrap();
+    assert!(overdue.waiting_seconds.unwrap() >= 1800.0);
+    run("UPDATE tabular_refresh_schedules SET enabled=false WHERE tenant_id=$1").await;
+    let paused = store.worker_activity(tenant).await.unwrap();
+    assert!(paused.waiting_seconds.is_none());
+    store.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
 async fn a_failed_job_waits_before_its_next_attempt() {
     let seed = new_project().await;
     let request = seed.job("transient", &seed.version);
@@ -1046,6 +1101,8 @@ async fn publication_replays_rejects_stale_candidates_and_rolls_back() {
 
     let next = seed.candidate(2, PublicationKind::Publish).await;
     let next_approval = seed.approval(&next, "approver").await.unwrap();
+    let twin = seed.candidate(2, PublicationKind::Publish).await;
+    let twin_approval = seed.approval(&twin, "approver").await.unwrap();
     seed.activate(&next, &next_approval).await.unwrap();
     let rollback = seed.candidate(1, PublicationKind::Rollback).await;
     let rollback_approval = seed.approval(&rollback, "approver").await.unwrap();
@@ -1055,6 +1112,7 @@ async fn publication_replays_rejects_stale_candidates_and_rolls_back() {
         (record.previous_version, record.target_version),
         (Some(2), 1)
     );
+    assert_conflict(seed.activate(&twin, &twin_approval).await, "stale");
     let history: Vec<i64> = seed
         .store
         .get_publication_history(&seed.tenant, &seed.project)

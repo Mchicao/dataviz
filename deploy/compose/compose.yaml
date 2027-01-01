@@ -69,10 +69,18 @@ services:
       - -c
       - |
         psql "$$(cat /run/secrets/admin_database_url)" -v ON_ERROR_STOP=1 <<-'SQL'
+        BEGIN;
+        SET LOCAL lock_timeout = '5s';
         GRANT CONNECT ON DATABASE dataviz TO dataviz_runtime;
         GRANT USAGE ON SCHEMA public TO dataviz_runtime;
         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO dataviz_runtime;
+        REVOKE INSERT, UPDATE, DELETE ON public.schema_migrations FROM dataviz_runtime;
+        REVOKE UPDATE, DELETE ON public.write_receipts FROM dataviz_runtime;
+        GRANT UPDATE(state,attempt,updated_at) ON public.write_receipts TO dataviz_runtime;
+        SELECT 'REVOKE ALL ON public.connector_credentials_legacy_0016 FROM dataviz_runtime'
+          WHERE to_regclass('public.connector_credentials_legacy_0016') IS NOT NULL \gexec
         GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO dataviz_runtime;
+        COMMIT;
         SQL
     secrets:
       - admin_database_url
@@ -185,6 +193,45 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=1g,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - frontend
+      - backend
+
+  monitor:
+    build:
+      context: ../..
+      dockerfile: deploy/g2a/Dockerfile.server
+      target: server
+    entrypoint: ["dataviz-server"]
+    command: ["monitor"]
+    environment:
+      DATAVIZ_DATABASE_URL_FILE: /run/secrets/database_url
+      DATAVIZ_WORKER_TENANTS: ${DATAVIZ_WORKER_TENANTS:?required}
+      DATAVIZ_MONITOR_TARGETS: api=http://dataviz-service:8000/readyz
+      DATAVIZ_MONITOR_STALL_MINUTES:
+      DATAVIZ_ALERT_WEBHOOK_URL:
+      DATAVIZ_ALERT_EMAIL_TO:
+      DATAVIZ_ALERT_EMAIL_FROM:
+      DATAVIZ_ALERT_SMTP_URL:
+      DATAVIZ_ALERT_SMTP_USER:
+      DATAVIZ_ALERT_SMTP_PASSWORD:
+    secrets:
+      - database_url
+    depends_on:
+      db-grants:
+        condition: service_completed_successfully
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    mem_limit: ${DATAVIZ_INIT_MEM_LIMIT:-256m}
+    pids_limit: ${DATAVIZ_INIT_PIDS_LIMIT:-128}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
     security_opt:
       - no-new-privileges:true
     cap_drop:
