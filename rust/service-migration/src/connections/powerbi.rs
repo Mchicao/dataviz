@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use dataviz_pycompat::casefold;
 use dataviz_service_core::external_source::{
     ColumnRef, ColumnType, Comparison, EntitySource, ExternalSource, Relation, RowFilter,
     SourceConnector, SourceLiteral, SourceServer,
@@ -593,7 +594,35 @@ fn partitions(table: &SourceNode) -> Vec<Partition> {
     found
 }
 
-fn extract(entity: &Value, expression: &str, shared: &Scope<'_>) -> Extraction<ExternalSource> {
+fn extract(
+    entity: &Value,
+    expression: &str,
+    shared: &Scope<'_>,
+    owner: &SourceNode,
+    secured: bool,
+    keys: &BTreeSet<(String, String)>,
+) -> Extraction<ExternalSource> {
+    let mut stored = BTreeSet::new();
+    for field in &owner.children {
+        if field
+            .attribute("materialized_calculation")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            continue;
+        }
+        if secured {
+            return unsupported(
+                "the model has security roles and this table contains a stored calculated column",
+            );
+        }
+        if field.attribute("is_key").and_then(Value::as_bool) == Some(true)
+            || keys.contains(&(casefold(&owner.name), casefold(&field.name)))
+        {
+            return unsupported("a stored calculated column is used as a key");
+        }
+        stored.insert(field.name.as_str());
+    }
     let reader = Reader::default();
     let Found::Table(table) = reader.read(&mquery::parse(expression)?, shared)? else {
         return unsupported("its query does not end in a database table");
@@ -604,6 +633,9 @@ fn extract(entity: &Value, expression: &str, shared: &Scope<'_>) -> Extraction<E
         filters: table.filters.clone(),
     };
     bind_columns(entity, dataset, |name| {
+        if stored.contains(name) {
+            return None;
+        }
         table.column(name).map(|(column, types)| Located {
             from: ColumnRef {
                 relation: ALIAS.into(),
@@ -616,6 +648,25 @@ fn extract(entity: &Value, expression: &str, shared: &Scope<'_>) -> Extraction<E
 
 pub fn sources(source: &SourceAst, semantic_model: &Value) -> Vec<EntitySource> {
     let nodes = source.root.walk();
+    let secured = nodes.iter().any(|node| node.origin_tag == "security_role");
+    let mut keys = BTreeSet::new();
+    for relation in nodes
+        .iter()
+        .filter(|node| node.origin_tag == "relationship")
+    {
+        for (table, columns) in [("from_table", "from_columns"), ("to_table", "to_columns")] {
+            if let Some(owner) = relation.attribute(table).and_then(Value::as_str)
+                && let Some(fields) = relation.attribute(columns).and_then(Value::as_array)
+            {
+                keys.extend(
+                    fields
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|name| (casefold(owner), casefold(name))),
+                );
+            }
+        }
+    }
     let expressions: BTreeMap<String, String> = nodes
         .iter()
         .filter(|node| node.origin_tag == "expression")
@@ -646,7 +697,7 @@ pub fn sources(source: &SourceAst, semantic_model: &Value) -> Vec<EntitySource> 
             let source = match partitions.as_slice() {
                 [] => return None,
                 [only] if !only.kind.eq_ignore_ascii_case("m") => return None,
-                [only] => extract(entity, &only.expression, &shared),
+                [only] => extract(entity, &only.expression, &shared, table, secured, &keys),
                 _ => unsupported("it is divided into several partitions"),
             };
             let several = partitions.len() > 1;

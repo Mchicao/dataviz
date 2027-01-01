@@ -319,6 +319,57 @@ fn read_powerbi(query: &str, model: &Value) -> Vec<EntitySource> {
 }
 
 #[test]
+fn stored_dax_columns_are_not_remote_database_columns() {
+    let query = r#"let s = PostgreSQL.Database("pg.example.com", "shop") in s{[Schema="public",Item="orders"]}[Data]"#;
+    let model = model(
+        "Sales",
+        &[("Amount", "integer", "Amount"), ("Band", "string", "Band")],
+    );
+    let table = SourceNode {
+        kind: "datasource".into(),
+        children: vec![
+            node(
+                "partition",
+                "p",
+                json!({"source_kind":"m","source_expression":query}),
+            ),
+            node("column", "Band", json!({"materialized_calculation":true})),
+        ],
+        ..node("table", "Sales", json!({}))
+    };
+    let mut source = SourceAst {
+        origin_kind: "power_bi".into(),
+        root: SourceNode {
+            children: vec![table],
+            ..node("document", "root", json!({}))
+        },
+        provenance: None,
+        metadata: Map::new(),
+    };
+    let sources = powerbi::sources(&source, &model);
+    let found = ready(&sources);
+    assert_eq!(found.columns.len(), 1);
+    assert_eq!(found.columns[0].name, "Amount");
+    assert_eq!(found.missing, ["Band"]);
+    for guard in [
+        node("security_role", "Reader", json!({})),
+        node(
+            "relationship",
+            "r",
+            json!({"to_table":"SALES","to_columns":["band"]}),
+        ),
+    ] {
+        source.root.children.push(guard);
+        assert!(reason(&powerbi::sources(&source, &model)).contains("calculated"));
+        source.root.children.pop();
+    }
+    source.root.children[0].children[1]
+        .attributes
+        .insert("is_key".into(), true.into());
+    assert!(reason(&powerbi::sources(&source, &model)).contains("calculated"));
+}
+
+#[test]
 fn a_power_query_table_is_followed_back_to_the_database() {
     let query = r##"let
         // opens the warehouse
