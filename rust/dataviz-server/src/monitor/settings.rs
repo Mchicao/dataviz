@@ -22,7 +22,7 @@ pub struct Email {
 
 pub struct MonitorSettings {
     pub targets: Vec<Target>,
-    pub tenants: Vec<String>,
+    pub tenants: Option<Vec<String>>,
     pub stall_seconds: f64,
     pub webhook: Option<Url>,
     pub email: Option<Email>,

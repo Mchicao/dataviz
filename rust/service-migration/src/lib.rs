@@ -36,6 +36,7 @@ pub mod tableau_import;
 pub mod tableau_job;
 mod tableau_titles;
 mod tableau_xml;
+pub mod tenants;
 pub mod worker;
 pub mod worker_loop;
 
@@ -45,6 +46,7 @@ pub use powerbi_job::{PowerBiDependencies, PowerBiLimits, PowerBiMigrationHandle
 pub use runtime::{WorkerRuntime, run_worker};
 pub use settings::WorkerSettings;
 pub use tableau_job::{TableauDependencies, TableauLimits, TableauMigrationHandler};
+pub use tenants::{TenantDirectory, Tenants};
 pub use worker::{
     CheckpointWriter, DurableJobStore, JobCompletion, JobHandler, ProductionWorker,
     VersionJobCompletion, VersionMaterialization,

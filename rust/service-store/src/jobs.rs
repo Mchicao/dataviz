@@ -573,6 +573,16 @@ impl PostgresStore {
         Ok(cancelled == 1)
     }
 
+    pub async fn active_tenants(&self) -> ServiceResult<Vec<String>> {
+        let connection = self.database().connection().await?;
+        connection
+            .query("SELECT id FROM public.active_tenant_ids() AS id", &[])
+            .await?
+            .iter()
+            .map(|row| Ok(row.try_get(0)?))
+            .collect()
+    }
+
     pub async fn worker_activity(&self, tenant_id: &str) -> ServiceResult<WorkerActivity> {
         let transaction = self.transaction(tenant_id).await?;
         let row = transaction

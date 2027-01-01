@@ -24,7 +24,7 @@ macro_rules! migration {
     };
 }
 
-const MIGRATIONS: [(i64, &str); 36] = [
+const MIGRATIONS: [(i64, &str); 37] = [
     migration!(1, "0001_platform.sql"),
     migration!(2, "0002_query_datasets.sql"),
     migration!(3, "0003_credential_scan.sql"),
@@ -61,6 +61,7 @@ const MIGRATIONS: [(i64, &str); 36] = [
     migration!(35, "0035_source_consistency.sql"),
     migration!(36, "0036_durable_operations.sql"),
     migration!(37, "0037_write_outcomes.sql"),
+    migration!(38, "0038_tenant_directory.sql"),
 ];
 
 fn normalized(source: &str) -> String {
@@ -530,7 +531,7 @@ mod tests {
     fn manifest_digests_ignore_checkout_line_endings() {
         assert_eq!(normalized("a\r\nb\rc\n"), "a\nb\nc\n");
         let manifest = LazyLock::force(&MIGRATION_MANIFEST);
-        assert_eq!(manifest.len(), 36);
+        assert_eq!(manifest.len(), 37);
         let compatibility = source_compatibility().unwrap();
         for version in [1i64, 2, 3, 4, 6, 7, 12, 18, 22] {
             assert_eq!(

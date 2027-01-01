@@ -499,6 +499,7 @@ def test_both_stacks_grant_the_runtime_role_the_same_access() -> None:
     for statement in (
         "REVOKE INSERT, UPDATE, DELETE ON public.schema_migrations FROM dataviz_runtime;",
         "REVOKE UPDATE, DELETE ON public.write_receipts FROM dataviz_runtime;",
+        "GRANT EXECUTE ON FUNCTION public.active_tenant_ids() TO dataviz_runtime;",
     ):
         assert statement in policies[0]
 
@@ -545,7 +546,7 @@ SAMPLE_JWKS: dict[str, Any] = {
 }
 
 
-def test_api_and_worker_share_the_same_required_tenant_list() -> None:
+def test_api_worker_and_monitor_serve_every_active_tenant_by_default() -> None:
     for stack, api, worker in [
         ("g2a", "api", "worker"),
         ("compose", "dataviz-service", "dataviz-worker"),
@@ -553,7 +554,7 @@ def test_api_and_worker_share_the_same_required_tenant_list() -> None:
         services = _document(STACKS[stack].compose)
         for name in (api, worker, "monitor"):
             assert services[name]["environment"]["DATAVIZ_WORKER_TENANTS"] == (
-                "${DATAVIZ_WORKER_TENANTS:?required}"
+                "${DATAVIZ_WORKER_TENANTS:-*}"
             )
 
 

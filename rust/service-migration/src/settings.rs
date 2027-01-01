@@ -19,7 +19,7 @@ pub struct WorkerSettings {
     pub s3_access_key_id: String,
     pub s3_secret_access_key: String,
     pub s3_allow_http: bool,
-    pub tenants: Vec<String>,
+    pub tenants: Option<Vec<String>>,
     pub maintenance: MaintenanceIntervals,
     pub idle_seconds: f64,
     pub lease_seconds: u32,
@@ -113,7 +113,10 @@ impl WorkerSettings {
     }
 }
 
-pub fn worker_tenants(raw: &str) -> Result<Vec<String>, String> {
+pub fn worker_tenants(raw: &str) -> Result<Option<Vec<String>>, String> {
+    if strip(raw) == "*" {
+        return Ok(None);
+    }
     let mut tenants: Vec<String> = Vec::new();
     for tenant in raw
         .split(',')
@@ -125,9 +128,11 @@ pub fn worker_tenants(raw: &str) -> Result<Vec<String>, String> {
         }
     }
     if tenants.is_empty() || tenants.iter().any(|tenant| tenant == "*") {
-        return Err("DATAVIZ_WORKER_TENANTS must list explicit tenant ids".into());
+        return Err(
+            "DATAVIZ_WORKER_TENANTS must list tenant ids, or be * for every active tenant".into(),
+        );
     }
-    Ok(tenants)
+    Ok(Some(tenants))
 }
 
 fn maintenance_interval(

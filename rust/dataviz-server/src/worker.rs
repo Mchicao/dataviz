@@ -41,6 +41,13 @@ pub(crate) fn pbip_projects() -> impl migration::ports::PbipProjectBuilder {
     Native
 }
 
+#[async_trait]
+impl migration::TenantDirectory for Runtime {
+    async fn active_tenants(&self) -> ServiceResult<Vec<String>> {
+        self.store.active_tenants().await
+    }
+}
+
 struct WorkerMaintenance {
     freshness: SourceFreshnessAdapter,
     runtime: Arc<Runtime>,
@@ -309,6 +316,7 @@ fn build(runtime: Arc<Runtime>, objects: SharedObjects) -> ServiceResult<WorkerR
         .map_err(ServiceError::internal)?
         .join("uploads");
     Ok(WorkerRuntime {
+        tenant_directory: runtime.clone(),
         store: Arc::new(FreshnessJobStore::new(runtime.clone(), objects.clone())),
         handler: Arc::new(handler),
         refresh_scheduler: Arc::new(RefreshSchedulerAdapter::new(Arc::new(scheduler), store)),

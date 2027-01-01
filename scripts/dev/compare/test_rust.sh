@@ -35,6 +35,7 @@ REVOKE INSERT, UPDATE, DELETE ON public.schema_migrations FROM rust_live_runtime
 REVOKE UPDATE, DELETE ON public.write_receipts FROM rust_live_runtime;
 GRANT UPDATE(state,attempt,updated_at) ON public.write_receipts TO rust_live_runtime;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO rust_live_runtime;
+GRANT EXECUTE ON FUNCTION public.active_tenant_ids() TO rust_live_runtime;
 SQL
 DATAVIZ_TEST_DATABASE_URL=$(dsn rust_live_runtime)
 export DATAVIZ_TEST_DATABASE_URL

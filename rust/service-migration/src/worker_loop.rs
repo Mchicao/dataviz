@@ -10,6 +10,7 @@ use crate::errors::JobFailure;
 use crate::listener::{
     JobListenerFactory, JobNotificationListener, ListenerError, valid_tenant_payload,
 };
+use crate::tenants::Tenants;
 use crate::worker::{
     DEFAULT_HEARTBEAT_SECONDS, DEFAULT_LEASE_SECONDS, DurableJobStore, JobHandler, ProductionWorker,
 };
@@ -63,6 +64,8 @@ struct WorkerWakeup {
     full_sweep_at: f64,
     reconnect_at: f64,
     reconnect_delay: f64,
+    follows_directory: bool,
+    refresh_tenants: bool,
 }
 
 impl WorkerWakeup {
@@ -81,6 +84,7 @@ impl WorkerWakeup {
 
     fn full_sweep(&mut self) -> BTreeSet<String> {
         self.full_sweep_at = self.clock.now() + self.fallback_seconds;
+        self.refresh_tenants = self.follows_directory;
         self.tenants.clone()
     }
 
@@ -104,6 +108,9 @@ impl WorkerWakeup {
                 if progressed.is_empty() {
                     self.clock.sleep(self.idle_seconds).await;
                 }
+                if self.clock.now() >= self.full_sweep_at {
+                    return self.full_sweep();
+                }
                 return self.tenants.clone();
             };
             if remaining <= 0.0 {
@@ -121,6 +128,13 @@ impl WorkerWakeup {
                     return self.tenants.clone();
                 }
             };
+            if self.follows_directory
+                && payloads
+                    .iter()
+                    .any(|payload| !self.tenants.contains(payload) && valid_tenant_payload(payload))
+            {
+                return self.full_sweep();
+            }
             let mut active: BTreeSet<String> = payloads
                 .into_iter()
                 .filter(|payload| self.tenants.contains(payload) && valid_tenant_payload(payload))
@@ -139,7 +153,7 @@ impl WorkerWakeup {
 pub struct WorkerLoop {
     pub store: Arc<dyn DurableJobStore>,
     pub handler: Arc<dyn JobHandler>,
-    pub tenants: Vec<String>,
+    pub tenants: Tenants,
     pub idle_seconds: f64,
     pub fallback_seconds: f64,
     pub lease_seconds: u32,
@@ -153,12 +167,12 @@ impl WorkerLoop {
     pub fn new(
         store: Arc<dyn DurableJobStore>,
         handler: Arc<dyn JobHandler>,
-        tenants: Vec<String>,
+        tenants: impl Into<Tenants>,
     ) -> Self {
         Self {
             store,
             handler,
-            tenants,
+            tenants: tenants.into(),
             idle_seconds: DEFAULT_IDLE_SECONDS,
             fallback_seconds: DEFAULT_FALLBACK_SECONDS,
             lease_seconds: DEFAULT_LEASE_SECONDS,
@@ -173,7 +187,7 @@ impl WorkerLoop {
     where
         S: Future<Output = ()>,
     {
-        if self.tenants.is_empty() {
+        if matches!(&self.tenants, Tenants::Listed(tenants) if tenants.is_empty()) {
             return Err("At least one tenant is required".into());
         }
         if !(self.idle_seconds > 0.0 && self.idle_seconds <= 60.0) {
@@ -188,8 +202,12 @@ impl WorkerLoop {
             self.lease_seconds,
             self.heartbeat_seconds,
         )?;
+        let (listed, follows_directory) = match &self.tenants {
+            Tenants::Listed(tenants) => (tenants.clone(), false),
+            Tenants::Active(_) => (Vec::new(), true),
+        };
         let mut wakeup = WorkerWakeup {
-            tenants: self.tenants.iter().cloned().collect(),
+            tenants: listed.iter().cloned().collect(),
             factory: self.listener_factory.clone(),
             idle_seconds: self.idle_seconds,
             fallback_seconds: self.fallback_seconds,
@@ -198,29 +216,50 @@ impl WorkerLoop {
             full_sweep_at: 0.0,
             reconnect_at: f64::NEG_INFINITY,
             reconnect_delay: 1.0,
+            follows_directory,
+            refresh_tenants: follows_directory,
         };
         tokio::select! {
             biased;
             () = shutdown => tracing::info!("worker_loop_stopped"),
-            () = self.sweep(&worker, &mut wakeup) => {}
+            () = self.sweep(&worker, &mut wakeup, listed) => {}
         }
         wakeup.close().await;
         Ok(())
     }
 
-    async fn sweep(&self, worker: &ProductionWorker, wakeup: &mut WorkerWakeup) {
+    async fn sweep(
+        &self,
+        worker: &ProductionWorker,
+        wakeup: &mut WorkerWakeup,
+        mut tenants: Vec<String>,
+    ) {
         let mut rotation = 0;
-        let mut progressed: BTreeSet<String> = self.tenants.iter().cloned().collect();
+        let mut progressed: BTreeSet<String> = tenants.iter().cloned().collect();
         loop {
-            let active = wakeup.next_sweep(&progressed).await;
+            let mut active = wakeup.next_sweep(&progressed).await;
+            if wakeup.refresh_tenants {
+                match self.tenants.current().await {
+                    Ok(found) => {
+                        wakeup.refresh_tenants = false;
+                        wakeup.tenants = found.iter().cloned().collect();
+                        active.clone_from(&wakeup.tenants);
+                        tenants = found;
+                    }
+                    Err(error) => {
+                        tracing::error!(error_code = %error.code, "worker_tenants_failed");
+                        wakeup.full_sweep_at = self.clock.now() + self.idle_seconds;
+                    }
+                }
+            }
             progressed.clear();
-            for offset in 0..self.tenants.len() {
-                let tenant_id = &self.tenants[(rotation + offset) % self.tenants.len()];
+            for offset in 0..tenants.len() {
+                let tenant_id = &tenants[(rotation + offset) % tenants.len()];
                 if active.contains(tenant_id) && self.poll(worker, tenant_id).await {
                     progressed.insert(tenant_id.clone());
                 }
             }
-            rotation = (rotation + 1) % self.tenants.len();
+            rotation = (rotation + 1) % tenants.len().max(1);
             tokio::task::yield_now().await;
         }
     }

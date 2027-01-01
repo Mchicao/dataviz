@@ -5,6 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use dataviz_service_core::ServiceResult;
 
 use crate::settings::MaintenanceIntervals;
+use crate::tenants::Tenants;
 use crate::worker_loop::WorkerClock;
 
 const KNOWLEDGE_SECONDS: f64 = 3600.0;
@@ -106,11 +107,17 @@ struct Schedule {
     last: Option<f64>,
 }
 
+impl Schedule {
+    fn is_due(&self, current: f64) -> bool {
+        self.last.is_none_or(|last| current - last >= self.interval)
+    }
+}
+
 pub struct MaintenancePass {
     store: Arc<dyn MaintenanceStore>,
     documents: Arc<dyn ExpiredDocuments>,
     analyses: Option<Arc<dyn ExpiredAnalyses>>,
-    tenants: Vec<String>,
+    tenants: Tenants,
     clock: Arc<dyn WorkerClock>,
     utc: Arc<dyn UtcClock>,
     schedules: Mutex<Vec<Schedule>>,
@@ -121,7 +128,7 @@ impl MaintenancePass {
         store: Arc<dyn MaintenanceStore>,
         documents: Arc<dyn ExpiredDocuments>,
         analyses: Option<Arc<dyn ExpiredAnalyses>>,
-        tenants: Vec<String>,
+        tenants: impl Into<Tenants>,
         intervals: MaintenanceIntervals,
         clock: Arc<dyn WorkerClock>,
         utc: Arc<dyn UtcClock>,
@@ -152,7 +159,7 @@ impl MaintenancePass {
             store,
             documents,
             analyses,
-            tenants,
+            tenants: tenants.into(),
             clock,
             utc,
             schedules: Mutex::new(schedules),
@@ -160,21 +167,37 @@ impl MaintenancePass {
     }
 
     pub async fn run_due(&self) {
-        let due = self.take_due();
-        if due.is_empty() {
+        if !self.any_due() {
             return;
         }
+        let tenants = match self.tenants.current().await {
+            Ok(tenants) => tenants,
+            Err(error) => {
+                tracing::error!(error_code = %error.code, "maintenance_tenants_failed");
+                return;
+            }
+        };
+        let due = self.take_due();
         let as_of = self.utc.utc_now();
         for (pass, interval) in due {
             match pass {
-                Pass::Purge => self.purge_documents(as_of).await,
-                Pass::SnapshotGarbage => self.collect_garbage(as_of).await,
-                Pass::Knowledge => self.project_missing_knowledge().await,
+                Pass::Purge => self.purge_documents(&tenants, as_of).await,
+                Pass::SnapshotGarbage => self.collect_garbage(&tenants, as_of).await,
+                Pass::Knowledge => self.project_missing_knowledge(&tenants).await,
                 Pass::Jobs | Pass::Proposals | Pass::ApiUsage => {
-                    self.prune(pass, interval, as_of).await;
+                    self.prune(&tenants, pass, interval, as_of).await;
                 }
             }
         }
+    }
+
+    fn any_due(&self) -> bool {
+        let current = self.clock.now();
+        self.schedules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|schedule| schedule.is_due(current))
     }
 
     fn take_due(&self) -> Vec<(Pass, f64)> {
@@ -185,11 +208,7 @@ impl MaintenancePass {
             .unwrap_or_else(PoisonError::into_inner);
         schedules
             .iter_mut()
-            .filter(|schedule| {
-                schedule
-                    .last
-                    .is_none_or(|last| current - last >= schedule.interval)
-            })
+            .filter(|schedule| schedule.is_due(current))
             .map(|schedule| {
                 schedule.last = Some(current);
                 (schedule.pass, schedule.interval)
@@ -197,8 +216,8 @@ impl MaintenancePass {
             .collect()
     }
 
-    async fn purge_documents(&self, as_of: DateTime<Utc>) {
-        for tenant in &self.tenants {
+    async fn purge_documents(&self, tenants: &[String], as_of: DateTime<Utc>) {
+        for tenant in tenants {
             match self.documents.purge_expired(tenant, as_of).await {
                 Ok(0) => {}
                 Ok(purged) => tracing::info!(tenant, purged, "maintenance_purge"),
@@ -209,8 +228,8 @@ impl MaintenancePass {
         }
     }
 
-    async fn project_missing_knowledge(&self) {
-        for tenant in &self.tenants {
+    async fn project_missing_knowledge(&self, tenants: &[String]) {
+        for tenant in tenants {
             match self.store.project_missing_knowledge(tenant).await {
                 Ok(0) => {}
                 Ok(projected) => {
@@ -227,15 +246,15 @@ impl MaintenancePass {
         }
     }
 
-    async fn prune(&self, pass: Pass, interval: f64, as_of: DateTime<Utc>) {
+    async fn prune(&self, tenants: &[String], pass: Pass, interval: f64, as_of: DateTime<Utc>) {
         let table = pass.name();
         let Some(horizon) = horizon(interval) else {
-            for tenant in &self.tenants {
+            for tenant in tenants {
                 tracing::error!(table, tenant, "maintenance_prune_failed");
             }
             return;
         };
-        for tenant in &self.tenants {
+        for tenant in tenants {
             let outcome = match pass {
                 Pass::Jobs => self.store.prune_terminal_jobs(tenant, horizon, as_of).await,
                 Pass::Proposals => {
@@ -260,8 +279,8 @@ impl MaintenancePass {
         }
     }
 
-    async fn collect_garbage(&self, as_of: DateTime<Utc>) {
-        for tenant in &self.tenants {
+    async fn collect_garbage(&self, tenants: &[String], as_of: DateTime<Utc>) {
+        for tenant in tenants {
             if let Err(error) = self.store.collect_snapshot_garbage(tenant, as_of).await {
                 tracing::error!(
                     tenant,

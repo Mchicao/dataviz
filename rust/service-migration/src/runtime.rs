@@ -9,6 +9,7 @@ use crate::maintenance::{
     ExpiredAnalyses, ExpiredDocuments, MaintenancePass, MaintenanceStore, SystemUtcClock,
 };
 use crate::settings::WorkerSettings;
+use crate::tenants::{TenantDirectory, Tenants};
 use crate::worker::{DurableJobStore, JobHandler};
 use crate::worker_loop::{BeforePoll, MonotonicClock, WorkerClock, WorkerLoop};
 
@@ -39,6 +40,7 @@ pub struct WorkerRuntime {
     pub documents: Arc<dyn ExpiredDocuments>,
     pub analyses: Option<Arc<dyn ExpiredAnalyses>>,
     pub listener_factory: Arc<dyn JobListenerFactory>,
+    pub tenant_directory: Arc<dyn TenantDirectory>,
 }
 
 pub struct WorkerTick {
@@ -80,11 +82,12 @@ where
         );
     }
     let clock: Arc<dyn WorkerClock> = Arc::new(MonotonicClock::default());
+    let tenants = Tenants::select(settings.tenants.clone(), runtime.tenant_directory);
     let maintenance = MaintenancePass::new(
         runtime.maintenance_store,
         runtime.documents,
         runtime.analyses,
-        settings.tenants.clone(),
+        tenants.clone(),
         settings.maintenance,
         Arc::clone(&clock),
         Arc::new(SystemUtcClock),
@@ -101,7 +104,7 @@ where
         })),
         listener_factory: Some(runtime.listener_factory),
         clock,
-        ..WorkerLoop::new(runtime.store, runtime.handler, settings.tenants.clone())
+        ..WorkerLoop::new(runtime.store, runtime.handler, tenants)
     };
     worker.run_worker_loop(shutdown).await
 }

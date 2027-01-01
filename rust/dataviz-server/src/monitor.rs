@@ -65,8 +65,12 @@ fn worker_problem(activity: &[WorkerActivity], stall_seconds: f64) -> Option<Str
 
 async fn check_worker(store: &PostgresStore, settings: &MonitorSettings) -> Vec<Check> {
     let read = async {
-        let mut activity = Vec::with_capacity(settings.tenants.len());
-        for tenant in &settings.tenants {
+        let tenants = match &settings.tenants {
+            Some(tenants) => tenants.clone(),
+            None => store.active_tenants().await?,
+        };
+        let mut activity = Vec::with_capacity(tenants.len());
+        for tenant in &tenants {
             activity.push(store.worker_activity(tenant).await?);
         }
         Ok::<_, dataviz_service_core::ServiceError>(activity)

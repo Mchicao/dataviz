@@ -16,6 +16,7 @@ use dataviz_service_migration::worker::{
 };
 use dataviz_service_migration::worker_loop::{BeforePoll, WorkerClock, WorkerLoop};
 use dataviz_service_migration::{JobDispatcher, dispatch};
+use dataviz_service_migration::{TenantDirectory, Tenants};
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 
@@ -576,6 +577,72 @@ async fn loop_rejects_missing_tenants_and_invalid_intervals() {
     for worker in [build(&[]), slow, unbounded] {
         assert!(run(worker, Arc::new(Notify::new())).await.is_err());
     }
+}
+
+struct Directory(Mutex<VecDeque<Option<Vec<String>>>>);
+
+#[async_trait]
+impl TenantDirectory for Directory {
+    async fn active_tenants(&self) -> ServiceResult<Vec<String>> {
+        let answer = self.0.lock().unwrap().pop_front().unwrap();
+        answer.ok_or_else(ServiceError::database_busy)
+    }
+}
+
+#[tokio::test]
+async fn loop_follows_companies_that_are_added_or_suspended_without_a_restart() {
+    let store = Arc::new(FakeStore::default());
+    let clock = Arc::new(FakeClock::default());
+    let directory = Arc::new(Directory(Mutex::new(VecDeque::from([
+        None,
+        Some(Vec::new()),
+        Some(tenants(&["tenant-a"])),
+        Some(tenants(&["tenant-a", "tenant-new"])),
+        Some(tenants(&["tenant-new"])),
+    ]))));
+    let waits = Mutex::new(VecDeque::from([
+        (5.0, Vec::new()),
+        (60.0, Vec::new()),
+        (1.0, tenants(&["tenant-new"])),
+        (60.0, Vec::new()),
+    ]));
+    let timeouts = Arc::new(Mutex::new(Vec::new()));
+    let script: WaitScript = Arc::new({
+        let (clock, timeouts) = (clock.clone(), timeouts.clone());
+        move |timeout| {
+            timeouts.lock().unwrap().push(timeout);
+            let Some((elapsed, payloads)) = waits.lock().unwrap().pop_front() else {
+                return Wait::Interrupt;
+            };
+            clock.advance(elapsed);
+            Wait::Payloads(payloads)
+        }
+    });
+    let factory = FakeFactory(Box::new({
+        let stop = clock.stop.clone();
+        move || {
+            Ok(FakeListener {
+                script: script.clone(),
+                closed: Arc::default(),
+                stop: stop.clone(),
+            })
+        }
+    }));
+    let worker = WorkerLoop {
+        clock: clock.clone(),
+        listener_factory: Some(Arc::new(factory)),
+        ..WorkerLoop::new(
+            store.clone(),
+            ScriptedHandler::succeeding(0),
+            Tenants::Active(directory),
+        )
+    };
+    run(worker, clock.stop.clone()).await.unwrap();
+    assert_eq!(
+        *store.claims.lock().unwrap(),
+        ["tenant-a", "tenant-a", "tenant-new", "tenant-new"]
+    );
+    assert_eq!(*timeouts.lock().unwrap(), [5.0, 60.0, 60.0, 60.0, 60.0]);
 }
 
 enum Wait {

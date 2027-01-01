@@ -709,6 +709,64 @@ async fn delayed_jobs_do_not_block_a_ready_job_or_leak_errors_after_cancel() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
+async fn the_tenant_directory_lists_only_active_ids_and_opens_nothing_else() {
+    let store = open_store().await;
+    let (active, _) = seed_project(&store).await;
+    let (suspended, _) = seed_project(&store).await;
+    let transaction = store.transaction(&suspended).await.unwrap();
+    transaction
+        .execute(
+            "UPDATE tenants SET status='suspended' WHERE id=$1",
+            &[&suspended],
+        )
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    let listed = store.active_tenants().await.unwrap();
+    assert!(listed.contains(&active) && !listed.contains(&suspended));
+
+    const IDS: &str = "SELECT public.active_tenant_ids()";
+    const ROWS: &str = "SELECT id FROM public.tenants";
+    let role = format!("directory_{active}");
+    let admin = std::env::var("DATAVIZ_TEST_ADMIN_DATABASE_URL").unwrap();
+    let admin = Database::new(&admin, 1).unwrap().dedicated().await.unwrap();
+    admin
+        .batch_execute(&format!(
+            "BEGIN;
+             CREATE ROLE {role} NOLOGIN NOSUPERUSER NOBYPASSRLS;
+             GRANT USAGE ON SCHEMA public TO {role};
+             GRANT SELECT ON public.tenants TO {role};
+             SET LOCAL ROLE {role};
+             SET LOCAL app.tenant_directory = 'on';
+             SAVEPOINT without_permission"
+        ))
+        .await
+        .unwrap();
+    assert!(admin.query(ROWS, &[]).await.unwrap().is_empty());
+    assert!(admin.query(IDS, &[]).await.is_err());
+    admin
+        .batch_execute(&format!(
+            "ROLLBACK TO SAVEPOINT without_permission;
+             RESET ROLE;
+             GRANT EXECUTE ON FUNCTION public.active_tenant_ids() TO {role};
+             SET LOCAL ROLE {role}"
+        ))
+        .await
+        .unwrap();
+    let ids = admin.query(IDS, &[]).await.unwrap();
+    assert!(ids.iter().any(|row| row.get::<_, &str>(0) == active));
+    let setting = admin
+        .query_one("SELECT current_setting('app.tenant_directory')", &[])
+        .await
+        .unwrap();
+    assert_eq!(setting.get::<_, &str>(0), "");
+    assert!(admin.query(ROWS, &[]).await.unwrap().is_empty());
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    store.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
 async fn worker_activity_separates_waiting_running_and_finished_work() {
     let seed = new_project().await;
     let store = &seed.store;

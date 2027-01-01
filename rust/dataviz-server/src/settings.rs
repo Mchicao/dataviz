@@ -123,7 +123,8 @@ impl ServiceSettings {
             worker_tenants: variable("DATAVIZ_WORKER_TENANTS")
                 .as_deref()
                 .map(dataviz_service_migration::settings::worker_tenants)
-                .transpose()?,
+                .transpose()?
+                .flatten(),
             cors_origins,
             allowed_hosts,
             s3,
@@ -184,7 +185,8 @@ mod tests {
             load(&[(key, " a, b ,a ")]).unwrap().worker_tenants.unwrap(),
             ["a", "b"]
         );
-        for value in ["", " , ", "*", "a,*"] {
+        assert_eq!(load(&[(key, "*")]).unwrap().worker_tenants, None);
+        for value in ["", " , ", "a,*"] {
             assert!(load(&[(key, value)]).is_err());
         }
     }

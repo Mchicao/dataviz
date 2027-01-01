@@ -32,9 +32,11 @@ fn api_usage_every(seconds: f64) -> MaintenanceIntervals {
 }
 
 #[test]
-fn settings_require_explicit_tenants() {
+fn settings_require_explicit_tenants_or_a_star() {
+    let every = settings(&[("DATAVIZ_WORKER_TENANTS", " * ")]).unwrap();
+    assert!(every.tenants.is_none());
     assert!(settings(&[]).is_err());
-    for raw in ["  ,", "*", "tenant-a,*"] {
+    for raw in ["  ,", "tenant-a,*"] {
         assert!(settings(&[("DATAVIZ_WORKER_TENANTS", raw)]).is_err());
     }
 }
@@ -43,7 +45,10 @@ fn settings_require_explicit_tenants() {
 fn settings_parse_tenants_and_apply_defaults() {
     let settings =
         settings(&[("DATAVIZ_WORKER_TENANTS", " tenant-a , tenant-b ,tenant-a")]).unwrap();
-    assert_eq!(settings.tenants, ["tenant-a", "tenant-b"]);
+    assert_eq!(
+        settings.tenants.as_deref().unwrap(),
+        ["tenant-a", "tenant-b"]
+    );
     assert_eq!(settings.idle_seconds.to_bits(), 5.0_f64.to_bits());
     assert_eq!(settings.fallback_seconds.to_bits(), 60.0_f64.to_bits());
     assert_eq!(settings.maintenance, api_usage_every(604_800.0));
@@ -280,7 +285,7 @@ async fn api_usage_is_purged_after_seven_days_unless_the_environment_overrides_i
             recorder.clone(),
             recorder.clone(),
             None,
-            settings.tenants,
+            settings.tenants.unwrap(),
             settings.maintenance,
             clock.clone(),
             Arc::new(SystemUtcClock),

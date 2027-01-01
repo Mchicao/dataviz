@@ -204,7 +204,7 @@ pub async fn run(request: Request) -> Result<String, String> {
     let result = apply(&store, &request, &owner).await;
     store.close().await;
     Ok(format!(
-        "Tenant {} {}\nAdd {} to DATAVIZ_WORKER_TENANTS and recreate the API and worker together before importing.",
+        "Tenant {} {}\nIf DATAVIZ_WORKER_TENANTS lists tenant ids instead of *, add {} and recreate the API, worker and monitor together before importing.",
         request.id, result?, request.id
     ))
 }
