@@ -151,10 +151,10 @@ impl Index {
             let Ok(bytes) = size.parse::<u64>() else {
                 continue;
             };
-            let used = file(&e.path().join("verified"))?
-                .ok_or_else(invalid)?
-                .modified()
-                .map_err(io)?;
+            let used = match file(&e.path().join("verified"))? {
+                Some(marker) => marker.modified().map_err(io)?,
+                None => SystemTime::UNIX_EPOCH,
+            };
             entries.push(Entry {
                 path: e.path(),
                 digest: (*hash).to_owned(),
@@ -187,6 +187,7 @@ impl Index {
             file(&item.path())?.ok_or_else(invalid)?;
             paths.push(item.path())
         }
+        paths.sort_by_key(|path| !path.ends_with("verified"));
         for path in paths {
             fs::remove_file(path).map_err(io)?
         }
@@ -219,10 +220,18 @@ impl Index {
             return Ok(None);
         }
         ensure_directory(&path, true)?;
+        let marker = path.join("verified");
+        let Some(m) = file(&marker)? else {
+            self.remove_idle(&Entry {
+                path,
+                digest: hash.to_owned(),
+                bytes,
+                used: SystemTime::UNIX_EPOCH,
+            })?;
+            return Ok(None);
+        };
         let handle = self.handle(hash)?;
         handle.try_lock_shared().map_err(io)?;
-        let marker = path.join("verified");
-        let m = file(&marker)?.ok_or_else(invalid)?;
         if m.len() != 64 || fs::read_to_string(&marker).map_err(io)? != hash {
             return Err(invalid());
         }
@@ -270,7 +279,8 @@ impl Index {
                 count -= 1
             }
         }
-        if used > o.max_disk_cache_bytes - bytes || count >= o.max_disk_cache_entries {
+        let occupied = self.path(hash, bytes).try_exists().map_err(io)?;
+        if occupied || used > o.max_disk_cache_bytes - bytes || count >= o.max_disk_cache_entries {
             return Ok(Files {
                 _dir: Some(dir),
                 _lease: None,
@@ -284,13 +294,48 @@ impl Index {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn an_entry_left_half_deleted_by_a_crash_is_replaced() {
+        let parent = tempfile::tempdir().unwrap();
+        let staging = parent.path().join("snapshots");
+        drop(crate::snapshots::private_directory(&staging).unwrap());
+        let options = SnapshotOptions {
+            staging_directory: staging.clone(),
+            ..Default::default()
+        };
+        let index = Index::open(&options, "tenant").unwrap();
+        let store = |name: &str| {
+            let hash = digest(name.as_bytes());
+            let dir = crate::snapshots::private_directory(&staging).unwrap();
+            let part = dir.path().join("part-0.parquet");
+            fs::write(&part, name).unwrap();
+            index.put(&options, &hash, 1, dir, vec![part]).unwrap();
+            index.path(&hash, 1)
+        };
+        for emptied in [false, true] {
+            let damaged = store("damaged");
+            fs::remove_file(damaged.join("verified")).unwrap();
+            if emptied {
+                fs::remove_file(damaged.join("part-0.parquet")).unwrap();
+            }
+            assert!(store("other").join("verified").exists());
+            assert!(index.get(&digest(b"damaged"), 1, 1).unwrap().is_none());
+            assert!(!damaged.exists());
+            assert!(store("damaged").join("verified").exists());
+            fs::remove_file(damaged.join("verified")).unwrap();
+            index.revoke().unwrap();
+            assert!(!damaged.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_new_staging_directory_is_accepted_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
         let parent = tempfile::tempdir().unwrap();
         let staging = parent.path().join("work/snapshots");
         drop(crate::snapshots::private_directory(&staging).unwrap());

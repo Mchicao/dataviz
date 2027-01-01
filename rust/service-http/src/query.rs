@@ -235,6 +235,7 @@ fn batch_failure(e: ServiceError) -> ServiceResult<Value> {
         | "QUERY_RESULT_TOO_LARGE"
         | "QUERY_DEADLINE_EXCEEDED"
         | "RUNTIME_MATERIALIZATION_ERROR"
+        | "DATASET_MAINTENANCE_ACTIVE"
         | "QUERY_EXECUTION_ERROR" => {
             let mut item = json!({"status":e.status,"error":e.code});
             if e.code == "QUERY_EXECUTION_ERROR" && !e.message.is_empty() {

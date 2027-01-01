@@ -146,6 +146,47 @@ describe('staged upload lifecycle', () => {
     await waitFor(() => expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('abandoned.twb'))).toBe(true));
   });
 
+  it.each([
+    ['keeps the file when the form closes while the import is being submitted', null, false],
+    ['keeps the file when the import outcome is unknown', 503, false],
+    ['deletes the file when the import was refused', 403, true],
+  ])('%s', async (_title, status, deleted) => {
+    const calls: { method: string; url: string }[] = [];
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ method, url });
+      if (method === 'GET' && url.endsWith('/api/workspaces')) {
+        return Response.json({ items: [{ id: 'ws-1', name: 'Acme', role: 'owner', can_create_project: true, capabilities: { view: true, edit: true, request_publish: true, publish: true, manage: true } }] });
+      }
+      if (method === 'GET') { return Response.json({ workspace_id: 'ws-1', items: [], next_cursor: null }); }
+      if (method === 'DELETE') { return Response.json({ deleted: true }); }
+      if (url.includes('/api/workspaces/ws-1/uploads')) {
+        return Response.json({ source_key: 't/uploads/_workspace/ws-1/owner/k.twb', source_name: 'sales.twb', source_kind: 'tableau', size_bytes: 11 }, { status: 201 });
+      }
+      if (url.endsWith('/api/workspaces/ws-1/projects')) {
+        return Response.json({ project: {
+          id: 'proj-1', name: 'sales', description: '', role: 'owner', created_at: '2026-12-01T00:00:00Z', published: null,
+          draft: { version_id: 'v1', version_number: 1, has_unpublished_changes: true, updated_at: '2026-12-01T00:00:00Z' },
+          capabilities: { view: true, edit: true, request_publish: true, publish: true, manage: true },
+        }, replayed: false }, { status: 201 });
+      }
+      if (status === null) { return deferred<Response>().promise; }
+      return Response.json({ error: 'REFUSED' }, { status });
+    });
+    const api = new WorkspaceApi({ apiBaseUrl: 'https://api.test', fetchImpl: fetchImpl as unknown as typeof fetch, getAccessToken: () => 'tok' });
+    const view = render(<WorkspaceCatalog api={api} locale="en" uploads={{ apiBaseUrl: 'https://api.test', fetchImpl: fetchImpl as unknown as typeof fetch }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'New project' }));
+    fireEvent.change(screen.getByLabelText('Dashboard file (optional)'), { target: { files: [new File(['<workbook/>'], 'sales.twb')] } });
+    await screen.findByText('File uploaded. Ready to save.');
+    fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
+    await waitFor(() => expect(calls.some((c) => c.url.endsWith('/versions/v1/jobs'))).toBe(true));
+    if (status !== null) { await screen.findByRole('alert'); }
+    view.unmount();
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(deleted);
+  });
+
   it('deletes an unsaved upload when ImportPanel closes without submitting', async () => {
     const calls: { method: string; url: string }[] = [];
     const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {

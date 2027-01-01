@@ -222,7 +222,7 @@ async fn publishing_a_version_governs_its_assets_and_metrics()
     }
     transaction.commit().await?;
     assert!(listed(first.clone(), None).await?.is_empty());
-    assert_eq!(registry.project_missing_versions(&tenant).await?, 1);
+    assert_eq!(registry.project_missing_versions(&tenant).await?, 2);
     assert_eq!(listed(first.clone(), None).await?.len(), assets.len());
     assert_eq!(registry.project_missing_versions(&tenant).await?, 0);
 

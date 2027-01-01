@@ -92,7 +92,7 @@ fn expired_image(
 }
 
 pub(crate) fn maintenance_active() -> ServiceError {
-    runtime_materialization("Dataset lifecycle maintenance is active; retry operation.")
+    ServiceError::dataset_maintenance("Dataset lifecycle maintenance is active; retry operation.")
 }
 
 impl PostgresStore {

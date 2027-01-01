@@ -1,6 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use dataviz_service_migration::listener::{
 };
 use dataviz_service_migration::worker::{
     CheckpointWriter, DurableJobStore, JobCompletion, JobHandler, ProductionWorker,
-    VersionJobCompletion,
+    VersionJobCompletion, VersionMaterialization,
 };
 use dataviz_service_migration::worker_loop::{BeforePoll, WorkerClock, WorkerLoop};
 use dataviz_service_migration::{JobDispatcher, dispatch};
@@ -48,6 +48,7 @@ struct FakeStore {
     lose_lease_on_complete: bool,
     lose_lease_on_failure: bool,
     cancelled: AtomicBool,
+    maintenance: AtomicUsize,
 }
 
 impl FakeStore {
@@ -145,6 +146,11 @@ impl DurableJobStore for FakeStore {
         _: &VersionJobCompletion,
     ) -> ServiceResult<bool> {
         self.record("complete_version");
+        let waiting = self.maintenance.load(Ordering::SeqCst);
+        if waiting > 0 {
+            self.maintenance.store(waiting - 1, Ordering::SeqCst);
+            return Err(ServiceError::dataset_maintenance("Maintenance is active."));
+        }
         Ok(!self.lose_lease_on_complete && self.held())
     }
 
@@ -253,6 +259,44 @@ async fn worker_retries_unexpected_failures_without_exposing_them() {
             *store.failures.lock().unwrap(),
             ["The job failed unexpectedly."]
         );
+    }
+}
+
+fn imported() -> Result<JobCompletion, JobFailure> {
+    Ok(JobCompletion::Version(Box::new(VersionJobCompletion {
+        images: BTreeMap::new(),
+        result: json!({}),
+        materialization: VersionMaterialization {
+            render_plan: json!({}),
+            runtime_results: json!({}),
+            datasets: BTreeMap::new(),
+            semantic_model: json!({}),
+            presentation_ir: json!({}),
+            interaction_ir: json!({}),
+            credential_scan: json!({}),
+            sources: Vec::new(),
+            dataset_files: Arc::new(tempfile::tempdir().unwrap()),
+        },
+    })))
+}
+
+#[tokio::test]
+async fn a_finished_import_waits_for_dataset_maintenance() {
+    for (busy, wait, last) in [
+        (2, Duration::from_secs(60), "complete_version"),
+        (9, Duration::ZERO, "fail:DATASET_MAINTENANCE_ACTIVE:true"),
+    ] {
+        let store = Arc::new(FakeStore {
+            maintenance: AtomicUsize::new(busy),
+            ..FakeStore::with_job(job("job-1", "tenant-a", "compile"))
+        });
+        worker(&store, ScriptedHandler::new(0, |_| imported()))
+            .with_maintenance_wait(Duration::from_millis(1), wait)
+            .run_once("tenant-a")
+            .await
+            .unwrap();
+        assert_eq!(store.events().last().unwrap(), last);
+        assert_eq!(store.failures.lock().unwrap().len(), usize::from(busy == 9));
     }
 }
 

@@ -104,6 +104,10 @@ export class StagedUpload<T> {
     this.attached = true;
   }
 
+  detach(): void {
+    this.attached = false;
+  }
+
   cancelInFlight(): void {
     if (this.state.status !== 'uploading' || !this.state.file) { return; }
     const file = this.state.file;

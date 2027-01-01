@@ -17,7 +17,7 @@ const FIRST_POLL_MS = 1000;
 const SLOWEST_POLL_MS = 5000;
 const OFFLINE_POLL_MS = 10_000;
 
-const refused = (status: number) => status >= 400 && status < 500 && status !== 408 && status !== 429;
+export const refused = (status: number) => status >= 400 && status < 500 && status !== 408 && status !== 429;
 
 export class ImportRun {
   private readonly api: UploadApi;

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { connectionCopy } from '../connections/copy';
+import { refused } from '../connections/importRun';
 import { useStagedUpload } from '../connections/stagedUpload';
 import { UPLOAD_EXTENSIONS, UploadApi, createWorkspaceUploadApi, fileProblem } from '../connections/upload';
 import type { UploadedSource } from '../connections/upload';
@@ -97,6 +98,7 @@ function CreateProjectForm({ api, workspaceId, locale, uploads, onCreated, onCan
     active.current = controller;
     setPending(true);
     setFormError(null);
+    let firstSubmission = false;
     try {
       let source: UploadedSource | null = null;
       if (file && uploads) {
@@ -114,8 +116,9 @@ function CreateProjectForm({ api, workspaceId, locale, uploads, onCreated, onCan
       if (source && uploads) {
         const projectUpload = new UploadApi(uploads.fetchImpl, uploads.apiBaseUrl, project.id);
         const versionId = project.draft?.version_id ?? await projectUpload.currentVersion(controller.signal);
-        await projectUpload.start(source, versionId, jobKey.current, controller.signal);
+        firstSubmission = staged.hasPending();
         staged.attach();
+        await projectUpload.start(source, versionId, jobKey.current, controller.signal);
       }
       key.current = newKey();
       jobKey.current = newKey();
@@ -125,7 +128,8 @@ function CreateProjectForm({ api, workspaceId, locale, uploads, onCreated, onCan
     } catch (error) {
       if (controller.signal.aborted) { return; }
       setWaitingUpload(false);
-      const { code } = uploadError(error);
+      const { code, status } = uploadError(error);
+      if (firstSubmission && refused(status)) { staged.detach(); }
       if (file && rejectsFile(code)) {
         staged.discard();
         setFile(null);

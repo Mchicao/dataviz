@@ -26,7 +26,10 @@ impl ServiceError {
         self.code.starts_with("QUERY_")
             || matches!(
                 self.code.as_str(),
-                "UNSUPPORTED_QUERY" | "BAD_REQUEST" | "RUNTIME_MATERIALIZATION_ERROR"
+                "UNSUPPORTED_QUERY"
+                    | "BAD_REQUEST"
+                    | "RUNTIME_MATERIALIZATION_ERROR"
+                    | "DATASET_MAINTENANCE_ACTIVE"
             )
     }
 
@@ -60,6 +63,14 @@ impl ServiceError {
             503,
             "DATABASE_BUSY",
         )
+    }
+
+    pub fn dataset_maintenance(message: impl Into<String>) -> Self {
+        Self::new(message, 503, "DATASET_MAINTENANCE_ACTIVE")
+    }
+
+    pub fn is_dataset_maintenance(&self) -> bool {
+        self.code == "DATASET_MAINTENANCE_ACTIVE"
     }
 
     pub fn internal(error: impl fmt::Display) -> Self {

@@ -33,7 +33,9 @@ fn body(tenant: &str, owner: &str) -> ServiceResult<Vec<u8>> {
     canonical_json(&json!({"format_version":1,"tenant_id":tenant,"owner":owner}))
 }
 fn fenced() -> ServiceError {
-    material("Dataset snapshot collection is fenced; recovery requires collector quiescence.")
+    ServiceError::dataset_maintenance(
+        "Dataset snapshot collection is fenced; recovery requires collector quiescence.",
+    )
 }
 fn category(relative: &str) -> Option<(u8, &str)> {
     for (i, p) in ["logical/", "manifests/"].iter().enumerate() {

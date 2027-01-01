@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use dataviz_service_core::{ServiceError, ServiceResult};
 use serde_json::Value;
@@ -195,6 +196,11 @@ async fn verify_applied(
     Ok(())
 }
 
+const MIGRATION_LOCK_WAIT: Duration = Duration::from_secs(60);
+const MIGRATION_TIMEOUTS: &str = "SET lock_timeout = '5s'; SET statement_timeout = '60s'";
+const ABANDONED_SLOT_INDEX: &str = "SELECT EXISTS (SELECT 1 FROM pg_index AS i WHERE i.indexrelid=to_regclass('public.tabular_refresh_runs_generation_slot_key') AND i.indrelid='public.tabular_refresh_runs'::regclass AND NOT i.indisvalid AND NOT EXISTS (SELECT 1 FROM pg_constraint AS c WHERE c.conindid=i.indexrelid))";
+const DROP_SLOT_INDEX: &str =
+    "DROP INDEX CONCURRENTLY public.tabular_refresh_runs_generation_slot_key";
 const SLOT_COLUMNS: &str = "UNIQUE (tenant_id, schedule_id, generation, scheduled_for)";
 const ATTACH_SLOT_INDEX: &str = "UNIQUE USING INDEX tabular_refresh_runs_generation_slot_key";
 const BUILD_SLOT_INDEX: &str = "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS tabular_refresh_runs_generation_slot_key ON public.tabular_refresh_runs (tenant_id, schedule_id, generation, scheduled_for)";
@@ -208,7 +214,23 @@ async fn migration_sql(client: &Client, version: i64, source: &str) -> ServiceRe
     if sql.matches(SLOT_COLUMNS).count() != 1 {
         return Err(drift(version));
     }
+    build_slot_index(client).await?;
+    Ok(sql.replace(SLOT_COLUMNS, ATTACH_SLOT_INDEX))
+}
+
+async fn build_slot_index(client: &Client) -> ServiceResult<()> {
+    client
+        .batch_execute("SET lock_timeout = 0; SET statement_timeout = 0")
+        .await?;
+    if client
+        .query_one(ABANDONED_SLOT_INDEX, &[])
+        .await?
+        .try_get::<_, bool>(0)?
+    {
+        client.batch_execute(DROP_SLOT_INDEX).await?;
+    }
     client.batch_execute(BUILD_SLOT_INDEX).await?;
+    client.batch_execute(MIGRATION_TIMEOUTS).await?;
     if !client
         .query_one(VALID_SLOT_INDEX, &[])
         .await?
@@ -218,7 +240,7 @@ async fn migration_sql(client: &Client, version: i64, source: &str) -> ServiceRe
             "Refresh slot index is invalid or has the wrong definition",
         ));
     }
-    Ok(sql.replace(SLOT_COLUMNS, ATTACH_SLOT_INDEX))
+    Ok(())
 }
 
 async fn run_migrations(client: &Client) -> ServiceResult<()> {
@@ -314,15 +336,21 @@ impl PostgresStore {
 
     pub async fn migrate(&self) -> ServiceResult<()> {
         let connection = self.database.dedicated().await?;
-        connection
-            .batch_execute("SET lock_timeout = '5s'; SET statement_timeout = '60s'")
-            .await?;
-        connection
-            .execute(
-                "SELECT pg_advisory_lock(hashtext($1::text))",
+        connection.batch_execute(MIGRATION_TIMEOUTS).await?;
+        let started = Instant::now();
+        while !connection
+            .query_one(
+                "SELECT pg_try_advisory_lock(hashtext($1::text))",
                 &[&MIGRATION_LOCK_NAME],
             )
-            .await?;
+            .await?
+            .try_get::<_, bool>(0)?
+        {
+            if started.elapsed() > MIGRATION_LOCK_WAIT {
+                return Err(ServiceError::internal("another migration is still running"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let outcome = run_migrations(&connection).await;
         let unlocked = connection
             .execute(
@@ -374,6 +402,47 @@ mod tests {
         }
         client.batch_execute("ROLLBACK").await.unwrap();
         assert!(store.ready().await.unwrap());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn an_interrupted_refresh_slot_index_is_rebuilt() {
+        let dsn = std::env::var("DATAVIZ_TEST_DATABASE_URL").unwrap();
+        let store = PostgresStore::new(&dsn, crate::StoreOptions::default())
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let client = store.database().dedicated().await.unwrap();
+        let writer = store.database().dedicated().await.unwrap();
+        client
+            .batch_execute(
+                "ALTER TABLE public.tabular_refresh_runs
+                 DROP CONSTRAINT tabular_refresh_runs_generation_slot_key;
+                 SET lock_timeout = '100ms'",
+            )
+            .await
+            .unwrap();
+        writer
+            .batch_execute("BEGIN; LOCK TABLE public.tabular_refresh_runs IN ROW EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        assert!(client.batch_execute(BUILD_SLOT_INDEX).await.is_err());
+        writer.batch_execute("ROLLBACK").await.unwrap();
+        let abandoned = client.query_one(ABANDONED_SLOT_INDEX, &[]).await.unwrap();
+        assert!(abandoned.get::<_, bool>(0));
+        build_slot_index(&client).await.unwrap();
+        build_slot_index(&client).await.unwrap();
+        client
+            .batch_execute(
+                "ALTER TABLE public.tabular_refresh_runs
+                 ADD CONSTRAINT tabular_refresh_runs_generation_slot_key
+                 UNIQUE USING INDEX tabular_refresh_runs_generation_slot_key",
+            )
+            .await
+            .unwrap();
+        let timeout = client.query_one("SHOW lock_timeout", &[]).await.unwrap();
+        assert_eq!(timeout.get::<_, &str>(0), "5s");
         store.close().await;
     }
 

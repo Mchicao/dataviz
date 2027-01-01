@@ -481,7 +481,12 @@ impl PostgresStore {
             .await
         {
             Ok(results) => Ok(Some(results)),
-            Err(error) if error.code == RUNTIME_MATERIALIZATION_ERROR => Ok(None),
+            Err(error)
+                if error.code == RUNTIME_MATERIALIZATION_ERROR
+                    || error.is_dataset_maintenance() =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }

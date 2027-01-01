@@ -83,7 +83,7 @@ fn tabular_error(e: ServiceError, bad: &str) -> ServiceError {
         "SOURCE_READ_ERROR" | "POSTGRES_SOURCE_READ_FAILED" => {
             error(502, "POSTGRES_SOURCE_READ_FAILED")
         }
-        "PREPARATION_UNAVAILABLE" => unavailable("PREPARATION_UNAVAILABLE"),
+        "PREPARATION_UNAVAILABLE" | "DATASET_MAINTENANCE_ACTIVE" => unavailable(&e.code),
         _ => bad_input(e, bad),
     }
 }

@@ -617,7 +617,21 @@ impl PostgresStore {
             return Ok(record);
         }
         let current = optional_integer(&project, "published_version")?;
-        if current != candidate.expected_published_version {
+        let replaced = transaction
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM publication_records
+                   WHERE tenant_id=$1 AND project_id=$2 AND published_at >= $3
+                     AND target_version IS DISTINCT FROM $4::bigint)",
+                &[
+                    &tenant_id,
+                    &candidate.project_id,
+                    &candidate.requested_at,
+                    &candidate.expected_published_version,
+                ],
+            )
+            .await?
+            .try_get::<_, bool>(0)?;
+        if replaced || current != candidate.expected_published_version {
             return Err(publication_conflict(
                 "Publication candidate is stale because the published version changed after review.",
             ));

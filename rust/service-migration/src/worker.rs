@@ -4,7 +4,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use dataviz_service_core::external_source::EntitySource;
@@ -192,6 +192,8 @@ pub struct ProductionWorker {
     handler: Arc<dyn JobHandler>,
     lease_seconds: u32,
     heartbeat_seconds: u32,
+    maintenance_pause: Duration,
+    maintenance_wait: Duration,
 }
 
 impl ProductionWorker {
@@ -209,7 +211,15 @@ impl ProductionWorker {
             handler,
             lease_seconds,
             heartbeat_seconds,
+            maintenance_pause: Duration::from_secs(5),
+            maintenance_wait: Duration::from_secs(600),
         })
+    }
+
+    pub fn with_maintenance_wait(mut self, pause: Duration, wait: Duration) -> Self {
+        self.maintenance_pause = pause;
+        self.maintenance_wait = wait;
+        self
     }
 
     pub async fn run_once(&self, tenant_id: &str) -> Result<Option<Job>, JobFailure> {
@@ -275,7 +285,7 @@ impl ProductionWorker {
         let completed = match &completion {
             JobCompletion::EnterpriseRefresh(refresh) => refresh.commit(token).await?,
             JobCompletion::Version(version) => {
-                self.store.complete_version_job(job, token, version).await?
+                self.complete_version(job, token, lease, version).await?
             }
             JobCompletion::Result(result) => {
                 self.store
@@ -284,6 +294,29 @@ impl ProductionWorker {
             }
         };
         if completed { Ok(()) } else { Err(lost) }
+    }
+
+    async fn complete_version(
+        &self,
+        job: &Job,
+        token: &str,
+        lease: &Lease,
+        version: &VersionJobCompletion,
+    ) -> ServiceResult<bool> {
+        let started = Instant::now();
+        loop {
+            match self.store.complete_version_job(job, token, version).await {
+                Err(error)
+                    if error.is_dataset_maintenance()
+                        && started.elapsed() < self.maintenance_wait => {}
+                outcome => return outcome,
+            }
+            tracing::info!(tenant = %job.tenant_id, job = %job.id, "job_waiting_for_maintenance");
+            tokio::select! {
+                () = lease.ended.notified() => return Ok(false),
+                () = tokio::time::sleep(self.maintenance_pause) => {}
+            }
+        }
     }
 
     async fn settle_failure(
@@ -332,9 +365,10 @@ impl ProductionWorker {
         } else {
             (&error.code, &error.message)
         };
+        let retryable = unexpected || error.is_dataset_maintenance();
         if !self
             .store
-            .fail_job(tenant_id, &job.id, token, code, message, unexpected)
+            .fail_job(tenant_id, &job.id, token, code, message, retryable)
             .await?
         {
             return Err(JobFailure::LeaseLost(
