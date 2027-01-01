@@ -6,7 +6,7 @@ roadmap le está subordinado. Los planes, sprints, handoffs y reportes
 anteriores fueron eliminados el 2026-12-10 y siguen disponibles en el historial
 de git.
 
-**Última actualización:** 2026-12-22.
+**Última actualización:** 2027-01-01.
 
 ## Reglas vigentes
 
@@ -101,6 +101,22 @@ Pendientes menores que no reabren el gate:
 - [ ] Login y onboarding con el IdP existente (Logto). Tokens fuera del
   almacenamiento persistente del navegador; issuer, audience y tenant validados
   en el servidor.
+- [ ] **Compatibilidad de dashboards guardados, obligatoria antes de incorporar
+  al primer cliente.** Durante el desarrollo se permiten cambios incompatibles.
+  Fijar la primera versión soportada de los formatos de modelo semántico,
+  presentación e interacciones, independientes de la versión de la aplicación.
+  - [ ] Encadenar migraciones automáticas desde cada formato soportado.
+    Validar el resultado en una nueva versión y conservar el original
+    recuperable. Simular un fallo y comprobar que se registra, que el dashboard
+    publicado permanece intacto y que se puede reintentar sin duplicar cambios.
+  - [ ] Mantener un corpus versionado de dashboards públicos o sintéticos
+    guardados con cada versión soportada. Antes del primer cliente, ensayar
+    una actualización completa y la recuperación del original.
+  - [ ] Antes de cada lanzamiento, ejecutar el corpus en CI con datos fijos.
+    Verificar apertura, edición, guardado y reapertura sin pérdidas, resultados
+    numéricos, equivalencia visual, filtros, interacciones, permisos, RLS y
+    presupuestos de rendimiento. Bloquear el lanzamiento ante regresiones y
+    exigir revisión explícita de los cambios intencionales de comportamiento.
 - [x] Aislamiento multi-tenant, restauración de backups, concurrencia acotada y
   una fuente real soportada, demostrados sobre PostgreSQL 16.15 real:
   aislamiento con rol `NOBYPASSRLS` (`5cd7b846`, `b1aaa35b`), drill de
