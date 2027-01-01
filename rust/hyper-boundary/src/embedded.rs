@@ -41,7 +41,7 @@ const KEYWORDS: [&str; 21] = [
     "try",
     "type",
 ];
-const FUNCTIONS: [&str; 7] = [
+const FUNCTIONS: [&str; 15] = [
     "Binary.FromText",
     "Binary.Decompress",
     "Json.Document",
@@ -49,6 +49,14 @@ const FUNCTIONS: [&str; 7] = [
     "Table.FromRecords",
     "Table.FromRows",
     "Table.TransformColumnTypes",
+    "Table.Combine",
+    "Table.ColumnNames",
+    "Table.SelectColumns",
+    "Table.RemoveColumns",
+    "Table.ReorderColumns",
+    "Table.RenameColumns",
+    "Table.FillDown",
+    "Table.FillUp",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,6 +637,38 @@ impl Evaluator {
                 self.records_table(records, columns, *missing)
             }
             ("Table.FromRows", [Value::List(rows), columns]) => self.rows_table(rows, columns),
+            ("Table.ColumnNames", [Value::Table(table)]) => {
+                self.reserve_schema(table.columns.len())?;
+                Ok(Value::List(
+                    table.columns.iter().cloned().map(Value::Text).collect(),
+                ))
+            }
+            ("Table.Combine", [Value::List(tables)]) => self.combine(tables, None),
+            ("Table.Combine", [Value::List(tables), columns]) => {
+                let names = self.column_names(columns)?;
+                self.combine(tables, Some(names))
+            }
+            ("Table.RenameColumns", [Value::Table(table), Value::List(pairs)]) => {
+                self.rename(table, pairs)
+            }
+            (
+                "Table.SelectColumns"
+                | "Table.RemoveColumns"
+                | "Table.ReorderColumns"
+                | "Table.FillUp"
+                | "Table.FillDown",
+                [Value::Table(table), columns],
+            ) => {
+                let names = match columns {
+                    Value::Text(column)
+                        if matches!(name, "Table.SelectColumns" | "Table.RemoveColumns") =>
+                    {
+                        vec![column.clone()]
+                    }
+                    _ => self.column_names(columns)?,
+                };
+                self.columns_operation(name, table, &names)
+            }
             ("Table.FromColumns", [Value::List(lists), columns]) => {
                 self.columns_table(lists, columns)
             }
@@ -891,6 +931,179 @@ impl Evaluator {
             output.push(row);
         }
         Ok(new_table(columns, output))
+    }
+
+    fn combine(&mut self, tables: &[Value], requested: Option<Vec<Rc<str>>>) -> Result<Value> {
+        let project = requested.is_some();
+        let mut columns = requested.unwrap_or_default();
+        let mut positions: HashMap<_, _> = columns
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, n)| (n, i))
+            .collect();
+        let mut types = vec![None; columns.len()];
+        let mut count = 0usize;
+        for input in tables {
+            let Value::Table(table) = input else {
+                return Err(DecodeError::Invalid);
+            };
+            count = count
+                .checked_add(table.rows.len())
+                .ok_or(DecodeError::Budget)?;
+            for (name, kind) in table.columns.iter().zip(&table.types) {
+                self.budget.work(name.len())?;
+                let index = if let Some(&index) = positions.get(name) {
+                    index
+                } else if project {
+                    continue;
+                } else {
+                    if columns.len() >= MAX_COLUMNS {
+                        return Err(DecodeError::Budget);
+                    }
+                    let index = columns.len();
+                    positions.insert(name.clone(), index);
+                    columns.push(name.clone());
+                    types.push(None);
+                    index
+                };
+                types[index] = Some(match types[index] {
+                    Some(previous) if previous != *kind => ColumnType::Any,
+                    _ => *kind,
+                });
+            }
+        }
+        self.reserve_schema(columns.len())?;
+        self.reserve_cells(count, columns.len())?;
+        let mut rows = Vec::with_capacity(count);
+        for input in tables {
+            let Value::Table(table) = input else {
+                return Err(DecodeError::Invalid);
+            };
+            let mapping: Vec<_> = table
+                .columns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| Some((i, *positions.get(n)?)))
+                .collect();
+            for row in table.rows.iter() {
+                let mut out = vec![Value::Null; columns.len()];
+                for &(from, to) in &mapping {
+                    out[to] = self.cell(&row[from])?;
+                }
+                rows.push(out.into_boxed_slice());
+            }
+        }
+        let types = types
+            .into_iter()
+            .map(|t| t.unwrap_or(ColumnType::Any))
+            .collect();
+        Ok(Value::Table(Rc::new(Table {
+            columns,
+            types,
+            rows: rows.into(),
+        })))
+    }
+
+    fn rename(&mut self, table: &Table, pairs: &[Value]) -> Result<Value> {
+        self.reserve_schema(table.columns.len())?;
+        let mut columns = table.columns.clone();
+        let mut positions: HashMap<_, _> = columns
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, n)| (n, i))
+            .collect();
+        let mut rename = |pair: &[Value]| {
+            let [Value::Text(old), Value::Text(new)] = pair else {
+                return Err(DecodeError::Invalid);
+            };
+            self.budget.work(old.len())?;
+            self.reserve_name(new)?;
+            let index = positions.remove(old).ok_or(DecodeError::Invalid)?;
+            if new.is_empty() || positions.insert(new.clone(), index).is_some() {
+                return Err(DecodeError::Invalid);
+            }
+            columns[index] = new.clone();
+            Ok(())
+        };
+        if matches!(pairs.first(), Some(Value::Text(_))) {
+            rename(pairs)?;
+        } else {
+            for pair in pairs {
+                let Value::List(pair) = pair else {
+                    return Err(DecodeError::Invalid);
+                };
+                rename(pair)?;
+            }
+        }
+        Ok(Value::Table(Rc::new(Table {
+            columns,
+            types: table.types.clone(),
+            rows: table.rows.clone(),
+        })))
+    }
+
+    fn columns_operation(&mut self, op: &str, table: &Table, names: &[Rc<str>]) -> Result<Value> {
+        for column in &table.columns {
+            self.budget.work(column.len())?;
+        }
+        let positions: HashMap<_, _> = table
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n, i))
+            .collect();
+        let chosen = names
+            .iter()
+            .map(|n| positions.get(n).copied().ok_or(DecodeError::Invalid))
+            .collect::<Result<Vec<_>>>()?;
+        let selected: HashSet<_> = chosen.iter().copied().collect();
+        let mut order: Vec<_> = (0..table.columns.len()).collect();
+        match op {
+            "Table.SelectColumns" => order = chosen,
+            "Table.RemoveColumns" => order.retain(|i| !selected.contains(i)),
+            "Table.ReorderColumns" => {
+                let mut slots = chosen.clone();
+                slots.sort_unstable();
+                for (slot, index) in slots.into_iter().zip(chosen) {
+                    order[slot] = index;
+                }
+            }
+            "Table.FillUp" | "Table.FillDown" => {}
+            _ => return Err(DecodeError::Unsupported),
+        }
+        self.reserve_schema(order.len())?;
+        self.reserve_cells(table.rows.len(), order.len())?;
+        let columns = order.iter().map(|&i| table.columns[i].clone()).collect();
+        let types = order.iter().map(|&i| table.types[i]).collect();
+        let mut rows = Vec::with_capacity(table.rows.len());
+        let mut last = vec![Value::Null; order.len()];
+        let up = op == "Table.FillUp";
+        for r in 0..table.rows.len() {
+            let row = &table.rows[if up { table.rows.len() - 1 - r } else { r }];
+            let mut out = Vec::with_capacity(order.len());
+            for &i in &order {
+                let cell = if (up || op == "Table.FillDown") && selected.contains(&i) {
+                    if !matches!(row[i], Value::Null) {
+                        last[i] = row[i].clone();
+                    }
+                    &last[i]
+                } else {
+                    &row[i]
+                };
+                out.push(self.cell(cell)?);
+            }
+            rows.push(out.into_boxed_slice());
+        }
+        if up {
+            rows.reverse();
+        }
+        Ok(Value::Table(Rc::new(Table {
+            columns,
+            types,
+            rows: rows.into(),
+        })))
     }
 
     fn transform_types(&mut self, table: &Table, transforms: &[Value]) -> Result<Value> {

@@ -1745,6 +1745,100 @@ fn embedded_series_chaining_failure_reasons_and_event_calculations() {
 }
 
 #[test]
+fn embedded_tables_align_names_types_and_nulls_before_filling() {
+    let decoder = EmbeddedMDecoder::in_process();
+    let query = r#"let
+        A=Table.TransformColumnTypes(#table({"Key","Item"},{{1,"a"},{2,null}}),{{"Key",Int64.Type}}),
+        B=Table.TransformColumnTypes(#table({"Note","Key"},{{"ok",3}}),{{"Key",Int64.Type}}),
+        Both=Table.Combine({A,B}),
+        Ordered=Table.ReorderColumns(Both,{"Note","Key"}),
+        Filled=Table.FillUp(Table.FillDown(Ordered,{"Item"}),{"Note"})
+        in Table.RenameColumns(Filled,{{"Item","Label"},{"Key","Id"}})"#;
+    let (table, _) = decoder.decode(query, 30.0, 4096).unwrap();
+    assert_eq!(table.columns, ["Note", "Label", "Id"]);
+    assert_eq!(table.types, ["any", "any", "int64"]);
+    assert_eq!(
+        table.rows,
+        (1..=3)
+            .map(|id| vec![
+                Scalar::Text("ok".into()),
+                Scalar::Text("a".into()),
+                Scalar::Int(id)
+            ])
+            .collect::<Vec<_>>()
+    );
+    let project = r#"let A=#table({"A","B"},{{1,2}}), B=#table({"C","B"},{{3,4}}),
+        C=Table.Combine({A,B},{"B","C","A"}), D=Table.RemoveColumns(C,"B")
+        in Table.SelectColumns(C,Table.ColumnNames(D))"#;
+    let (table, _) = decoder.decode(project, 30.0, 4096).unwrap();
+    assert_eq!(table.columns, ["C", "A"]);
+    assert_eq!(
+        table.rows,
+        vec![
+            vec![Scalar::Null, Scalar::Int(1)],
+            vec![Scalar::Int(3), Scalar::Null]
+        ]
+    );
+    for operation in [
+        r#"Table.RenameColumns(A,{"A","B"})"#,
+        r#"Table.RemoveColumns(A,"C")"#,
+        r#"Table.ReorderColumns(A,{"B","B"})"#,
+        r#"Table.FillUp(A,{"C"})"#,
+        r#"Table.Combine({A,1})"#,
+    ] {
+        let bad = format!(r#"let A=#table({{"A","B"}},{{{{1,2}}}}) in {operation}"#);
+        assert!(decoder.decode(&bad, 30.0, 4096).is_err(), "{operation}");
+    }
+}
+
+#[test]
+fn combined_embedded_rows_reach_the_snapshot_with_the_declared_types() {
+    let dir = tempdir().unwrap();
+    let decoder = EmbeddedMDecoder::in_process();
+    let expression = r#"let A=#table({"Id","Team"},{{1,"North"}}), B=#table({"Id"},{{2}}),
+        Both=Table.FillDown(Table.Combine({A,B}),{"Team"})
+        in Table.TransformColumnTypes(Both,{{"Id",Int64.Type},{"Team",type text}})"#;
+    let ast = document(
+        vec![node_table(
+            "Orders",
+            &[("Id", "int64", "Id"), ("Team", "string", "Team")],
+            expression,
+        )],
+        false,
+    );
+    let result = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &ast,
+        output_dir: dir.path(),
+        decoder: Some(&decoder),
+        limits: HydrationLimits::default(),
+        excel_inputs: None,
+        json_inputs: None,
+        evaluation_time: None,
+    })
+    .unwrap();
+    let data = &result.datasets["Orders"];
+    assert_eq!(data.row_count, 2);
+    let rows = read_parquet_batches(&data.parquet_path);
+    let ids = rows[0]
+        .column_by_name("Id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let teams = rows[0]
+        .column_by_name("Team")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(ids.iter().collect::<Vec<_>>(), [Some(1), Some(2)]);
+    assert_eq!(
+        teams.iter().collect::<Vec<_>>(),
+        [Some("North"), Some("North")]
+    );
+}
+
+#[test]
 fn embedded_m_decoder_round_trips_enter_data_and_budgets() {
     let dir = tempdir().unwrap();
     let decoder = EmbeddedMDecoder::in_process();

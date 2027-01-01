@@ -207,6 +207,13 @@ fn sql_error(e: duckdb::Error) -> ServiceError {
     if s.contains(crate::context::TOO_MANY_COMBINATIONS) {
         return input(crate::context::TOO_MANY_COMBINATIONS);
     }
+    if s.contains(crate::context::INVALID_PERIOD) {
+        return ServiceError::new(
+            crate::context::INVALID_PERIOD,
+            422,
+            "QUERY_INVALID_SHIFT_PERIOD",
+        );
+    }
     if s.contains("IO Error") {
         return material("Snapshot I/O failure.");
     }

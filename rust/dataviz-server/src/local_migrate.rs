@@ -860,7 +860,7 @@ pub async fn migrate_workbook_pages(
         .iter()
         .map(|(k, v)| (k.clone(), v.row_count))
         .collect();
-    Ok(json!({
+    let mut summary = json!({
         "ok": true,
         "output_dir": target_dir.to_string_lossy(),
         "project_name": target_name,
@@ -869,7 +869,17 @@ pub async fn migrate_workbook_pages(
         "datasets": rows,
         "export_status":export_status,
         "runtime_materialized":version.result["runtime_materialized"],
-    }))
+    });
+    if is_powerbi {
+        let serving = &version.result["serving"];
+        summary["serving"] = json!({
+            "mode":serving["mode"],
+            "visuals":serving["visuals"],
+            "unavailable_visuals_by_reason":serving["unavailable_visuals_by_reason"],
+            "unavailable_datasources":serving["unavailable_datasources"].as_array().map_or(0,Vec::len),
+        });
+    }
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -940,9 +950,15 @@ mod tests {
             zip.start_file(image, SimpleFileOptions::default()).unwrap();
             zip.write_all(svg).unwrap();
             zip.finish().unwrap();
-            migrate_workbook(&source, directory.path(), Some("bundle"))
+            let summary = migrate_workbook(&source, directory.path(), Some("bundle"))
                 .await
                 .unwrap();
+            if extension == "pbix" {
+                assert_eq!(summary["serving"]["mode"], "layout_only");
+                assert_eq!(summary["serving"]["visuals"]["data_unavailable"], 0);
+            } else {
+                assert!(summary.get("serving").is_none());
+            }
             let root = directory.path().join("bundle");
             assert_eq!(
                 fs::read(root.join("images").join(&digest)).unwrap(),

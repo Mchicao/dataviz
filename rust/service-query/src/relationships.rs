@@ -868,7 +868,11 @@ fn plan_across(
             && (q.select.iter().any(|item| changes(&item.expression))
                 || having.iter().any(|p| changes(&p.expression)))
         {
-            return Err(unsupported());
+            return Err(ServiceError::new(
+                "This grouping expands related rows and cannot safely change the measure filter context.",
+                422,
+                "QUERY_EXPANDED_FILTER_CONTEXT",
+            ));
         }
     }
     let reached = merge::reached(model, &base, false, false);

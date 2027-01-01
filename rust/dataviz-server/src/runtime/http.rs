@@ -736,6 +736,8 @@ fn unavailable_reason(error: &ServiceError) -> Option<&'static str> {
         "RUNTIME_NOT_MATERIALIZED" => Some("external_datasource_requires_connector"),
         "UNSUPPORTED_QUERY" | "OPAQUE_DAX_EXECUTION_UNAVAILABLE" => Some("query_unavailable"),
         "DATA_ROLE_REQUIRED" => Some("data_role_required"),
+        "QUERY_EXPANDED_FILTER_CONTEXT" => Some("expanded_filter_context"),
+        "QUERY_INVALID_SHIFT_PERIOD" => Some("invalid_shift_period"),
         "BAD_REQUEST"
         | "QUERY_EXECUTION_ERROR"
         | "QUERY_INPUT_TOO_LARGE"
@@ -949,6 +951,13 @@ mod tests {
         );
         let last = run("UNSUPPORTED_QUERY", 12, false).await.unwrap();
         assert_eq!(last["visuals"]["Other"]["reason"], "query_unavailable");
+        for (code, reason) in [
+            ("QUERY_EXPANDED_FILTER_CONTEXT", "expanded_filter_context"),
+            ("QUERY_INVALID_SHIFT_PERIOD", "invalid_shift_period"),
+        ] {
+            let result = run(code, 12, false).await.unwrap();
+            assert_eq!(result["visuals"]["Other"]["reason"], reason);
+        }
         let recovered = run("UNSUPPORTED_QUERY", 11, true).await.unwrap();
         assert_eq!(recovered["visuals"]["Other"], recovered["visuals"]["a"]);
         assert_eq!(recovered["visuals"]["Other"]["field:amount"], 17);

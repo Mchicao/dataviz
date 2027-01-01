@@ -136,6 +136,7 @@ pub fn layout_only_runtime(plan: &Value) -> ServiceResult<(Value, Value)> {
         "extractor": "rust_pbix_layout",
         "data_model_member_present": false,
         "materialized_datasources": [],
+        "unavailable_visuals_by_reason": if unavailable == 0 { json!({}) } else { json!({"data_model_absent":unavailable}) },
         "cache": "idempotency_result",
         "visuals": {"total": total, "data_unavailable": unavailable},
     });
@@ -289,7 +290,9 @@ pub async fn hydrated_runtime_at(
         });
         let unavailable = if unbound.contains(name) {
             QUERY_UNAVAILABLE.to_owned()
-        } else if !role_measures(visual).is_disjoint(&opaque) {
+        } else if !role_measures(visual).is_disjoint(&opaque)
+            || !query_measures(visual).is_disjoint(&opaque)
+        {
             OPAQUE_DAX.to_owned()
         } else if let Some(source) = missing {
             hydration
@@ -328,6 +331,11 @@ pub async fn hydrated_runtime_at(
                     let state = results["visuals"].get(name).cloned().ok_or_else(|| {
                         ServiceError::internal("runtime results are missing a visual")
                     })?;
+                    if state["status"] == "data_unavailable"
+                        && state["reason"] == "query_unavailable"
+                    {
+                        reasons.insert(QUERY_UNAVAILABLE.to_owned());
+                    }
                     visuals.insert(name.to_owned(), state);
                     row_limited.extend(items(&results, "row_limited").iter().cloned());
                     if let Some(models) = results["forecast_models"].as_object() {
@@ -341,6 +349,16 @@ pub async fn hydrated_runtime_at(
                     QUERY_FAILED.to_owned()
                 }
                 Err(RuntimeFailure::Runtime(_)) => QUERY_UNAVAILABLE.to_owned(),
+                Err(RuntimeFailure::Service(error))
+                    if error.code == "QUERY_EXPANDED_FILTER_CONTEXT" =>
+                {
+                    "expanded_filter_context".to_owned()
+                }
+                Err(RuntimeFailure::Service(error))
+                    if error.code == "QUERY_INVALID_SHIFT_PERIOD" =>
+                {
+                    "invalid_shift_period".to_owned()
+                }
                 Err(failure) if failure.concerns_one_query() => {
                     tracing::warn!(?failure, "visual_query_failed");
                     QUERY_FAILED.to_owned()
@@ -374,7 +392,21 @@ pub async fn hydrated_runtime_at(
     if reasons.contains(OPAQUE_DAX) {
         diagnostics.push(opaque_dax_diagnostic());
     }
-    if reasons.contains(QUERY_FAILED) || reasons.contains(QUERY_UNAVAILABLE) {
+    if reasons.contains("expanded_filter_context") {
+        diagnostics.push(warning("QUERY_EXPANDED_FILTER_CONTEXT",
+            "Some measures change filters while grouping by related rows. Review the relationship or group by a unique lookup key to avoid double counting."));
+    }
+    if reasons.contains("invalid_shift_period") {
+        diagnostics.push(warning("QUERY_INVALID_SHIFT_PERIOD",
+            "A date shift could not be evaluated. Select a continuous date range or a complete calendar period."));
+    }
+    if reasons.contains(QUERY_UNAVAILABLE) {
+        diagnostics.push(warning(
+            "QUERY_UNAVAILABLE",
+            "Some visuals have no executable query. Review their field bindings, filters and table relationships.",
+        ));
+    }
+    if reasons.contains(QUERY_FAILED) {
         diagnostics.push(warning(
             "QUERY_EXECUTION_UNAVAILABLE",
             "Some visuals show no data because their calculation failed.",
@@ -394,11 +426,14 @@ pub fn powerbi_serving(
     vertipaq: bool,
 ) -> Value {
     let states = runtime_results["visuals"].as_object();
-    let unavailable_visuals = states
-        .into_iter()
-        .flat_map(Map::values)
-        .filter(|state| state["status"] == "data_unavailable")
-        .count();
+    let mut reasons = std::collections::BTreeMap::new();
+    for state in states.into_iter().flat_map(Map::values) {
+        if state["status"] == "data_unavailable" {
+            let reason = state["reason"].as_str().unwrap_or("unknown");
+            *reasons.entry(reason).or_insert(0usize) += 1;
+        }
+    }
+    let unavailable_visuals: usize = reasons.values().sum();
     let mut unavailable: Vec<_> = hydration
         .sources
         .iter()
@@ -437,6 +472,7 @@ pub fn powerbi_serving(
         .collect();
     json!({
         "mode": mode,
+        "unavailable_visuals_by_reason": reasons,
         "materialized_datasources": hydration.datasets.keys().collect::<Vec<_>>(),
         "unavailable_datasources": unavailable,
         "sources": sources,
@@ -504,6 +540,10 @@ mod tests {
         let (runtime, serving) = layout_only_runtime(&plan).unwrap();
         assert_eq!(runtime["visuals"]["Logo"], json!({}));
         assert_eq!(serving["visuals"]["data_unavailable"], 1);
+        assert_eq!(
+            serving["unavailable_visuals_by_reason"],
+            json!({"data_model_absent":1})
+        );
     }
 
     #[test]

@@ -894,6 +894,24 @@ async fn failed_queries_stay_unavailable_instead_of_failing_the_job() {
             "opaque_dax_execution_unavailable",
             "OPAQUE_DAX_EXECUTION_UNAVAILABLE",
         ),
+        (
+            RuntimeFailure::Service(ServiceError::new(
+                "period",
+                422,
+                "QUERY_INVALID_SHIFT_PERIOD",
+            )),
+            "invalid_shift_period",
+            "QUERY_INVALID_SHIFT_PERIOD",
+        ),
+        (
+            RuntimeFailure::Service(ServiceError::new(
+                "context",
+                422,
+                "QUERY_EXPANDED_FILTER_CONTEXT",
+            )),
+            "expanded_filter_context",
+            "QUERY_EXPANDED_FILTER_CONTEXT",
+        ),
     ] {
         let services = Services {
             runtime_failure: Some(failure),
@@ -903,9 +921,17 @@ async fn failed_queries_stay_unavailable_instead_of_failing_the_job() {
         assert_eq!(runtime["visuals"]["total"]["reason"], reason);
         assert_eq!(runtime["diagnostics"][0]["code"], code);
         assert_eq!(runtime["diagnostics"].as_array().unwrap().len(), 1);
+        let serving = powerbi_serving(&hydration, &runtime, false);
+        assert_eq!(serving["mode"], "partial");
         assert_eq!(
-            powerbi_serving(&hydration, &runtime, false)["mode"],
-            "partial"
+            serving["unavailable_visuals_by_reason"][reason],
+            serving["visuals"]["data_unavailable"]
+        );
+        assert!(
+            serving["unavailable_datasources"]
+                .as_array()
+                .unwrap()
+                .is_empty()
         );
     }
 }

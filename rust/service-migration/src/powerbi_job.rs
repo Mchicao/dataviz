@@ -471,6 +471,12 @@ impl JobHandler for PowerBiMigrationHandler {
             "not_generated"
         } else if layout_only {
             "not_generated_layout_only"
+        } else if serving["mode"] == "partial"
+            && serving["unavailable_datasources"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        {
+            "not_generated_unsupported"
         } else {
             "not_generated_external_data"
         };

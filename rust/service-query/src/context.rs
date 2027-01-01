@@ -108,6 +108,7 @@ struct Compiler<'a, 'b, 'c> {
 }
 const LONG_VALUE: usize = 256;
 pub(crate) const MAX_COMBINATIONS: usize = 100_000;
+pub(crate) const INVALID_PERIOD: &str = "Shifted periods require contiguous dates";
 pub(crate) const TOO_MANY_COMBINATIONS: &str =
     "Tables without relationships give more than 100000 combinations of groups.";
 
@@ -830,7 +831,7 @@ impl Compiler<'_, '_, '_> {
             ctx.conditions(plan, Some(owner))?
         ));
         Ok(format!(
-            "CASE WHEN {valid} THEN {test} ELSE error('Shifted periods require contiguous dates') END"
+            "CASE WHEN {valid} THEN {test} ELSE error('{INVALID_PERIOD}') END"
         ))
     }
     fn compute(&mut self, e: &Expression, ctx: &Context) -> ServiceResult<String> {
