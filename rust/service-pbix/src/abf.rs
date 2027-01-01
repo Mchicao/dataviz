@@ -59,6 +59,18 @@ impl AbfDataModel {
         let total_size = reader
             .seek(SeekFrom::End(0))
             .map_err(|_| PbixModelError::invalid("data_model_read"))?;
+        reader
+            .rewind()
+            .map_err(|_| PbixModelError::invalid("data_model_read"))?;
+        Self::from_stream(reader, total_size, budget)
+    }
+
+    pub(crate) fn from_stream<R: Read>(
+        mut reader: R,
+        total_size: u64,
+        budget: &DecodeBudget,
+    ) -> PbixResult<Self> {
+        budget.check_deadline()?;
         let buffer = decompress_stream(&mut reader, total_size, budget)?;
         let (file_log, error_code, apply_compression) = parse_abf_container(&buffer, budget)?;
         let mut file_index = HashMap::with_capacity(file_log.len());
@@ -135,18 +147,8 @@ fn decode_utf16le_lossy(bytes: &[u8]) -> String {
     char::decode_utf16(units).filter_map(Result::ok).collect()
 }
 
-fn detect_compression<R: Read + Seek>(
-    reader: &mut R,
-    total_size: u64,
-) -> PbixResult<CompressionKind> {
-    reader
-        .seek(SeekFrom::Start(0))
-        .map_err(|_| PbixModelError::invalid("data_model_read"))?;
-    let probe_len = usize::try_from(total_size.min(72)).unwrap_or(72);
-    let mut probe = vec![0u8; probe_len];
-    reader
-        .read_exact(&mut probe)
-        .map_err(|_| PbixModelError::invalid("data_model_read"))?;
+fn detect_compression(signature: &[u8]) -> PbixResult<CompressionKind> {
+    let probe = &signature[..signature.len().min(HEADER_OFFSET)];
     let sig_bytes = stream_storage_signature_bytes();
     if probe
         .windows(sig_bytes.len())
@@ -154,17 +156,10 @@ fn detect_compression<R: Read + Seek>(
     {
         return Ok(CompressionKind::Uncompressed);
     }
-    if total_size < COMPRESSED_SIG_LEN as u64 {
+    if signature.len() < COMPRESSED_SIG_LEN {
         return Err(PbixModelError::invalid("RuntimeError"));
     }
-    reader
-        .seek(SeekFrom::Start(0))
-        .map_err(|_| PbixModelError::invalid("data_model_read"))?;
-    let mut sig_buf = [0u8; COMPRESSED_SIG_LEN];
-    reader
-        .read_exact(&mut sig_buf)
-        .map_err(|_| PbixModelError::invalid("data_model_read"))?;
-    let decoded = decode_utf16le_lossy(&sig_buf);
+    let decoded = decode_utf16le_lossy(signature);
     if decoded.contains(SINGLE_THREAD_SIG) {
         Ok(CompressionKind::SingleThreaded)
     } else if decoded.contains(MULTI_THREAD_SIG) {
@@ -241,27 +236,25 @@ fn append_chunk<R: Read>(
     Ok(())
 }
 
-fn decompress_stream<R: Read + Seek>(
+fn decompress_stream<R: Read>(
     reader: &mut R,
     total_size: u64,
     budget: &DecodeBudget,
 ) -> PbixResult<Reserved<Vec<u8>>> {
-    let kind = detect_compression(reader, total_size)?;
-    let start = match kind {
-        CompressionKind::Uncompressed => 0,
-        _ => COMPRESSED_SIG_LEN as u64,
-    };
+    let mut signature = [0u8; COMPRESSED_SIG_LEN];
+    let prefix = &mut signature[..total_size.min(COMPRESSED_SIG_LEN as u64) as usize];
     reader
-        .seek(SeekFrom::Start(start))
+        .read_exact(prefix)
         .map_err(|_| PbixModelError::invalid("data_model_read"))?;
+    let kind = detect_compression(prefix)?;
     let new_decoder = || Xpress9Decoder::new().map_err(|_| PbixModelError::budget("MemoryError"));
-    let mut pos = start;
+    let mut pos = COMPRESSED_SIG_LEN as u64;
     let mut out = budget.reserve_memory(0)?.hold(Vec::new());
     match kind {
         CompressionKind::Uncompressed => {
             let size =
                 usize::try_from(total_size).map_err(|_| PbixModelError::budget("MemoryError"))?;
-            return read_exact_bounded(reader, size, budget);
+            return read_exact_bounded(&mut (&*prefix).chain(reader), size, budget);
         }
         CompressionKind::SingleThreaded => {
             let mut decoder = new_decoder()?;

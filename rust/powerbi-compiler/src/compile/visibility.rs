@@ -130,26 +130,27 @@ pub(super) fn toggles(request: &Request, pages: &[usize], work: &mut Work) -> Re
             }
             let mut known = false;
             let mut hidden = false;
-            let mut kept_hidden = false;
+            let mut fixed_hidden = false;
             let mut open = false;
             for (name, item) in chain(native, visual, layout) {
                 if let Some(flag) = flags.get(name) {
                     known = true;
                     hidden |= flag;
+                } else if varying.contains(&(*page, name)) {
+                    open = true;
                 } else {
-                    kept_hidden |= is_hidden(item);
-                    open |= varying.contains(&(*page, name));
+                    fixed_hidden |= is_hidden(item);
                 }
             }
             if !known {
                 continue;
             }
-            if !hidden && open {
+            if !hidden && !fixed_hidden && open {
                 changes = Err(AMBIGUOUS);
                 break;
             }
             if let Ok(changes) = &mut changes {
-                changes.insert(format!("{page}::{native}"), hidden || kept_hidden);
+                changes.insert(format!("{page}::{native}"), hidden || fixed_hidden);
             }
         }
         if let Ok(changes) = &changes {

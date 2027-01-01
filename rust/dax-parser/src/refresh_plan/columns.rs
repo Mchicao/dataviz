@@ -47,15 +47,7 @@ pub fn append<'a>(
         return Err(CONFLICT);
     }
     let formulas = formulas(&fields)?;
-    let events = call(EVENT_FUNCTIONS);
-    let worker = if formulas
-        .iter()
-        .any(|formula| events.is_match(formula.expression))
-    {
-        "event_columns"
-    } else {
-        "calculated_columns"
-    };
+    let worker = column_worker(formulas.iter().map(|formula| formula.expression));
     Ok(Some(Step {
         worker,
         request: json!({"table": table, "today": today, "calculated": formulas}),
@@ -63,4 +55,13 @@ pub fn append<'a>(
         source: None,
         next: None,
     }))
+}
+
+pub fn column_worker<'a>(mut expressions: impl Iterator<Item = &'a str>) -> &'static str {
+    let events = call(EVENT_FUNCTIONS);
+    if expressions.any(|expression| events.is_match(expression)) {
+        "event_columns"
+    } else {
+        "calculated_columns"
+    }
 }

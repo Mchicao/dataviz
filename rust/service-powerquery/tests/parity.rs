@@ -708,6 +708,183 @@ fn named_json_shared_queries_and_cycles_match_python() {
 }
 
 #[test]
+fn embedded_related_columns_follow_unique_keys_in_either_table_order() {
+    let mut link = node_table("Link", &[], "");
+    link.children.clear();
+    link.kind = NodeKind::Relationship;
+    link.origin_tag = "relationship".into();
+    link.attributes = json!({"is_active":true,"cardinality":"many_to_one","from_table":"Sales",
+        "from_columns":["ProductId"],"to_table":"Products","to_columns":["Id"]})
+    .as_object()
+    .unwrap()
+    .clone();
+    let mut facts = node_table(
+        "Sales",
+        &[
+            ("ProductId", "int64", "A"),
+            ("Price", "int64", "Price"),
+            ("Missing", "int64", "Missing"),
+        ],
+        r#"Table.TransformColumnTypes(#table({"A"}, {{1}, {2}}), {{"A", Int64.Type}})"#,
+    );
+    for (column, formula) in facts.children[1..3]
+        .iter_mut()
+        .zip(["RELATED(Products[Price])", "RELATED(Products[Absent])"])
+    {
+        column.origin_tag = "calculated_column".into();
+        column.kind = NodeKind::Calculation;
+        column
+            .attributes
+            .insert("expression".into(), formula.into());
+    }
+    let dimension = node_table(
+        "Products",
+        &[("Id", "int64", "Id"), ("Price", "int64", "Price")],
+        r#"Table.TransformColumnTypes(#table({"Id","Price"}, {{2, 40}, {1, 10}}), {{"Id", Int64.Type},{"Price", Int64.Type}})"#,
+    );
+    let dir = tempdir().unwrap();
+    let res = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &document(vec![facts, dimension, link.clone()], false),
+        output_dir: dir.path(),
+        decoder: Some(&EmbeddedMDecoder::in_process()),
+        limits: HydrationLimits::default(),
+        excel_inputs: None,
+        json_inputs: None,
+        evaluation_time: None,
+    })
+    .unwrap();
+    let batches = read_parquet_batches(&res.datasets["Sales"].parquet_path);
+    assert!(batches[0].column_by_name("Missing").is_none());
+    let prices = batches[0]
+        .column_by_name("Price")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(prices.iter().collect::<Vec<_>>(), [Some(10), Some(40)]);
+    let sales = calculated_table(
+        "Sales",
+        "GENERATESERIES(1,3)",
+        "ProductId",
+        "[Value]",
+        &[
+            ("RelatedPrice", "int64", "RELATED('Products'[Price])"),
+            ("Taxed", "int64", "[LookupPrice] + 1"),
+            (
+                "LookupPrice",
+                "int64",
+                "LOOKUPVALUE(Products[Price], Products[Id], Sales[ProductId])",
+            ),
+        ],
+    );
+    let products = calculated_table(
+        "Products",
+        "GENERATESERIES(2,3)",
+        "Id",
+        "[Value]",
+        &[("Price", "int64", "[Id] * 10")],
+    );
+    for reverse in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut tables = vec![sales.clone(), products.clone(), link.clone()];
+        if reverse {
+            tables.reverse();
+        }
+        let res = hydrate_powerbi_datasets(&HydrateRequest {
+            source_ast: &document(tables, true),
+            output_dir: dir.path(),
+            decoder: None,
+            limits: HydrationLimits::default(),
+            excel_inputs: Some(&BTreeMap::new()),
+            json_inputs: None,
+            evaluation_time: None,
+        })
+        .unwrap();
+        assert_eq!(res.sources["Sales"].reason, None);
+        let batches = read_parquet_batches(&res.datasets["Sales"].parquet_path);
+        assert_eq!(
+            batches[0]
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(2),
+            31
+        );
+        for index in [1, 3] {
+            let values = batches[0]
+                .column(index)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(
+                values.iter().collect::<Vec<_>>(),
+                [None, Some(20), Some(30)]
+            );
+        }
+    }
+    for case in [
+        "inactive",
+        "ambiguous",
+        "reverse",
+        "secured",
+        "duplicate",
+        "wrong_key",
+    ] {
+        let mut tables = vec![sales.clone(), products.clone(), link.clone()];
+        match case {
+            "inactive" => {
+                tables[2]
+                    .attributes
+                    .insert("is_active".into(), false.into());
+            }
+            "ambiguous" => tables.push(link.clone()),
+            "reverse" => {
+                tables[2]
+                    .attributes
+                    .insert("cardinality".into(), "one_to_many".into());
+            }
+            "secured" => {
+                let mut role = link.clone();
+                role.origin_tag = "security_role".into();
+                tables.push(role);
+            }
+            "duplicate" => {
+                tables[1] = calculated_table(
+                    "Products",
+                    "{2,2}",
+                    "Id",
+                    "[Value]",
+                    &[("Price", "int64", "[Id] * 10")],
+                )
+            }
+            _ => {
+                tables[2]
+                    .attributes
+                    .insert("to_columns".into(), json!(["Price"]));
+            }
+        }
+        let dir = tempdir().unwrap();
+        let res = hydrate_powerbi_datasets(&HydrateRequest {
+            source_ast: &document(tables, true),
+            output_dir: dir.path(),
+            decoder: None,
+            limits: HydrationLimits::default(),
+            excel_inputs: Some(&BTreeMap::new()),
+            json_inputs: None,
+            evaluation_time: None,
+        })
+        .unwrap();
+        assert_eq!(
+            res.sources["Sales"].reason.as_deref(),
+            Some("calculation_relationship_unsupported"),
+            "{case}"
+        );
+        assert!(!res.datasets.contains_key("Sales"));
+    }
+}
+
+#[test]
 fn embedded_series_chaining_failure_reasons_and_event_calculations() {
     let dir = tempdir().unwrap();
     let empty = BTreeMap::new();

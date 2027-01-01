@@ -866,6 +866,14 @@ fn the_unpacked_model_counts_towards_the_memory_limit() {
         decode_model_cache_sync(&cache, &limits, None).map(|_| ())
     };
     decode(raw.len() + 4_096).expect("the model fits");
+    let archive = dir.path().join("sales.pbix");
+    std::fs::write(&archive, pbix_archive(&raw)).unwrap();
+    let limits = HydrationLimits {
+        max_memory_bytes: raw.len() + 4_096,
+        ..HydrationLimits::default()
+    };
+    decode_pbix_model_sync(&archive, &limits, None)
+        .expect("streamed archive fits the cache budget");
     let error = decode(raw.len()).expect_err("must be refused");
     assert_eq!(error.code, PbixRejectionCode::Budget);
     assert_eq!(error.detail.as_deref(), Some("MemoryError"));

@@ -39,6 +39,35 @@ fn resolves_forward_references_and_returns_request_order() {
 }
 
 #[test]
+fn mixed_row_and_hierarchy_dependencies_are_atomic_and_bounded() {
+    let mut request = json!({
+        "table":"Tasks", "columns":["id","parent"], "rows":[[2,1],[1,null]],
+        "today":"2026-08-15",
+        "calculated":[
+            {"name":"score","expression":"[levels] + COALESCE([boss], 0)"},
+            {"name":"levels","expression":"PATHLENGTH([route])"},
+            {"name":"route","expression":"PATH([code], [boss])"},
+            {"name":"boss","expression":"LOOKUPVALUE('Tasks'[code], Tasks[id], [parent])"},
+            {"name":"code","expression":"[id] + YEAR(TODAY())"}
+        ]
+    });
+    assert_eq!(
+        execute(request.clone()),
+        json!({
+            "columns":["score","levels","route","boss","code"],
+            "rows":[[2029,2,"2027|2028",2027,2028],[1,1,"2027",null,2027]]
+        })
+    );
+    for expression in ["[score] + 1", "SUM([id])", "Other[id]", "1 / 0"] {
+        request["calculated"][4]["expression"] = json!(expression);
+        assert_eq!(execute(request.clone()), json!({"error":"unsupported"}));
+    }
+    request["calculated"][4]["expression"] = json!(format!("{}[id]", " ".repeat(4096)));
+    request["rows"] = json!([]);
+    assert_eq!(execute(request), json!({"error":"unsupported"}));
+}
+
+#[test]
 fn distinct_groups_dense_ties_and_comment_boundaries() {
     let request = json!({
         "table":"Runs","columns":["time","group","path"],"today":"2026-01-20",

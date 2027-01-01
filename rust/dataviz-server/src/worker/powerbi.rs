@@ -1938,6 +1938,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_calculated_tables_hydrate_without_a_desktop_cache() {
+        use dataviz_service_migration::ports::{HydrationLimits, PowerBiDatasetHydrator};
+        let project = written_project(&[(
+            "Sales.SemanticModel/definition/tables/Scale.tmdl",
+            json!(
+                "table Scale\n\tcalculatedTableColumn Id\n\t\tdataType: int64\n\t\tsourceColumn: [Value]\n\tpartition Scale = calculated\n\t\tmode: import\n\t\tsource = GENERATESERIES(1,3)\n"
+            ),
+        )]);
+        let tom = written_project(&[(
+            "Sales.Dataset/model.bim",
+            json!({"model":{"tables":[{
+                "name":"Scale","columns":[{"name":"Id","type":"calculatedTableColumn","dataType":"int64","sourceColumn":"[Value]"}],
+                "partitions":[{"mode":"import","source":{"type":"calculated","expression":"GENERATESERIES(1,3)"}}]
+            }]}}),
+        )]);
+        for fixture in [project, tom] {
+            let ast = imported_project(fixture.path()).unwrap();
+            let output = tempfile::tempdir().unwrap();
+            let Ok(hydrated) = super::super::hydration::PowerQuery::new()
+                .hydrate_powerbi_datasets(&ast, &HydrationLimits::default(), output.path())
+                .await
+            else {
+                panic!("hydration failed")
+            };
+            assert!(
+                hydrated.datasets.contains_key("Scale"),
+                "{:?}",
+                hydrated.sources
+            );
+            assert_eq!(hydrated.datasets["Scale"].schema[0].name, "Id");
+        }
+    }
+
+    #[tokio::test]
     async fn a_project_with_the_older_files_matches_its_template() {
         let schema = json!({"model": {"tables": [
             {"name": "Sales", "columns": [{"name": "Region", "dataType": "string"}],

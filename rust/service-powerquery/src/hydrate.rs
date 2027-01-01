@@ -21,6 +21,8 @@ use crate::model::{
 use crate::parquet_io::{BoundTable, write_bound_table};
 use crate::scalar::{Scalar, parse_iso_timestamp_naive};
 
+mod lookup;
+
 const CALCULATION_FIELD_KEYS: [&str; 5] =
     ["type", "name", "dataType", "expression", "sourceColumn"];
 const CALCULATION_LINK_KEYS: [&str; 7] = [
@@ -426,13 +428,21 @@ pub fn hydrate_powerbi_datasets(request: &HydrateRequest<'_>) -> ServiceResult<P
         .collect();
     let mut items: Vec<(&SourceNode, Vec<SourceNode>)> = tables
         .iter()
-        .map(|&table| (table, collect_partitions(table, embedded)))
+        .map(|&table| {
+            (
+                table,
+                collect_partitions(table, embedded || request.decoder.is_some()),
+            )
+        })
         .collect();
-    if embedded {
-        items.sort_by_key(|(_, parts)| {
-            parts.iter().any(|p| {
-                p.attributes.get("source_kind").and_then(Value::as_str) == Some("calculated")
-            })
+    if embedded || request.decoder.is_some() {
+        items.sort_by_cached_key(|(table, parts)| {
+            (
+                parts.iter().any(|p| {
+                    p.attributes.get("source_kind").and_then(Value::as_str) == Some("calculated")
+                }),
+                lookup::needs_target(table),
+            )
         });
     }
 
@@ -459,7 +469,7 @@ pub fn hydrate_powerbi_datasets(request: &HydrateRequest<'_>) -> ServiceResult<P
         }
 
         let outcome: Result<BoundTable, SourceUnavailable> = (|| {
-            let decoded = if embedded
+            let decoded = if (embedded || request.decoder.is_some())
                 && partitions.len() == 1
                 && partitions[0]
                     .attributes
@@ -491,12 +501,28 @@ pub fn hydrate_powerbi_datasets(request: &HydrateRequest<'_>) -> ServiceResult<P
                 }
                 let combined = concatenate(parts)?;
                 if embedded {
-                    refresh_columns(table, combined, &mut accounting, today.as_deref())?
+                    refresh_columns(
+                        table,
+                        combined,
+                        &mut accounting,
+                        today.as_deref(),
+                        &all_nodes,
+                        &bound_tables,
+                    )?
                 } else {
                     combined
                 }
             };
-            let bound = bind_dataset(table, decoded)?;
+            let mut bound = bind_dataset(table, decoded)?;
+            if !embedded && request.decoder.is_some() {
+                lookup::derive_available(
+                    table,
+                    &all_nodes,
+                    &bound_tables,
+                    &mut bound,
+                    &mut accounting,
+                )?;
+            }
             accounting.admit(bound.rows.len(), bound.columns.len())?;
             Ok(bound)
         })();
@@ -941,6 +967,8 @@ fn refresh_columns(
     decoded: DecodedTable,
     accounting: &mut Accounting,
     today: Option<&str>,
+    nodes: &[&SourceNode],
+    datasets: &BTreeMap<String, BoundTable>,
 ) -> Result<DecodedTable, SourceUnavailable> {
     let fields = calculation_fields(table);
     if let Some(arr) = fields.as_array()
@@ -958,7 +986,7 @@ fn refresh_columns(
         columns: decoded.columns.clone(),
     };
     let step = refresh_plan::plan_columns(&req).map_err(SourceUnavailable::new)?;
-    append_columns(step, decoded, accounting)
+    append_columns(step, decoded, accounting, table, nodes, datasets)
 }
 
 fn calculated_partition(
@@ -1017,7 +1045,7 @@ fn calculated_partition(
         Some(next) => match *next {
             refresh_plan::Outcome::Error(reason) => Err(SourceUnavailable::new(reason)),
             refresh_plan::Outcome::Plan(next_step) => {
-                append_columns(next_step, decoded, accounting)
+                append_columns(next_step, decoded, accounting, table, all_nodes, datasets)
             }
         },
     }
@@ -1027,10 +1055,17 @@ fn append_columns(
     step: Option<refresh_plan::Step>,
     mut decoded: DecodedTable,
     accounting: &mut Accounting,
+    table: &SourceNode,
+    nodes: &[&SourceNode],
+    datasets: &BTreeMap<String, BoundTable>,
 ) -> Result<DecodedTable, SourceUnavailable> {
-    let Some(step) = step else {
+    let Some(mut step) = step else {
         return Ok(decoded);
     };
+    lookup::append(&mut step, &mut decoded, accounting, table, nodes, datasets)?;
+    if step.bindings.is_empty() {
+        return Ok(decoded);
+    }
     let types: BTreeMap<String, String> = step
         .bindings
         .iter()

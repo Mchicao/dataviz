@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-mod formula;
+pub(crate) mod formula;
 pub(crate) mod value;
 
 use formula::{Catalog, Formula};
@@ -40,8 +40,8 @@ pub struct Response {
     pub rows: Vec<Vec<Value>>,
 }
 
-fn today(request: &Request) -> Outcome<Option<chrono::NaiveDateTime>> {
-    match request.today.as_deref() {
+pub(crate) fn today(raw: Option<&str>) -> Outcome<Option<chrono::NaiveDateTime>> {
+    match raw {
         None => Ok(None),
         Some(text) if text.len() == 10 => moment(text).map(Some).ok_or(Unsupported),
         Some(_) => Err(Unsupported),
@@ -78,6 +78,44 @@ fn input_column(rows: &[Vec<Value>], index: usize) -> Outcome<Vec<Scalar>> {
     load(values)
 }
 
+pub(crate) struct RowBudget {
+    started: Instant,
+    remaining: usize,
+}
+
+impl RowBudget {
+    pub(crate) fn new(started: Instant, cost: usize, count: usize) -> Outcome<Self> {
+        if cost.saturating_mul(count) > WORK {
+            return Err(Unsupported);
+        }
+        Ok(Self {
+            started,
+            remaining: OUTPUT_BYTES,
+        })
+    }
+
+    pub(crate) fn evaluate(
+        &mut self,
+        formula: &Formula,
+        columns: &[Vec<Scalar>],
+        count: usize,
+    ) -> Outcome<Vec<Scalar>> {
+        let mut values = Vec::with_capacity(count);
+        for row in 0..count {
+            if row % POLL_ROWS == 0 && self.started.elapsed() >= DEADLINE {
+                return Err(Unsupported);
+            }
+            let value = formula.evaluate(columns, row)?;
+            if let Scalar::Text(text) = &value {
+                self.remaining = self.remaining.checked_sub(text.len()).ok_or(Unsupported)?;
+            }
+            values.push(value);
+        }
+        unify(&mut values)?;
+        Ok(values)
+    }
+}
+
 fn compute_response(request: &Request, started: Instant) -> Outcome<Response> {
     let inputs = request.columns.len();
     let count = request.rows.len();
@@ -94,16 +132,14 @@ fn compute_response(request: &Request, started: Instant) -> Outcome<Response> {
         .iter()
         .chain(request.calculated.iter().map(|column| &column.name))
         .map(String::as_str);
-    let catalog = Catalog::new(&request.table, names, today(request)?)?;
+    let catalog = Catalog::new(&request.table, names, today(request.today.as_deref())?)?;
     let formulas = request
         .calculated
         .iter()
         .map(|column| Formula::parse(&column.expression, &catalog))
         .collect::<Outcome<Vec<_>>>()?;
     let cost: usize = formulas.iter().map(|formula| formula.cost).sum();
-    if cost.saturating_mul(count) > WORK {
-        return Err(Unsupported);
-    }
+    let mut budget = RowBudget::new(started, cost, count)?;
     let order = dependency_order(&formulas, inputs)?;
     let mut columns = vec![Vec::new(); inputs + formulas.len()];
     for (index, column) in columns.iter_mut().enumerate().take(inputs) {
@@ -114,24 +150,8 @@ fn compute_response(request: &Request, started: Instant) -> Outcome<Response> {
             *column = input_column(&request.rows, index)?;
         }
     }
-    let mut text_bytes = 0;
     for index in order {
-        let mut values = Vec::with_capacity(count);
-        for row in 0..count {
-            if row % POLL_ROWS == 0 && started.elapsed() >= DEADLINE {
-                return Err(Unsupported);
-            }
-            let value = formulas[index].evaluate(&columns, row)?;
-            if let Scalar::Text(text) = &value {
-                text_bytes += text.len();
-                if text_bytes > OUTPUT_BYTES {
-                    return Err(Unsupported);
-                }
-            }
-            values.push(value);
-        }
-        unify(&mut values)?;
-        columns[inputs + index] = values;
+        columns[inputs + index] = budget.evaluate(&formulas[index], &columns, count)?;
     }
     let rows = (0..count)
         .map(|row| {

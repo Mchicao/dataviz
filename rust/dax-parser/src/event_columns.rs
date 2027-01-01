@@ -1,7 +1,10 @@
+use crate::calculated_columns::RowBudget;
+use crate::calculated_columns::value::{Outcome, Scalar, load, unify};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::time::Instant;
 
 mod expression;
 
@@ -284,23 +287,26 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn compute(request: Request) -> Option<Response> {
+    let started = Instant::now();
     let Request {
         table,
         columns,
         rows,
         calculated,
         today,
-    } = request;
+    } = &request;
     let row_count = rows.len();
     let base = columns.len();
     let total = base + calculated.len();
-    if !valid_name(&table)
+    if !valid_name(table)
         || base == 0
         || total > 256
         || !(1..=64).contains(&calculated.len())
         || row_count > 50_000
         || row_count.checked_mul(total)? > CELLS
-        || today.is_some_and(|raw| date_serial(&raw).is_none())
+        || today
+            .as_deref()
+            .is_some_and(|raw| date_serial(raw).is_none())
     {
         return None;
     }
@@ -314,12 +320,11 @@ fn compute(request: Request) -> Option<Response> {
             return None;
         }
     }
-    let plans = calculated
-        .iter()
-        .map(|c| expression::parse(&c.expression, &table, &names))
-        .collect::<Option<Vec<_>>>()?;
+    let (plans, cost) = expression::plans(&request, &names)?;
+    let mut budget = RowBudget::new(started, cost, row_count).ok()?;
+    let mut scalars = vec![Vec::new(); total];
     let mut data = vec![Vec::with_capacity(row_count); base];
-    for row in rows {
+    for row in request.rows {
         if row.len() != base {
             return None;
         }
@@ -340,7 +345,32 @@ fn compute(request: Request) -> Option<Response> {
         let (i, plan) = plans.iter().enumerate().find(|(i, plan)| {
             data[base + i].is_none() && plan.inputs.iter().all(|&j| data[j].is_some())
         })?;
-        let values = evaluate(plan, &data, row_count)?;
+        let values = if let Op::Row(formula) = &plan.op {
+            for &j in &plan.inputs {
+                if scalars[j].is_empty() {
+                    let mut input = data[j]
+                        .as_ref()?
+                        .iter()
+                        .map(Scalar::from_json)
+                        .collect::<Outcome<Vec<_>>>()
+                        .ok()?;
+                    scalars[j] = if j < base || matches!(plans[j - base].op, Op::Lookup) {
+                        load(input).ok()?
+                    } else {
+                        unify(&mut input).ok()?;
+                        input
+                    };
+                }
+            }
+            scalars[base + i] = budget.evaluate(formula, &scalars, row_count).ok()?;
+            scalars[base + i]
+                .iter()
+                .map(Scalar::to_json)
+                .collect::<Outcome<Vec<_>>>()
+                .ok()?
+        } else {
+            evaluate(plan, &data, row_count)?
+        };
         for value in &values {
             if let Some(s) = value.as_str() {
                 if s.len() > TEXT {
@@ -358,7 +388,7 @@ fn compute(request: Request) -> Option<Response> {
         }
     }
     Some(Response {
-        columns: calculated.into_iter().map(|c| c.name).collect(),
+        columns: request.calculated.into_iter().map(|c| c.name).collect(),
         rows,
     })
 }

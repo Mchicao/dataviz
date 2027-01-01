@@ -8,7 +8,7 @@ mod table;
 mod tests;
 mod text;
 
-pub use columns::Request as ColumnsRequest;
+pub use columns::{Request as ColumnsRequest, column_worker};
 pub use fields::{Binding, INVALID, Planned};
 pub use table::Request as TableRequest;
 

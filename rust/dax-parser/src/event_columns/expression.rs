@@ -1,8 +1,10 @@
+use crate::calculated_columns::formula::{Catalog, Formula};
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
 pub enum Op {
+    Row(Box<Formula>),
     Format(usize),
     Lookup,
     Path,
@@ -39,7 +41,57 @@ fn is_table(token: &str, table: &str) -> bool {
         == table
 }
 
-pub fn parse(expression: &str, table: &str, names: &HashMap<String, usize>) -> Option<Plan> {
+pub fn plans(
+    request: &super::Request,
+    names: &HashMap<String, usize>,
+) -> Option<(Vec<Plan>, usize)> {
+    let parsed: Vec<_> = request
+        .calculated
+        .iter()
+        .map(|c| parse(&c.expression, &request.table, names))
+        .collect();
+    if parsed.iter().all(Option::is_some) {
+        return Some((parsed.into_iter().flatten().collect(), 0));
+    }
+    if !parsed.iter().flatten().any(|plan| {
+        matches!(
+            plan.op,
+            Op::Lookup | Op::Path | Op::Item(_) | Op::Length | Op::DenseRank
+        )
+    }) {
+        return None;
+    }
+    let columns = request
+        .columns
+        .iter()
+        .chain(request.calculated.iter().map(|c| &c.name));
+    let catalog = Catalog::new(
+        &request.table,
+        columns.map(String::as_str),
+        crate::calculated_columns::today(request.today.as_deref()).ok()?,
+    )
+    .ok()?;
+    let mut cost = 0;
+    let mut plans = Vec::with_capacity(parsed.len());
+    for (plan, calculation) in parsed.into_iter().zip(&request.calculated) {
+        if let Some(plan) = plan {
+            plans.push(plan);
+        } else {
+            if calculation.expression.len() > 4096 {
+                return None;
+            }
+            let formula = Formula::parse(&calculation.expression, &catalog).ok()?;
+            cost += formula.cost;
+            plans.push(Plan {
+                inputs: formula.references.clone(),
+                op: Op::Row(Box::new(formula)),
+            });
+        }
+    }
+    Some((plans, cost))
+}
+
+fn parse(expression: &str, table: &str, names: &HashMap<String, usize>) -> Option<Plan> {
     if expression.len() > 4096 {
         return None;
     }

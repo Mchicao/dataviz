@@ -15,8 +15,9 @@ use sha2::{Digest, Sha256};
 use crate::abf::AbfDataModel;
 use crate::archive::open_bounded_archive;
 use crate::error::{
-    DecodeBudget, HydrationLimits, MemoryReservation, PROTOCOL, PbixModelError, PbixResult,
-    ROW_GROUP_BYTES, ROW_GROUP_ROWS, Reserved, WORKER_CHUNK_ROWS,
+    DecodeBudget, HydrationLimits, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_EXPANDED_BYTES,
+    MemoryReservation, PROTOCOL, PbixModelError, PbixResult, ROW_GROUP_BYTES, ROW_GROUP_ROWS,
+    WORKER_CHUNK_ROWS,
 };
 use crate::metadata::{ExtractedMetadata, MetadataLimits, TempSqliteDb, extract_metadata};
 use crate::schema::{prepare_scaled_offsets, query_column_schema, verify_measures};
@@ -29,7 +30,7 @@ use crate::vertipaq::{ColumnDecoder, ColumnSchemaEntry};
 
 const PARALLEL_ROWS: usize = 50_000;
 const MAX_COLUMN_THREADS: usize = 8;
-const MAX_DATA_MODEL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 pub fn decoder_versions() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
@@ -51,9 +52,9 @@ pub fn decoder_sha256() -> String {
     hex::encode(hasher.finalize())
 }
 
-fn read_datamodel_member(path: &Path, budget: &DecodeBudget) -> PbixResult<Reserved<Vec<u8>>> {
+fn read_datamodel_member(path: &Path, budget: &DecodeBudget) -> PbixResult<AbfDataModel> {
     let mut file = File::open(path).map_err(|_| PbixModelError::invalid("invalid_path"))?;
-    let mut archive = open_bounded_archive(&mut file, "PBIX", 20_000, MAX_DATA_MODEL_BYTES)?;
+    let mut archive = open_bounded_archive(&mut file, "PBIX", 20_000, MAX_ARCHIVE_EXPANDED_BYTES)?;
     let mut dm_index: Option<usize> = None;
     let mut dm_count = 0usize;
     for i in 0..archive.len() {
@@ -84,25 +85,30 @@ fn read_datamodel_member(path: &Path, budget: &DecodeBudget) -> PbixResult<Reser
     let mut member = archive
         .by_index(idx)
         .map_err(|_| PbixModelError::invalid("BadZipFile"))?;
-    let expected_size =
-        usize::try_from(member.size()).map_err(|_| PbixModelError::budget("MemoryError"))?;
-    let memory = budget.reserve_memory(expected_size)?;
-    let mut out = Vec::with_capacity(expected_size);
+    let size = member.size();
+    if size > MAX_ARCHIVE_BYTES {
+        return Err(PbixModelError::budget("output_limit"));
+    }
+    let mut stream = (&mut member).take(size);
+    let model = AbfDataModel::from_stream(&mut stream, size, budget)?;
     let mut buf = [0u8; 64 * 1024];
-    loop {
+    while stream.limit() > 0 {
         budget.check_deadline()?;
-        let n = member
+        let n = stream
             .read(&mut buf)
             .map_err(|_| PbixModelError::invalid("BadZipFile"))?;
         if n == 0 {
-            break;
-        }
-        if n > expected_size - out.len() {
             return Err(PbixModelError::invalid("BadZipFile"));
         }
-        out.extend_from_slice(&buf[..n]);
     }
-    Ok(memory.hold(out))
+    if member
+        .read(&mut buf[..1])
+        .map_err(|_| PbixModelError::invalid("BadZipFile"))?
+        != 0
+    {
+        return Err(PbixModelError::invalid("BadZipFile"));
+    }
+    Ok(model)
 }
 
 fn for_each_column<T: Send>(
@@ -168,9 +174,7 @@ pub fn decode_pbix_model_sync(
         return Err(PbixModelError::invalid("invalid_path"));
     }
 
-    let packed = read_datamodel_member(path, &budget)?;
-    let abf = AbfDataModel::from_reader(std::io::Cursor::new(packed.as_slice()), &budget)?;
-    drop(packed);
+    let abf = read_datamodel_member(path, &budget)?;
     decode_data_model(&abf, limits, staging_dir, &budget)
 }
 
@@ -186,7 +190,7 @@ pub fn decode_model_cache_sync(
         .ok()
         .filter(std::fs::Metadata::is_file)
         .ok_or_else(|| PbixModelError::invalid("invalid_path"))?;
-    if info.len() > MAX_DATA_MODEL_BYTES {
+    if info.len() > MAX_CACHE_BYTES {
         return Err(PbixModelError::budget("output_limit"));
     }
     let abf = AbfDataModel::from_reader(BufReader::new(file), &budget)?;

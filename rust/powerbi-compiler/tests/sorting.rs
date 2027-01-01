@@ -1802,3 +1802,225 @@ fn a_filter_on_existing_rows_needs_a_visual_grouped_by_the_joined_key() {
         );
     }
 }
+
+fn grouped_bookmarks(items: &[(&str, &str, Value)]) -> Value {
+    let mut request = template_request("card", Value::Null);
+    let nodes = request["nodes"].as_array_mut().unwrap();
+    nodes.truncate(11);
+    let mut kids = Vec::with_capacity(items.len());
+    for (id, kind, raw) in items {
+        let index = nodes.len();
+        nodes.push(json!({
+            "k": "visual",
+            "t": "visual",
+            "n": id,
+            "i": id,
+            "a": {"visual_type": kind, "visual_id": id, "projections": null},
+            "r": raw,
+            "c": [],
+        }));
+        kids.push(json!(index));
+    }
+    nodes[10]["c"] = Value::Array(kids);
+    compiled(&request)
+}
+
+#[test]
+fn bookmark_keeps_group_toggles_when_an_untouched_member_stays_hidden() {
+    let total = json!([{"kind":"Measure","entity":"Sales","property":"Total","aggregation":null,"role":"Values"}]);
+    let bookmark = |shown: &[&str], hidden: &[&str]| {
+        json!({
+            "x": 0,
+            "y": 0,
+            "pbix_action": {
+                "kind": "bookmark",
+                "target_page": null,
+                "fields": [],
+                "reason": null,
+                "visibility": {"shown": shown, "hidden": hidden},
+            }
+        })
+    };
+    let ambiguous = |id: &str| {
+        json!(format!(
+            "p::{id}: its action could not be converted (bookmark result depends on earlier bookmarks)"
+        ))
+    };
+    let action_of = |output: &Value, id: &str| {
+        let expected = format!("p::{id}::action");
+        output["interaction"]["pages"][0]["navigations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["action_id"] == expected.as_str())
+            .cloned()
+    };
+    let shown_by_action = |output: &Value, id: &str| {
+        let expected = format!("p::{id}");
+        output["presentation"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["visual_id"] == expected.as_str())
+            .unwrap()["properties"]["shown_by_action"]
+            == true
+    };
+    let drawn_visual = |output: &Value, id: &str| {
+        let expected = format!("p::{id}");
+        output["body"]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == expected.as_str() && item["query"].is_object())
+    };
+
+    let mut nested = vec![
+        (
+            "panel",
+            "visualGroup",
+            json!({"x": 0, "y": 0, "isHidden": true}),
+        ),
+        (
+            "summary",
+            "card",
+            json!({"x": 0, "y": 0, "parentGroupName": "panel", "pbix_bindings": total.clone()}),
+        ),
+        (
+            "sub",
+            "visualGroup",
+            json!({"x": 0, "y": 0, "parentGroupName": "panel", "isHidden": true}),
+        ),
+        (
+            "archived",
+            "card",
+            json!({"x": 0, "y": 0, "parentGroupName": "sub", "pbix_bindings": total.clone()}),
+        ),
+        ("open_panel", "actionButton", bookmark(&["panel"], &[])),
+        ("close_panel", "actionButton", bookmark(&[], &["panel"])),
+        (
+            "hide_archived",
+            "actionButton",
+            bookmark(&[], &["archived"]),
+        ),
+    ];
+    let output = grouped_bookmarks(&nested);
+    assert_eq!(
+        action_of(&output, "open_panel").unwrap()["parameters"],
+        json!({"show": ["p::summary"], "hide": []})
+    );
+    assert_eq!(
+        action_of(&output, "close_panel").unwrap()["parameters"],
+        json!({"show": [], "hide": ["p::summary"]})
+    );
+    assert_eq!(
+        action_of(&output, "hide_archived").unwrap()["parameters"],
+        json!({})
+    );
+    assert!(shown_by_action(&output, "summary"));
+    assert!(drawn_visual(&output, "summary"));
+    assert!(!shown_by_action(&output, "archived"));
+    assert!(!drawn_visual(&output, "archived"));
+    assert!(
+        !output["notes"]
+            .as_array()
+            .unwrap()
+            .contains(&ambiguous("open_panel"))
+    );
+
+    nested.push(("show_sub", "actionButton", bookmark(&["sub"], &[])));
+    let varied_sub = grouped_bookmarks(&nested);
+    assert!(action_of(&varied_sub, "open_panel").is_none());
+    assert!(
+        varied_sub["notes"]
+            .as_array()
+            .unwrap()
+            .contains(&ambiguous("open_panel"))
+    );
+
+    let hidden_outer = grouped_bookmarks(&[
+        (
+            "outer",
+            "visualGroup",
+            json!({"x": 0, "y": 0, "pbix_hidden": true}),
+        ),
+        (
+            "inner",
+            "visualGroup",
+            json!({"x": 0, "y": 0, "parentGroupName": "outer"}),
+        ),
+        (
+            "leaf",
+            "card",
+            json!({"x": 0, "y": 0, "parentGroupName": "inner", "pbix_bindings": total.clone()}),
+        ),
+        (
+            "kpi",
+            "card",
+            json!({"x": 0, "y": 0, "pbix_hidden": true, "pbix_bindings": total.clone()}),
+        ),
+        ("hide_inner", "actionButton", bookmark(&[], &["inner"])),
+        ("show_leaf", "actionButton", bookmark(&["leaf", "kpi"], &[])),
+    ]);
+    assert_eq!(
+        action_of(&hidden_outer, "show_leaf").unwrap()["parameters"],
+        json!({"show": ["p::kpi"], "hide": []})
+    );
+    assert!(shown_by_action(&hidden_outer, "kpi"));
+    assert!(!shown_by_action(&hidden_outer, "leaf"));
+    assert!(
+        !hidden_outer["notes"]
+            .as_array()
+            .unwrap()
+            .contains(&ambiguous("show_leaf"))
+    );
+
+    let mut hidden_leaf = vec![
+        ("outer", "visualGroup", json!({"x": 0, "y": 0})),
+        (
+            "inner",
+            "visualGroup",
+            json!({"x": 0, "y": 0, "parentGroupName": "outer"}),
+        ),
+        (
+            "retired",
+            "card",
+            json!({"x": 0, "y": 0, "parentGroupName": "inner", "isHidden": true, "pbix_bindings": total.clone()}),
+        ),
+        (
+            "kpi",
+            "card",
+            json!({"x": 0, "y": 0, "isHidden": true, "pbix_bindings": total.clone()}),
+        ),
+        ("hide_outer", "actionButton", bookmark(&[], &["outer"])),
+        (
+            "show_inner",
+            "actionButton",
+            bookmark(&["inner", "kpi"], &[]),
+        ),
+    ];
+    let kept = grouped_bookmarks(&hidden_leaf);
+    assert_eq!(
+        action_of(&kept, "show_inner").unwrap()["parameters"],
+        json!({"show": ["p::kpi"], "hide": []})
+    );
+    assert!(
+        !kept["notes"]
+            .as_array()
+            .unwrap()
+            .contains(&ambiguous("show_inner"))
+    );
+
+    hidden_leaf.push((
+        "live",
+        "card",
+        json!({"x": 0, "y": 0, "parentGroupName": "inner", "pbix_bindings": total}),
+    ));
+    let rejected = grouped_bookmarks(&hidden_leaf);
+    assert!(action_of(&rejected, "show_inner").is_none());
+    assert!(
+        rejected["notes"]
+            .as_array()
+            .unwrap()
+            .contains(&ambiguous("show_inner"))
+    );
+}
